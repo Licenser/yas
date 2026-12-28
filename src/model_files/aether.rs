@@ -196,7 +196,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     if rounded.is_some() {
         read.push(COPIES.to_owned());
     }
-    let encoder = encoder(&sections);
+    let mut encoder = encoder(&sections);
     if encoder.is_some() {
         read.push(ENCODER.to_owned());
     }
@@ -217,6 +217,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
         .filter(|_| architecture.as_deref() == Some(mistral5::ARCHITECTURE));
     if let Some(parameters) = release {
         mistral5::complete(&mut settings, &parameters);
+        encoder = encoder.or(mistral5::encoder(&mut tensors, &parameters));
     }
     tell_unread(&sections, &read);
     Ok(Header {

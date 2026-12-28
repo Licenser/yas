@@ -195,15 +195,25 @@ impl ModelFiles {
     /// [`FileError::Invalid`] when one is malformed or its shards disagree.
     pub fn open(path: &Path) -> Result<Self, FileError> {
         let mut model = Self::stored(path)?;
-        let translated = names::translated(&model.metadata, &model.tensors);
-        let translated = translated.map_err(|source| FileError::Names {
+        (model.translate()).map_err(|source| FileError::Names {
             path: path.to_owned(),
             source,
         })?;
-        if let Some((metadata, tensors)) = translated {
-            (model.metadata, model.tensors) = (metadata, tensors);
+        if let Some(encoder) = &mut model.encoder
+            && let Err(err) = encoder.translate()
+        {
+            tracing::warn!("cannot read the file's image encoder: {err}");
+            model.encoder = None;
         }
         Ok(model)
+    }
+
+    /// Gives its settings and tensors the names yas reads.
+    fn translate(&mut self) -> Result<(), names::NamesError> {
+        if let Some(translated) = names::translated(&self.metadata, &self.tensors)? {
+            (self.metadata, self.tensors) = translated;
+        }
+        Ok(())
     }
 
     /// The model in `path` under the names that its files give.

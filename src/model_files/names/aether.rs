@@ -4,13 +4,9 @@
 use super::mistral::{self, PARAMETERS, Parameters};
 use super::{Named, NamesError, split};
 use crate::model_files::{Listing, MakeError, Metadata};
-use std::sync::Once;
 
 /// The token embedding, which every file of a whole model has.
 const TOKENS: &str = "token_embd";
-
-/// What the names of the image encoder's tensors start with.
-const PICTURES: &str = "v.";
 
 /// The tensors outside of layers, each with its name in Mistral's release.
 const ALONE: [(&str, &str); 8] = [
@@ -70,14 +66,6 @@ pub(super) fn names(metadata: &Metadata, tensors: &Listing) -> bool {
 
 /// The settings and tensors under the names yas reads.
 pub(super) fn translate(metadata: &Metadata, tensors: &Listing) -> Result<Named, NamesError> {
-    if tensors.names().any(|name| name.starts_with(PICTURES)) {
-        // A load opens the file once for its settings and once for its tensors.
-        static TOLD: Once = Once::new();
-        // TODO: read pictures with the image encoder that these files hold.
-        TOLD.call_once(|| {
-            tracing::info!("the image encoder (`{PICTURES}*`) is not used: yas reads text alone");
-        });
-    }
     let own = own_names(&Parameters::of(metadata)?, tensors)?;
     mistral::translate(metadata, &own)
 }

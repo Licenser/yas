@@ -1,4 +1,4 @@
-use super::{Config, ConfigError};
+use super::{Config, ConfigError, Parts, Sizes};
 use crate::model_files::{Metadata, Value};
 
 /// The metadata of the encoder beside Qwen4-35B-A3B as its GGUFs carry it, with `changes` applied; `None` removes.
@@ -44,13 +44,16 @@ fn the_encoders_metadata_reads_as_its_shape() {
         blocks: 27,
         norm_eps: 1e-6,
         patch: 16,
-        grid: 48,
+        grid: Some(48),
         merge: 2,
-        min_pixels: 65_536,
-        max_pixels: 16_777_216,
+        sizes: Sizes::Pixels {
+            min: 65_536,
+            max: 16_777_216,
+        },
         out: 2048,
         mean: [0.5, 0.25, 0.75],
         std: [0.5, 1.0, 2.0],
+        parts: Parts::QWENS,
     };
     assert_eq!(Config::from_metadata(&metadata).unwrap(), want);
     assert_eq!(metadata.unread("clip."), Vec::<&str>::new());
@@ -60,7 +63,11 @@ fn the_encoders_metadata_reads_as_its_shape() {
         number("vision.image_max_pixels", 4096),
     ]);
     let limited = Config::from_metadata(&limited).unwrap();
-    assert_eq!([limited.min_pixels, limited.max_pixels], [1024, 4096]);
+    let sizes = Sizes::Pixels {
+        min: 1024,
+        max: 4096,
+    };
+    assert_eq!(limited.sizes, sizes);
     // Older files leave out what they do as others.
     let sparse = qwen(
         &[
@@ -71,6 +78,54 @@ fn the_encoders_metadata_reads_as_its_shape() {
         .map(|key| (key, None)),
     );
     assert_eq!(Config::from_metadata(&sparse).unwrap(), want);
+}
+
+/// The settings of Mistral 5 Nano's encoder as Maya's GGUF of it states them; its colours are those of Mistral's
+/// `preprocessor_config.json`.
+#[test]
+fn mistrals_metadata_reads_as_its_shape() {
+    let settings = [
+        ("has_vision_encoder", Value::Bool(true)),
+        ("projector_type", Value::String("nemochonk".into())),
+        ("vision.embedding_length", Value::U32(2048)),
+        ("vision.feed_forward_length", Value::U32(6144)),
+        ("vision.block_count", Value::U32(30)),
+        ("vision.attention.head_count", Value::U32(16)),
+        ("vision.patch_size", Value::U32(14)),
+        ("vision.image_size", Value::U32(1540)),
+        ("vision.spatial_merge_size", Value::U32(2)),
+        ("vision.projection_dim", Value::U32(3072)),
+        ("vision.rope.freq_base", Value::F32(10_000.0)),
+    ];
+    let metadata = |settings: &[(&str, Value)]| -> Metadata {
+        let settings = settings.iter().cloned();
+        settings
+            .map(|(key, value)| (format!("clip.{key}"), value))
+            .collect()
+    };
+    let want = Config {
+        dim: 2048,
+        hidden: 6144,
+        heads: 16,
+        blocks: 30,
+        norm_eps: 1e-5,
+        patch: 14,
+        grid: None,
+        merge: 2,
+        sizes: Sizes::Sides(1540),
+        out: 3072,
+        mean: [0.481_454_66, 0.457_827_5, 0.408_210_73],
+        std: [0.268_629_54, 0.261_302_6, 0.275_777_1],
+        parts: Parts::MISTRALS,
+    };
+    let stated = metadata(&settings);
+    assert_eq!(Config::from_metadata(&stated).unwrap(), want);
+    assert_eq!(stated.unread("clip."), Vec::<&str>::new());
+    let mut faster = settings.clone();
+    faster[10].1 = Value::F32(1_000.0);
+    let refused = Config::from_metadata(&metadata(&faster));
+    let named = matches!(&refused, Err(ConfigError::Invalid { key, .. }) if key == "clip.vision.rope.freq_base");
+    assert!(named, "{refused:?}");
 }
 
 #[test]

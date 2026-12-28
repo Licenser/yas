@@ -1,10 +1,7 @@
 //! What an image encoder makes of the place of each patch: how its heads turn, and which learned rows it takes.
 
-use super::config::Config;
+use super::config::{Config, SLOWEST};
 use super::patches::{Patches, places};
-
-/// The first pair of a head's values turns almost this many times as fast as its last.
-const SLOWEST: f32 = 10_000.0;
 
 /// How the queries and the keys of each patch turn by its place, a half of their pairs by its row and the other by its
 /// column.
@@ -39,15 +36,16 @@ impl Turns {
     }
 }
 
-/// For each patch the four learned rows nearest to its place, by their numbers, and what is taken of each.
-pub(super) fn nearest(patches: &Patches, config: &Config) -> Vec<[(u32, f32); 4]> {
+/// For each patch the four nearest to its place of the learned rows of a square of `grid` patches a side, by their
+/// numbers, and what is taken of each.
+pub(super) fn nearest(patches: &Patches, config: &Config, grid: usize) -> Vec<[(u32, f32); 4]> {
     let number = |place: usize| u32::try_from(place).expect("learned places fit in u32");
     let of = |(line, column)| {
-        let lines = between(line, patches.rows, config.grid);
-        let columns = between(column, patches.columns, config.grid);
+        let lines = between(line, patches.rows, grid);
+        let columns = between(column, patches.columns, grid);
         std::array::from_fn(|at| {
             let ((line, by_line), (column, by_column)) = (lines[at / 2], columns[at % 2]);
-            (number(line * config.grid + column), by_line * by_column)
+            (number(line * grid + column), by_line * by_column)
         })
     };
     let places = places(patches.rows, patches.columns, config.merge);

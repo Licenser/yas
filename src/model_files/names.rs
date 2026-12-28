@@ -2,6 +2,7 @@
 
 mod aether;
 mod mistral;
+pub(super) mod pictures;
 mod strata;
 pub(super) mod tekken;
 
@@ -20,7 +21,11 @@ struct Scheme {
 
 /// The schemes besides yas's own names, which are those of llama.cpp.
 /// The first that fits is taken, so one that adds to another's names goes before it.
-const SCHEMES: [Scheme; 3] = [
+const SCHEMES: [Scheme; 4] = [
+    Scheme {
+        names: pictures::names,
+        translate: pictures::translate,
+    },
     Scheme {
         names: aether::names,
         translate: aether::translate,

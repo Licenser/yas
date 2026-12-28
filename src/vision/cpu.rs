@@ -7,8 +7,8 @@ use super::attention::Head;
 use super::config::Config;
 use super::patches::Patches;
 use super::places::{Turns, nearest};
-use super::{Block, Encoder, LayerNorm, Linear};
-use crate::ops::{gelu, gelu_by_tanh, layer_norm};
+use super::{Block, Encoder, Linear, Norm};
+use crate::ops::{gelu, gelu_by_tanh, layer_norm, mean_square};
 use crate::threads::crew;
 
 /// The patches that a thread takes at most at a time, so few that a core's cache holds their rows.
@@ -37,19 +37,23 @@ impl Encoder<'_> {
     fn enter(&self, patches: &Patches) -> Vec<f32> {
         let config = &self.config;
         let values = patches.values(config);
-        let nearest = nearest(patches, config);
-        let mut rows = vec![0.0; nearest.len() * config.dim];
-        let each = share(nearest.len(), 1);
+        let count = patches.rows * patches.columns;
+        let nearest = config.grid.map(|grid| nearest(patches, config, grid));
+        let mut rows = vec![0.0; count * config.dim];
+        let each = share(count, 1);
         let tasks = (rows.chunks_mut(each * config.dim))
-            .zip(values.chunks(each * values.len() / nearest.len()))
-            .zip(nearest.chunks(each));
-        crew().for_each(tasks.collect(), |((rows, values), nearest)| {
+            .zip(values.chunks(each * values.len() / count))
+            .enumerate();
+        crew().for_each(tasks.collect(), |(task, (rows, values))| {
             self.patches.apply(values, rows);
-            for (row, nearest) in rows.chunks_exact_mut(config.dim).zip(nearest) {
-                for &(place, weight) in nearest {
-                    let learned = &self.places[place as usize * config.dim..];
-                    for (value, learned) in row.iter_mut().zip(learned) {
-                        *value += weight * learned;
+            if let (Some(places), Some(nearest)) = (&self.places, &nearest) {
+                let nearest = &nearest[task * each..];
+                for (row, nearest) in rows.chunks_exact_mut(config.dim).zip(nearest) {
+                    for &(place, weight) in nearest {
+                        let learned = &places[place as usize * config.dim..];
+                        for (value, learned) in row.iter_mut().zip(learned) {
+                            *value += weight * learned;
+                        }
                     }
                 }
             }
@@ -121,16 +125,27 @@ impl Linear<'_> {
     fn apply(&self, x: &[f32], out: &mut [f32]) {
         // TODO: multiply by panels of 16 rows, in every model: a third more products a second.
         self.weights.apply(x, out);
-        for row in out.chunks_exact_mut(self.bias.len()) {
-            add(row, &self.bias);
+        if let Some(bias) = &self.bias {
+            for row in out.chunks_exact_mut(bias.len()) {
+                add(row, bias);
+            }
         }
     }
 }
 
-impl LayerNorm {
+impl Norm {
     /// Norms each of `rows`.
     fn apply(&self, rows: &mut [f32], eps: f32) {
-        layer_norm(rows, &self.scale, &self.shift, eps);
+        if let Some(shift) = &self.shift {
+            layer_norm(rows, &self.scale, shift, eps);
+            return;
+        }
+        for row in rows.chunks_exact_mut(self.scale.len()) {
+            let even = 1.0 / (mean_square(row) + eps).sqrt();
+            for (value, scale) in row.iter_mut().zip(&self.scale) {
+                *value *= even * scale;
+            }
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 use super::{Patches, fitting, places};
-use crate::vision::config::Config;
-use crate::vision::fixture::{digest, picture, tiny};
+use crate::vision::config::{Config, Sizes};
+use crate::vision::fixture::{digest, picture, tiny, tiny_mistral};
 use crate::vision::picture::{PictureError, Size};
 use proptest::prelude::*;
 use std::sync::LazyLock;
@@ -9,9 +9,19 @@ use std::sync::LazyLock;
 static PUBLISHED: LazyLock<Config> = LazyLock::new(|| Config {
     patch: 16,
     merge: 2,
-    min_pixels: 65_536,
-    max_pixels: 16_777_216,
+    sizes: Sizes::Pixels {
+        min: 65_536,
+        max: 16_777_216,
+    },
     ..Config::from_metadata(tiny().metadata()).unwrap()
+});
+
+/// The settings of Mistral's made encoder, but for the sizes, which are those that Mistral publishes.
+static MISTRALS: LazyLock<Config> = LazyLock::new(|| Config {
+    patch: 14,
+    merge: 2,
+    sizes: Sizes::Sides(1540),
+    ..Config::from_metadata(tiny_mistral().metadata()).unwrap()
 });
 
 /// The sizes are those that `smart_resize` of transformers 5.20.2 gives.
@@ -69,6 +79,54 @@ fn a_picture_is_cut_as_qwens_processor_cuts_it() {
     }
 }
 
+/// The sizes are those that the Pixtral processor of transformers 5.20.2 gives.
+#[test]
+fn a_picture_gets_the_size_that_mistrals_processor_gives_it() {
+    for ((width, height), want) in [
+        ((1024, 1024), [1036, 1036]),
+        ((640, 480), [644, 504]),
+        ((1, 1), [28, 28]),
+        ((28, 29), [28, 56]),
+        ((1540, 1540), [1540, 1540]),
+        ((1541, 1540), [1540, 1540]),
+        ((6000, 4000), [1540, 1036]),
+        ((12000, 9000), [1540, 1176]),
+        ((20, 4000), [28, 1540]),
+        ((4000, 20), [1540, 28]),
+        ((3, 599), [28, 616]),
+        ((1999, 1501), [1540, 1176]),
+    ] {
+        let size = fitting(Size { width, height }, &MISTRALS).unwrap();
+        assert_eq!([size.width, size.height], want, "{width} by {height}");
+    }
+}
+
+/// The digests are of the patches that transformers 5.20.2 makes of the same pictures, as bytes.
+#[test]
+fn a_picture_is_cut_as_mistrals_processor_cuts_it() {
+    for ([width, height], grid, want) in [
+        (
+            [100, 60],
+            [6, 8],
+            "29c3cdbe492cc252131c034cdbc300d9b8fccd1d5eb19b31f4428f7a07bfcceb",
+        ),
+        (
+            [300, 260],
+            [20, 22],
+            "dc334d6d6c0600d18073083f3a209309fdacdd7f9c9b83b1465c390ac9025734",
+        ),
+        (
+            [1700, 900],
+            [60, 110],
+            "e923ed504883901d60efdadd80f695c273cec7fcf1edf7275a90919dec78ade2",
+        ),
+    ] {
+        let patches = Patches::of(&picture(width, height), &MISTRALS).unwrap();
+        assert_eq!([patches.rows, patches.columns], grid);
+        assert_eq!(digest(&patches.bytes), want, "{width} by {height}");
+    }
+}
+
 #[test]
 fn the_patches_of_a_token_stand_together() {
     let order: Vec<_> = places(4, 4, 2).collect();
@@ -108,16 +166,18 @@ fn a_patchs_values_are_normed_by_colour() {
 }
 
 proptest! {
-    /// The encoder takes whole tokens only, and no more pixels than it was made for.
+    /// An encoder takes whole tokens only, and no more pixels than it was made for.
     #[test]
     fn a_size_is_of_whole_tokens_within_the_limits(
         (width, height) in (1..20_000_usize).prop_flat_map(|long| (Just(long), long.div_ceil(200)..=long)),
     ) {
         for size in [Size { width, height }, Size { width: height, height: width }] {
-            let size = fitting(size, &PUBLISHED).unwrap();
-            prop_assert!(size.width.is_multiple_of(32) && size.height.is_multiple_of(32), "{:?}", size);
-            let pixels = size.width * size.height;
-            prop_assert!((PUBLISHED.min_pixels..=PUBLISHED.max_pixels).contains(&pixels), "{:?}", size);
+            let of = fitting(size, &PUBLISHED).unwrap();
+            prop_assert!(of.width.is_multiple_of(32) && of.height.is_multiple_of(32), "{:?}", of);
+            prop_assert!((65_536..=16_777_216).contains(&(of.width * of.height)), "{:?}", of);
+            let of = fitting(size, &MISTRALS).unwrap();
+            prop_assert!(of.width.is_multiple_of(28) && of.height.is_multiple_of(28), "{:?}", of);
+            prop_assert!((28..=1540).contains(&of.width) && (28..=1540).contains(&of.height), "{:?}", of);
         }
     }
 }

@@ -6,11 +6,11 @@ mod tests;
 use super::config::Config;
 use super::patches::Patches;
 use super::places::{Turns, nearest};
-use super::{Block, Encoder, LayerNorm, Linear};
+use super::{Block, Encoder, Linear, Norm};
 use crate::backend::Vision;
 use crate::gpu::{Buffer, Bytes, Function, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice};
 use crate::matrix::Matrix;
-use crate::rows::{self, RowKernels, int, spread};
+use crate::rows::{self, RowKernels, Squares, int, spread};
 use crate::weights::Weights;
 use half::f16;
 
@@ -265,7 +265,7 @@ impl GpuLinear {
 
     /// `linear` with rows and columns of zeros up to `rows` and `cols`.
     fn padded(gpu: &Gpu, linear: &Linear, [rows, cols]: [usize; 2]) -> Result<Self, GpuError> {
-        let mut bias = linear.bias.clone();
+        let mut bias = linear.bias.clone().unwrap_or_default();
         bias.resize(rows, 0.0);
         let matrix = matrix_of(&linear.weights);
         let weights = if [rows, cols] == [matrix.rows(), matrix.cols()] {
@@ -310,30 +310,43 @@ fn padded(matrix: &Matrix, [rows, cols]: [usize; 2]) -> Vec<u8> {
     out
 }
 
-/// A layer norm on the GPU.
+/// A norm on the GPU.
 struct GpuNorm {
     scale: Buffer<f32>,
-    shift: Buffer<f32>,
+    /// What a layer norm adds.
+    shift: Option<Buffer<f32>>,
     eps: f32,
 }
 
 impl GpuNorm {
-    fn new(gpu: &Gpu, norm: &LayerNorm, eps: f32) -> Result<Self, GpuError> {
+    fn new(gpu: &Gpu, norm: &Norm, eps: f32) -> Result<Self, GpuError> {
+        let shift = norm.shift.as_ref();
         Ok(Self {
             scale: gpu.upload(&norm.scale)?,
-            shift: gpu.upload(&norm.shift)?,
+            shift: shift.map(|shift| gpu.upload(shift)).transpose()?,
             eps,
         })
     }
 
     /// `rows`, normed.
     fn of(&self, kernels: &Kernels, rows: &Slice<f32>) -> Result<Buffer<f32>, GpuError> {
-        let norm = rows::LayerNorm {
-            weight: &self.scale,
-            bias: &self.shift,
-            eps: self.eps,
+        let (weight, eps) = (&*self.scale, self.eps);
+        let normed = if let Some(shift) = &self.shift {
+            let norm = rows::LayerNorm {
+                weight,
+                bias: shift,
+                eps,
+            };
+            kernels.rows.layer_normed_rows(rows, &norm, false)?
+        } else {
+            let norm = rows::Norm {
+                weight,
+                width: weight.len(),
+                eps,
+                squares: Squares::Floats,
+            };
+            kernels.rows.normed_rows(rows, &norm, false)?
         };
-        let normed = kernels.rows.layer_normed_rows(rows, &norm, false)?;
         Ok(normed.into_floats())
     }
 }
@@ -353,7 +366,7 @@ pub struct GpuEncoder<'g> {
     kernels: Kernels<'g>,
     config: Config,
     patches: GpuLinear,
-    places: Buffer<f32>,
+    places: Option<Buffer<f32>>,
     blocks: Vec<GpuBlock>,
     norm: GpuNorm,
     join: [GpuLinear; 2],
@@ -370,7 +383,7 @@ impl<'g> GpuEncoder<'g> {
         let kernels = Kernels::new(gpu)?;
         let width = config.dim / config.heads;
         kernels.attends(width).ok_or_else(|| too_wide(width))?;
-        let norm = |norm: &LayerNorm| GpuNorm::new(gpu, norm, config.norm_eps);
+        let norm = |norm: &Norm| GpuNorm::new(gpu, norm, config.norm_eps);
         let hidden = config.hidden.next_multiple_of(COLUMNS);
         // TODO: read by `weights::plan`, 0.6 s in place of 1.3 s for a file that is not cached.
         let block = |block: &Block| {
@@ -386,7 +399,9 @@ impl<'g> GpuEncoder<'g> {
         let [first, second] = &encoder.join;
         Ok(Self {
             patches: GpuLinear::new(gpu, &encoder.patches)?,
-            places: gpu.upload(&encoder.places)?,
+            places: (encoder.places.as_ref())
+                .map(|places| gpu.upload(places))
+                .transpose()?,
             blocks: encoder
                 .blocks
                 .iter()
@@ -435,21 +450,21 @@ impl<'g> GpuEncoder<'g> {
     fn enter(&self, patches: &Patches) -> Result<Vec<Buffer<f32>>, GpuError> {
         let config = &self.config;
         let values = patches.values(config);
-        let nearest = nearest(patches, config);
+        let nearest = config.grid.map(|grid| nearest(patches, config, grid));
         let together = config.merge * config.merge;
         let each = AT_ONCE / together * together;
-        let parts = values
-            .chunks(each * values.len() / nearest.len())
-            .zip(nearest.chunks(each));
-        parts
-            .map(|(values, nearest)| {
-                let gpu = self.kernels.gpu;
-                let mut rows = self.patches.products(gpu, &*gpu.upload(values)?)?;
-                (self.kernels).finish(&mut rows, &self.patches.bias, Curve::Straight, None)?;
-                self.kernels.add_places(&mut rows, &self.places, nearest)?;
-                Ok(rows)
-            })
-            .collect()
+        let parts = values.chunks(each * values.len() / (patches.rows * patches.columns));
+        let parts = parts.enumerate().map(|(part, values)| {
+            let gpu = self.kernels.gpu;
+            let mut rows = self.patches.products(gpu, &*gpu.upload(values)?)?;
+            (self.kernels).finish(&mut rows, &self.patches.bias, Curve::Straight, None)?;
+            if let (Some(places), Some(nearest)) = (&self.places, &nearest) {
+                let own = nearest.chunks(each).nth(part).expect("places of each part");
+                self.kernels.add_places(&mut rows, places, own)?;
+            }
+            Ok(rows)
+        });
+        parts.collect()
     }
 
     /// The rows of the tokens that the patches of `rows` make after the last block.

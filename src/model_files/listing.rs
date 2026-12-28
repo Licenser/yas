@@ -54,6 +54,14 @@ pub(super) enum Recipe {
         levels: Span,
         scales: Span,
     },
+    /// The values of the rows in `held`, of `value` bytes each and `each` of them for one input of a patch after another,
+    /// put patch after patch.
+    Regrouped {
+        held: Span,
+        row: usize,
+        each: usize,
+        value: usize,
+    },
     /// The blocks of `rows` of the matrix `of`, whose words lie interleaved in `held`.
     Interleaved {
         of: Arc<Interleaved>,
@@ -70,6 +78,7 @@ impl fmt::Debug for Recipe {
             Self::Scaled { levels, scales, .. } => {
                 f.debug_tuple("Scaled").field(levels).field(scales).finish()
             }
+            Self::Regrouped { held, .. } => f.debug_tuple("Regrouped").field(held).finish(),
             Self::Interleaved { held, rows, .. } => {
                 (f.debug_tuple("Interleaved").field(held).field(rows)).finish()
             }
@@ -177,6 +186,12 @@ impl Unmade<'_> {
                 levels,
                 scales,
             } => scaled(*kind, at(levels), at(scales)),
+            Recipe::Regrouped {
+                held,
+                row,
+                each,
+                value,
+            } => regrouped(at(held), *row, *each, *value),
             Recipe::Interleaved { of, held, rows } => of.blocks(at(held), rows),
         }
     }
@@ -195,6 +210,19 @@ fn scaled(kind: NumberFormat, levels: &[u8], scales: &[u8]) -> Vec<u8> {
         }
     }
     blocks
+}
+
+/// The bytes of rows of `row` bytes, whose values of `value` bytes come `each` for one input after another, with those
+/// for the first of each before those for the second.
+pub(super) fn regrouped(bytes: &[u8], row: usize, each: usize, value: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for row in bytes.chunks_exact(row) {
+        for first in 0..each {
+            let values = row.chunks_exact(value).skip(first).step_by(each);
+            values.for_each(|value| out.extend_from_slice(value));
+        }
+    }
+    out
 }
 
 impl From {
@@ -225,7 +253,9 @@ impl From {
                 levels.file += files;
                 scales.file += files;
             }
-            Self::Made(Recipe::Interleaved { held, .. }) => held.file += files,
+            Self::Made(Recipe::Regrouped { held, .. } | Recipe::Interleaved { held, .. }) => {
+                held.file += files;
+            }
         }
     }
 
@@ -236,7 +266,9 @@ impl From {
             Self::Made(Recipe::Joined(spans)) => spans.iter().collect(),
             Self::Made(Recipe::Values { of, .. }) => of.iter().map(|(_, span)| span).collect(),
             Self::Made(Recipe::Scaled { levels, scales, .. }) => vec![levels, scales],
-            Self::Made(Recipe::Interleaved { held, .. }) => vec![held],
+            Self::Made(Recipe::Regrouped { held, .. } | Recipe::Interleaved { held, .. }) => {
+                vec![held]
+            }
         }
     }
 }
@@ -375,6 +407,43 @@ impl Listing {
         };
         let shape = Shape::from(vec![cols, total as u64]);
         self.0.insert(name, Placed { kind, shape, from });
+        Ok(())
+    }
+
+    /// Lists as `name` the matrix `from` of `of`, whose rows hold `each` values for one input after another, with those
+    /// for the first of each before those for the second; does nothing where `of` lacks it.
+    ///
+    /// # Errors
+    ///
+    /// [`MakeError::Values`] when its values are not of whole bytes each.
+    pub fn regrouped(
+        &mut self,
+        name: String,
+        of: &Self,
+        from: &str,
+        each: usize,
+    ) -> Result<(), MakeError> {
+        let Some(placed) = of.0.get(from) else {
+            return Ok(());
+        };
+        let layout = placed.kind.layout();
+        let row = usize::try_from(placed.shape.dims()[0]).unwrap_or(0) * layout.bytes;
+        let whole = layout.block == 1 && each > 0 && row.is_multiple_of(each * layout.bytes);
+        let (From::File(held), true) = (&placed.from, whole) else {
+            return Err(MakeError::Values(from.to_owned()));
+        };
+        let recipe = Recipe::Regrouped {
+            held: held.clone(),
+            row,
+            each,
+            value: layout.bytes,
+        };
+        let placed = Placed {
+            kind: placed.kind,
+            shape: placed.shape.clone(),
+            from: From::Made(recipe),
+        };
+        self.0.insert(name, placed);
         Ok(())
     }
 

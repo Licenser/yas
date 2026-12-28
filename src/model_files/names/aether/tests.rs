@@ -3,6 +3,7 @@ use crate::model_files::ModelFiles;
 use crate::model_files::aether::fixture::{file, id, sections};
 use crate::model_files::fixture::{Spec, parts, spec};
 use crate::model_files::names::mistral::tests::{parameters, same, settings, stored};
+use crate::model_files::names::pictures;
 use crate::nemochonk::fixture::{EXPERTS, LEVELLED};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -167,4 +168,30 @@ fn a_model_with_aethers_names_is_the_same_model() {
         }
     }
     assert_eq!(model.tensors().count(), count);
+}
+
+/// The image encoder among the tensors of such a file comes with the model, apart from it, and a file whose release
+/// tells of none that yas runs is read without it.
+#[test]
+fn a_model_with_aethers_names_brings_its_image_encoder() {
+    let (mut tensors, experts) = held();
+    tensors.extend(pictures::tests::aethers());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seeing.aether");
+    let open = |encoder: Json| {
+        let mut sections = written(tensors.clone(), &experts);
+        let meta = sections.iter_mut().find(|(name, _)| name == "meta");
+        let (_, meta) = meta.unwrap();
+        let mut told: Json = serde_json::from_slice(meta).unwrap();
+        told["params"]["vision_encoder"] = encoder;
+        *meta = told.to_string().into_bytes();
+        fs::write(&path, file(&sections)).unwrap();
+        ModelFiles::open(&path).unwrap()
+    };
+    let mut model = open(pictures::tests::parameters());
+    pictures::tests::check(&model.take_encoder().unwrap());
+    assert!(model.tensor("v.patch_embd").is_none());
+    let mut other = pictures::tests::parameters();
+    other["adapter_bias"] = json!(true);
+    assert!(open(other).take_encoder().is_none());
 }
