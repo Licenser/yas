@@ -6,7 +6,7 @@ mod tests;
 use super::attention::Head;
 use super::config::{Config, Curve, Feed};
 use super::patches::Patches;
-use super::places::{Turns, nearest};
+use super::places::{Turns, in_tokens, nearest};
 use super::{Block, Encoder, Linear, Norm};
 use crate::experts::activation::Activation;
 use crate::ops::{gelu, gelu_by_tanh, layer_norm, mean_square};
@@ -31,7 +31,22 @@ impl Encoder<'_> {
         for block in &self.blocks {
             block.pass(&mut rows, &mut qkv, config, &turns);
         }
-        self.join(rows)
+        self.join(self.whole(rows, patches))
+    }
+
+    /// `rows`, those of `patches`, with rows of zeros, which an RMS norm leaves so, for those that tokens lack.
+    fn whole(&self, rows: Vec<f32>, patches: &Patches) -> Vec<f32> {
+        let dim = self.config.dim;
+        let Some(held) = in_tokens(patches, self.config.merge) else {
+            return rows;
+        };
+        let mut whole = vec![0.0; held.len() * dim];
+        for (row, patch) in whole.chunks_exact_mut(dim).zip(held) {
+            if let Some(patch) = patch {
+                row.copy_from_slice(&rows[patch * dim..][..dim]);
+            }
+        }
+        whole
     }
 
     /// The rows that the patches enter the first block as.

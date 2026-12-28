@@ -1,4 +1,8 @@
-//! What an image encoder makes of the place of each patch: how its heads turn, and which learned rows it takes.
+//! What an image encoder makes of the place of each patch: how its heads turn, which learned rows it takes, and where
+//! it stands in its token.
+
+#[cfg(test)]
+mod tests;
 
 use super::config::{Columns, Config, SLOWEST};
 use super::patches::{Patches, places};
@@ -43,6 +47,22 @@ impl Turns {
             by_place: of_side(rows, 0.0).chain(of_side(columns, after)).collect(),
         }
     }
+}
+
+/// For each token in turn the number of the patch at each of its places, line by line, and none where the picture ends
+/// within it; nothing at all where the picture is of whole tokens, whose patches stand so already.
+pub(super) fn in_tokens(patches: &Patches, merge: usize) -> Option<Vec<Option<usize>>> {
+    let (rows, columns) = (patches.rows, patches.columns);
+    if rows.is_multiple_of(merge) && columns.is_multiple_of(merge) {
+        return None;
+    }
+    let [down, across] = [rows, columns].map(|side| side.div_ceil(merge));
+    let mut held = vec![None; down * across * merge * merge];
+    for (patch, (row, column)) in places(rows, columns, merge).enumerate() {
+        let token = row / merge * across + column / merge;
+        held[(token * merge + row % merge) * merge + column % merge] = Some(patch);
+    }
+    Some(held)
 }
 
 /// For each patch the four nearest to its place of the learned rows of a square of `grid` patches a side, by their
