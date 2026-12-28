@@ -6,9 +6,9 @@ use super::fixture::{
 use super::places::Settings;
 use super::{
     ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, KEPT_PRODUCTS, List,
-    Moe, PRODUCTS, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, RowChunks, Spread,
-    Steps, Sums, added_at_once, adds_of, by_expert, each_pick, picked_of, picks_at_once, runs_of,
-    sqrt_softplus, together_on, token_bytes,
+    Moe, Outputs, PRODUCTS, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, RowChunks,
+    Spread, Steps, Sums, added_at_once, adds_of, by_expert, each_pick, picked_of, picks_at_once,
+    runs_of, sqrt_softplus, together_on, token_bytes,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
@@ -525,7 +525,7 @@ impl Copied {
         let gpu = kernels.gpu;
         let x = gpu.upload(x).unwrap();
         let on = |id: ExpertId| self.copies.get(id);
-        let mut together = gpu.upload(start).unwrap();
+        let mut together = Outputs::of(gpu.upload(start).unwrap());
         (self.moe)
             .single_grouped_on_gpu(kernels, (&x).into(), groups, on, &mut together)
             .unwrap();
@@ -533,7 +533,7 @@ impl Copied {
         (self.moe)
             .each_on_gpu(kernels, &x, groups, on, &mut alone)
             .unwrap();
-        [together, alone].map(|out| bits(&gpu.download(&out).unwrap()))
+        [together.rows, alone].map(|out| bits(&gpu.download(&out).unwrap()))
     }
 }
 
@@ -636,14 +636,14 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
                     .collect();
                 let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
                 let routed = |x: Tokens| {
-                    let mut out = gpu.zeros(tokens * dim).unwrap();
+                    let mut out = Outputs::of(gpu.zeros(tokens * dim).unwrap());
                     if tokens == 1 {
                         moe.single_grouped_on_gpu(kernels, x, &groups, on, &mut out)
                     } else {
                         moe.grouped_on_gpu(kernels, x, &groups, 5, on, &mut out)
                     }
                     .unwrap();
-                    bits(&out)
+                    bits(&out.rows)
                 };
                 assert_eq!(
                     routed(with_rows),

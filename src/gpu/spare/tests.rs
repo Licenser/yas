@@ -102,17 +102,27 @@ impl Pass {
         at
     }
 
-    /// Runs `steps` as one capture and launches it.
-    fn capture(&mut self, steps: Vec<Step>) {
+    /// Runs `steps` as one capture and launches it, then `since` in turn and `beside` beside the capture's end.
+    fn capture(&mut self, steps: Vec<Step>, since: Vec<Index>, beside: Vec<Step>) {
+        let done = self.kernels;
         self.kept.hold();
         self.run(steps);
         while let Some(fork) = self.forks.pop() {
             self.join(fork);
         }
         let freed = self.kept.held();
+        self.kept.run(freed);
+        self.run(since.into_iter().map(Step::Free).collect());
+        self.before = (0..done).collect();
+        self.kept.set_aside();
+        self.run(beside);
+        while let Some(fork) = self.forks.pop() {
+            self.join(fork);
+        }
+        self.kept.rejoin();
+        self.kept.ran();
         self.launched = self.kernels;
         self.before = (0..self.kernels).collect();
-        self.kept.give(freed);
     }
 }
 
@@ -161,14 +171,15 @@ proptest! {
     }
 
     /// A kernel takes no memory that work it does not wait for uses, and an upload none that the capture it
-    /// goes ahead of uses; after the launches, all memory freed is there for the next work.
+    /// goes ahead of uses, nor what runs beside a launched capture any that this uses; after the launches, all memory
+    /// freed is there for the next work.
     #[test]
     fn work_takes_memory_that_only_work_before_it_used(
-        captures in prop::collection::vec(steps(2), 1..4),
+        captures in prop::collection::vec((steps(2), any::<Vec<Index>>(), steps(0)), 1..4),
     ) {
         let mut pass = Pass::default();
-        for steps in captures {
-            pass.capture(steps);
+        for (steps, since, beside) in captures {
+            pass.capture(steps, since, beside);
         }
         let freed = pass.kept.drain().into_iter().flat_map(Freed::into_values).flatten();
         let mut memory: Vec<u64> = freed.chain(pass.live.iter().map(|&(_, at)| at)).collect();

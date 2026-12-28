@@ -49,8 +49,8 @@ use crate::experts::{
     PickedIn, Picks, PlaceId, Spread,
 };
 use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Lane, Launched, Ordinal, Slice, Slot,
-    Tokens,
+    Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Graph, Lane, Launched, Ordinal, Running,
+    Slice, Slot, Tokens,
 };
 use crate::host;
 use crate::matrix::Space;
@@ -839,6 +839,7 @@ impl<'a> Places<'a> {
             later: Vec::new(),
             turn: turn.map(|(_, turn)| turn),
             long: None,
+            running: None,
             _awake: awake.then(|| crew().awake()),
         })
     }
@@ -2250,6 +2251,8 @@ pub struct Held<'p, 'a> {
     turn: Option<Turn>,
     /// The layer under way in a long pass.
     long: Option<UnderWay>,
+    /// The graph of the layer run next, beside whose end its experts run.
+    running: Option<Running<'a>>,
     _awake: Option<Awake<'static>>,
 }
 
@@ -2487,6 +2490,24 @@ impl<'a> Held<'_, 'a> {
         Ok(())
     }
 
+    /// Launches `graph`, the work up to the routes of the layer of `moe` for `tokens` tokens, on the pass's card.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue the work.
+    pub(crate) fn launch(
+        &mut self,
+        moe: &Moe,
+        tokens: usize,
+        graph: &mut Graph,
+    ) -> Result<(), GpuError> {
+        // Ended before the launch, as its end gives all memory kept to the work queued next.
+        self.running = None;
+        let running = self.state.cards[self.here].gpu.launch(graph)?;
+        self.running = (!self.picks_here(moe, tokens)).then_some(running);
+        Ok(())
+    }
+
     /// Starts the layer of `moe` for the tokens of `x`, routed by their rows `by`, on the pass's card:
     /// all of its work that waits for no routes.
     ///
@@ -2520,7 +2541,7 @@ impl<'a> Held<'_, 'a> {
         }
         let ahead = self.ahead.iter().position(|&(ahead, ..)| ahead == row);
         let ahead = ahead.map(|i| self.ahead.swap_remove(i));
-        let next = self.next.take();
+        let (next, running) = (self.next.take(), self.running.take());
         let step = self.state.is_step(tokens);
         let State {
             cards,
@@ -2557,6 +2578,7 @@ impl<'a> Held<'_, 'a> {
             ahead: ahead.as_ref().map(|(_, copies, _)| copies),
             routed,
             costs: copies.then(|| Costs::of(&card.link, host)),
+            running,
             watched: watched.counting().then_some(&mut over),
             disk: disk.as_mut().map(|disk| Fetch {
                 disk,
@@ -2569,8 +2591,7 @@ impl<'a> Held<'_, 'a> {
                 counts: watched.counts(),
             }),
         };
-        let own = ahead.as_ref().map(|&(.., own)| own);
-        let gpu = card.gpu;
+        let (own, gpu) = (ahead.as_ref().map(|&(.., own)| own), card.gpu);
         let begin = |told: Option<Told>| {
             let (memories, most) = memories?;
             if let Some((told, own)) = told.zip(own) {

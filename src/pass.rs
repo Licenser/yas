@@ -148,7 +148,7 @@ pub fn run<'a, L: Layers<'a>>(
         let started = match captured.take() {
             // TODO: launch it early, behind a word the host sets: 0.2 ms less of a drafted DeepSeek pass of 30 (A40, calculated).
             Some((started, graph)) => {
-                gpu.launch(graph)?;
+                held.launch(layers.moe(layer), reach.experts, graph)?;
                 started
             }
             None => layers.start(layer, None, held)?,

@@ -37,6 +37,8 @@ pub(super) struct Kept {
     /// Freed since captured work was left that the rest of the capture does not wait for, for the work
     /// after the launch.
     left: Option<Freed>,
+    /// Freed by the graph launched last and since, while work may run beside its end, for the work after both.
+    running: Option<Freed>,
 }
 
 impl Kept {
@@ -65,7 +67,7 @@ impl Kept {
             (Some(left), ..) => left,
             (None, Some(aside), _) => aside,
             (None, None, Some(held)) => held,
-            (None, None, None) => &mut self.now,
+            (None, None, None) => self.running.as_mut().unwrap_or(&mut self.now),
         };
         kept.entry(bytes).or_default().push(at);
     }
@@ -85,6 +87,19 @@ impl Kept {
     /// Gives `freed` to the work queued from now on.
     pub(super) fn give(&mut self, freed: Freed) {
         add(&mut self.now, freed);
+    }
+
+    /// Keeps `freed`, which a launched graph may still read, and what is freed from now on from all work until
+    /// [`Kept::ran`].
+    pub(super) fn run(&mut self, freed: Freed) {
+        self.ran();
+        self.running = Some(freed);
+    }
+
+    /// Gives the memory kept since [`Kept::run`] to the work queued from now on.
+    pub(super) fn ran(&mut self) {
+        let freed = self.running.take().unwrap_or_default();
+        self.give(freed);
     }
 
     /// Sets the memory freed from now on aside from all work, until [`Kept::rejoin`].
@@ -122,6 +137,7 @@ impl Kept {
         }
         let held = self.held();
         self.give(held);
+        self.ran();
     }
 
     /// The memory the next work may take.

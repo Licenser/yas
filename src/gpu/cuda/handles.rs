@@ -237,6 +237,16 @@ impl Queue {
         Ok(true)
     }
 
+    /// As [`Queue::step_aside`], waiting for none of the work queued so far.
+    pub(crate) fn step_beside(&self) -> bool {
+        let side = self.1.as_deref().filter(|_| self.apart().is_none());
+        if let Some(side) = side {
+            side.apart.store(true, Ordering::Relaxed);
+            side.open.store(true, Ordering::Relaxed);
+        }
+        side.is_some()
+    }
+
     /// Has the queue's own stream take the work queued from now on, beside the work aside.
     pub(crate) fn step_back(&self) {
         if let Some(side) = &self.1 {

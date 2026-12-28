@@ -202,6 +202,11 @@ impl Queue {
         )
     }
 
+    /// As [`Queue::step_aside`], waiting for none of the work queued so far.
+    pub(super) fn step_beside(&self) -> bool {
+        on_api!(QueueOf = &self.0 => Cuda(queue) { queue.step_beside() } OpenCl(_) { false })
+    }
+
     /// Has the work queued from now on run beside the work aside.
     pub(super) fn step_back(&self) {
         on_api!(QueueOf = &self.0 => Cuda(queue) { queue.step_back() } OpenCl(_) {});

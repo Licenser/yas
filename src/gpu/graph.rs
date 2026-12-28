@@ -23,7 +23,7 @@ pub struct Graph {
     /// Memory its capture's work freed, which its launch may still read, for the work after it.
     freed: Option<(Arc<Mutex<Spare>>, Freed)>,
     /// Reached once its last launch is done.
-    launched: Option<Event>,
+    launched: Option<Arc<Event>>,
 }
 
 impl fmt::Debug for Graph {
@@ -206,6 +206,51 @@ impl<T> Drop for Beside<'_, T> {
     }
 }
 
+/// A graph launched last on a GPU, beside whose end work may run while this lives.
+#[derive(Debug)]
+pub(crate) struct Running<'g> {
+    gpu: &'g Gpu,
+    /// Reached once the graph is done.
+    end: Arc<Event>,
+}
+
+impl Running<'_> {
+    /// Runs `work`, whose work on the GPU waits for none of the graph's where that still runs and a second queue takes
+    /// it, so it reads of what the graph writes only what the host knows is there. Work queued later waits for both.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot order the work, and `work`'s own errors.
+    pub(crate) fn beside<T>(
+        self,
+        work: impl FnOnce() -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let gpu = self.gpu;
+        // Two queues that wait for each other cost more than a graph already done.
+        if self.end.is_complete()? || !(gpu.runs_aside() && gpu.stream.step_beside()) {
+            drop(self);
+            return work();
+        }
+        gpu.spare().kept.set_aside();
+        let mut beside = Beside {
+            gpu: Some(gpu),
+            end: None,
+            value: None,
+        };
+        let value = work();
+        gpu.stream.step_back();
+        beside.value = Some(value?);
+        beside.join()
+    }
+}
+
+impl Drop for Running<'_> {
+    /// Gives the memory the graph's work freed, and all freed since, to the work queued from now on.
+    fn drop(&mut self) {
+        self.gpu.spare().kept.ran();
+    }
+}
+
 /// A point in the work captured, for [`Gpu::fork_from`] to have later work start at.
 #[must_use = "memory freed since is kept from all work while it lives"]
 pub struct ForkPoint<'g> {
@@ -282,7 +327,8 @@ impl Gpu {
         Ok(value)
     }
 
-    /// Queues the work `graph` captured last, after its uploads.
+    /// Queues the work `graph` captured last, after its uploads. The memory its work freed is kept from the work
+    /// queued next while what this gives lives.
     ///
     /// # Errors
     ///
@@ -291,7 +337,7 @@ impl Gpu {
     /// # Panics
     ///
     /// When `graph` holds no capture.
-    pub fn launch(&self, graph: &mut Graph) -> Result<(), GpuError> {
+    pub(crate) fn launch(&self, graph: &mut Graph) -> Result<Running<'_>, GpuError> {
         let (_, exec) = graph.execs.last().expect("a capture to launch");
         self.stream.bind()?;
         // Ahead of the graph, as a graph's own copies wait for those queued on the copy engine.
@@ -305,12 +351,16 @@ impl Gpu {
         }
         // SAFETY: the graph's memory is held until its launch is done.
         unsafe { self.stream.launch(exec) }?;
-        match &graph.launched {
-            Some(launched) => launched.record(&self.stream)?,
-            None => graph.launched = Some(self.stream.record(LANDED)?),
-        }
-        graph.give_freed();
-        Ok(())
+        let end = match &graph.launched {
+            Some(end) => {
+                end.record(&self.stream)?;
+                Arc::clone(end)
+            }
+            None => Arc::clone(graph.launched.insert(Arc::new(self.stream.record(LANDED)?))),
+        };
+        let freed = graph.freed.take().map(|(_, freed)| freed);
+        self.spare().kept.run(freed.unwrap_or_default());
+        Ok(Running { gpu: self, end })
     }
 
     /// Runs `side`, then `main`; where [`Gpu::fork`] runs work beside other work, the work each queues

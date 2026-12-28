@@ -36,8 +36,8 @@ use crate::experts::squared::Squared;
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{
     self, Buffer, Bytes, CopyMemory, Download, EachRounding, Form, Formed, Forms, Gpu, GpuError,
-    GpuMatrix, Int8Rows, Lane, PickedInStq, Roundings, Slice, TokenRows, Tokens as GpuTokens, View,
-    Way, int8_row_bytes, stq_product_bytes,
+    GpuMatrix, Int8Rows, Lane, PickedInStq, Roundings, Running, Slice, TokenRows,
+    Tokens as GpuTokens, View, Way, int8_row_bytes, stq_product_bytes,
 };
 use crate::matrix::{Matrix, Split, Tasks, Tokens, tasks};
 use crate::ops::sigmoid;
@@ -247,6 +247,8 @@ pub(crate) struct Spread<'p, 'a> {
     disk: Option<Fetch<'p, 'a>>,
     /// Takes the experts copied for the layer alone, where a page watches.
     watched: Option<&'p mut Vec<ExpertId>>,
+    /// The graph of the layer's work up to its routes, beside whose end the experts on the pass's card may run.
+    running: Option<Running<'a>>,
 }
 
 impl<'p, 'a> Spread<'p, 'a> {
@@ -1360,6 +1362,69 @@ impl WeighedPicks {
     }
 }
 
+/// What a layer's experts give on its card, a row for each token.
+struct Outputs {
+    rows: Buffer<f32>,
+    /// What is still to be added to the rows, while a graph may yet write them.
+    left: Option<Vec<PickedRows>>,
+}
+
+/// The output of each pick, and which of them each token adds up in its `per_token` places.
+struct PickedRows {
+    rows: Buffer<f32>,
+    picks: WeighedPicks,
+    per_token: usize,
+}
+
+impl PickedRows {
+    /// Adds to each token's row of `to` those it picked, in order.
+    fn add_to(&self, kernels: &RowKernels, to: &mut Slice<f32>) -> Result<(), GpuError> {
+        kernels.add_picks(&self.rows, self.picks.picks(), to, self.per_token)
+    }
+}
+
+impl Outputs {
+    fn of(rows: Buffer<f32>) -> Self {
+        Self { rows, left: None }
+    }
+
+    /// Adds each pick's output of `rows` to its token's row, once this is written.
+    fn add(
+        &mut self,
+        kernels: &RowKernels,
+        rows: Buffer<f32>,
+        picks: WeighedPicks,
+        per_token: usize,
+    ) -> Result<(), GpuError> {
+        let picked = PickedRows {
+            rows,
+            picks,
+            per_token,
+        };
+        if let Some(left) = &mut self.left {
+            left.push(picked);
+            return Ok(());
+        }
+        picked.add_to(kernels, &mut self.rows)
+    }
+
+    /// Runs `work`, which adds to the rows, beside the end of the graph `running`, which may yet write them, where given.
+    fn beside(
+        &mut self,
+        kernels: &RowKernels,
+        running: Option<Running>,
+        work: impl FnOnce(&mut Self) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let Some(running) = running else {
+            return work(self);
+        };
+        self.left = Some(Vec::new());
+        running.beside(|| work(self))?;
+        let left = self.left.take().unwrap_or_default();
+        (left.iter()).try_for_each(|picked| picked.add_to(kernels, &mut self.rows))
+    }
+}
+
 /// What became of a layer once its routes were back.
 struct Finished<'a> {
     /// The outputs on the GPU.
@@ -1752,6 +1817,7 @@ impl<'a> Moe<'a> {
         };
         let bytes = over.iter().map(|&id| self.routed.apart(id).0).sum();
         spread.show(&over);
+        let running = spread.running.take();
         let queue = || {
             let layers = [(&*self.routed, over)];
             let coming = memory.map(|memory| copy_layers(gpu, &layers, memory));
@@ -1760,7 +1826,9 @@ impl<'a> Moe<'a> {
             // A run that waits for copies does not tell what its experts take.
             let alone = !told.as_ref().is_some_and(Told::late);
             let capacity = picks.len();
-            self.run_here(kernels, x, shared, &here, capacity, &spread, coming, alone)
+            self.run_here(
+                kernels, x, shared, &here, capacity, &spread, coming, alone, running,
+            )
         };
         let work = || {
             if bytes == 0 {
@@ -1982,7 +2050,8 @@ impl<'a> Moe<'a> {
     /// `kernels`, plus the weighted ones of the experts of `groups`: those `coming` onto it after
     /// those of `spread` that run there already, and those still in memory each from a copy of its
     /// own. A chunk has `capacity` picks. The run of those of `spread` is timed now and then, where
-    /// they run `alone`.
+    /// they run `alone`. Those that run together do so beside the end of the graph `running`, which may
+    /// still write the shared expert's outputs: the host knows their picks, so the tokens are there.
     #[expect(
         clippy::too_many_arguments,
         reason = "the layer's work and where its experts lie"
@@ -1997,6 +2066,7 @@ impl<'a> Moe<'a> {
         spread: &Spread,
         coming: Option<&Copies>,
         alone: bool,
+        running: Option<Running>,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let tokens = x.len() / self.width();
@@ -2006,59 +2076,72 @@ impl<'a> Moe<'a> {
         let at_once = |expert: &Expert| tokens > 1 || expert.is_in_stq(gpu);
         let (together, rest): (Vec<&[Pick]>, Vec<&[Pick]>) =
             (groups.iter()).partition(|group| on(group[0].0).is_some_and(at_once));
-        let run = |groups: Vec<&[Pick]>, out: &mut Slice<f32>| {
+        let run = |groups: &[&[Pick]], out: &mut Outputs| {
             let grouped = |group: &&[Pick]| {
                 let matrices = on(group[0].0).and_then(|expert| expert.matrices_on(gpu));
                 matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m)))
             };
             // Matrices that take a launch each run apart from those of a launch for each type.
             let (grouped, others): (Vec<&[Pick]>, Vec<&[Pick]>) =
-                groups.into_iter().partition(grouped);
+                groups.iter().partition(|group| grouped(group));
             for groups in [grouped, others].iter().filter(|groups| !groups.is_empty()) {
                 self.grouped_on_gpu(kernels, x, groups, capacity, on, out)?;
             }
             Ok::<_, GpuError>(())
         };
-        // TODO: queue the routed experts beside the shared one, as Qwen4 does: under 0.1 ms a token less (DeepSeek, calculated).
-        let mut out = match (shared, &self.shared) {
+        let mut out = Outputs::of(match (shared, &self.shared) {
             (Some(out), _) => out,
             (None, Some(shared)) => shared.alone_on_gpu(kernels, x)?,
             (None, None) => gpu.zeros(x.len())?,
-        };
+        });
         // The experts copied after routing run last, so the others hide their copies.
         let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) =
             (together.into_iter()).partition(|group| arrives(group[0].0).is_some());
-        let timings = (spread.cards.get(spread.here)).filter(|_| alone);
-        let timings = timings.map(|card| card.timings(tokens));
-        match timings.filter(|_| !held.is_empty()) {
-            Some(timings) => {
-                let bytes = self.on_card(held.iter().copied());
-                timings.time(gpu, Lane::Work, bytes, || run(held, &mut out))?;
-            }
-            None => run(held, &mut out)?,
-        }
-        if !arriving.is_empty() {
-            // Waited for between the calls, as the pool takes back a call's buffers only when
-            // their work waits on no other stream between their taking and their freeing.
-            gpu.wait_for_copies()?;
-            run(arriving, &mut out)?;
-        }
         // A single token's experts on the GPU run together, a launch for each step, where
         // their matrices allow.
-        if tokens == 1 && together_on(gpu, &rest, on) {
-            let mut together = || self.single_grouped_on_gpu(kernels, x, &rest, on, &mut out);
-            match timings.filter(|_| !rest.is_empty()) {
-                Some(timings) => {
-                    let bytes = self.on_card(rest.iter().copied());
-                    timings.time(gpu, Lane::Work, bytes, together)?;
-                }
-                None => together()?,
+        let single = tokens == 1 && together_on(gpu, &rest, on);
+        // TODO: have STQ's launch write rows of its own, to run beside the graph too: 8 us of a layer in other types (A40), in STQ not timed.
+        let in_stq = |group: &&[Pick]| on(group[0].0).is_some_and(|expert| expert.is_in_stq(gpu));
+        let apart = coming.is_none() && !groups.is_empty() && (single || rest.is_empty());
+        let running = running.filter(|_| apart && !groups.iter().any(in_stq));
+        let timings = (spread.cards.get(spread.here)).filter(|_| alone);
+        let timings = timings.map(|card| card.timings(tokens));
+        out.beside(kernels, running, |out| {
+            self.timed(gpu, timings, &held, || run(&held, out))?;
+            if !arriving.is_empty() {
+                // Waited for between the calls, as the pool takes back a call's buffers only when
+                // their work waits on no other stream between their taking and their freeing.
+                gpu.wait_for_copies()?;
+                run(&arriving, out)?;
             }
-        } else {
+            if single {
+                let together = || self.single_grouped_on_gpu(kernels, x, &rest, on, out);
+                return self.timed(gpu, timings, &rest, together);
+            }
+            if rest.is_empty() {
+                return Ok(());
+            }
             let floats = x.floats().expect("the tokens in f32");
-            self.each_on_gpu(kernels, floats, &rest, on, &mut out)?;
+            self.each_on_gpu(kernels, floats, &rest, on, &mut out.rows)
+        })?;
+        Ok(out.rows)
+    }
+
+    /// Runs `work`, which queues the experts of `groups` on `gpu`, timed among `timings` where given.
+    fn timed(
+        &self,
+        gpu: &Gpu,
+        timings: Option<&costs::Runs>,
+        groups: &[&[Pick]],
+        work: impl FnOnce() -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        match timings.filter(|_| !groups.is_empty()) {
+            Some(timings) => {
+                let bytes = self.on_card(groups.iter().copied());
+                timings.time(gpu, Lane::Work, bytes, work)
+            }
+            None => work(),
         }
-        Ok(out)
     }
 
     /// Whether products of `tokens` tokens' rows read them in int8 on `gpu`.
@@ -2143,7 +2226,7 @@ impl<'a> Moe<'a> {
         x: GpuTokens,
         groups: &[&[Pick]],
         on: impl Fn(ExpertId) -> Option<&'e Expert<'e>>,
-        out: &mut Slice<f32>,
+        out: &mut Outputs,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.width();
@@ -2186,7 +2269,7 @@ impl<'a> Moe<'a> {
         gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), out_rows)?;
         drop(activated);
         // TODO: let DeepSeek's next `hyper_post_parts` add them: 0.12 ms a token less, 0.06 with drafts (A40, calculated).
-        kernels.add_picks(&products, weighed.picks(), out, count)
+        out.add(kernels, products, weighed, count)
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
@@ -2199,7 +2282,7 @@ impl<'a> Moe<'a> {
         groups: &[&[Pick]],
         capacity: usize,
         on: impl Fn(ExpertId) -> Option<&'e Expert<'e>>,
-        out: &mut Slice<f32>,
+        out: &mut Outputs,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.width();
@@ -2215,7 +2298,7 @@ impl<'a> Moe<'a> {
         if let Activation::SwiGlu { limit } = activation
             && (matrices.iter()).all(|m| m.iter().all(|matrix| matrix.is_in_stq()))
         {
-            return picks.run_in_stq(gpu, &matrices, limit, floats, out);
+            return picks.run_in_stq(gpu, &matrices, limit, floats, &mut out.rows);
         }
         let (spans, count) = (&picks.spans, picks.rows.len());
         let capacity = capacity.max(count);
@@ -2309,7 +2392,7 @@ impl<'a> Moe<'a> {
         let mut products = unsafe { gpu.unwritten::<f32>(capacity * dim) }?;
         gpu.grouped(&downs, spans, &activated, None, &mut products)?;
         drop(activated);
-        kernels.add_picks(&products, weighed.picks(), out, per_token)
+        out.add(kernels, products, weighed, per_token)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
@@ -2473,6 +2556,7 @@ impl<'a> Moe<'a> {
                 &here,
                 None,
                 true,
+                None,
             )?;
         }
         card.gpu.queue_download(&sums)
