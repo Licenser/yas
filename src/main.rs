@@ -403,36 +403,43 @@ fn open_with(entry: &Entry, lora: &LoraEntry) -> Result<(), LoadError> {
     open(entry).map(|_| ())
 }
 
-/// Prints the `installed` models and LoRAs by their families, each with its file and what is wrong with it, if anything.
+/// Prints the `installed` models and LoRAs by their families, the smallest first, each with the size of all it runs
+/// with and what it misses; the models without a family come last.
 fn list(installed: &Installed) -> Result<(), StartError> {
     if installed.names()?.is_empty() {
         println!("no model is installed; `yas add <name> --model <file>` installs one");
     }
     let missing = |file: &Path| format!("\n    missing: {}", file.display());
-    let mut families = BTreeMap::<Family, Vec<(String, String)>>::new();
+    // The order of the fields is that of the rows: the models before the LoRAs, then by size.
+    let mut families = BTreeMap::<Family, Vec<(bool, Option<u64>, ModelName, String)>>::new();
     for (name, entry) in installed.entries()? {
-        let gone: String = entry.missing().iter().map(|file| missing(file)).collect();
-        let told = format!("{}{gone}", entry.model.display());
-        let lines = families.entry(entry.family(&name)).or_default();
-        lines.push((name.to_string(), told));
+        let gone = entry.missing().iter().map(|file| missing(file)).collect();
+        let rows = families.entry(entry.family(&name)).or_default();
+        rows.push((false, entry.about.bytes, name, gone));
     }
     for (name, entry) in installed.lora_entries()? {
+        let bytes = entry.lora.metadata().map(|file| file.len()).ok();
+        let scaled = entry.scale.to_bits() != lora::once().to_bits();
+        let scale = scaled.then(|| format!(" at scale {}", entry.scale));
         let gone = (!entry.lora.exists()).then(|| missing(&entry.lora));
-        let gone = gone.unwrap_or_default();
-        let told = format!(
-            "LoRA at scale {}, {}{gone}",
-            entry.scale,
-            entry.lora.display()
-        );
-        let lines = families.entry(entry.family).or_default();
-        lines.push((name.to_string(), told));
+        let told = [scale, gone].into_iter().flatten().collect::<String>();
+        let rows = families.entry(entry.family).or_default();
+        rows.push((true, bytes, name, format!("  LoRA{told}")));
     }
-    let names = families.values().flatten().map(|(name, _)| name.len());
-    let width = names.max().unwrap_or(0);
-    for (family, lines) in families {
-        println!("{family}");
-        for (name, told) in lines {
-            println!("  {name:width$}  {told}");
+    let (others, families): (Vec<_>, Vec<_>) = families.into_iter().partition(
+        |(family, rows)| matches!(&rows[..], [(_, _, name, _)] if Family::from(name) == *family),
+    );
+    let others = others.into_iter().flat_map(|(_, rows)| rows).collect();
+    let families = families.into_iter();
+    let families = families.map(|(family, rows)| (family.to_string(), rows));
+    for (title, mut rows) in families.chain([("Others".to_owned(), others)]) {
+        if !rows.is_empty() {
+            println!("{title}");
+        }
+        rows.sort();
+        for (_, bytes, name, told) in rows {
+            let size = bytes.map(|bytes| DecimalBytes(bytes).to_string());
+            println!("  {:>9}  {name}{told}", size.unwrap_or_default());
         }
     }
     Ok(())
