@@ -1,16 +1,16 @@
 //! What an image encoder makes of the place of each patch: how its heads turn, and which learned rows it takes.
 
-use super::config::{Config, SLOWEST};
+use super::config::{Columns, Config, SLOWEST};
 use super::patches::{Patches, places};
 
 /// How the queries and the keys of each patch turn by its place, a half of their pairs by its row and the other by its
 /// column.
 pub(super) struct Turns {
-    /// The row and the column of each patch.
-    pub(super) places: Vec<(usize, usize)>,
+    /// For each patch the number of its row's turns and of its column's among those of `by_place`.
+    pub(super) places: Vec<[usize; 2]>,
     /// How many pairs turn by a row or a column.
     pub(super) pairs: usize,
-    /// The cosine and the sine of each pair's turn, for each row or column.
+    /// The cosine and the sine of each pair's turn, for each row and then for each column.
     pub(super) by_place: Vec<(f32, f32)>,
 }
 
@@ -21,17 +21,26 @@ impl Turns {
             clippy::cast_precision_loss,
             reason = "patches a side are far below 2^23"
         )]
-        let turn = |place: usize, pair: usize| {
-            let (sin, cos) = (place as f32 * SLOWEST.powf(-(pair as f32) / pairs as f32)).sin_cos();
+        let turn = |place: usize, pair: f32| {
+            let (sin, cos) = (place as f32 * SLOWEST.powf(-pair / pairs as f32)).sin_cos();
             (cos, sin)
         };
-        let side = patches.rows.max(patches.columns);
+        #[expect(clippy::cast_precision_loss, reason = "a head has few pairs")]
+        let of_side = |side: usize, after: f32| {
+            let of = move |place| (0..pairs).map(move |pair| turn(place, pair as f32 + after));
+            (0..side).flat_map(of)
+        };
+        let after = match config.parts.columns {
+            Columns::Alike => 0.0,
+            Columns::Between => 0.5,
+        };
+        let (rows, columns) = (patches.rows, patches.columns);
         Self {
-            places: places(patches.rows, patches.columns, config.merge).collect(),
-            pairs,
-            by_place: (0..side)
-                .flat_map(|place| (0..pairs).map(move |pair| turn(place, pair)))
+            places: places(rows, columns, config.merge)
+                .map(|(row, column)| [row, rows + column])
                 .collect(),
+            pairs,
+            by_place: of_side(rows, 0.0).chain(of_side(columns, after)).collect(),
         }
     }
 }

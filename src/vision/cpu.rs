@@ -4,10 +4,11 @@
 mod tests;
 
 use super::attention::Head;
-use super::config::Config;
+use super::config::{Config, Curve, Feed};
 use super::patches::Patches;
 use super::places::{Turns, nearest};
 use super::{Block, Encoder, Linear, Norm};
+use crate::experts::activation::Activation;
 use crate::ops::{gelu, gelu_by_tanh, layer_norm, mean_square};
 use crate::threads::crew;
 
@@ -57,6 +58,9 @@ impl Encoder<'_> {
                     }
                 }
             }
+            if let Some(norm) = &self.first {
+                norm.apply(rows, config.norm_eps);
+            }
         });
         rows
     }
@@ -71,12 +75,10 @@ impl Encoder<'_> {
         let tasks = (rows.chunks_mut(each * joined)).zip(out.chunks_mut(each * config.out));
         crew().for_each(tasks.collect(), |(rows, out)| {
             self.norm.apply(rows, config.norm_eps);
-            let mut hidden = vec![0.0; rows.len()];
+            let merged = self.merge.as_ref().map(|merge| merge.products(rows));
             let [first, second] = &self.join;
-            first.apply(rows, &mut hidden);
-            for value in &mut hidden {
-                *value = gelu(*value);
-            }
+            let mut hidden = first.products(merged.as_deref().unwrap_or(rows));
+            config.parts.last.put(&mut hidden);
             second.apply(&hidden, out);
         });
         out
@@ -111,16 +113,45 @@ impl Block<'_> {
             add(rows, &change);
             taken.copy_from_slice(rows);
             self.before_mlp.apply(&mut taken, eps);
-            let mut hidden = vec![0.0; rows.len() / dim * config.hidden];
-            self.up.apply(&taken, &mut hidden);
-            gelu_by_tanh(&mut hidden);
+            let up = self.up.products(&taken);
+            let hidden = match (config.parts.feed, &self.gate) {
+                (Feed::Gated, Some(gate)) => {
+                    let mut gates = gate.products(&taken);
+                    let whole = vec![1.0; rows.len() / dim];
+                    Activation::SwiGlu { limit: 0.0 }.apply(&mut gates, Some(&up), &whole);
+                    gates
+                }
+                (Feed::Curved(curve), None) => {
+                    let mut up = up;
+                    curve.put(&mut up);
+                    up
+                }
+                _ => unreachable!("a gate where the network has one"),
+            };
             self.down.apply(&hidden, &mut change);
             add(rows, &change);
         });
     }
 }
 
+impl Curve {
+    /// Puts each of `values` on the curve.
+    fn put(self, values: &mut [f32]) {
+        match self {
+            Self::Gelu => values.iter_mut().for_each(|value| *value = gelu(*value)),
+            Self::GeluByTanh => gelu_by_tanh(values),
+        }
+    }
+}
+
 impl Linear<'_> {
+    /// What the product makes of each row of `x`.
+    fn products(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0; x.len() / self.weights.cols() * self.weights.rows()];
+        self.apply(x, &mut out);
+        out
+    }
+
     /// Writes what the product makes of each row of `x` to `out`.
     fn apply(&self, x: &[f32], out: &mut [f32]) {
         // TODO: multiply by panels of 16 rows, in every model: a third more products a second.
@@ -152,12 +183,12 @@ impl Norm {
 impl Turns {
     /// Turns `heads`, the queries or keys of patch `patch`: a head's value and the one half a head on are a pair.
     fn turn(&self, patch: usize, heads: &mut [f32]) {
-        let (row, column) = self.places[patch];
+        let places = self.places[patch];
         for head in heads.chunks_exact_mut(4 * self.pairs) {
             let (first, second) = head.split_at_mut(2 * self.pairs);
             let sides =
                 (first.chunks_exact_mut(self.pairs)).zip(second.chunks_exact_mut(self.pairs));
-            for (place, (first, second)) in [row, column].into_iter().zip(sides) {
+            for (place, (first, second)) in places.into_iter().zip(sides) {
                 let turns = &self.by_place[place * self.pairs..];
                 for ((a, b), (cos, sin)) in first.iter_mut().zip(second).zip(turns) {
                     (*a, *b) = (*a * cos - *b * sin, *b * cos + *a * sin);

@@ -57,9 +57,9 @@ struct Heads {
 
 /// Where a picture's patches lie, for the kernels.
 struct Lying {
-    /// The row and the column of each patch.
+    /// For each patch the number of its row's turns and of its column's.
     places: Buffer<u32>,
-    /// The cosine and the sine of each pair's turn, for each row or column.
+    /// The cosine and the sine of each pair's turn, for each row and then for each column.
     turns: Buffer<f32>,
 }
 
@@ -67,9 +67,7 @@ impl Lying {
     fn new(gpu: &Gpu, turns: &Turns) -> Result<Self, GpuError> {
         let number = |place| u32::try_from(place).expect("patches a side fit in u32");
         let places = turns.places.iter();
-        let places: Vec<u32> = places
-            .flat_map(|&(row, column)| [row, column].map(number))
-            .collect();
+        let places: Vec<u32> = places.flat_map(|of_patch| of_patch.map(number)).collect();
         let turns: Vec<f32> = turns
             .by_place
             .iter()

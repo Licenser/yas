@@ -89,7 +89,8 @@ pub struct Changed<'a> {
     change: LowRank<'a>,
 }
 
-/// Reads those of `weights` still in `files` into one region of memory, for what is made of them.
+/// Reads those of `weights` still in `files` into one region of memory, for what is made of them, and puts together
+/// those yet to be made.
 ///
 /// # Errors
 ///
@@ -98,9 +99,14 @@ pub(crate) fn read_in<'w, 'a: 'w>(
     files: &'a ModelFiles,
     weights: impl Iterator<Item = &'w mut Weights<'a>>,
 ) -> Result<(), plan::ReadError> {
-    let mut mapped: Vec<(&mut Weights<'a>, Matrix<'a>)> = weights
-        .filter_map(|weights| weights.mapped().map(|matrix| (weights, matrix)))
-        .collect();
+    let mut mapped: Vec<(&mut Weights<'a>, Matrix<'a>)> = Vec::new();
+    for weights in weights {
+        if let Weights::Made(made) = weights {
+            *weights = made.place(None).map_err(plan::ReadError::Gpu)?;
+        } else if let Some(matrix) = weights.mapped() {
+            mapped.push((weights, matrix));
+        }
+    }
     let mut plan = plan::Plan::new(files);
     plan.apart();
     let planned: Vec<_> = (mapped.iter())
