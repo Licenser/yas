@@ -445,6 +445,7 @@ __device__ __forceinline__ void spread_levels(uint32_t x, uint32_t chunk, int (&
 }
 
 // The integer dot products of a decoded chunk with a token's levels `v` there, one to each scale.
+// TODO: time one token with each word multiplied as it is decoded: S2_E8P's packed picks take 1 to 10% less on an A40.
 template <int SCALES>
 __device__ __forceinline__ void spread_dots(const uint32_t (&q)[16], const int (&v)[16], int (&dots)[SCALES]) {
     constexpr int EACH = 16 / SCALES;

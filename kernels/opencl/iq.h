@@ -565,6 +565,7 @@ inline void dots_s2_e8p(__global const Block_s2_e8p* blocks, int col, const int*
 #define DOTS_IQ3_S dots_iq3_s
 #define DOTS_IQ2_S dots_iq2_s
 #define DOTS_S2_E8P dots_s2_e8p
+// TODO: time MXFP4 and S3_K with each word in the sums as it comes on an Intel card: CUDA's stay within 1.3% on an A40.
 #define DOTS_MXFP4 dots_by_decode_mxfp4
 #define DOTS_IQ4_NL dots_by_decode_iq4_nl
 #define DOTS_IQ4_XS dots_by_decode_iq4_xs

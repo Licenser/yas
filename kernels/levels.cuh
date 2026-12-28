@@ -136,6 +136,10 @@ struct HasDots : std::false_type {};
 template <typename Levels>
 struct HasDots<Levels, decltype(void(&Levels::dots))> : std::true_type {};
 
+// Level types that give a single token's dot products word by word, the levels of each multiplied as they come.
+template <typename Levels>
+concept DotsByWord = requires { &Levels::word_dots; };
+
 // 16 read-only bytes, the L2 fetching the whole 128-byte line they lie in.
 __device__ __forceinline__ uint4 load_line(const uint8_t* at) {
     uint4 v;
@@ -755,7 +759,9 @@ struct S3KLevels {
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
     static constexpr int ROWS = 1;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+    // Gives `take` each word of levels with its place among the 16, and their scales.
+    template <typename Take>
+    __device__ __forceinline__ static void each_word(const Block* blocks, int col, float (&d)[2], const Take& take) {
         const Block& block = blocks[col / 256];
         const int quarter = (col % 256) / 64;
         d[0] = d[1] = quarter_scale(block, quarter, 0.5f / 255.0f);
@@ -765,8 +771,15 @@ struct S3KLevels {
 #pragma unroll
         for (int k = 0; k < 16; ++k) {
             const uint32_t low = pair_bytes(lows[k / 4] >> (8 * (k % 4)) & 0xFFu);
-            q[k] = doubled_less(low | bit_bytes(highs[k / 8] >> (4 * (k % 8))) << 2, 0x07070707u);
+            take(k, doubled_less(low | bit_bytes(highs[k / 8] >> (4 * (k % 8))) << 2, 0x07070707u));
         }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        each_word(blocks, col, d, [&](int k, int levels) { q[k] = levels; });
+    }
+    __device__ static void word_dots(const Block* blocks, int col, const int (&x)[16], int (&dots)[2], float (&d)[2]) {
+        dots[0] = dots[1] = 0;
+        each_word(blocks, col, d, [&](int k, int levels) { dots[k / 8] = __dp4a(levels, x[k], dots[k / 8]); });
     }
 };
 
@@ -868,6 +881,10 @@ __device__ __forceinline__ void add_step(const typename Levels::Block* blocks, i
     if constexpr (HasDots<Levels>::value) {
         int dots[SCALES];
         Levels::dots(blocks, col, levels, dots, d);
+        add_dots<Levels>(dots, d, m, col, x_scales, x_sums, sum);
+    } else if constexpr (DotsByWord<Levels>) {
+        int dots[SCALES];
+        Levels::word_dots(blocks, col, levels, dots, d);
         add_dots<Levels>(dots, d, m, col, x_scales, x_sums, sum);
     } else {
         int q[16];

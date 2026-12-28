@@ -1522,7 +1522,9 @@ struct S2E8PLevelsBy {
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
     static constexpr int ROWS = 1;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+    // Gives `take` each word's magnitudes with its place among the 16 and the masks of their signs, and their scales.
+    template <typename Take>
+    __device__ __forceinline__ static void each_word(const Block* blocks, int col, float (&d)[2], const Take& take) {
         const Block& block = blocks[col / 256];
         const int quarter = (col % 256) / 64;
         d[0] = d[1] = quarter_scale(block, quarter, 1.0f / 255.0f);
@@ -1533,9 +1535,22 @@ struct S2E8PLevelsBy {
             const uint32_t code = words[e / 2] >> (16 * (e % 2));
             // The first four magnitudes are the low nibbles of the entry's bytes, the last four the high ones.
             const uint32_t eight = Nibbles::at(code & 0xFF);
-            q[2 * e] = negated_bytes(eight & 0x0F0F0F0Fu, sign_masks(code >> 8 & 0xF));
-            q[2 * e + 1] = negated_bytes(eight >> 4 & 0x0F0F0F0Fu, sign_masks(code >> 12 & 0xF));
+            take(2 * e, eight & 0x0F0F0F0Fu, sign_masks(code >> 8 & 0xF));
+            take(2 * e + 1, eight >> 4 & 0x0F0F0F0Fu, sign_masks(code >> 12 & 0xF));
         }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        each_word(blocks, col, d, [&](int k, uint32_t four, uint32_t masks) { q[k] = negated_bytes(four, masks); });
+    }
+    __device__ static void word_dots(const Block* blocks, int col, const int (&x)[16], int (&dots)[2], float (&d)[2]) {
+        // A flipped byte is one less than its negative, which the sum of the masks makes up for.
+        int flipped[2] = {}, masked[2] = {};
+        each_word(blocks, col, d, [&](int k, uint32_t four, uint32_t masks) {
+            flipped[k / 8] = __dp4a(static_cast<int>(four ^ masks), x[k], flipped[k / 8]);
+            masked[k / 8] = __dp4a(static_cast<int>(masks), x[k], masked[k / 8]);
+        });
+        dots[0] = flipped[0] - masked[0];
+        dots[1] = flipped[1] - masked[1];
     }
 };
 
@@ -1848,7 +1863,9 @@ struct Mxfp4Levels {
     static constexpr bool MINIMUMS = false;
     // A warp a block: single tokens run faster than with eight.
     static constexpr int ROWS = 1;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+    // Gives `take` each word of levels with its place among the 16, and their scales.
+    template <typename Take>
+    __device__ __forceinline__ static void each_word(const Block* blocks, int col, float (&d)[2], const Take& take) {
         // Two blocks are 34 bytes, 2-aligned as rows are whole 68 bytes; the nine aligned words from below them
         // end within the row, whose last pair starts 2 past a word.
         const uint8_t* at = reinterpret_cast<const uint8_t*>(blocks + col / 32);
@@ -1864,9 +1881,21 @@ struct Mxfp4Levels {
         d[1] = e8m0_half((w[4] >> (shift + 8)) & 0xFF);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            mxfp4_levels(__funnelshift_rc(w[i], w[i + 1], shift + 8), q[i], q[4 + i]);
-            mxfp4_levels(__funnelshift_rc(w[4 + i], w[5 + i], shift + 16), q[8 + i], q[12 + i]);
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                int low, high;
+                mxfp4_levels(__funnelshift_rc(w[4 * half + i], w[4 * half + i + 1], shift + 8 + 8 * half), low, high);
+                take(8 * half + i, low);
+                take(8 * half + 4 + i, high);
+            }
         }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        each_word(blocks, col, d, [&](int k, int levels) { q[k] = levels; });
+    }
+    __device__ static void word_dots(const Block* blocks, int col, const int (&x)[16], int (&dots)[2], float (&d)[2]) {
+        dots[0] = dots[1] = 0;
+        each_word(blocks, col, d, [&](int k, int levels) { dots[k / 8] = __dp4a(levels, x[k], dots[k / 8]); });
     }
 };
 
