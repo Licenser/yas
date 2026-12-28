@@ -12,6 +12,7 @@ use crate::experts::limits::STEP_TOKENS;
 use crate::gpu::{Changed, Gpu, GpuError};
 use crate::model::{Model, Sequence, Zeros};
 use crate::quickest::turns::{MOST_TURNS, TURNS, Turns};
+use crate::stats::Milliseconds;
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::cmp::Reverse;
@@ -37,6 +38,10 @@ const MOST: usize = 96;
 /// The part of a pass that a choice must save by its launches' own times for whole passes to tell: less is lost in what
 /// they stray by.
 const TELLS: u32 = 1_000;
+
+/// The part of what several choices save by their launches' own times that whole passes must gain for all of them to
+/// stay: with less, some may slow passes down.
+const GAINS: f64 = 0.5;
 
 /// About how long whole passes run for the same choices: short ones, which stray more, take more turns.
 const WHOLE: Duration = Duration::from_millis(400);
@@ -107,12 +112,21 @@ enum Stage {
 /// Choices that the ways timed change, each with its GPU's place, the one that saves the most first.
 type OnCards = Vec<(usize, Changed)>;
 
-/// Whole passes by the ways timed, in turn with ones by the ways before: for all choices that they change, and where
-/// that makes passes no quicker, though it would show, for each half of them, down to those that do.
-struct Whole {
-    /// The choices that the passes under way are for, and those after them, whose launches go as before meanwhile.
+/// Choices that whole passes tell of at once.
+#[derive(Clone, Debug, Default)]
+struct Together {
     of: OnCards,
-    left: Vec<OnCards>,
+    /// Whether passes were quicker with these and others: they then stay unless passes are typically slower with them.
+    proven: bool,
+}
+
+/// Whole passes by the ways timed, in turn with ones by the ways before: for all choices that they change, and where
+/// passes gain less than [`GAINS`] by that, though it would show, for each half of them, down to single ones.
+struct Whole {
+    /// The choices that the passes under way are for, and those after them, whose launches meanwhile go as before unless
+    /// they are proven.
+    now: Together,
+    left: Vec<Together>,
     /// Passes of both that go ahead of those timed.
     before: usize,
     turns: Turns,
@@ -120,8 +134,7 @@ struct Whole {
     most: usize,
 }
 
-/// The places of the two among the [`Turns`] of whole passes: the ways before stay unless those timed are clearly
-/// quicker.
+/// The passes by the ways before and those by the ways timed.
 const BEGUN: usize = 0;
 const TIMED: usize = 1;
 
@@ -130,8 +143,14 @@ const TIMED: usize = 1;
 enum Judged {
     Stay(OnCards),
     TakenBack(OnCards),
-    /// Some of them slow passes down, so their halves are timed apart.
+    /// Some of them may slow passes down, so their halves are timed apart.
     Halved,
+}
+
+/// The value in the middle of `of`, which holds some.
+fn middle(mut of: Vec<f64>) -> f64 {
+    of.sort_by(f64::total_cmp);
+    of[of.len() / 2]
 }
 
 impl Whole {
@@ -143,17 +162,25 @@ impl Whole {
             usize::try_from(pairs).map_or(MOST_TURNS, |pairs| pairs.clamp(TURNS, MOST_TURNS));
         Self {
             turns: Turns::of(2, most, changed.len() as u64),
-            of: changed,
+            now: Together {
+                of: changed,
+                proven: false,
+            },
             left: Vec::new(),
             before: 2,
             most,
         }
     }
 
+    /// The place of `passes` among the [`Turns`], which end once the second cannot be clearly quicker any more.
+    const fn place(&self, passes: usize) -> usize {
+        if self.now.proven { 1 - passes } else { passes }
+    }
+
     /// Whether the next pass takes the ways before any was timed, none once all ran.
     fn next(&self) -> Option<bool> {
         match self.before {
-            0 => self.turns.next().map(|place| place == BEGUN),
+            0 => (self.turns.next()).map(|place| place == self.place(BEGUN)),
             before => Some(before % 2 == 0),
         }
     }
@@ -167,8 +194,9 @@ impl Whole {
     /// The choices whose launches take the ways before any was timed in the next pass.
     fn held_back(&self) -> impl Iterator<Item = &(usize, Changed)> {
         let began = self.next().unwrap_or(false);
-        let of = self.of.iter().filter(move |_| began);
-        of.chain(self.left.iter().flatten())
+        let of = self.now.of.iter().filter(move |_| began);
+        let left = self.left.iter().filter(|left| !left.proven);
+        of.chain(left.flat_map(|left| &left.of))
     }
 
     /// Learns what the next pass took.
@@ -181,52 +209,79 @@ impl Whole {
 
     /// What the choices save in a pass by their launches' own times.
     fn saves(&self) -> Duration {
-        self.of.iter().map(|(_, changed)| changed.saves).sum()
+        self.now.of.iter().map(|(_, changed)| changed.saves).sum()
     }
 
-    /// Whether passes stray by so little that a gain as large as the launches' times tell would show: twice what the
-    /// typical difference between the two passes of a turn is off by.
-    fn would_show(&self) -> bool {
-        let pairs = (self.turns.times(BEGUN)).zip(self.turns.times(TIMED));
-        let gains: Vec<f64> = pairs.map(|(begun, timed)| begun.0 - timed.0).collect();
-        let middle = |mut of: Vec<f64>| {
-            of.sort_by(f64::total_cmp);
-            of[of.len() / 2]
+    /// What passes typically took by the ways before and by those timed, and in how many of how many turns the latter took
+    /// less.
+    fn told(&self) -> ([Milliseconds; 2], usize, usize) {
+        let typical = [BEGUN, TIMED].map(|passes| self.turns.typical(self.place(passes)));
+        let (turns, second) = self.turns.won(1);
+        let won = if self.now.proven {
+            turns - second
+        } else {
+            second
         };
+        (typical, won, turns)
+    }
+
+    /// Whether the choices are to be timed in halves, `quicker` or not with all of them: passes gain less than [`GAINS`] of
+    /// what the launches' times tell, and stray by so little that as large a gain would show, by twice what the typical
+    /// difference between the two passes of a turn is off by.
+    fn divides(&self, quicker: bool) -> bool {
+        let gains = self.gains();
         let typical = middle(gains.clone());
         let strays = middle(gains.iter().map(|gain| (gain - typical).abs()).collect());
         // The median of `n` normal values is off by 1.25 deviations over the root of `n`, each 1.48 of their typical ones.
         let off = 1.25 * 1.48 * strays / f64::from(u32::try_from(gains.len()).unwrap_or(1)).sqrt();
-        self.saves().as_secs_f64() * 1e3 > 2.0 * off
+        let told = Milliseconds::from(self.saves()).0;
+        self.now.of.len() > 1 && told > 2.0 * off && (!quicker || typical < GAINS * told)
+    }
+
+    /// The milliseconds that passes gained by the ways timed in each turn.
+    fn gains(&self) -> Vec<f64> {
+        let [begun, timed] = [BEGUN, TIMED].map(|passes| self.turns.times(self.place(passes)));
+        let pairs = begun.zip(timed);
+        pairs.map(|(begun, timed)| begun.0 - timed.0).collect()
     }
 
     /// What becomes of the choices whose passes all ran, and has the next ones follow.
     fn judge(&mut self) -> Judged {
-        let halves = self.would_show();
-        let mut of = mem::take(&mut self.of);
-        let judged = if self.turns.ranked()[0] == TIMED {
-            Judged::Stay(of)
-        } else if of.len() == 1 || !halves {
-            Judged::TakenBack(of)
+        let quicker = if self.now.proven {
+            middle(self.gains()) >= 0.0
         } else {
-            self.left.push(of.split_off(of.len() / 2));
-            self.left.push(of);
-            Judged::Halved
+            self.turns.ranked()[0] == self.place(TIMED)
         };
-        self.of = self.left.pop().unwrap_or_default();
-        self.turns = Turns::of(2, self.most, self.of.len() as u64);
+        let divides = self.divides(quicker);
+        let mut of = mem::take(&mut self.now).of;
+        let judged = if divides {
+            let half = of.split_off(of.len() / 2);
+            let halves = [half, of].map(|of| Together {
+                of,
+                proven: quicker,
+            });
+            self.left.extend(halves);
+            Judged::Halved
+        } else if quicker {
+            Judged::Stay(of)
+        } else {
+            Judged::TakenBack(of)
+        };
+        self.now = self.left.pop().unwrap_or_default();
+        self.turns = Turns::of(2, self.most, self.now.of.len() as u64);
         self.before = 2;
         judged
     }
 
     /// The choices that no passes confirmed yet, nor told to go as before.
     fn unconfirmed(self) -> impl Iterator<Item = (usize, Changed)> {
-        self.of.into_iter().chain(self.left.into_iter().flatten())
+        let left = self.left.into_iter().flat_map(|left| left.of);
+        self.now.of.into_iter().chain(left)
     }
 
     /// Whether choices are left to run passes for.
     fn goes_on(&self) -> bool {
-        !self.of.is_empty()
+        !self.now.of.is_empty()
     }
 }
 
@@ -513,10 +568,9 @@ impl<'g> Passes<'g> {
     /// Judges the choices whose passes of `tokens` tokens all ran as a `whole`: ways that made them no quicker are taken
     /// back.
     fn judge(&mut self, tokens: usize, whole: &mut Whole) {
-        let [begun, timed] = [BEGUN, TIMED].map(|place| whole.turns.typical(place).0);
-        let (turns, won) = whole.turns.won(TIMED);
-        let saves = whole.saves();
-        let of = whole.of.len();
+        let ([begun, timed], won, turns) = whole.told();
+        let ([begun, timed], saves) = ([begun.0, timed.0], whole.saves());
+        let of = whole.now.of.len();
         let become_of = match whole.judge() {
             Judged::Stay(of) => {
                 self.done.changed += of.len();

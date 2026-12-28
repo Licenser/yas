@@ -29,6 +29,32 @@ fn change(tokens: u32) -> (usize, Changed) {
     (0, Changed { of, saves })
 }
 
+/// Of two choices that gain only a part of what they tell, one that typically slows passes is taken back, though passes
+/// with it are quicker in every third turn.
+#[test]
+fn a_half_that_typically_slows_passes_is_taken_back() {
+    let [slows, saves] = [change(0), change(1)];
+    let mut whole = Whole::new(vec![slows, saves], Duration::from_millis(10));
+    let mut taken_back = Vec::new();
+    while whole.goes_on() {
+        let alone = whole.now.of == [slows];
+        let mut runs = 0;
+        while whole.next().is_some() {
+            let held_back: Vec<_> = whole.held_back().copied().collect();
+            let costs = if alone && runs / 2 % 3 == 0 { -1 } else { 2 };
+            let costs = if held_back.contains(&slows) { 0 } else { costs };
+            let gains = if held_back.contains(&saves) { 0 } else { 3 };
+            let took: i64 = 10_000 + costs - gains;
+            whole.learn(Duration::from_micros(took.unsigned_abs()));
+            runs += 1;
+        }
+        if let Judged::TakenBack(of) = whole.judge() {
+            taken_back.extend(of);
+        }
+    }
+    assert_eq!(taken_back, [slows]);
+}
+
 proptest! {
     /// Passes are timed with every count of a step's tokens, and with fewer than any read has but no fewer than half.
     #[test]
@@ -40,15 +66,16 @@ proptest! {
         prop_assert!(near * 2 > tokens);
     }
 
-    /// Ways stay as timed only where whole passes are quicker with them: those that stay save time together, and each taken
-    /// back saves none. Both ways run alike, longer passes less often, and choices yet to come go as before.
+    /// Ways stay as timed only where whole passes are no slower with them: several that stay save at least half of what
+    /// their launches' times tell, and each taken back saves none. Both ways run alike, longer passes less often, and
+    /// choices yet to come go as before unless passes were quicker with them.
     #[test]
     fn ways_that_make_no_pass_quicker_are_taken_back(slower in vec(-50..50_i64, 1..12), pass in 1..500_u64) {
         let count = u32::try_from(slower.len()).unwrap();
         let slower_by = |(_, changed): &(usize, Changed)| slower[changed.of.tokens.0 as usize];
         let pass = Duration::from_millis(pass);
         let mut whole = Whole::new((0..count).map(change).collect(), pass);
-        let saves: Vec<_> = whole.of.iter().map(|(_, changed)| changed.saves).collect();
+        let saves: Vec<_> = whole.now.of.iter().map(|(_, changed)| changed.saves).collect();
         prop_assert!(saves.is_sorted_by(|a, b| a >= b));
         let (mut stay, mut taken_back) = (Vec::new(), Vec::new());
         while whole.goes_on() {
@@ -56,7 +83,7 @@ proptest! {
             while let Some(as_begun) = whole.next() {
                 ran[if as_begun { BEGUN } else { TIMED }] += 1;
                 let held_back: Vec<_> = whole.held_back().copied().collect();
-                prop_assert_eq!(whole.of.iter().all(|of| held_back.contains(of)), as_begun);
+                prop_assert_eq!(whole.now.of.iter().all(|of| held_back.contains(of)), as_begun);
                 prop_assert!(stay.iter().all(|of| !held_back.contains(of)));
                 let others = (0..count).map(change).filter(|of| !held_back.contains(of) && !taken_back.contains(of));
                 let took: i64 = 1_000 + others.map(|of| slower_by(&of)).sum::<i64>();
@@ -67,7 +94,9 @@ proptest! {
             prop_assert!(turns as usize <= MOST_TURNS && (turns as usize <= TURNS || pass * 2 * turns <= WHOLE));
             match whole.judge() {
                 Judged::Stay(of) => {
-                    prop_assert!(of.iter().map(slower_by).sum::<i64>() < 0);
+                    let gain = u64::try_from(-of.iter().map(slower_by).sum::<i64>());
+                    let told: Duration = of.iter().map(|(_, changed)| changed.saves).sum();
+                    prop_assert!(gain.is_ok_and(|gain| of.len() == 1 || Duration::from_micros(gain) * 2 >= told));
                     stay.extend(of);
                 }
                 Judged::TakenBack(of) => {
@@ -80,6 +109,25 @@ proptest! {
         prop_assert_eq!(stay.len() + taken_back.len(), slower.len());
     }
 
+    /// Choices that make passes quicker only all together stay, though each half of them alone gains nothing.
+    #[test]
+    fn choices_that_gain_only_together_stay(count in 2..12_u32) {
+        let mut whole = Whole::new((0..count).map(change).collect(), Duration::from_millis(10));
+        let mut stay = 0;
+        while whole.goes_on() {
+            while whole.next().is_some() {
+                let slower = whole.held_back().next().is_some();
+                whole.learn(Duration::from_micros(10_000 + u64::from(slower)));
+            }
+            match whole.judge() {
+                Judged::Stay(of) => stay += of.len(),
+                Judged::TakenBack(of) => prop_assert!(false, "{of:?} are taken back"),
+                Judged::Halved => {}
+            }
+        }
+        prop_assert_eq!(stay, count as usize);
+    }
+
     /// Whole passes cut short at any point leave each choice that neither stayed nor was taken back to be timed anew.
     #[test]
     fn passes_cut_short_tell_what_they_never_confirmed(slower in vec(-50..50_i64, 1..12), passes in 0..300_usize) {
@@ -88,7 +136,7 @@ proptest! {
         let mut settled = Vec::new();
         for _ in 0..passes {
             let Some(as_begun) = whole.next() else { break };
-            let of = whole.of.iter().filter(|_| !as_begun);
+            let of = whole.now.of.iter().filter(|_| !as_begun);
             let took: i64 = 1_000 + of.map(|(_, changed)| slower[changed.of.tokens.0 as usize]).sum::<i64>();
             whole.learn(Duration::from_micros(took.unsigned_abs()));
             if whole.next().is_none()
