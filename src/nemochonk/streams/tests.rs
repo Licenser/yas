@@ -1,21 +1,88 @@
-use super::Writes;
-#[cfg(feature = "cuda")]
-use super::joins;
+use super::{WriteThenReads, Writes};
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
+use crate::experts::STEP_TOKENS;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
-/// The tokens from and up to which Mistral 5 Nano's and Flash's streams are written before their one read on each card.
+/// A write to `count` tokens' three streams of `width` floats, on a GPU of `multiprocessors` that captures work.
+fn then_a_read(multiprocessors: u32, width: usize, count: usize) -> WriteThenReads {
+    WriteThenReads {
+        captures: true,
+        multiprocessors,
+        tokens: count,
+        streams: 3,
+        floats: count * 3 * width,
+        beside: false,
+        reads: 1,
+    }
+}
+
+/// The tokens from and up to which `apart` holds, all between them too, up to 2,048.
+fn span(apart: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
+    let tokens: Vec<usize> = (1..=2048).filter(|&count| apart(count)).collect();
+    let ends = tokens.first().copied().zip(tokens.last().copied())?;
+    assert_eq!(tokens.len(), ends.1 - ends.0 + 1, "one span");
+    Some(ends)
+}
+
+/// The tokens up to which Mistral 5 Nano's and Flash's writes begin in a launch of their own in a captured pass: before a
+/// lone read, rows beside or two reads, on an A40's and an RTX 2080 Ti's multiprocessors.
+#[test]
+fn a_few_tokens_writes_begin_apart_in_the_sizes_timed() {
+    let up_to = |multiprocessors, beside, reads| {
+        [3072, 5632].map(|width| {
+            span(|count| {
+                let write = then_a_read(multiprocessors, width, count);
+                WriteThenReads {
+                    beside,
+                    reads,
+                    ..write
+                }
+                .leaves_room()
+            })
+        })
+    };
+    let both = |multiprocessors| {
+        assert_eq!(
+            up_to(multiprocessors, true, 1),
+            up_to(multiprocessors, false, 2)
+        );
+        [
+            up_to(multiprocessors, false, 1),
+            up_to(multiprocessors, true, 2),
+        ]
+    };
+    let first = |most| Some((1, most));
+    assert_eq!(both(84), [[first(7), first(3)], [first(8), first(7)]]);
+    assert_eq!(both(68), [[first(5), first(3)], [first(8), first(6)]]);
+}
+
+/// Without captures nothing runs beside a pass's launches, so its few tokens' writes begin joined.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_few_tokens_writes_begin_joined_where_no_work_is_captured() {
+    for (reads, beside) in [(1, false), (1, true), (2, false), (2, true)] {
+        let write = WriteThenReads {
+            captures: false,
+            beside,
+            reads,
+            ..then_a_read(84, 3072, 1)
+        };
+        assert!(!write.begins_apart(&Ampere));
+    }
+}
+
+/// The tokens from and up to which a prompt's streams are written before their one read on each card.
 #[cfg(feature = "cuda")]
 #[test]
 fn a_write_is_made_before_its_one_read_in_the_sizes_timed() {
-    let widths = [3 * 3072, 3 * 5632];
     let apart = |backend: &dyn Backend, reads| {
-        widths.map(|width| {
-            let apart = |tokens: &usize| !joins(backend, tokens * width, reads);
-            let tokens: Vec<usize> = (1..=2048).filter(apart).collect();
-            tokens.first().copied().zip(tokens.last().copied())
+        [3072, 5632].map(|width| {
+            span(|count| {
+                let write = then_a_read(84, width, count);
+                count > STEP_TOKENS && WriteThenReads { reads, ..write }.begins_apart(backend)
+            })
         })
     };
     assert_eq!(apart(&Ampere, 1), [Some((121, 184)), Some((66, 100))]);
@@ -115,6 +182,22 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
+    /// On any GPU a write that begins apart does so for fewer tokens too, and with other rows or reads to come if it does
+    /// before a lone read, whose room is the least.
+    #[test]
+    fn a_write_that_leaves_room_does_so_for_fewer_tokens_and_other_reads(
+        multiprocessors in 1_u32..200,
+        steps in 1_usize..16,
+        count in 2_usize..=STEP_TOKENS,
+        beside in any::<bool>(),
+        reads in 1_usize..=2,
+    ) {
+        let lone = |count| then_a_read(multiprocessors, steps * 512, count);
+        let of = |count| WriteThenReads { beside, reads, ..lone(count) };
+        prop_assert!(!of(count).leaves_room() || of(count - 1).leaves_room());
+        prop_assert!(!lone(count).leaves_room() || of(count).leaves_room());
+    }
+
     /// Each write is made once, in its order and before the next read, as the streams' values depend on both.
     #[test]
     fn every_write_is_made_once_in_its_order_before_the_next_read(steps in vec(step(), 0..40)) {

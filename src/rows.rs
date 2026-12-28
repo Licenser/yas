@@ -71,6 +71,16 @@ pub(crate) fn spread(threads: usize) -> LaunchConfig {
     }
 }
 
+/// The launch of [`RowKernels::write_streams`] for `floats` floats of rows.
+fn written(floats: usize) -> LaunchConfig {
+    spread(floats / WRITTEN_AT_ONCE)
+}
+
+/// The blocks of [`RowKernels::write_streams`] for `floats` floats of rows.
+pub(crate) fn blocks_of_write(floats: usize) -> u32 {
+    written(floats).grid_dim.0
+}
+
 /// A block of [`THREADS`] threads for each of `blocks`.
 pub(crate) fn blocks(blocks: (usize, usize)) -> LaunchConfig {
     let count = |n: usize| u32::try_from(n).expect("blocks fit in u32");
@@ -685,7 +695,7 @@ impl<'g> RowKernels<'g> {
         assert_eq!(weights.len(), count * (count + 1), "a weight for each");
         assert!(width.is_multiple_of(WRITTEN_AT_ONCE), "whole threads");
         let floats = update.len();
-        let config = spread(floats / WRITTEN_AT_ONCE);
+        let config = written(floats);
         let [count, n] = [count, width].map(int);
         let mut launch = self.gpu.launcher(&self.functions.write_streams);
         launch.arg(streams).arg(update).arg(weights);

@@ -5,8 +5,9 @@
 mod tests;
 
 use crate::backend::Backend;
+use crate::experts::STEP_TOKENS;
 use crate::gpu::{Buffer, Bytes, Choice, Formed, Forms, GpuError, Slice, Way};
-use crate::rows::{RowKernels, SharedToken, StreamRead, StreamWrite};
+use crate::rows::{RowKernels, SharedToken, StreamRead, StreamWrite, blocks_of_write};
 
 /// A read of the streams: their weighted sum, normed.
 pub(crate) struct Read {
@@ -97,12 +98,41 @@ impl<W> Writes<W> {
     }
 }
 
-/// Whether a write to `floats` floats of a pass's streams runs in the launch of the `reads` reads after it until both
-/// ways are timed.
-// TODO: begin apart at one token: a pass of Mistral 5 Nano takes 0.1 ms less so on an A40 and on an RTX 2080 Ti.
-fn joins(backend: &dyn Backend, floats: usize, reads: usize) -> bool {
-    let apart = backend.streams_apart();
-    reads > 1 || !apart.contains(&Bytes(floats * size_of::<f32>()))
+/// A write to a pass's streams and the reads after it, as [`TokenStreams::each_read`] begins with them until yas has
+/// timed both ways.
+#[derive(Clone, Copy)]
+struct WriteThenReads {
+    /// Whether the GPU captures a pass of a few tokens, whose work then runs beside other work of it.
+    captures: bool,
+    multiprocessors: u32,
+    tokens: usize,
+    streams: usize,
+    /// Floats of the tokens' streams.
+    floats: usize,
+    /// Whether rows are added to the update's.
+    beside: bool,
+    reads: usize,
+}
+
+impl WriteThenReads {
+    /// Whether the write begins in a launch of its own, before the reads'.
+    fn begins_apart(self, backend: &dyn Backend) -> bool {
+        let timed = backend.streams_apart();
+        let lone = self.reads == 1 && timed.contains(&Bytes(self.floats * size_of::<f32>()));
+        lone || self.captures && self.leaves_room()
+    }
+
+    /// Whether the write of a few tokens is a launch that leaves the GPU room for what runs beside it.
+    fn leaves_room(self) -> bool {
+        // A mixer's write before a lone read runs beside the experts, which take the other half.
+        let share = if self.reads == 1 && !self.beside {
+            2
+        } else {
+            1
+        };
+        self.tokens <= STEP_TOKENS
+            && blocks_of_write(self.floats / self.streams) <= self.multiprocessors / share
+    }
 }
 
 /// The streams of a pass's tokens, their writes made when [`Writes`] says.
@@ -197,8 +227,8 @@ impl<'w> TokenStreams<'w> {
         Ok(rows)
     }
 
-    /// The rows each of `reads` reads from them, in the forms given with it, after the write that waits for them: in
-    /// their launch or in its own, whichever is quicker.
+    /// The rows each of `reads` reads from them, in the forms given with it, after the write that waits for them: made in
+    /// their launch, or in its own before theirs beside each other, whichever is quicker.
     ///
     /// # Errors
     ///
@@ -209,8 +239,10 @@ impl<'w> TokenStreams<'w> {
         reads: [(&Read, Forms); READS],
     ) -> Result<[Formed; READS], GpuError> {
         let alone = |values: &Slice<f32>| {
-            let rows = reads.map(|(read, forms)| read.of(kernels, values, forms));
-            let rows: Vec<_> = rows.into_iter().collect::<Result<_, _>>()?;
+            let rows = (kernels.gpu).each_beside(READS, |at| {
+                let (read, forms) = reads[at];
+                read.of(kernels, values, forms)
+            })?;
             Ok(rows
                 .try_into()
                 .unwrap_or_else(|_| unreachable!("rows for each read")))
@@ -230,7 +262,17 @@ impl<'w> TokenStreams<'w> {
             beside: pending.beside.is_some(),
         };
         let clusters = kernels.writes_in_cluster(reads[0].0.norm.len());
-        let begun = if !joins(gpu.backend(), floats, READS) {
+        let write = WriteThenReads {
+            captures: gpu.captures(),
+            multiprocessors: gpu.multiprocessors(),
+            tokens,
+            streams: reads[0].0.weights.len(),
+            floats,
+            beside: pending.beside.is_some(),
+            reads: READS,
+        };
+        // TODO: time whole passes on a Blackwell card that begin in a cluster: its launch leaves less room beside it.
+        let begun = if write.begins_apart(gpu.backend()) {
             Way::Apart
         } else if begun == 1 {
             Way::Together
