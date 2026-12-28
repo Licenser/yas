@@ -103,6 +103,7 @@ inline void decode_iq2_xxs(__global const Block_iq2_xxs* blocks, int col, int* q
         }
     }
 }
+// TODO: have build.rs write the IQ grids in 4 bits a value: CUDA's IQ1_M takes 23% less for 2 tokens on a 2080 Ti.
 inline void dots_iq2_xxs(__global const Block_iq2_xxs* blocks, int col, const int* x, int* dot, float* d, float* m) {
     __global const Block_iq2_xxs* block = blocks + col / 256;
     const float scale = from_f16(block->d) * 0.25f;

@@ -416,8 +416,18 @@ fn kinds(products: Products) -> BoxedStrategy<Vec<NumberFormat>> {
         ])
         .boxed(),
         Products::Picked { .. } => {
-            prop_oneof![3 => one(&KINDS[1]), 1 => Just(MIXED.map(WeightType::format).to_vec())]
-                .boxed()
+            // The types whose packed picks read a grid in 4 bits a value.
+            let ranked = one(&[
+                NumberFormat::IQ1_M,
+                NumberFormat::IQ2_XXS,
+                NumberFormat::IQ2_XS,
+                NumberFormat::IQ2_S,
+                NumberFormat::IQ3_XXS,
+                NumberFormat::IQ3_S,
+                NumberFormat::IQ1_S,
+            ]);
+            let mixed = Just(MIXED.map(WeightType::format).to_vec());
+            prop_oneof![3 => one(&KINDS[1]), 1 => mixed, 3 => ranked].boxed()
         }
     }
 }

@@ -858,6 +858,14 @@ __device__ uint8_t ksigns_iq2xs[128];
 __device__ uint64_t iq2xxs_grid[256];
 __device__ uint64_t iq2xs_grid[512];
 __device__ uint32_t e8p_nibbles[256];
+// The IQ types' grids with 4 bits a value: its rank among its grid's values, the lowest 0.
+__device__ uint32_t iq2xxs_nibbles[256];
+__device__ uint32_t iq2xs_nibbles[512];
+__device__ uint32_t iq2s_nibbles[1024];
+__device__ uint32_t iq1s_nibbles[2048];
+__device__ uint16_t iq3xxs_nibbles[256];
+// IQ3_S's grid with 4 bits a value, the values themselves: the first two the low nibbles of the entry's bytes.
+__device__ uint16_t iq3s_nibbles[512];
 __device__ uint64_t iq1s_grid[2048];
 
 // Eight grid magnitudes times `scale`, each negated where its bit of `signs` is set.
@@ -1435,8 +1443,58 @@ __device__ __forceinline__ int signed_dot(uint32_t grid, uint32_t signs, int x, 
     return __dp4a(static_cast<int>(grid ^ (ones * 0xFFu)), x, __dp4a(static_cast<int>(ones), x, acc));
 }
 
-// TODO: give packed picks the IQ grids in 4 bits a value: IQ2_XXS takes 6 to 22% less for 1 to 8 tokens on a 2080 Ti.
-struct Iq2XxsLevels {
+// Eight values of a grid, a byte each.
+struct EightValues {
+    uint32_t low, high;
+};
+
+// The grids' entries as `quant::grids` holds them.
+struct WholeGrids {
+    __device__ static EightValues halves(uint64_t entry) {
+        return {static_cast<uint32_t>(entry), static_cast<uint32_t>(entry >> 32)};
+    }
+    __device__ static EightValues iq2_xxs(uint32_t entry) { return halves(iq2xxs_grid[entry]); }
+    __device__ static EightValues iq2_xs(uint32_t entry) { return halves(iq2xs_grid[entry]); }
+    __device__ static EightValues iq2_s(uint32_t entry) { return halves(iq2s_grid[entry]); }
+    __device__ static uint32_t iq3_xxs(uint32_t entry) { return iq3xxs_grid[entry]; }
+    __device__ static uint32_t iq3_s(uint32_t entry) { return iq3s_grid[entry]; }
+    // `sum` and the dot product of an entry of IQ1's grid with the levels `low` and `high`.
+    __device__ static int iq1_dot(uint32_t entry, int low, int high, int sum) {
+        const uint64_t grid = iq1s_grid[entry];
+        return __dp4a(static_cast<int>(grid), low, __dp4a(static_cast<int>(grid >> 32), high, sum));
+    }
+    // `sum` and what `iq1_dot` gives too much for the levels `low` and `high`.
+    __device__ static int iq1_excess(int, int, int sum) { return sum; }
+};
+
+// The same entries from 4 bits a value, half the bytes to load.
+struct RankedGrids {
+    __device__ static EightValues iq2_values(uint32_t ranks) {
+        return {pick_bytes(0x002B1908u, 0, ranks), pick_bytes(0x002B1908u, 0, ranks >> 16)};
+    }
+    __device__ static EightValues iq2_xxs(uint32_t entry) { return iq2_values(iq2xxs_nibbles[entry]); }
+    __device__ static EightValues iq2_xs(uint32_t entry) { return iq2_values(iq2xs_nibbles[entry]); }
+    __device__ static EightValues iq2_s(uint32_t entry) { return iq2_values(iq2s_nibbles[entry]); }
+    __device__ static uint32_t iq3_xxs(uint32_t entry) {
+        return pick_bytes(0x1C140C04u, 0x3E342C24u, iq3xxs_nibbles[entry]);
+    }
+    __device__ static uint32_t iq3_s(uint32_t entry) {
+        const uint32_t values = iq3s_nibbles[entry];
+        return (values | values << 12) & 0x0F0F0F0Fu;
+    }
+    __device__ static int iq1_dot(uint32_t entry, int low, int high, int sum) {
+        const uint32_t ranks = iq1s_nibbles[entry];
+        return __dp4a(static_cast<int>(ranks & 0x0F0F0F0Fu), low,
+                      __dp4a(static_cast<int>(ranks >> 4 & 0x0F0F0F0Fu), high, sum));
+    }
+    // A rank is its value plus one.
+    __device__ static int iq1_excess(int low, int high, int sum) {
+        return __dp4a(0x01010101, low, __dp4a(0x01010101, high, sum));
+    }
+};
+
+template <typename Grids>
+struct Iq2XxsLevelsBy {
     using Block = BlockIQ2_XXS;
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
@@ -1491,15 +1549,17 @@ struct Iq2XxsLevels {
             int acc = 0;
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
-                const uint64_t grid = iq2xxs_grid[(indices >> (8 * l)) & 0xFF];
+                const EightValues grid = Grids::iq2_xxs((indices >> (8 * l)) & 0xFF);
                 const uint32_t sign = with_parity((signs >> (7 * l)) & 127);
-                acc = signed_dot(static_cast<uint32_t>(grid), sign & 0xF, x[8 * i + 2 * l], acc);
-                acc = signed_dot(static_cast<uint32_t>(grid >> 32), sign >> 4, x[8 * i + 2 * l + 1], acc);
+                acc = signed_dot(grid.low, sign & 0xF, x[8 * i + 2 * l], acc);
+                acc = signed_dot(grid.high, sign >> 4, x[8 * i + 2 * l + 1], acc);
             }
             dot[i] = acc;
         }
     }
 };
+
+using Iq2XxsLevels = Iq2XxsLevelsBy<WholeGrids>;
 
 // As S8_K's, for each eight values their magnitudes' place in the grid, then their signs.
 struct BlockS2_E8P {
@@ -1558,7 +1618,8 @@ struct S2E8PLevelsBy {
 // TODO: time it in `int8_spread_s2_e8p` too: by this one a token of 4096x768 takes 6.7% more on an A40.
 using S2E8PLevels = S2E8PLevelsBy<GlobalNibbles>;
 
-struct Iq2XsLevels {
+template <typename Grids>
+struct Iq2XsLevelsBy {
     using Block = BlockIQ2_XS;
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 16;
@@ -1619,15 +1680,17 @@ struct Iq2XsLevels {
             for (int j = 0; j < 2; ++j) {
                 const int i = 2 * h + j;
                 const uint16_t word = block.qs[4 * sub + i];
-                const uint64_t grid = iq2xs_grid[word & 511];
+                const EightValues grid = Grids::iq2_xs(word & 511);
                 const uint32_t sign = with_parity(word >> 9);
-                acc = signed_dot(static_cast<uint32_t>(grid), sign & 0xF, x[2 * i], acc);
-                acc = signed_dot(static_cast<uint32_t>(grid >> 32), sign >> 4, x[2 * i + 1], acc);
+                acc = signed_dot(grid.low, sign & 0xF, x[2 * i], acc);
+                acc = signed_dot(grid.high, sign >> 4, x[2 * i + 1], acc);
             }
             dot[h] = acc;
         }
     }
 };
+
+using Iq2XsLevels = Iq2XsLevelsBy<WholeGrids>;
 
 // Four grid values of -1, 0 or 1 times 8, plus `delta`, as bytes.
 __device__ __forceinline__ int eightfold(uint32_t grid, int delta) {
@@ -1641,7 +1704,8 @@ __device__ __forceinline__ int eightfold(uint32_t grid, int delta) {
 }
 
 // IQ1_M's levels are eight times the grid value plus its delta's sign, so they stay integers.
-struct Iq1MLevels {
+template <typename Grids>
+struct Iq1MLevelsBy {
     using Block = BlockIQ1_M;
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 16;
@@ -1745,9 +1809,8 @@ struct Iq1MLevels {
             for (int e = 0; e < 4; ++e) {
                 const uint32_t high = qh >> (8 * (2 * i + e / 2));
                 const int index = (indices >> (8 * e) & 0xFF) | ((high << (e % 2 ? 4 : 8)) & 0x700);
-                const uint64_t grid = iq1s_grid[index];
                 const int low = x[8 * i + 2 * e], upper = x[8 * i + 2 * e + 1];
-                const int g = __dp4a(static_cast<int>(grid), low, __dp4a(static_cast<int>(grid >> 32), upper, 0));
+                const int g = Grids::iq1_dot(index, low, upper, -Grids::iq1_excess(low, upper, 0));
                 const int inputs = __dp4a(0x01010101, low, __dp4a(0x01010101, upper, 0));
                 part[e] = 8 * g + (high & (e % 2 ? 0x80 : 0x08) ? -inputs : inputs);
             }
@@ -1757,8 +1820,11 @@ struct Iq1MLevels {
     }
 };
 
+using Iq1MLevels = Iq1MLevelsBy<WholeGrids>;
+
 // IQ3_XXS's levels are its grid's magnitudes, up to 62, signed as IQ2_XXS's are.
-struct Iq3XxsLevels {
+template <typename Grids>
+struct Iq3XxsLevelsBy {
     using Block = BlockIQ3_XXS;
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
@@ -1824,13 +1890,15 @@ struct Iq3XxsLevels {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint32_t sign = with_parity((signs >> (7 * l)) & 127);
-                acc = signed_dot(iq3xxs_grid[pairs[l] & 0xFF], sign & 0xF, x[8 * i + 2 * l], acc);
-                acc = signed_dot(iq3xxs_grid[pairs[l] >> 8], sign >> 4, x[8 * i + 2 * l + 1], acc);
+                acc = signed_dot(Grids::iq3_xxs(pairs[l] & 0xFF), sign & 0xF, x[8 * i + 2 * l], acc);
+                acc = signed_dot(Grids::iq3_xxs(pairs[l] >> 8), sign >> 4, x[8 * i + 2 * l + 1], acc);
             }
             dot[i] = acc;
         }
     }
 };
+
+using Iq3XxsLevels = Iq3XxsLevelsBy<WholeGrids>;
 
 // The levels of eight 4-bit codes, a byte of `codes` holding two: its low nibbles' levels to `low`, its high
 // nibbles' to `high`, each in the bytes' order. `L0`, `L4`, `L8` and `L12` hold the codes' levels, four each.
@@ -2134,7 +2202,8 @@ struct Q2_0Levels {
 
 // IQ1_S's levels are IQ1_M's, eight times the grid value plus its delta's sign; each 32 share one word
 // of their indices' top bits, scale and delta.
-struct Iq1SLevels {
+template <typename Grids>
+struct Iq1SLevelsBy {
     using Block = BlockIQ1_S;
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
@@ -2203,22 +2272,25 @@ struct Iq1SLevels {
         for (int i = 0; i < 2; ++i) {
             const uint32_t qh = block.qh[first + i];
             d[i] = scale * (2 * ((qh >> 12) & 7) + 1);
-            int g = 0, inputs = 0;
+            int g = 0, excess = 0, inputs = 0;
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int index = (indices[i] >> (8 * e) & 0xFF) | ((qh >> (3 * e)) & 7) << 8;
-                const uint64_t grid = iq1s_grid[index];
                 const int low = x[8 * i + 2 * e], upper = x[8 * i + 2 * e + 1];
-                g = __dp4a(static_cast<int>(grid), low, __dp4a(static_cast<int>(grid >> 32), upper, g));
+                g = Grids::iq1_dot(index, low, upper, g);
+                excess = Grids::iq1_excess(low, upper, excess);
                 inputs = __dp4a(0x01010101, low, __dp4a(0x01010101, upper, inputs));
             }
-            dot[i] = 8 * g + (qh & 0x8000 ? -inputs : inputs);
+            dot[i] = 8 * (g - excess) + (qh & 0x8000 ? -inputs : inputs);
         }
     }
 };
 
+using Iq1SLevels = Iq1SLevelsBy<WholeGrids>;
+
 // IQ3_S's levels are its grid's magnitudes, odd from 1 to 15, each signed by a bit of its own.
-struct Iq3SLevels {
+template <typename Grids>
+struct Iq3SLevelsBy {
     using Block = BlockIQ3_S;
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
@@ -2274,12 +2346,14 @@ struct Iq3SLevels {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const uint32_t signs = (p.signs[i] >> (4 * e)) & 0xF;
-                acc = signed_dot(iq3s_grid[index(p, 8 * i + e)], signs, x[8 * i + e], acc);
+                acc = signed_dot(Grids::iq3_s(index(p, 8 * i + e)), signs, x[8 * i + e], acc);
             }
             dot[i] = acc;
         }
     }
 };
+
+using Iq3SLevels = Iq3SLevelsBy<WholeGrids>;
 
 // Eight f16 grid values times `k`, exact in f16, negated where their bits of `signs` are set, times `scale`,
 // as four pairs.
@@ -2296,7 +2370,8 @@ __device__ __forceinline__ void byte_signed_halves(uint4 grid, __half2 k, __half
     }
 }
 
-struct Iq2SLevels {
+template <typename Grids>
+struct Iq2SLevelsBy {
     using Block = BlockIQ2_S;
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 16;
@@ -2365,15 +2440,17 @@ struct Iq2SLevels {
 #pragma unroll
             for (int i = 2 * h; i < 2 * h + 2; ++i) {
                 const uint32_t index = ((indices[i / 2] >> (8 * (i % 2))) & 0xFF) | ((high >> (2 * i)) & 3) << 8;
-                const uint64_t grid = iq2s_grid[index];
+                const EightValues grid = Grids::iq2_s(index);
                 const uint32_t sign = (signs[i / 2] >> (8 * (i % 2))) & 0xFF;
-                acc = signed_dot(static_cast<uint32_t>(grid), sign & 0xF, x[2 * i], acc);
-                acc = signed_dot(static_cast<uint32_t>(grid >> 32), sign >> 4, x[2 * i + 1], acc);
+                acc = signed_dot(grid.low, sign & 0xF, x[2 * i], acc);
+                acc = signed_dot(grid.high, sign >> 4, x[2 * i + 1], acc);
             }
             dot[h] = acc;
         }
     }
 };
+
+using Iq2SLevels = Iq2SLevelsBy<WholeGrids>;
 
 // Block of `Levels::ROWS` warps, a warp per row: as `single_products`, for the `count` int8 rows of `x`, at most
 // `FEW_TOKENS`, a token's outputs after another's. Each lane decodes its 64 columns once a step for all the tokens.
@@ -2986,6 +3063,25 @@ __device__ __forceinline__ void picked_once(const typename Levels::Block* const*
     }
 }
 
+// Whether packed picks of several tokens read the grid of `Levels` in 4 bits a value, as those of one token do.
+template <typename Levels>
+constexpr bool SEVERAL_IN_NIBBLES = true;
+// TODO: build both forms and let yas time them: 4 bits take 2.4% less for 2 tokens and 2.6% more for 8 on a 2080 Ti.
+template <>
+constexpr bool SEVERAL_IN_NIBBLES<Iq3XxsLevels> = false;
+
+// The levels that packed picks of `Levels` multiply by, `ONE` for a single token.
+// TODO: read whole matrices so too: one token's of IQ2_XXS takes 15 to 24% less on a 2080 Ti, 2 to 5% more on an A40.
+template <typename Levels, bool ONE>
+struct PackedLevels {
+    using Type = Levels;
+};
+template <template <typename> typename LevelsBy, bool ONE>
+struct PackedLevels<LevelsBy<WholeGrids>, ONE> {
+    static constexpr bool NIBBLES = ONE || SEVERAL_IN_NIBBLES<LevelsBy<WholeGrids>>;
+    using Type = std::conditional_t<NIBBLES, LevelsBy<RankedGrids>, LevelsBy<WholeGrids>>;
+};
+
 // The few-token kernels: `tokens` rows of `x`, at most `FEW_TOKENS`; the grouped one multiplies matrix `blockIdx.y`
 // with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after another's.
 // The spans one takes tiles as the grouped int8 kernels do, of at most `FEW_TOKENS` tokens. The picked ones are
@@ -3045,13 +3141,15 @@ __device__ __forceinline__ void picked_once(const typename Levels::Block* const*
         int8_picked_##name##_8(const Levels::Block* const* table, const unsigned* picks, const uint8_t* x,       \
                                float* out, int rows, int cols, int x_stride, int per_row, int count, int span,   \
                                int lanes) {                                                                      \
-        picked_products<Levels>(table, picks, x, out, rows, cols, x_stride, per_row, count, span, lanes);        \
+        picked_products<typename PackedLevels<Levels, false>::Type>(table, picks, x, out, rows, cols, x_stride,  \
+                                                                    per_row, count, span, lanes);                \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(PACKED_THREADS, 1)                                              \
         int8_picked_##name##_packed_1(const Levels::Block* const* table, const unsigned* picks,                  \
                                       const uint8_t* x, float* out, int rows, int cols, int x_stride,            \
                                       int per_row, int count, int span, int lanes) {                             \
-        picked_once<Levels>(table, picks, x, out, rows, cols, x_stride, per_row, count, span, lanes);            \
+        picked_once<typename PackedLevels<Levels, true>::Type>(table, picks, x, out, rows, cols, x_stride,       \
+                                                               per_row, count, span, lanes);                     \
     }
 
 FEW_PRODUCTS(iq2_xxs, Iq2XxsLevels)
