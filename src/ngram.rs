@@ -36,7 +36,12 @@ pub struct NgramRules {
     /// Hash heads per n-gram length.
     pub heads: usize,
     pub before: Before,
+    /// The token of a picture, where a picture takes no part in n-grams: those after it start anew.
+    pub picture: Option<TokenId>,
 }
+
+/// What a picture's token stands in a [`Lookback`] as, where it takes no part in n-grams.
+const APART: i64 = -1;
 
 /// Hashes the n-grams that end at each token into the rows each hashed layer reads.
 #[derive(Debug)]
@@ -45,6 +50,7 @@ pub struct NgramHash {
     /// The id that stands in for tokens before the sequence starts, and whether it cuts.
     before: i64,
     cuts: bool,
+    picture: Option<TokenId>,
     max_ngram: usize,
     heads: usize,
     layers: usize,
@@ -68,15 +74,15 @@ pub struct NgramKey {
 pub struct Hashes {
     /// Per hashed layer, per token, a row per n-gram length and head.
     rows: Vec<usize>,
-    /// Per hashed layer, per token, a key per n-gram length.
-    keys: Vec<NgramKey>,
+    /// Per hashed layer, per token, a key per n-gram length, or none for a token that takes no part.
+    keys: Vec<Option<NgramKey>>,
     tokens: usize,
     cols: usize,
     lengths: usize,
 }
 
 impl Hashes {
-    /// The rows hashed layer `index` reads, [`Hashes::cols`] per token.
+    /// The rows hashed layer `index` reads, [`Hashes::cols`] per token, of no meaning where it has no keys.
     #[must_use]
     pub fn layer(&self, index: usize) -> &[usize] {
         let width = self.tokens * self.cols;
@@ -84,9 +90,9 @@ impl Hashes {
     }
 
     /// The keys of the n-grams that hashed layer `index` reads rows for, each of an equal share of
-    /// [`Hashes::layer`] in turn.
+    /// [`Hashes::layer`] in turn; none for the tokens that take no part in n-grams.
     #[must_use]
-    pub fn keys(&self, index: usize) -> &[NgramKey] {
+    pub fn keys(&self, index: usize) -> &[Option<NgramKey>] {
         let width = self.tokens * self.lengths;
         &self.keys[index * width..(index + 1) * width]
     }
@@ -132,6 +138,7 @@ impl NgramHash {
             tables,
             before,
             cuts,
+            picture: rules.picture,
             max_ngram,
             heads: rules.heads,
             layers,
@@ -141,6 +148,15 @@ impl NgramHash {
     /// The id `token` hashes as.
     fn id(token_map: Option<&[u32]>, token: TokenId) -> i64 {
         i64::from(token_map.map_or(token.0, |map| map[token.0 as usize]))
+    }
+
+    /// What `token` stands in a [`Lookback`] as.
+    fn held(&self, token: TokenId) -> i64 {
+        if self.picture == Some(token) {
+            APART
+        } else {
+            Self::id(self.tables.token_map.as_deref(), token)
+        }
     }
 
     /// How many layers the hash gives rows for.
@@ -179,8 +195,7 @@ impl NgramHash {
     /// When a token is outside the vocabulary.
     pub fn follow(&self, tokens: &[TokenId], lookback: &mut Lookback) {
         for token in tokens {
-            let id = Self::id(self.tables.token_map.as_deref(), *token);
-            self.push(lookback, id);
+            self.push(lookback, self.held(*token));
         }
     }
 
@@ -194,7 +209,7 @@ impl NgramHash {
     }
 
     /// The rows of the n-grams that end at each of `tokens`, which follow those in `lookback`;
-    /// the tokens join `lookback`.
+    /// the tokens join `lookback`. Where a picture takes no part, its tokens have none.
     ///
     /// # Panics
     ///
@@ -204,15 +219,19 @@ impl NgramHash {
         let lengths = self.max_ngram - 1;
         let cols = lengths * self.heads;
         let mut rows = vec![0; self.layers * tokens.len() * cols];
-        let mut keys = vec![NgramKey::default(); self.layers * tokens.len() * lengths];
+        let mut keys = vec![None; self.layers * tokens.len() * lengths];
         let mut ngram = vec![0; self.max_ngram];
         for (t, token) in tokens.iter().enumerate() {
-            ngram[0] = Self::id(self.tables.token_map.as_deref(), *token);
+            ngram[0] = self.held(*token);
+            if ngram[0] == APART {
+                self.push(lookback, APART);
+                continue;
+            }
             let earlier = &lookback.0;
             let mut cut = false;
             for (back, id) in ngram.iter_mut().enumerate().skip(1) {
                 let held = earlier.len().checked_sub(back).map(|i| earlier[i]);
-                cut |= self.cuts && held.is_none_or(|held| held == self.before);
+                cut |= held.is_none_or(|held| held == APART || self.cuts && held == self.before);
                 *id = held.filter(|_| !cut).unwrap_or(self.before);
             }
             for layer in 0..self.layers {
@@ -220,7 +239,7 @@ impl NgramHash {
                 let keys = &mut keys[at * lengths..][..lengths];
                 self.keys_of(layer, &ngram, keys);
                 let rows = rows[at * cols..][..cols].chunks_exact_mut(self.heads);
-                for (key, rows) in keys.iter().zip(rows) {
+                for (key, rows) in keys.iter().flatten().zip(rows) {
                     self.rows_of(layer, *key, rows);
                 }
             }
@@ -237,14 +256,14 @@ impl NgramHash {
 
     /// The keys in hashed layer `layer` of `ngram`, the ids of a token and of those before it, newest
     /// first: a key per n-gram length.
-    fn keys_of(&self, layer: usize, ngram: &[i64], out: &mut [NgramKey]) {
+    fn keys_of(&self, layer: usize, ngram: &[i64], out: &mut [Option<NgramKey>]) {
         let multipliers = &self.tables.multipliers[layer * self.max_ngram..][..self.max_ngram];
         let mut hash = ngram[0].wrapping_mul(multipliers[0]);
         let earlier = ngram.iter().zip(multipliers).skip(1);
         for ((length, key), (id, multiplier)) in (0..).zip(out).zip(earlier) {
             // Each token further back makes `hash` that of an n-gram one longer.
             hash ^= id.wrapping_mul(*multiplier);
-            *key = NgramKey { hash, length };
+            *key = Some(NgramKey { hash, length });
         }
     }
 

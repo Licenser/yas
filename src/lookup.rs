@@ -284,8 +284,8 @@ pub struct Lookup<'m> {
     pub index: usize,
     pub table: &'m LookupTable<'m>,
     pub rows: &'m [usize],
-    /// The n-grams that read the rows, each an equal share of them in turn.
-    pub keys: &'m [NgramKey],
+    /// The n-grams that read the rows, each an equal share of them in turn; rows of none are zeros.
+    pub keys: &'m [Option<NgramKey>],
 }
 
 impl Lookup<'_> {
@@ -304,8 +304,10 @@ impl Lookup<'_> {
         let Self { index, table, .. } = *self;
         probes::look_up_start(index, self.rows.len());
         let ngrams: Vec<_> = self.ngrams().collect();
-        let rows =
-            |(key, rows): (NgramKey, &[usize]), out: &mut [f32]| table.decode(key, rows, out);
+        let rows = |(key, rows): (Option<NgramKey>, &[usize]), out: &mut [f32]| match key {
+            Some(key) => table.decode(key, rows, out),
+            None => out.fill(0.0),
+        };
         decode(&table.table, &ngrams, table.heads, rows, out);
         probes::look_up_done(index);
     }
@@ -328,7 +330,7 @@ impl Lookup<'_> {
     }
 
     /// Each n-gram's key and rows.
-    fn ngrams(&self) -> impl Iterator<Item = (NgramKey, &[usize])> {
+    fn ngrams(&self) -> impl Iterator<Item = (Option<NgramKey>, &[usize])> {
         let rows = self.rows.chunks_exact(self.table.heads);
         self.keys.iter().copied().zip(rows)
     }
@@ -339,7 +341,7 @@ impl Lookup<'_> {
         let heads = self.table.heads;
         let lacks =
             |key: NgramKey| (self.table.cache.as_ref()).is_none_or(|cache| cache.claim(key));
-        let ngrams = (self.keys.iter().enumerate()).filter(|&(_, &key)| lacks(key));
+        let ngrams = (self.keys.iter().enumerate()).filter(|&(_, key)| key.is_some_and(lacks));
         ngrams
             .flat_map(|(at, _)| at * heads..(at + 1) * heads)
             .collect()
@@ -360,8 +362,9 @@ impl Lookup<'_> {
             scope.spawn_fifo(move |_| {
                 probes::read_ahead_start(index, places.len());
                 for at in places {
-                    let key = self.keys[at / table.heads];
-                    table.bring(key, at % table.heads, self.rows[at]);
+                    if let Some(key) = self.keys[at / table.heads] {
+                        table.bring(key, at % table.heads, self.rows[at]);
+                    }
                 }
                 probes::read_ahead_done(index);
             });

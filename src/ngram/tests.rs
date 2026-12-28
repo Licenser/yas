@@ -1,12 +1,19 @@
 use super::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::tokens::TokenId;
+use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::Index;
 
 /// Qwen4-35B-A3B's end of sequence, which cuts the n-grams before it.
 const EOS: u32 = 248_044;
 
 /// The hash of Qwen4-35B-A3B's one PLE layer: its own multipliers, bucket counts and first rows.
 fn qwen4() -> NgramHash {
+    qwen4_by(Before::Cut(TokenId(EOS)), None)
+}
+
+/// [`qwen4`] with other rules for what no n-gram reaches past.
+fn qwen4_by(before: Before, picture: Option<TokenId>) -> NgramHash {
     let tables = HashTables {
         token_map: None,
         multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
@@ -37,7 +44,8 @@ fn qwen4() -> NgramHash {
     let rules = NgramRules {
         max_ngram: 3,
         heads: 8,
-        before: Before::Cut(TokenId(EOS)),
+        before,
+        picture,
     };
     NgramHash::new(tables, &rules)
 }
@@ -150,12 +158,12 @@ proptest! {
     /// N-grams have equal keys exactly where they are of the same tokens, and then read the same rows:
     /// what a key is kept under is all its rows depend on.
     #[test]
-    fn equal_keys_are_of_equal_ngrams(ids in proptest::collection::vec(0_u32..4, 3..40)) {
+    fn equal_keys_are_of_equal_ngrams(ids in vec(0_u32..4, 3..40)) {
         let ngrams = qwen4();
         let tokens: Vec<TokenId> = ids.iter().copied().map(TokenId).collect();
         let hashes = ngrams.hash(&tokens, &mut Lookback::default());
         let (rows, _) = hashes.layer(0).as_chunks::<8>();
-        let read: Vec<_> = hashes.keys(0).iter().zip(rows).skip(4).collect();
+        let read: Vec<_> = hashes.keys(0).iter().flatten().zip(rows).skip(4).collect();
         prop_assert_eq!(read.len(), 2 * (ids.len() - 2));
         let of = |n: usize| (n % 2, &ids[n / 2 + 1 - n % 2..n / 2 + 3]);
         for (a, (key, rows)) in read.iter().enumerate() {
@@ -166,11 +174,48 @@ proptest! {
         }
     }
 
+    /// Where pictures take no part, their tokens have no n-grams and those after them hash as from a
+    /// sequence's start, however the sequence is cut into calls and whatever else cuts n-grams.
+    #[test]
+    fn ngrams_start_anew_after_a_picture(
+        texts in vec(vec(prop_oneof![0_u32..50, Just(EOS)], 0..6), 2..5),
+        long in 1_usize..5,
+        cuts in any::<bool>(),
+        at in any::<Index>(),
+    ) {
+        const PICTURE: u32 = 60;
+        let before = if cuts { Before::Cut(TokenId(EOS)) } else { Before::Pad(TokenId(EOS)) };
+        let read = |ngrams: &NgramHash, ids: &[u32], lookback: &mut Lookback| -> Vec<_> {
+            let tokens: Vec<TokenId> = ids.iter().copied().map(TokenId).collect();
+            let hashes = ngrams.hash(&tokens, lookback);
+            let (rows, _) = hashes.layer(0).as_chunks::<8>();
+            hashes.keys(0).iter().zip(rows).map(|(key, rows)| key.map(|key| (key, *rows))).collect()
+        };
+        let text_only = qwen4_by(before, None);
+        let mut want = Vec::new();
+        for (nth, text) in texts.iter().enumerate() {
+            if nth > 0 {
+                want.extend(vec![None; 2 * long]);
+            }
+            want.extend(read(&text_only, text, &mut Lookback::default()));
+        }
+        let ids = texts.join(&vec![PICTURE; long][..]);
+        let (first, rest) = ids.split_at(at.index(ids.len() + 1));
+        let ngrams = qwen4_by(before, Some(TokenId(PICTURE)));
+        let mut lookback = Lookback::default();
+        let mut got = read(&ngrams, first, &mut lookback);
+        let mut followed = Lookback::default();
+        ngrams.follow(&first.iter().copied().map(TokenId).collect::<Vec<_>>(), &mut followed);
+        prop_assert_eq!(&followed.0, &lookback.0);
+        got.extend(read(&ngrams, rest, &mut lookback));
+        prop_assert_eq!(got, want);
+    }
+
     /// However a sequence is cut into calls, each token hashes as it does in one call: the
     /// lookback carries what a cut needs across calls.
     #[test]
     fn calls_hash_as_one_under_a_cut(
-        ids in proptest::collection::vec(prop_oneof![0_u32..50, Just(EOS)], 1..20),
+        ids in vec(prop_oneof![0_u32..50, Just(EOS)], 1..20),
         at in 0_usize..20,
     ) {
         let ngrams = qwen4();
@@ -186,7 +231,7 @@ proptest! {
     /// one call over the whole sequence.
     #[test]
     fn tokens_after_followed_ones_hash_as_after_hashed_ones(
-        ids in proptest::collection::vec(prop_oneof![0_u32..50, Just(EOS)], 1..20),
+        ids in vec(prop_oneof![0_u32..50, Just(EOS)], 1..20),
         at in 0_usize..20,
     ) {
         let ngrams = qwen4();

@@ -86,6 +86,38 @@ fn lookups_match_the_reference() {
     }
 }
 
+/// A picture's tokens leave the engram with the streams they came with, and the text on each side of
+/// it with those it gets alone.
+#[test]
+fn a_picture_passes_the_engram_unchanged() {
+    const PICTURE: TokenId = TokenId(299);
+    let tiny = Reference::open("tiny.gguf");
+    let mut config = tiny.config();
+    config.picture = Some(PICTURE);
+    let ngrams = ngram_hash(&tiny, &config);
+    let engram = Loader::new(tiny.gguf(), config.clone()).engram(1, &ngrams);
+    let mut engram = engram.unwrap().unwrap();
+    read_in(tiny.gguf(), [engram.weights_mut()].into_iter()).unwrap();
+    let input = Reference::open("engram.gguf").floats("engram.1.input");
+    let width = config.hyper.copies * config.dim;
+    let parts = [vec![5, 6, 7], vec![PICTURE.0; 4], vec![6, 7, 8, 9]];
+    let through = |ids: &[u32], input: &[f32]| {
+        let tokens: Vec<TokenId> = ids.iter().copied().map(TokenId).collect();
+        let mut stream = input.to_vec();
+        engram.apply(&ngrams.hash(&tokens, &mut Lookback::default()), &mut stream);
+        stream
+    };
+    let together = through(&parts.concat(), &input[..11 * width]);
+    let mut start = 0;
+    for ids in &parts {
+        let part = start * width..(start + ids.len()) * width;
+        let alone = through(ids, &input[part.clone()]);
+        assert_eq!(together[part.clone()], alone, "{ids:?}");
+        assert_eq!(alone == input[part], ids[0] == PICTURE.0, "{ids:?}");
+        start += ids.len();
+    }
+}
+
 /// The GPU adds each token's Engram value as the reference does, a chunk at a time, with the kv
 /// matrix on the GPU and in memory, the rows looked up going over on either lane.
 #[test]

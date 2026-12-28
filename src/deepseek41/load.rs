@@ -489,6 +489,7 @@ impl<'a> Loader<'a> {
             max_ngram: sizes.max_ngram,
             heads: sizes.heads,
             before: Before::Pad(sizes.pad),
+            picture: self.config.picture,
         };
         Ok(Some(NgramHash::new(tables, &rules)))
     }

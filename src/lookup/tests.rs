@@ -13,6 +13,7 @@ use crate::rows::RowKernels;
 use crate::tokens::{Position, TokenId};
 use half::f16;
 use proptest::collection::vec;
+use proptest::option;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use std::sync::{Arc, LazyLock};
@@ -58,8 +59,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
     /// Looked-up rows are the table's own in the order named, those of an n-gram named twice there twice,
-    /// in memory and on a GPU by either lane, also where they are read ahead and where a cache of any room
-    /// holds them from an earlier pass.
+    /// and zeros where none is named, in memory and on a GPU by either lane, also where they are read ahead
+    /// and where a cache of any room holds them from an earlier pass.
     #[test]
     fn looked_up_rows_are_the_tables_in_the_order_named(
         (width, table, heads, ngrams) in (1_usize..70, 1_usize..40, 1_usize..9).prop_flat_map(
@@ -70,7 +71,7 @@ proptest! {
                 vec(vec(0..rows, heads), 1..30),
             )
         ),
-        named in vec(any::<Index>(), 0..200),
+        named in vec(option::weighted(0.8, any::<Index>()), 0..200),
         room in prop_oneof![Just(None), Just(Some(0)), Just(Some(1 << 20))],
     ) {
         let halves: Vec<f16> = table.iter().copied().map(f16::from_f32).collect();
@@ -82,14 +83,18 @@ proptest! {
             cache.resize(Bytes(room));
             Arc::new(cache)
         });
-        let named: Vec<usize> = named.iter().map(|at| at.index(ngrams.len())).collect();
-        let rows: Vec<usize> = named.iter().flat_map(|&at| ngrams[at].clone()).collect();
-        let key = |&at: &usize| NgramKey { hash: i64::try_from(at).unwrap(), length: 0 };
-        let keys: Vec<NgramKey> = named.iter().map(key).collect();
+        let named: Vec<Option<usize>> =
+            named.iter().map(|at| at.map(|at| at.index(ngrams.len()))).collect();
+        let none = vec![usize::MAX; heads];
+        let rows = named.iter().map(|at| at.map_or(&none, |at| &ngrams[at]));
+        let rows: Vec<usize> = rows.flatten().copied().collect();
+        let key = |at: usize| NgramKey { hash: i64::try_from(at).unwrap(), length: 0 };
+        let keys: Vec<Option<NgramKey>> = named.iter().map(|at| at.map(key)).collect();
         let lookup = Lookup { index: 0, table: &table, rows: &rows, keys: &keys };
+        let zeros = vec![f16::ZERO; width];
         let want: Vec<f32> = rows
             .iter()
-            .flat_map(|&row| &halves[row * width..][..width])
+            .flat_map(|&row| halves.get(row.saturating_mul(width)..).map_or(&zeros[..], |rows| &rows[..width]))
             .map(|half| half.to_f32())
             .collect();
         for pass in 0..2 {

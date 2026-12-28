@@ -28,6 +28,7 @@ fn hash() -> NgramHash {
         max_ngram: 3,
         heads: HEADS,
         before: Before::Pad(TokenId(0)),
+        picture: None,
     };
     NgramHash::new(tables, &rules)
 }
@@ -91,7 +92,7 @@ fn a_next_start_has_the_rows_that_text_read_most() {
     let written = saved(&path).tables;
     let hashes = hash.hash(&TEXT.map(TokenId), &mut Lookback::default());
     for (index, ngrams) in written.iter().enumerate() {
-        let mut keys = hashes.keys(index).to_vec();
+        let mut keys: Vec<NgramKey> = hashes.keys(index).iter().copied().flatten().collect();
         keys.sort_unstable_by_key(|key| (key.length, key.hash));
         keys.dedup();
         assert_eq!(ngrams.len(), keys.len());
@@ -118,7 +119,7 @@ fn a_next_start_has_the_rows_that_text_read_most() {
     while remembered.recall(&lookups) {}
     for (index, table) in next.iter().enumerate() {
         let rows = hashes.layer(index).as_chunks::<HEADS>().0.iter();
-        for (&key, rows) in hashes.keys(index).iter().zip(rows) {
+        for (&key, rows) in hashes.keys(index).iter().flatten().zip(rows) {
             let want: Vec<u8> = (rows.iter())
                 .flat_map(|&row| table.table.row_bytes(row).to_vec())
                 .collect();

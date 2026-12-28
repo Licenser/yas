@@ -14,6 +14,9 @@ use std::collections::BTreeSet;
 /// The `general.architecture` of DeepSeek-V4.1's GGUFs, which prefixes its settings.
 pub const ARCHITECTURE: &str = "deepseek41";
 
+/// What the vocabulary names the token that stands for each of a picture's.
+const PICTURE: &str = "<｜deepseek_image｜>";
+
 /// Activations are quantized in blocks of this many values wherever the reference rounds them.
 const QUANT_BLOCK: usize = 32;
 
@@ -55,6 +58,8 @@ pub struct Config {
     pub moe: Moe,
     pub hyper: Hyper,
     pub engram: Option<EngramSizes>,
+    /// The token that stands for each of a picture's, those before, between and after its rows among them.
+    pub picture: Option<TokenId>,
     pub layers: Vec<Layer>,
 }
 
@@ -237,6 +242,7 @@ impl Config {
             moe: moe(read)?,
             hyper: hyper(read)?,
             engram: engram_layers.is_some().then(|| engram(read)).transpose()?,
+            picture: picture(metadata),
             layers: layers(
                 read,
                 count,
@@ -247,6 +253,15 @@ impl Config {
         read.honoured("hash_layer_count", Settings::size, |count| count == 0)?;
         Ok(config)
     }
+}
+
+/// The token of a picture, by its name in the vocabulary that `metadata` holds.
+// TODO: share the look-up by name with Nano's settings.
+fn picture(metadata: &Metadata) -> Option<TokenId> {
+    let texts = metadata.array("tokenizer.ggml.tokens").ok()?;
+    let is_named = |text: &Value| matches!(text, Value::String(text) if text == PICTURE);
+    let id = texts.iter().position(is_named)?;
+    u32::try_from(id).ok().map(TokenId)
 }
 
 /// The model's settings in `metadata`.

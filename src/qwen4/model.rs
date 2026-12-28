@@ -707,6 +707,7 @@ impl<'a> Model<'a> {
             max_ngram: p.ngram,
             heads: p.heads,
             before: Before::Cut(p.eos),
+            picture: None,
         };
         NgramHash::new(tables, &rules)
     }

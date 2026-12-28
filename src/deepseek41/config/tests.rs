@@ -11,6 +11,11 @@ fn ints(values: &[u32]) -> Value {
 
 /// DeepSeek-V4.1-Flash's metadata as its GGUFs carry it, with `changes` applied; `None` removes.
 fn flash(changes: &[(&str, Option<Value>)]) -> Metadata {
+    settings_of_flash(changes).into_iter().collect()
+}
+
+/// The settings of [`flash`].
+fn settings_of_flash(changes: &[(&str, Option<Value>)]) -> Vec<(String, Value)> {
     let mut ratios = vec![0, 0];
     ratios.extend([2; 18]);
     ratios.extend([1; 20]);
@@ -83,7 +88,7 @@ fn flash(changes: &[(&str, Option<Value>)]) -> Metadata {
             pairs.push((key, value.clone()));
         }
     }
-    pairs.into_iter().collect()
+    pairs
 }
 
 /// The settings newer conversions name otherwise, as llama.cpp's gguf-py does: (older, newer).
@@ -200,6 +205,27 @@ fn reads_the_flash_model() {
         assert_eq!(layer.swiglu_limit.to_bits(), 10_f32.to_bits());
         assert_eq!(layer.shared_swiglu_limit.to_bits(), 10_f32.to_bits());
     }
+}
+
+/// The vocabulary names the token of a picture; one without it has none.
+#[test]
+fn a_pictures_token_goes_by_its_name() {
+    let of = |names: &[&str]| {
+        let texts = names.iter().map(|&name| Value::String(name.into()));
+        let mut pairs = settings_of_flash(&[]);
+        pairs.push((
+            "tokenizer.ggml.tokens".into(),
+            Value::Array(texts.collect()),
+        ));
+        Config::from_metadata(&pairs.into_iter().collect())
+            .unwrap()
+            .picture
+    };
+    assert_eq!(
+        of(&["a", "<image>", "<｜deepseek_image｜>"]),
+        Some(TokenId(2))
+    );
+    assert_eq!(of(&["a", "<image>"]), None);
 }
 
 #[test]
