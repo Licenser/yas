@@ -1,9 +1,17 @@
-{#- The text of a message: a string, or the text of its parts. -#}
-{%- macro text(content) -%}
-    {%- if content is string -%}
-        {{- content -}}
-    {%- elif content -%}
-        {%- for part in content if part.type == 'text' %}{{ part.text }}{% endfor -%}
+{#- What a message holds: a string, or its parts, a token for each picture. -#}
+{%- macro written(message) -%}
+    {%- if message.content is string -%}
+        {{- message.content -}}
+    {%- elif message.content -%}
+        {%- for part in message.content -%}
+            {%- if part.type == 'text' -%}
+                {{- part.text -}}
+            {%- elif message.role == 'tool' -%}
+                {{- '[IMG]' -}}
+            {%- else -%}
+                {{- raise_exception('a message with a picture is of a user or a tool, not of the ' ~ message.role) -}}
+            {%- endif -%}
+        {%- endfor -%}
     {%- endif -%}
 {%- endmacro -%}
 
@@ -18,7 +26,9 @@
 {%- for message in messages -%}
     {%- set begins = loop.first or loop.previtem.role != message.role -%}
     {%- set ends = loop.last or loop.nextitem.role != message.role -%}
-    {%- set content = text(message.content) -%}
+    {%- if message.role != 'user' -%}
+        {%- set content = written(message) -%}
+    {%- endif -%}
     {%- if begins -%}
         {%- set turn.text = '' -%}
     {%- endif -%}
@@ -43,9 +53,27 @@
             {{- '[MODEL_SETTINGS]' ~ ({'reasoning_effort': effort} | tojson) ~ '[/MODEL_SETTINGS]' -}}
             {%- set turn.settings = true -%}
         {%- endif -%}
-        {%- set turn.text = turn.text ~ ('\n\n' if turn.text and content else '') ~ content -%}
+        {%- if begins -%}
+            {%- set turn.before = [] -%}
+        {%- endif -%}
+        {#- The turn's text goes on from its last picture, with what lies before that in `turn.before`. -#}
+        {%- set parts = [{'type': 'text', 'text': message.content}] if message.content is string else message.content -%}
+        {%- set turn.apart = '\n\n' -%}
+        {%- for part in parts -%}
+            {%- if part.type != 'text' -%}
+                {%- set turn.before = turn.before + [turn.text, '[IMG]'] -%}
+                {%- set turn.text = '' -%}
+            {%- elif part.text -%}
+                {%- set turn.text = turn.text ~ (turn.apart if turn.text else '') ~ part.text -%}
+                {%- set turn.apart = '' -%}
+            {%- endif -%}
+        {%- endfor -%}
         {%- if ends -%}
-            {{- '[INST]' ~ turn.text ~ '[/INST]' -}}
+            {#- A picture alone behind a text goes before it. -#}
+            {%- if turn.before | length == 2 and not turn.text -%}
+                {%- set turn.before = turn.before | reverse | list -%}
+            {%- endif -%}
+            {{- '[INST]' ~ (turn.before | join) ~ turn.text ~ '[/INST]' -}}
         {%- endif -%}
 
     {%- elif message.role == 'assistant' -%}

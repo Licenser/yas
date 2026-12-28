@@ -6,7 +6,7 @@ pub(crate) mod tests;
 
 use crate::lookup::given::Grid;
 use crate::openai::ImageUrl;
-use crate::tokens::{Position, TokenId};
+use crate::tokens::{PictureTokens, Position, TokenId};
 use crate::vision::config::Config;
 use crate::vision::patches::Patches;
 use crate::vision::picture::{Picture, PictureError};
@@ -58,8 +58,7 @@ pub struct PictureId(pub [u8; 32]);
 pub struct Sight {
     /// The settings of the encoder that makes the rows of their tokens.
     encoder: Config,
-    /// The token that stands for each of those rows.
-    token: TokenId,
+    tokens: PictureTokens,
     /// The tokens of the pictures decoded before: a conversation sends its pictures again with each request.
     decoded: Mutex<HashMap<PictureId, Grid>>,
 }
@@ -76,12 +75,12 @@ pub struct Shown {
 }
 
 impl Sight {
-    /// Pictures shown by an encoder with the settings `encoder` to a model that has `token` stand for each row of one.
+    /// Pictures shown by an encoder with the settings `encoder` to a model that has `tokens` for one.
     #[must_use]
-    pub fn new(encoder: Config, token: TokenId) -> Self {
+    pub fn new(encoder: Config, tokens: PictureTokens) -> Self {
         Self {
             encoder,
-            token,
+            tokens,
             decoded: Mutex::default(),
         }
     }
@@ -104,6 +103,7 @@ impl Sight {
             let grid = Grid {
                 rows: patches.rows / self.encoder.merge,
                 columns: patches.columns / self.encoder.merge,
+                ends: self.tokens.ends.is_some(),
             };
             let mut decoded = decoded();
             if decoded.len() == REMEMBERED {
@@ -120,8 +120,8 @@ impl Sight {
         })
     }
 
-    /// A prompt's `tokens` with a picture's token for each row of its picture, where the template wrote it once for
-    /// each of `shown`, and where those are then.
+    /// A prompt's `tokens` with all those of a picture where the template wrote the one for its rows, once for each of
+    /// `shown`, and where the pictures are then.
     ///
     /// # Errors
     ///
@@ -131,22 +131,25 @@ impl Sight {
         tokens: &[TokenId],
         shown: &[Shown],
     ) -> Result<(Vec<TokenId>, Pictures), ShowError> {
-        let written = tokens.iter().filter(|&&token| token == self.token).count();
+        let PictureTokens { row, ends } = self.tokens;
+        let written = tokens.iter().filter(|&&token| token == row).count();
         if written != shown.len() {
             return Err(ShowError::Written {
                 pictures: shown.len(),
                 written,
             });
         }
-        let rows = |shown: &Shown| shown.grid.rows * shown.grid.columns;
-        let more: usize = shown.iter().map(rows).sum();
+        let more: usize = shown.iter().map(|shown| shown.grid.tokens()).sum();
         let (mut placed, mut pictures) =
             (Vec::with_capacity(tokens.len() + more), Pictures::default());
-        let mut parts = tokens.split(|&token| token == self.token);
+        let mut parts = tokens.split(|&token| token == row);
         placed.extend_from_slice(parts.next().unwrap_or_default());
         for (shown, after) in shown.iter().zip(parts) {
             let start = Position::after(placed.len());
-            placed.extend(iter::repeat_n(self.token, rows(shown)));
+            for left in (0..shown.grid.rows).rev() {
+                placed.extend(iter::repeat_n(row, shown.grid.columns));
+                placed.extend(ends.map(|ends| if left > 0 { ends.line } else { ends.picture }));
+            }
             pictures.put(start..Position::after(placed.len()), shown.id);
             placed.extend_from_slice(after);
         }

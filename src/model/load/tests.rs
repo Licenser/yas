@@ -427,7 +427,13 @@ fn an_image_encoder_goes_with_its_model() {
     let other = opens(&path(&seeing), 128);
     let wrong = LoadError::EncoderWidth { out: 128, dim: 256 };
     assert_eq!(other.unwrap_err().to_string(), wrong.to_string());
-    for blind in [path(&qwen4), file("tiny.gguf")] {
+    let mistral = &*nemochonk::fixture::LEVELLED_LOGIT;
+    let dim = nemochonk::config::Config::from_metadata(mistral.metadata())
+        .unwrap()
+        .dim;
+    let dim = u32::try_from(dim).unwrap();
+    assert!(opens(&path(&nemochonk::fixture::seeing(mistral)), dim).unwrap());
+    for blind in [path(&qwen4), path(mistral), file("tiny.gguf")] {
         assert!(!opens(&blind, 256).unwrap());
     }
     let (alone, _) = Opened::open(&path(&seeing), nothing(), &Arc::default()).unwrap();

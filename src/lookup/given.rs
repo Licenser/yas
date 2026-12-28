@@ -18,6 +18,10 @@ pub struct Given(Vec<Run>);
 struct Run {
     at: Range<usize>,
     rows: Arc<[f32]>,
+    /// The one of `rows` that the first token enters as.
+    first: usize,
+    /// How wide a row is.
+    width: usize,
     /// How they lie in their picture, where they stand by that.
     grid: Option<Grid>,
 }
@@ -27,6 +31,16 @@ struct Run {
 pub struct Grid {
     pub rows: usize,
     pub columns: usize,
+    /// Whether each row ends with a token of its own, which enters as its embedding.
+    pub ends: bool,
+}
+
+impl Grid {
+    /// How many tokens the picture takes.
+    #[must_use]
+    pub const fn tokens(self) -> usize {
+        self.rows * (self.columns + self.ends as usize)
+    }
 }
 
 /// Where tokens stand, by which a model tells how far they are from each other.
@@ -45,28 +59,56 @@ impl Given {
     ///
     /// When there are no positions, they do not follow those given before, or `rows` are not as many.
     pub fn give(&mut self, at: Range<Position>, rows: Arc<[f32]>) {
-        self.take(at, rows, None);
+        let at = at.start.0 as usize..at.end.0 as usize;
+        assert!(!at.is_empty(), "rows of a token or more");
+        self.put(Run {
+            width: width(&rows, at.len()),
+            at,
+            rows,
+            first: 0,
+            grid: None,
+        });
     }
 
-    /// As [`Self::give`], for the tokens of a picture that stand in `grid`: all at one time, each in its row and
-    /// column, and what follows the picture as if it were as long as its longer side.
+    /// As [`Self::give`], for the tokens of a picture that lie in `grid`. Where its rows end with no token of their
+    /// own, all stand at one time, each in its row and column, and what follows the picture as if it were as long as
+    /// its longer side; else they stand one after another.
     ///
     /// # Panics
     ///
     /// Where [`Self::give`] does, or when the grid is not of as many tokens.
     pub fn give_in(&mut self, grid: Grid, at: Range<Position>, rows: Arc<[f32]>) {
-        self.take(at, rows, Some(grid));
-    }
-
-    fn take(&mut self, at: Range<Position>, rows: Arc<[f32]>, grid: Option<Grid>) {
         let at = at.start.0 as usize..at.end.0 as usize;
         assert!(!at.is_empty(), "rows of a token or more");
-        assert!(rows.len().is_multiple_of(at.len()), "a row for each token");
+        assert_eq!(grid.tokens(), at.len(), "a place for each token");
+        let width = width(&rows, grid.rows * grid.columns);
+        if !grid.ends {
+            let (first, grid) = (0, Some(grid));
+            self.put(Run {
+                at,
+                rows,
+                first,
+                width,
+                grid,
+            });
+            return;
+        }
+        for row in 0..grid.rows {
+            let start = at.start + row * (grid.columns + 1);
+            self.put(Run {
+                at: start..start + grid.columns,
+                rows: Arc::clone(&rows),
+                first: row * grid.columns,
+                width,
+                grid: None,
+            });
+        }
+    }
+
+    fn put(&mut self, run: Run) {
         let last = self.0.last().map_or(0, |run| run.at.end);
-        assert!(last <= at.start, "runs in the order of their positions");
-        let fills = |grid: Grid| grid.rows * grid.columns == at.len();
-        assert!(grid.is_none_or(fills), "a place for each token");
-        self.0.push(Run { at, rows, grid });
+        assert!(last <= run.at.start, "runs in the order of their positions");
+        self.0.push(run);
     }
 
     /// Where `count` tokens stand, the first at position `start` and each `apart` positions after the one before.
@@ -126,6 +168,12 @@ impl Given {
     }
 }
 
+/// How wide each of `count` rows is.
+fn width(rows: &[f32], count: usize) -> usize {
+    assert!(rows.len().is_multiple_of(count), "a row for each token");
+    rows.len() / count
+}
+
 /// Tokens on their way into a model: each as its embedding, or as the row given for its position.
 #[derive(Clone, Copy, Debug)]
 pub struct Entering<'t> {
@@ -178,9 +226,10 @@ impl<'t> Entering<'t> {
                 Some(run) => run.at.end.min(end),
                 None => runs.peek().map_or(end, |run| run.at.start.min(end)),
             };
-            let rows = run.map(|Run { at, rows, .. }| {
-                let width = rows.len() / at.len();
-                &rows[(from - at.start) * width..(next - at.start) * width]
+            let rows = run.map(|run| {
+                let [from, next] =
+                    [from, next].map(|at| (run.first + at - run.at.start) * run.width);
+                &run.rows[from..next]
             });
             let tokens = &self.tokens[from - start..next - start];
             Some(Piece { tokens, rows })

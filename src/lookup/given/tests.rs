@@ -1,5 +1,5 @@
 use super::{Given, Grid, Places};
-use crate::tokens::Position;
+use crate::tokens::{Position, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -8,7 +8,7 @@ fn given(grids: &[(usize, Grid)]) -> (Given, usize) {
     let (mut given, mut end) = (Given::default(), 0);
     for &(text, grid) in grids {
         let (start, count) = (end + text, grid.rows * grid.columns);
-        end = start + count;
+        end = start + grid.tokens();
         let rows = vec![0.0; count].into();
         given.give_in(grid, Position::after(start)..Position::after(end), rows);
     }
@@ -45,6 +45,7 @@ fn a_pictures_tokens_stand_in_rows_and_columns() {
         Grid {
             rows: 2,
             columns: 3,
+            ends: false,
         },
     )]);
     let picture = [
@@ -69,6 +70,42 @@ fn rows_without_a_grid_stand_as_text() {
 }
 
 proptest! {
+    /// Where the rows of a picture end with tokens of their own, those enter as their embeddings, each other token as
+    /// the row given for it, wherever a pass starts and ends, and all stand as text does.
+    #[test]
+    fn tokens_between_a_pictures_rows_enter_as_their_embeddings(
+        pictures in vec((0_usize..4, (1_usize..5, 1_usize..5)), 1..4),
+        start in 0_usize..40,
+        count in 0_usize..40,
+    ) {
+        let (mut given, mut want, mut next) = (Given::default(), Vec::new(), 0.0);
+        for (text, (rows, columns)) in pictures {
+            want.extend(vec![None; text]);
+            let (from, mut values) = (want.len(), Vec::new());
+            for _ in 0..rows {
+                for _ in 0..columns {
+                    next += 1.0;
+                    values.extend([next, -next]);
+                    want.push(Some([next, -next]));
+                }
+                want.push(None);
+            }
+            let grid = Grid { rows, columns, ends: true };
+            given.give_in(grid, Position::after(from)..Position::after(want.len()), values.into());
+        }
+        want.resize(want.len().max(start + count), None);
+        let tokens = vec![TokenId(0); count];
+        let mut got: Vec<Option<[f32; 2]>> = Vec::new();
+        for piece in given.over(Position::after(start), &tokens).pieces() {
+            match piece.rows {
+                Some(rows) => got.extend(rows.as_chunks().0.iter().copied().map(Some)),
+                None => got.extend(vec![None; piece.tokens.len()]),
+            }
+        }
+        prop_assert_eq!(&got[..], &want[start..start + count]);
+        prop_assert_eq!(given.places(start, count, 1), Places::Line(start));
+    }
+
     /// Wherever a pass starts and ends and however far apart the tokens it asks for are, they stand where counting
     /// from the first token puts them, and in a line wherever none of them is a picture's.
     #[test]
@@ -79,7 +116,7 @@ proptest! {
         apart in 1_usize..6,
     ) {
         let grids: Vec<_> = (grids.into_iter())
-            .map(|(text, (rows, columns))| (text, Grid { rows, columns }))
+            .map(|(text, (rows, columns))| (text, Grid { rows, columns, ends: false }))
             .collect();
         let (given, end) = given(&grids);
         let all = counted(&grids, start + count * apart);

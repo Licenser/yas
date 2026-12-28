@@ -89,6 +89,20 @@ fn a_generation_block_renders_its_body() {
     );
 }
 
+/// Mistral's encoder takes pictures from users and tools alone, so any other message with one is refused by its role.
+#[test]
+fn mistral_5_is_shown_pictures_by_users_and_tools_alone() {
+    let template = ChatTemplate::new(MISTRAL5.to_owned(), BOS, EOS).unwrap();
+    for role in ["system", "assistant"] {
+        let shown = r#""content": [{"type": "image_url", "image_url": {"url": ""}}]"#;
+        let messages = format!(r#"[{{"role": "{role}", {shown}}}]"#);
+        let messages: Vec<Message> = serde_json::from_str(&messages).unwrap();
+        let refused = template.render(&messages, &[], true, Reasoning::default());
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(&format!("not of the {role}")), "{refused}");
+    }
+}
+
 /// A template sees the name a request gives a message's author, and none where the request gives none.
 #[test]
 fn templates_see_the_name_of_a_messages_author() {

@@ -9,6 +9,7 @@ Run with transformers and mistral-common installed: python generate.py <this dir
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -129,6 +130,34 @@ MISTRAL_CONVERSATIONS = [
 ]
 
 
+def text(of):
+    return {"type": "text", "text": of}
+
+
+# A picture of one pixel, which takes one token.
+DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+PICTURE = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{DOT}"}}
+
+# Pictures before, between and after texts, in turns of one message and of several, and in a result.
+MISTRAL_PICTURES = [
+    [{"role": "user", "content": [PICTURE, text("What is it?")]}],
+    [{"role": "user", "content": [text("What "), text("is it?"), PICTURE]}],
+    [{"role": "user", "content": [text("Is this "), PICTURE, text(" that?")]}],
+    [{"role": "user", "content": [text("Which?"), PICTURE, PICTURE]}],
+    [{"role": "user", "content": "What is it?"}, {"role": "user", "content": [PICTURE]}],
+    [
+        {"role": "user", "content": [text("This:"), PICTURE]},
+        {"role": "user", "content": [text("What "), text("is it?")]},
+        {"role": "user", "content": "Tell me."},
+    ],
+    [
+        {"role": "user", "content": "Look at it"},
+        {"role": "assistant", "content": None, "tool_calls": [call("a", "list", {})]},
+        {"role": "tool", "tool_call_id": "a", "content": [text("Here: "), PICTURE]},
+    ],
+]
+
+
 def as_templates_read(messages):
     """The messages with their calls' arguments as dicts, which chat templates ask for."""
     messages = json.loads(json.dumps(messages))
@@ -139,9 +168,10 @@ def as_templates_read(messages):
 
 
 def encoded(tokenizer, messages, tools):
-    """The prompt that Mistral's encoder writes for the messages."""
+    """The prompt that Mistral's encoder writes for the messages, with one token for each picture as templates have it."""
     request = ChatCompletionRequest.from_openai(as_templates_read(messages), tools)
-    return tokenizer.encode_chat_completion(request).text.replace("<s>", BOS).replace("</s>", EOS)
+    prompt = tokenizer.encode_chat_completion(request).text.replace("<s>", BOS).replace("</s>", EOS)
+    return re.sub(r"((\[IMG\])+\[IMG_BREAK\])*(\[IMG\])+\[IMG_END\]", "[IMG]", prompt)
 
 
 here = Path(sys.argv[1])
@@ -169,7 +199,7 @@ for template in sorted(here.glob("*.jinja")) + sorted(here.resolve().parent.glob
                 case["error"] = str(error)
             cases.append(case)
 mistral = MistralTokenizer.from_file(sys.argv[2])
-conversations = [(messages, None) for messages in CONVERSATIONS + MISTRAL_CONVERSATIONS[:1]]
+conversations = [(messages, None) for messages in CONVERSATIONS + MISTRAL_CONVERSATIONS[:1] + MISTRAL_PICTURES]
 conversations += [(messages, TOOLS) for messages in CONVERSATIONS_WITH_TOOLS + MISTRAL_CONVERSATIONS]
 for messages, tools in conversations:
     # The encoder takes only what the model is to answer.

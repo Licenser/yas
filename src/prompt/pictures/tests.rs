@@ -1,7 +1,7 @@
 use super::{BASE64, PictureId, Pictures, ShowError, Shown, Sight};
 use crate::lookup::given::Grid;
 use crate::openai::ImageUrl;
-use crate::tokens::{Position, TokenId};
+use crate::tokens::{LineEnds, PictureTokens, Position, TokenId};
 use crate::vision::config::Config;
 use crate::vision::fixture::tiny;
 use crate::vision::picture::PictureError;
@@ -15,10 +15,22 @@ use std::iter;
 /// The token that stands for a picture's rows here.
 const PICTURE: TokenId = TokenId(9);
 
+/// The tokens after its lines, for a model that has such.
+const ENDS: LineEnds = LineEnds {
+    line: TokenId(10),
+    picture: TokenId(11),
+};
+
 /// How a model with the encoder made up for the tests is shown pictures.
 pub fn sight() -> (Sight, Config) {
+    sight_with(None)
+}
+
+/// As [`sight`], for a model that has `ends` after the lines of a picture.
+fn sight_with(ends: Option<LineEnds>) -> (Sight, Config) {
     let encoder = Config::from_metadata(tiny().metadata()).unwrap();
-    (Sight::new(encoder.clone(), PICTURE), encoder)
+    let tokens = PictureTokens { row: PICTURE, ends };
+    (Sight::new(encoder.clone(), tokens), encoder)
 }
 
 /// The file of a picture of `width` by `height` pixels.
@@ -116,15 +128,16 @@ proptest! {
         prop_assert_eq!(one.shared(&one, tokens), tokens);
     }
 
-    /// Each token that stands for a picture becomes one for each of its rows, which the picture is then at, and all
-    /// others stay, in their order.
+    /// Each token that stands for a picture becomes one for each of its rows, with those that end its lines where the
+    /// model has such, which the picture is then at, and all others stay, in their order.
     #[test]
     fn a_picture_takes_a_token_for_each_of_its_rows(
         // A token of text, or a picture's rows and columns.
         prompt in vec(prop_oneof![(0..9_u32).prop_map(Ok), (1..4_usize, 1..4_usize).prop_map(Err)], 0..12),
         more in 1..3_usize,
+        ended: bool,
     ) {
-        let (sight, _) = sight();
+        let (sight, _) = sight_with(ended.then_some(ENDS));
         let (mut tokens, mut shown) = (Vec::new(), Vec::new());
         let (mut want, mut at) = (Vec::new(), Vec::new());
         for part in prompt {
@@ -134,11 +147,17 @@ proptest! {
                 continue;
             };
             tokens.push(PICTURE);
-            at.push(want.len()..want.len() + rows * columns);
-            want.extend(iter::repeat_n(PICTURE, rows * columns));
+            let start = want.len();
+            for row in 1..=rows {
+                want.extend(iter::repeat_n(PICTURE, columns));
+                if ended {
+                    want.push(if row == rows { ENDS.picture } else { ENDS.line });
+                }
+            }
+            at.push(start..want.len());
             shown.push(Shown {
                 id: PictureId([u8::try_from(shown.len()).unwrap(); 32]),
-                grid: Grid { rows, columns },
+                grid: Grid { rows, columns, ends: ended },
                 file: Vec::new(),
                 patches: None,
             });

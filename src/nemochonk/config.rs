@@ -7,10 +7,11 @@ use crate::attention::kept::{Form, KeepsRows, KeptHeads, KeptRows, Precision};
 use crate::attention::{GROUP_DIM, Heads};
 use crate::delta::{DeltaRules, DeltaSizes, OutputGate};
 use crate::gpu::Bytes;
-use crate::model_files::Metadata;
+use crate::model_files::{Metadata, Value};
 use crate::rows::{Biased, Score};
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;
+use crate::tokens::{LineEnds, PictureTokens, TokenId};
 
 /// The `general.architecture` of Mistral 5's GGUFs, which prefixes its settings.
 pub const ARCHITECTURE: &str = "nemochonk";
@@ -42,6 +43,8 @@ pub struct Config {
     pub layers: Vec<Layer>,
     /// Whether a next-token layer, which attends and has experts, follows the trunk.
     pub next: bool,
+    /// The tokens of a picture, where the vocabulary has them.
+    pub picture: Option<PictureTokens>,
 }
 
 /// What a layer is made of.
@@ -128,6 +131,7 @@ impl Config {
             moe: moe(read, hidden)?,
             layers,
             next,
+            picture: picture(metadata),
         })
     }
 
@@ -187,6 +191,24 @@ impl KeepsRows for Config {
         };
         (0..layers).flat_map(move |_| [heads, index])
     }
+}
+
+/// The tokens of a picture, by their names in the vocabulary that `metadata` holds.
+fn picture(metadata: &Metadata) -> Option<PictureTokens> {
+    let texts = metadata.array("tokenizer.ggml.tokens").ok()?;
+    let named = |name: &str| {
+        let is_named = |text: &Value| matches!(text, Value::String(text) if text == name);
+        let id = texts.iter().position(is_named)?;
+        u32::try_from(id).ok().map(TokenId)
+    };
+    let ends = LineEnds {
+        line: named("[IMG_BREAK]")?,
+        picture: named("[IMG_END]")?,
+    };
+    Some(PictureTokens {
+        row: named("[IMG]")?,
+        ends: Some(ends),
+    })
 }
 
 fn attention(read: &Settings) -> Result<Heads, ConfigError> {

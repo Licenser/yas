@@ -33,7 +33,7 @@ use crate::quant::WeightType;
 use crate::qwen4;
 use crate::settings;
 use crate::tensors::of_experts;
-use crate::tokens::{TokenCount, TokenId};
+use crate::tokens::{PictureTokens, TokenCount};
 use crate::vision;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -108,13 +108,13 @@ enum Architecture {
 struct Beside {
     files: ModelFiles,
     config: vision::config::Config,
-    /// The token of the model that stands for each row of a picture.
-    token: TokenId,
+    /// The tokens that the model has for a picture.
+    tokens: PictureTokens,
 }
 
 impl Beside {
-    /// The image encoder in `files` for a model whose rows have `dim` values, `token` standing for each of a picture.
-    fn of(files: ModelFiles, dim: usize, token: TokenId) -> Result<Self, LoadError> {
+    /// The image encoder in `files` for a model whose rows have `dim` values and which has `tokens` for a picture.
+    fn of(files: ModelFiles, dim: usize, tokens: PictureTokens) -> Result<Self, LoadError> {
         let encoder = vision::Encoder::open(&files);
         let encoder = encoder.map_err(|err| LoadError::weights("image encoder", &files, err))?;
         let config = encoder.config;
@@ -125,7 +125,7 @@ impl Beside {
         Ok(Self {
             files,
             config,
-            token,
+            tokens,
         })
     }
 }
@@ -316,13 +316,13 @@ impl Architecture {
                 }
             }
             Self::Qwen4(config) => Answers {
-                mmproj: match config.ple.picture {
-                    Some(_) => Answer::Acts,
-                    None => Answer::Cannot("the model's file names no token for a picture's rows"),
-                },
+                mmproj: shown(config.ple.picture.is_some()),
                 ..drafting_itself(config.next.is_some(), [halves, fp8])
             },
-            Self::NemoChonk(config) => drafting_itself(config.next, [halves, fp8]),
+            Self::NemoChonk(config) => Answers {
+                mmproj: shown(config.picture.is_some()),
+                ..drafting_itself(config.next, [halves, fp8])
+            },
         })
     }
 
@@ -333,18 +333,22 @@ impl Architecture {
         path: Option<&Path>,
         own: Option<ModelFiles>,
     ) -> Result<Option<Beside>, LoadError> {
-        let (dim, token) = match self {
-            Self::Qwen4(config) => (config.dim, config.ple.picture),
-            Self::DeepSeek(_) | Self::NemoChonk(_) => return Ok(None),
+        let (dim, tokens) = match self {
+            Self::Qwen4(config) => {
+                let tokens = |row| PictureTokens { row, ends: None };
+                (config.dim, config.ple.picture.map(tokens))
+            }
+            Self::NemoChonk(config) => (config.dim, config.picture),
+            Self::DeepSeek(_) => return Ok(None),
         };
-        let Some(token) = token else {
+        let Some(tokens) = tokens else {
             return Ok(None);
         };
         if let Some(path) = path {
             let files = ModelFiles::open(path).map_err(LoadError::EncoderFile)?;
-            return Beside::of(files, dim, token).map(Some);
+            return Beside::of(files, dim, tokens).map(Some);
         }
-        let own = own.map(|files| Beside::of(files, dim, token));
+        let own = own.map(|files| Beside::of(files, dim, tokens));
         Ok(own.and_then(|beside| {
             let told = |err: &_| tracing::warn!("the model is shown no pictures: {err}");
             beside.inspect_err(told).ok()
@@ -544,9 +548,19 @@ fn drafting_itself(has: bool, [halves, fp8]: [Answer; 2]) -> Answers {
     }
 }
 
-// TODO: read the image encoders of DeepSeek-V4.1 and Mistral 5, Aether's in the model's own file.
+// TODO: read the image encoder of DeepSeek-V4.1.
 /// The answer on [`Asked::mmproj`] of a model whose image encoder yas does not run.
-const BLIND: Answer = Answer::Cannot("yas runs the image encoder of Qwen4's models alone");
+const BLIND: Answer = Answer::Cannot("yas does not run the image encoder of DeepSeek-V4.1");
+
+/// The answer on [`Asked::mmproj`] of a model whose image encoder yas runs, where its file `names` the tokens of a
+/// picture.
+const fn shown(names: bool) -> Answer {
+    if names {
+        Answer::Acts
+    } else {
+        Answer::Cannot("the model's file names no token for a picture's rows")
+    }
+}
 
 /// Says in the log what `--rounded-connections` did, which found `taken` matrices.
 fn tell_taken(taken: usize) {
@@ -771,7 +785,7 @@ impl Opened {
     #[must_use]
     pub fn sight(&self) -> Option<Sight> {
         let encoder = self.encoder.as_ref()?;
-        Some(Sight::new(encoder.config.clone(), encoder.token))
+        Some(Sight::new(encoder.config.clone(), encoder.tokens))
     }
 
     /// The most tokens a conversation of the model holds, however much memory there is.

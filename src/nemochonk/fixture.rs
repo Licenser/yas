@@ -37,6 +37,15 @@ const FLOATS: Kinds = Kinds {
 
 pub const VOCAB: usize = 512;
 
+/// `gguf`, a made model, with a vocabulary that names the tokens of a picture.
+pub fn seeing(gguf: &ModelFiles) -> ModelFiles {
+    let (mut settings, tensors) = parts(gguf);
+    let names = ["[IMG]", "[IMG_BREAK]", "[IMG_END]"].map(|name| Value::String(name.into()));
+    let key = "tokenizer.ggml.tokens".to_owned();
+    settings.push((key, Value::Array(names.into())));
+    model(&settings, &tensors)
+}
+
 /// The norm before the routed experts alone.
 const EXPERTS_NORM: &str = "ffn_pre_exp_norm";
 

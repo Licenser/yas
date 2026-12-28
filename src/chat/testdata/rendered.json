@@ -2976,6 +2976,210 @@
   "messages": [
    {
     "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+      }
+     },
+     {
+      "type": "text",
+      "text": "What is it?"
+     }
+    ]
+   }
+  ],
+  "add_generation_prompt": true,
+  "prompt": "<｜begin▁of▁sentence｜>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]What is it?[/INST]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "What "
+     },
+     {
+      "type": "text",
+      "text": "is it?"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+      }
+     }
+    ]
+   }
+  ],
+  "add_generation_prompt": true,
+  "prompt": "<｜begin▁of▁sentence｜>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]What is it?[/INST]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Is this "
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+      }
+     },
+     {
+      "type": "text",
+      "text": " that?"
+     }
+    ]
+   }
+  ],
+  "add_generation_prompt": true,
+  "prompt": "<｜begin▁of▁sentence｜>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Is this [IMG] that?[/INST]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Which?"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+      }
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+      }
+     }
+    ]
+   }
+  ],
+  "add_generation_prompt": true,
+  "prompt": "<｜begin▁of▁sentence｜>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Which?[IMG][IMG][/INST]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is it?"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+      }
+     }
+    ]
+   }
+  ],
+  "add_generation_prompt": true,
+  "prompt": "<｜begin▁of▁sentence｜>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]What is it?[/INST]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "This:"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "What "
+     },
+     {
+      "type": "text",
+      "text": "is it?"
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "Tell me."
+   }
+  ],
+  "add_generation_prompt": true,
+  "prompt": "<｜begin▁of▁sentence｜>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]This:[IMG]What is it?\n\nTell me.[/INST]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Look at it"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "list",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "text",
+      "text": "Here: "
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+      }
+     }
+    ]
+   }
+  ],
+  "add_generation_prompt": true,
+  "prompt": "<｜begin▁of▁sentence｜>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Look at it[/INST][TOOL_CALLS]list[ARGS]{}<｜end▁of▁sentence｜>[TOOL_RESULTS]Here: [IMG][/TOOL_RESULTS]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "user",
     "content": "Hello there"
    }
   ],

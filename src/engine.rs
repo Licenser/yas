@@ -945,10 +945,7 @@ impl<'d, 'a> Idle<'d, 'a> {
         let rows = encoding.rows(shown, |gpu, needs| self.clear(gpu, needs, model));
         self.encoding = Some(encoding);
         let rows = rows.unwrap_or_else(|err| panic!("cannot encode a picture: {err}"));
-        let (tokens, ms) = (
-            shown.grid.rows * shown.grid.columns,
-            started.elapsed().as_millis(),
-        );
+        let (tokens, ms) = (shown.grid.tokens(), started.elapsed().as_millis());
         tracing::debug!("a picture of {tokens} tokens is encoded in {ms} ms");
         rows.into()
     }

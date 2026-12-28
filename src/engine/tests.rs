@@ -35,7 +35,7 @@ use crate::replay::greedy;
 use crate::sequence::tests::{Steps, steps};
 use crate::stats::{Board, ConversationCount, Heat};
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
-use crate::tokens::{Position, TokenCount, TokenId};
+use crate::tokens::{PictureTokens, Position, TokenCount, TokenId};
 use crate::vision::Encoder;
 use crate::vision::config::Config as Sizes;
 use crate::vision::fixture::tiny_for;
@@ -1769,7 +1769,11 @@ fn a_conversation_has_its_pictures_encoded_once() {
     let model = &tiny.model;
     let encoder = tiny_for(u32::try_from(files[0].config().dim).unwrap());
     let config = Sizes::from_metadata(encoder.metadata()).unwrap();
-    let sight = Sight::new(config.clone(), TokenId(4));
+    let tokens = PictureTokens {
+        row: TokenId(4),
+        ends: None,
+    };
+    let sight = Sight::new(config.clone(), tokens);
     // A prompt with a picture `width` pixels wide, and `later` after it.
     let prompt = |width: u32, later: &[u32]| {
         let shown = vec![

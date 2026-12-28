@@ -32,6 +32,24 @@ impl Add for TokenCount {
 #[serde(transparent)]
 pub struct TokenId(pub u32);
 
+/// The tokens that a prompt has for a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureTokens {
+    /// Stands for each row that an encoder makes of it.
+    pub row: TokenId,
+    /// What follows each line of those, where something does.
+    pub ends: Option<LineEnds>,
+}
+
+/// The tokens after the lines of a picture, which enter a model as their embeddings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineEnds {
+    /// After each line but the last.
+    pub line: TokenId,
+    /// After the last.
+    pub picture: TokenId,
+}
+
 /// A token's index in its sequence, counted from 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position(pub u32);

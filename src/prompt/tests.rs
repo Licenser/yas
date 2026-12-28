@@ -6,7 +6,7 @@ use crate::model_files::Value;
 use crate::openai::{Content, ContentPart, Message, Thinking};
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{VOCABULARY, metadata, strings, tokenizer};
-use crate::tokens::{Position, TokenCount, TokenId};
+use crate::tokens::{PictureTokens, Position, TokenCount, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::sync::{Arc, LazyLock};
@@ -312,6 +312,10 @@ fn a_prompt_holds_the_tokens_of_its_pictures() {
     let (_, encoder) = sight();
     let tokenizer = Arc::clone(&QWEN_TOKENIZER);
     let token = tokenizer.encode("<|image_pad|>").unwrap()[0];
+    let tokens = PictureTokens {
+        row: token,
+        ends: None,
+    };
     let prompter = |sight| {
         let template = ChatTemplate::new(PICTURED.to_owned(), "", "<|im_end|>").unwrap();
         Prompter::new(template, Arc::clone(&tokenizer), TokenCount(1000)).with_sight(sight)
@@ -329,7 +333,7 @@ fn a_prompt_holds_the_tokens_of_its_pictures() {
     };
     let messages = [asked(parts), asked(vec![text("three")])];
 
-    let seeing = prompter(Some(Sight::new(encoder, token)));
+    let seeing = prompter(Some(Sight::new(encoder, tokens)));
     let prompt = seeing.prompt(&messages, &[], Thinking::Off).unwrap();
     let [shown] = &prompt.shown[..] else {
         panic!("one picture: {:?}", prompt.shown);

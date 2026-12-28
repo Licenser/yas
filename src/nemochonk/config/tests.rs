@@ -4,6 +4,7 @@ use crate::delta::OutputGate;
 use crate::gpu::Bytes;
 use crate::model_files::{Metadata, Value};
 use crate::rows::Biased;
+use crate::tokens::{LineEnds, PictureTokens, TokenId};
 
 type Changes<'a> = &'a [(&'a str, Option<Value>)];
 
@@ -46,6 +47,11 @@ fn lists(drafts: u32) -> [(&'static str, Option<Value>); 5] {
 
 /// Mistral 5 Nano's metadata as its GGUFs carry it, with `changes` applied; `None` removes.
 fn nano(changes: Changes) -> Metadata {
+    settings(changes).into_iter().collect()
+}
+
+/// The settings of [`nano`].
+fn settings(changes: Changes) -> Vec<(String, Value)> {
     let named = |name: &str| Value::String(name.into());
     let mut pairs: Vec<(String, Value)> = [
         ("context_length", Value::U32(1_048_576)),
@@ -84,7 +90,7 @@ fn nano(changes: Changes) -> Metadata {
             pairs.push((key, value.clone()));
         }
     }
-    pairs.into_iter().collect()
+    pairs
 }
 
 #[test]
@@ -125,6 +131,35 @@ fn layers_are_made_of_what_the_lists_give_them() {
     assert_eq!(of(&|layer| layer.feed.is_none()), BARE);
     let dense = Some(Feed::Dense { hidden: 12288 });
     assert_eq!(of(&|layer| layer.feed == dense), [0, 1, 38, 39]);
+}
+
+/// The vocabulary tells the tokens of a picture by their names; one that lacks any of them has none.
+#[test]
+fn a_pictures_tokens_are_those_of_the_vocabulary() {
+    let of = |names: &[&str]| {
+        let texts = names.iter().map(|&name| Value::String(name.into()));
+        let mut pairs = settings(&[]);
+        pairs.push((
+            "tokenizer.ggml.tokens".into(),
+            Value::Array(texts.collect()),
+        ));
+        let config = Config::from_metadata(&pairs.into_iter().collect()).unwrap();
+        config.picture
+    };
+    let ends = LineEnds {
+        line: TokenId(3),
+        picture: TokenId(0),
+    };
+    let tokens = PictureTokens {
+        row: TokenId(2),
+        ends: Some(ends),
+    };
+    assert_eq!(
+        of(&["[IMG_END]", "a", "[IMG]", "[IMG_BREAK]"]),
+        Some(tokens)
+    );
+    assert_eq!(of(&["[IMG_END]", "a", "[IMG]"]), None);
+    assert_eq!(Config::from_metadata(&nano(&[])).unwrap().picture, None);
 }
 
 /// What sets Flash apart beside its sizes: its bias steers the logits, and its decay is bounded.
