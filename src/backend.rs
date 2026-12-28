@@ -2105,6 +2105,50 @@ pub(crate) struct SpreadPicked<K = Entry> {
     pub(crate) single: K,
 }
 
+/// The kernels that spread matrices reading one run of up to 8 tokens, a warp to a row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SameTokens<K = Entry> {
+    /// Of matrices of any rows.
+    pub(crate) one_row: K,
+    /// Of one matrix, each product added to its token's streams: loaded with its first launch.
+    pub(crate) streams: Entry,
+}
+
+impl SameTokens {
+    /// The kernels with what `load` makes of those loaded at once.
+    fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<SameTokens<L>, E> {
+        Ok(SameTokens {
+            one_row: load(self.one_row)?,
+            streams: self.streams,
+        })
+    }
+}
+
+/// The kernels that spread the rows of all matrices over the multiprocessors, a warp to one, with up to 8 tokens.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpreadRow<K = Entry> {
+    /// Of matrices of one shape, each with tokens of its own.
+    pub(crate) row: K,
+    /// Of those that read the same.
+    pub(crate) same: SameTokens<K>,
+    /// The same, each warp's first chunk decoded before its block stages the tokens.
+    pub(crate) ahead: SameTokens<K>,
+}
+
+impl SpreadRow {
+    /// The kernels with what `load` makes of those loaded at once.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+    ) -> Result<SpreadRow<L>, E> {
+        Ok(SpreadRow {
+            row: load(self.row)?,
+            same: self.same.load(&load)?,
+            ahead: self.ahead.load(&load)?,
+        })
+    }
+}
+
 /// The kernels of [`Few::Rows`] that load their matrices' words alike.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpreadRows<K = Entry> {
@@ -2141,22 +2185,10 @@ impl SpreadRows {
 )]
 pub(crate) enum Few<K = Entry> {
     /// The rows of all matrices spread over the multiprocessors, a warp to one, with up to 8 tokens.
-    Row {
-        /// Of matrices of one shape, each with tokens of its own.
-        row: K,
-        /// Of matrices of any rows that read one run of tokens.
-        one_row: K,
-        /// Of one matrix, each product added to its token's streams: loaded with its first launch.
-        streams: Entry,
-    },
+    Row(SpreadRow<K>),
     /// As [`Few::Row`], and for the floats of [`Int8`]'s tiles a warp to eight rows, with up to 4
     /// tokens.
-    RowAndTiles {
-        row: K,
-        one_row: K,
-        streams: Entry,
-        tiles: K,
-    },
+    RowAndTiles { rows: SpreadRow<K>, tiles: K },
     /// The rows of all matrices spread over the multiprocessors, a warp to several, with up to 4
     /// tokens.
     Rows {
@@ -2216,15 +2248,35 @@ macro_rules! few_bit {
 #[cfg(feature = "cuda")]
 use few_bit;
 
+/// The [`SpreadRow`] of `$kind` in the module `$matrix`.
+#[cfg(feature = "cuda")]
+macro_rules! spread_row {
+    ($matrix:ident, $kind:ident) => {
+        pastey::paste! {
+            crate::backend::SpreadRow {
+                row: $matrix::[<INT8_SPREAD_ $kind>],
+                same: crate::backend::SameTokens {
+                    one_row: $matrix::[<INT8_SPREAD_ONE_ROW_ $kind>],
+                    streams: $matrix::[<INT8_SPREAD_STREAMS_ $kind>],
+                },
+                ahead: crate::backend::SameTokens {
+                    one_row: $matrix::[<INT8_SPREAD_ONE_ROW_AHEAD_ $kind>],
+                    streams: $matrix::[<INT8_SPREAD_STREAMS_AHEAD_ $kind>],
+                },
+            }
+        }
+    };
+}
+#[cfg(feature = "cuda")]
+use spread_row;
+
 /// [`Few::RowAndTiles`] of `$kind` in the module `$matrix`.
 #[cfg(feature = "cuda")]
 macro_rules! row_and_tiles {
     ($matrix:ident, $kind:ident) => {
         pastey::paste! {
             crate::backend::Few::RowAndTiles {
-                row: $matrix::[<INT8_SPREAD_ $kind>],
-                one_row: $matrix::[<INT8_SPREAD_ONE_ROW_ $kind>],
-                streams: $matrix::[<INT8_SPREAD_STREAMS_ $kind>],
+                rows: crate::backend::spread_row!($matrix, $kind),
                 tiles: $matrix::[<INT8_SPREAD_TILES_ $kind>],
             }
         }

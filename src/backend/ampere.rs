@@ -7,7 +7,7 @@ use super::{
     PickedTokens, Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, ScoreBlock, Stq,
     TileForm, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared,
     floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes,
-    squared, wider, write_reads,
+    spread_row, squared, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -104,11 +104,7 @@ macro_rules! by_row {
                 decoded!($kind),
                 Grouped::Tiles,
                 // TODO: time `SPREAD_TILES` kernels for these types' grouped products of a few tokens.
-                Few::Row {
-                    row: matrix::[<INT8_SPREAD_ $kind>],
-                    one_row: matrix::[<INT8_SPREAD_ONE_ROW_ $kind>],
-                    streams: matrix::[<INT8_SPREAD_STREAMS_ $kind>],
-                }
+                Few::Row(spread_row!(matrix, $kind))
             )
         }
     };

@@ -181,7 +181,7 @@ __device__ __forceinline__ void bulk_picked(const typename Levels::Block* const*
     });
 }
 
-// TODO: stage the tokens' rows too, as Ampere's spread rows do, for yas to time.
+// TODO: stage the tokens' rows too, as Ampere's spread rows do, a warp's first chunk decoded before, for yas to time.
 // TODO: time loads of 8 bytes from a stage for the types whose blocks align to 2, as `WordPairs` has them from the L2: 1.3 to 7% less there (RTX 2080 Ti).
 // TODO: matrices with spans of tokens, those of the mixed types, those in STQ and the write to the streams in bulk too.
 #define BULK_ROWS(Arch, name, Levels)                                                                            \

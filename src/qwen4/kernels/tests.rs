@@ -434,12 +434,14 @@ proptest! {
         cols in (1_usize..17).prop_map(|n| 256 * n),
         copies in 1_usize..9,
         rank in 1_usize..40,
+        first in select(vec![Way::TokensFirst, Way::ChunkFirst]),
         seed in any::<u64>(),
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
         let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let out = drawn(gpu, kind, dim, cols, seed);
+        gpu.first_chunk_in(first, &out, dim, tokens);
         if !kernels.writes_few_out(&out, tokens, copies) {
             prop_assert!(!spreads_all(gpu, &[kind]));
             return Ok(());

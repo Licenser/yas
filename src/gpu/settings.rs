@@ -445,7 +445,7 @@ fn matrices(backend: &dyn Backend) -> Vec<Values> {
 /// How rows are spread over the GPU, a warp to each.
 fn spread(backend: &dyn Backend) -> Vec<Values> {
     let most = by_levels(backend, |kind, levels| {
-        if matches!(levels.few, Few::Row { .. } | Few::RowAndTiles { .. }) {
+        if matches!(levels.few, Few::Row(_) | Few::RowAndTiles { .. }) {
             most_warps(backend, kind)
         } else {
             Vec::new()

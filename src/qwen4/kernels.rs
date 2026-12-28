@@ -1727,16 +1727,16 @@ impl<'g> Kernels<'g> {
             "an int8 row a token"
         );
         assert_eq!(streams.len(), tokens * copies * rows, "a stream a copy");
-        let (entry, shared) = (self.gpu.spreads_to_streams(out, tokens)).expect("checked above");
-        let kernel = self.gpu.streams_spread(out, entry)?;
+        let shared = (self.gpu.spreads_to_streams(out, tokens)).expect("checked above");
         let weights = out.bytes();
         let sizes = [rows, cols, copies, rank, tokens].map(int);
-        let mut launch = self.gpu.launcher(&kernel.function);
-        launch.arg(streams).arg(&weights).arg(x).arg(projected);
-        for size in &sizes {
-            launch.arg(size);
-        }
-        (self.gpu).in_one_row_blocks(out, (rows, shared), tokens, |config| {
+        (self.gpu).in_one_row_blocks(out, (rows, shared), tokens, |way, config| {
+            let kernel = self.gpu.streams_spread(out, tokens, way)?;
+            let mut launch = self.gpu.launcher(&kernel.function);
+            launch.arg(streams).arg(&weights).arg(x).arg(projected);
+            for size in &sizes {
+                launch.arg(size);
+            }
             self.gpu.timed(kernel.name, weights.len(), || {
                 // SAFETY: a warp reads its row of `out`, the tokens' int8 rows and injections, and adds to
                 // its row of each token's streams.

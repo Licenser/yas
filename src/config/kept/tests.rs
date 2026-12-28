@@ -187,6 +187,11 @@ fn choices_go_beside_those_there() {
             rows,
             columns,
         },
+        Choice::FirstChunk {
+            kind,
+            rows,
+            columns,
+        },
         Choice::SpreadLoads {
             kind: WeightType::IQ3_S,
             rows,

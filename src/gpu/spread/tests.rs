@@ -532,7 +532,8 @@ proptest! {
     }
 }
 
-/// A warp to each row and the rows spread give dense matrices each token's own floats at every count.
+/// A warp to each row and the rows spread, the tokens staged first or a chunk decoded before, give dense matrices each
+/// token's own floats at every count.
 #[test]
 fn both_ways_of_a_launch_give_each_tokens_products_alone() {
     let mut rng = StdRng::seed_from_u64(12);
@@ -572,7 +573,14 @@ fn both_ways_of_a_launch_give_each_tokens_products_alone() {
                     .collect();
                 let kernels = gpu.int8_of(on[0]).unwrap();
                 for count in counts {
-                    for way in [Way::WarpARow, Way::Spread] {
+                    for (way, first) in [
+                        (Way::WarpARow, Way::TokensFirst),
+                        (Way::Spread, Way::TokensFirst),
+                        (Way::Spread, Way::ChunkFirst),
+                    ] {
+                        for all in [on[0].rows(), on.iter().map(|matrix| matrix.rows()).sum()] {
+                            gpu.first_chunk_in(first, on[0], all, count);
+                        }
                         let mut outs: Vec<Buffer<f32>> = (on.iter().chain(&on[..1]))
                             .map(|matrix| gpu.zeros(count * matrix.rows()).unwrap())
                             .collect();
@@ -587,7 +595,7 @@ fn both_ways_of_a_launch_give_each_tokens_products_alone() {
                             assert_eq!(
                                 bits(&gpu.download(got).unwrap()),
                                 want,
-                                "{kind:?}, {cols} columns, {count} tokens, {way:?}, output {launch} on {gpu:?}"
+                                "{kind:?}, {cols} columns, {count} tokens, {way:?}, {first:?}, output {launch} on {gpu:?}"
                             );
                         }
                     }

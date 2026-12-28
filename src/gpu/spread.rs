@@ -11,9 +11,9 @@ use super::{
     Bytes, Gpu, GpuError, GpuMatrix, Kind, MOST_MATRICES, MatrixTable, OfKind, OneRow, Reads,
     TokenPicks, int8_row_bytes, picked,
 };
-use crate::backend::{Few, Grouped, Levels, SpreadPicked, Warps};
+use crate::backend::{Few, Grouped, Levels, SpreadPicked, SpreadRow, Warps};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
-use crate::kernels::{Entry, Kernel};
+use crate::kernels::Kernel;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use half::f16;
@@ -121,8 +121,8 @@ impl Levels<Kernel> {
                 Grouped::Halves { few, tables, .. } => ([few; 2], *tables, MOST, 16, COLUMNS),
                 Grouped::Whole { .. } | Grouped::Tiles => return None,
             },
-            (Sums::Single, Few::Row { row, .. } | Few::RowAndTiles { row, .. }) => {
-                ([row; 2], 0, MOST, 1, CHUNK)
+            (Sums::Single, Few::Row(rows) | Few::RowAndTiles { rows, .. }) => {
+                ([&rows.row; 2], 0, MOST, 1, CHUNK)
             }
             (Sums::Single, Few::Rows { rows, tables, .. }) if chunks_left(cols) <= 16 => {
                 (rows.spreaders(sums, cols), *tables, FEW, 8, COLUMNS)
@@ -131,7 +131,7 @@ impl Levels<Kernel> {
             (Sums::Grouped, Few::Rows { rows, tables, .. }) => {
                 (rows.spreaders(sums, cols), *tables, FEW, 8, COLUMNS)
             }
-            (_, Few::Row { .. } | Few::Rows { .. } | Few::Apart) => return None,
+            (_, Few::Row(_) | Few::Rows { .. } | Few::Apart) => return None,
         };
         let by_8_bytes = match (sums, &self.few) {
             (Sums::Single | Sums::Grouped, Few::Rows { by_8_bytes, .. }) => by_8_bytes.as_ref(),
@@ -333,15 +333,15 @@ impl Gpu {
         (self.spreading_of(sums, matrix)).is_some_and(|spreading| tokens > 1 || spreading.single)
     }
 
-    /// The kernel that spreads `matrices` reading the same `tokens` tokens, and a block's shared memory.
+    /// The kernels that spread `matrices` reading the same `tokens` tokens, and a block's shared memory.
     pub(super) fn one_row_spread(
         &self,
         matrices: &[&GpuMatrix],
         tokens: usize,
-    ) -> Option<(&Kernel, Bytes)> {
+    ) -> Option<(&SpreadRow<Kernel>, Bytes)> {
         let first = matrices.first()?;
-        let kernel = match &self.levels_of(first.kind()?)?.few {
-            Few::Row { one_row, .. } | Few::RowAndTiles { one_row, .. } => one_row,
+        let kernels = match &self.levels_of(first.kind()?)?.few {
+            Few::Row(rows) | Few::RowAndTiles { rows, .. } => rows,
             Few::Rows { .. } | Few::Apart => return None,
         };
         let shared = Bytes(tokens * Sums::Single.staged_bytes(first.cols()));
@@ -351,7 +351,7 @@ impl Gpu {
             && first.cols().is_multiple_of(CHUNK)
             && shared.0 <= self.spread_shared
             && matrices.iter().all(near);
-        takes.then_some((kernel, shared))
+        takes.then_some((kernels, shared))
     }
 
     /// Multiplies those of `matrices`, all of one shape, whose spans of the rows that `x` gives for
@@ -607,51 +607,54 @@ impl Gpu {
     }
 
     /// Runs `launch` with [`Gpu::one_row_spread`]'s blocks for `rows` rows like `like`'s with `tokens` tokens, each
-    /// with `shared` memory.
+    /// with `shared` memory, and the way of its kernels that ran the soonest: until that is timed, those that stage the
+    /// tokens first.
     pub(crate) fn in_one_row_blocks<T>(
         &self,
         like: &GpuMatrix,
         (rows, shared): (usize, Bytes),
         tokens: usize,
-        launch: impl FnOnce(LaunchConfig) -> Result<T, GpuError>,
+        launch: impl FnOnce(Way, LaunchConfig) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
         self.in_even_warps(like, rows, tokens, |warps| {
-            launch(LaunchConfig {
+            let config = LaunchConfig {
                 // TODO: time a pass with four multiprocessors left to its small kernels on Ampere.
                 grid_dim: (self.multiprocessors, 1, 1),
                 block_dim: (warps.threads(), 1, 1),
                 shared_mem_bytes: u32::try_from(shared.0)
                     .expect("a block's shared memory fits in u32"),
-            })
+            };
+            self.by_first_chunk(like, rows, tokens, |way| launch(way, config))
         })
     }
 
-    /// How [`Gpu::streams_spread`] adds `matrix`'s products with `tokens` tokens to their streams: its kernel and
-    /// a block's shared memory, where the GPU has one.
-    pub(crate) fn spreads_to_streams(
-        &self,
-        matrix: &GpuMatrix,
-        tokens: usize,
-    ) -> Option<(Entry, Bytes)> {
-        let (_, shared) = self.one_row_spread(&[matrix], tokens)?;
-        match self.levels_of(matrix.kind()?)?.few {
-            Few::Row { streams, .. } | Few::RowAndTiles { streams, .. } => Some((streams, shared)),
-            Few::Rows { .. } | Few::Apart => None,
-        }
+    /// A block's shared memory for [`Gpu::streams_spread`] to add `matrix`'s products with `tokens` tokens to their
+    /// streams, where the GPU has kernels for it.
+    pub(crate) fn spreads_to_streams(&self, matrix: &GpuMatrix, tokens: usize) -> Option<Bytes> {
+        (self.one_row_spread(&[matrix], tokens)).map(|(_, shared)| shared)
     }
 
-    /// The kernel that adds `matrix`'s products to their tokens' streams as [`Gpu::spreads_to_streams`] gave it,
-    /// loaded when first asked for.
+    /// The kernel that adds `matrix`'s products with `tokens` tokens to their streams in `way`, loaded when first asked
+    /// for.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot load it.
+    ///
+    /// # Panics
+    ///
+    /// When [`Gpu::spreads_to_streams`] refuses `matrix`.
     pub(crate) fn streams_spread(
         &self,
         matrix: &GpuMatrix,
-        entry: Entry,
+        tokens: usize,
+        way: Way,
     ) -> Result<&Kernel, GpuError> {
-        let slot = &self.streams[matrix.row_type() as usize];
+        let (kernels, _) = self
+            .one_row_spread(&[matrix], tokens)
+            .expect("a type that spreads");
+        let entry = kernels.same_in(way).streams;
+        let slot = &self.streams[matrix.row_type() as usize][usize::from(way == Way::ChunkFirst)];
         if let Some(kernel) = slot.get() {
             return Ok(kernel);
         }
@@ -660,10 +663,10 @@ impl Gpu {
         Ok(slot.get_or_init(|| kernel))
     }
 
-    /// Runs [`Gpu::one_row_spread`]'s `kernel` for `pieces` like `like` that read one run of rows of `x`.
+    /// Runs one of [`Gpu::one_row_spread`]'s `kernels` for `pieces` like `like` that read one run of rows of `x`.
     fn launch_together<T: DeviceRepr>(
         &self,
-        (kernel, shared): (&Kernel, Bytes),
+        (kernels, shared): (&SpreadRow<Kernel>, Bytes),
         (pieces, like): (&[Piece], &GpuMatrix),
         x: &Slice<T>,
         out: &mut ViewMut<f32>,
@@ -686,15 +689,16 @@ impl Gpu {
         let x = x.slice(first..);
         let count = i32::try_from(tokens.len()).expect("a few tokens fit in i32");
         let all_rows = i32::try_from(pieces.len() * rows).expect("rows fit in i32");
-        let mut launch = self.launcher(&kernel.function);
-        launch
-            .arg(&table)
-            .arg(&x)
-            .arg(&like.cols)
-            .arg(&count)
-            .arg(&all_rows);
         let of = (pieces.len() * rows, shared);
-        self.in_one_row_blocks(like, of, tokens.len(), |config| {
+        self.in_one_row_blocks(like, of, tokens.len(), |way, config| {
+            let kernel = &kernels.same_in(way).one_row;
+            let mut launch = self.launcher(&kernel.function);
+            launch
+                .arg(&table)
+                .arg(&x)
+                .arg(&like.cols)
+                .arg(&count)
+                .arg(&all_rows);
             self.timed(kernel.name, pieces.len() * like.at.len(), || {
                 // SAFETY: the blocks read each piece's matrix and the tokens' rows of `x`, and write
                 // each piece's products of its tokens, which `out` holds.

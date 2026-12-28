@@ -511,8 +511,9 @@ pub struct Gpu {
     api: Api,
     /// What multiplies matrices of each type, at its place in [`WeightType::ALL`].
     products: Vec<Product<Kernel>>,
-    /// What adds a few tokens' products with a matrix of each type to their streams, loaded with its first launch.
-    streams: Vec<OnceLock<Kernel>>,
+    /// What adds a few tokens' products with a matrix of each type to their streams, the tokens staged first or a chunk
+    /// decoded before, each loaded with its first launch.
+    streams: Vec<[OnceLock<Kernel>; 2]>,
     /// [`Backend::in_bulk`] of each type, at its place in [`WeightType::ALL`].
     bulk: Vec<Option<BulkRows<Kernel>>>,
     /// What multiplies a prompt's experts with a few tokens each.
@@ -1883,24 +1884,9 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 picked_rounds: load(picked_rounds)?,
                 tables,
             },
-            Few::Row {
-                row,
-                one_row,
-                streams,
-            } => Few::Row {
-                row: sharing(row, spread)?,
-                one_row: sharing(one_row, spread)?,
-                streams,
-            },
-            Few::RowAndTiles {
-                row,
-                one_row,
-                streams,
-                tiles,
-            } => Few::RowAndTiles {
-                row: sharing(row, spread)?,
-                one_row: sharing(one_row, spread)?,
-                streams,
+            Few::Row(rows) => Few::Row(rows.load(|entry| sharing(entry, spread))?),
+            Few::RowAndTiles { rows, tiles } => Few::RowAndTiles {
+                rows: rows.load(|entry| sharing(entry, spread))?,
                 tiles: sharing(tiles, spread)?,
             },
             Few::Apart => Few::Apart,
@@ -2036,7 +2022,7 @@ impl Gpu {
             landings: Mutex::default(),
             api,
             products,
-            streams: WeightType::ALL.iter().map(|_| OnceLock::new()).collect(),
+            streams: (WeightType::ALL.iter().map(|_| Default::default())).collect(),
             bulk,
             experts_few,
             stq: OnceLock::new(),
@@ -2873,11 +2859,10 @@ impl Gpu {
         let kernels = self.int8_of(first).expect("checked above");
         let spread = (self.one_row_spread(matrices, tokens)).filter(|_| way == Way::Spread);
         let bulk = self.in_bulk(matrices).filter(|_| way == Way::InBulk);
-        let kernel = match (spread, bulk) {
-            (Some((kernel, _)), _) => kernel,
-            (_, Some((kernels, _))) => &kernels.one_row,
-            _ if tokens == 1 => &kernels.one_row,
-            _ => &kernels.one_row_few,
+        let a_block_each = if tokens == 1 {
+            &kernels.one_row
+        } else {
+            &kernels.one_row_few
         };
         // The blocks before each matrix, or where the rows spread, the rows, or in bulk the tiles.
         let mut each = 0;
@@ -2893,26 +2878,26 @@ impl Gpu {
             each += match (spread, bulk) {
                 (Some(_), _) => matrix.rows.unsigned_abs(),
                 (_, Some((_, tiles))) => tiles.over(matrix.rows()),
-                _ => single_blocks(kernel, matrix.rows(), cols),
+                _ => single_blocks(a_block_each, matrix.rows(), cols),
             };
             held.push(written);
         }
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
         let all = i32::try_from(each).expect("blocks and rows fit in i32");
         let lanes = bulk.map(|(_, tiles)| tiles.lanes.cast_signed());
-        let mut launch = self.launcher(&kernel.function);
-        launch.arg(&table).arg(rounded).arg(&first.cols);
-        if tokens > 1 || spread.is_some() || bulk.is_some() {
-            launch.arg(&count);
-        }
-        if spread.is_some() || bulk.is_some() {
-            launch.arg(&all);
-        }
-        if let Some(lanes) = &lanes {
-            launch.arg(lanes);
-        }
         let bytes = matrices.iter().map(|m| m.at.len()).sum();
-        let mut run = |config| {
+        let run = |kernel: &Kernel, config| {
+            let mut launch = self.launcher(&kernel.function);
+            launch.arg(&table).arg(rounded).arg(&first.cols);
+            if tokens > 1 || spread.is_some() || bulk.is_some() {
+                launch.arg(&count);
+            }
+            if spread.is_some() || bulk.is_some() {
+                launch.arg(&all);
+            }
+            if let Some(lanes) = &lanes {
+                launch.arg(lanes);
+            }
             self.timed(kernel.name, bytes, || {
                 // SAFETY: the blocks read each matrix, `rows` rows of `cols` values of their type, and
                 // the tokens' int8 rows of `rounded`, and write each row of a matrix's output for
@@ -2922,19 +2907,28 @@ impl Gpu {
             })
         };
         match (spread, bulk) {
-            (Some((_, shared)), _) => {
-                self.in_one_row_blocks(first, (each as usize, shared), tokens, run)?;
+            (Some((kernels, shared)), _) => {
+                let of = (each as usize, shared);
+                self.in_one_row_blocks(first, of, tokens, |way, config| {
+                    run(&kernels.same_in(way).one_row, config)
+                })?;
             }
-            (_, Some((_, tiles))) => run(LaunchConfig {
-                grid_dim: (each.min(self.bulk_blocks(tiles)), 1, 1),
-                block_dim: (tiles.threads, 1, 1),
-                shared_mem_bytes: tiles.shared,
-            })?,
-            _ => run(LaunchConfig {
-                grid_dim: (each, 1, 1),
-                block_dim: (kernel.threads, 1, 1),
-                shared_mem_bytes: 0,
-            })?,
+            (_, Some((kernels, tiles))) => run(
+                &kernels.one_row,
+                LaunchConfig {
+                    grid_dim: (each.min(self.bulk_blocks(tiles)), 1, 1),
+                    block_dim: (tiles.threads, 1, 1),
+                    shared_mem_bytes: tiles.shared,
+                },
+            )?,
+            _ => run(
+                a_block_each,
+                LaunchConfig {
+                    grid_dim: (each, 1, 1),
+                    block_dim: (a_block_each.threads, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )?,
         }
         drop((read, held));
         Ok(())

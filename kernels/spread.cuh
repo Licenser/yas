@@ -721,13 +721,20 @@ struct SpreadRow {
         const auto* blocks = reinterpret_cast<const typename Levels::Block*>(from.weights() + from.at);
         Levels::decode(blocks, 64 * chunk, reinterpret_cast<int(&)[16]>(into.q), into.d, into.m);
     }
-    // Decodes the lane's first chunk of a type without minimums, for a kernel to run before it stages the tokens.
+    // Decodes the lane's first chunk, for a kernel to run before it stages the tokens.
     template <typename From>
-    __device__ __forceinline__ static void begin(const From& from, const SpreadShape& shape, Ahead& ahead) {
+    __device__ __forceinline__ static void decode_first(const From& from, const SpreadShape& shape, Ahead& ahead) {
         const uint32_t lane = threadIdx.x % 32;
-        if (!Levels::MINIMUMS && lane < shape.cols / 64) {
+        if (lane < shape.cols / 64) {
             decode(from, lane, ahead);
             ahead.ready = true;
+        }
+    }
+    // The same for matrices with tokens of their own, of a type without minimums.
+    template <typename From>
+    __device__ __forceinline__ static void begin(const From& from, const SpreadShape& shape, Ahead& ahead) {
+        if (!Levels::MINIMUMS) {
+            decode_first(from, shape, ahead);
         }
     }
     // The lanes that get each token's product from `summed`.
@@ -989,17 +996,20 @@ __device__ __forceinline__ OneRowOf one_row_at(const OneRow& matrices, uint32_t 
 }
 
 // Spreads `all_rows` rows over the blocks' warps, `row_at(i, bytes)` the `i`th of `bytes` each, and runs `Rows` on each
-// with the `tokens` int8 rows from `x` on.
-template <typename Levels, typename Rows, typename RowAt>
+// with the `tokens` int8 rows from `x` on. AHEAD, a warp decodes its first row's first chunk before the tokens are staged.
+template <typename Levels, typename Rows, bool AHEAD, typename RowAt>
 __device__ __forceinline__ void spread_same_tokens(RowAt row_at, const uint8_t* x, int cols, int tokens, int all_rows) {
     const SpreadShape shape{0, static_cast<uint32_t>(cols), static_cast<uint32_t>(cols) * NoTables<Levels>::BYTES / 256,
                             0, 1};
     const uint32_t all = all_rows, staged_bytes = (static_cast<uint32_t>(int8_row_bytes(cols)) + 63) & ~63u;
-    // TODO: time a row's first chunk decoded before this: up to 1.5 us a launch less or 4.7 more, by weight type and card.
+    typename Rows::Ahead ahead;
+    uint32_t i = blockIdx.x + gridDim.x * (threadIdx.x / 32);
+    if (AHEAD && i < all) {
+        Rows::decode_first(row_at(i, shape.row_bytes), shape, ahead);
+    }
     spread_stage<NoTables<Levels>, Int8Tokens>(InOrder{}, tokens, x, cols, staged_bytes);
     __syncthreads();
-    typename Rows::Ahead ahead;
-    for (uint32_t i = blockIdx.x + gridDim.x * (threadIdx.x / 32); i < all; i += gridDim.x * (blockDim.x / 32)) {
+    for (; i < all; i += gridDim.x * (blockDim.x / 32)) {
         spread_tokens<Rows, SPREAD_MOST>(row_at(i, shape.row_bytes), shape, 0, staged_bytes, InOrder{}, tokens, ahead);
     }
 }
@@ -1048,15 +1058,14 @@ struct SpreadRowToStreams : SpreadRow<Levels> {
     }
 };
 
-// A single token's floats for up to SPREAD_MOST tokens: of matrices with tokens of their own, or that read the same; or
-// of one matrix, added to the tokens' streams as hyper_write adds a block's output.
-#define SPREAD_ROW(name, Levels)                                                                                 \
-    SPREAD_PRODUCTS(int8_spread_##name, NoTables<Levels>, SpreadRow<Levels>, SPREAD_MOST)                        \
+// A single token's floats for up to SPREAD_MOST tokens that all matrices read, AHEAD as `spread_same_tokens` says: the
+// products, or of one matrix, added to the tokens' streams as hyper_write adds a block's output.
+#define SPREAD_SAME_TOKENS(name, Levels, AHEAD)                                                                  \
     extern "C" __global__ void __launch_bounds__(SPREAD_THREADS, 1)                                              \
         int8_spread_one_row_##name(const __grid_constant__ OneRow matrices, const uint8_t* x, int cols,          \
                                    int tokens, int all_rows) {                                                   \
         const auto row_at = [&](uint32_t i, uint32_t bytes) { return one_row_at(matrices, i, bytes); };          \
-        spread_same_tokens<Levels, SpreadRow<Levels>>(row_at, x, cols, tokens, all_rows);                        \
+        spread_same_tokens<Levels, SpreadRow<Levels>, AHEAD>(row_at, x, cols, tokens, all_rows);                 \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(SPREAD_THREADS, 1)                                              \
         int8_spread_streams_##name(float* streams, const uint8_t* w, const uint8_t* x, const float* projected,   \
@@ -1064,8 +1073,14 @@ struct SpreadRowToStreams : SpreadRow<Levels> {
         const auto row_at = [&](uint32_t i, uint32_t bytes) {                                                    \
             return RowToStreams{w, streams, projected, static_cast<uint32_t>(rows), i, i * bytes, copies, rank}; \
         };                                                                                                       \
-        spread_same_tokens<Levels, SpreadRowToStreams<Levels>>(row_at, x, cols, tokens, rows);                   \
+        spread_same_tokens<Levels, SpreadRowToStreams<Levels>, AHEAD>(row_at, x, cols, tokens, rows);            \
     }
+
+// The same floats of matrices with tokens of their own, or that read the same, in both forms for yas to time.
+#define SPREAD_ROW(name, Levels)                                                                                 \
+    SPREAD_PRODUCTS(int8_spread_##name, NoTables<Levels>, SpreadRow<Levels>, SPREAD_MOST)                        \
+    SPREAD_SAME_TOKENS(name, Levels, false)                                                                      \
+    SPREAD_SAME_TOKENS(ahead_##name, Levels, true)
 
 SPREAD_ROW(q2_k, Q2KLevels)
 SPREAD_ROW(q3_k, Q3KLevels)

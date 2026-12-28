@@ -36,6 +36,13 @@ pub enum Choice {
         rows: u32,
         columns: u32,
     },
+    /// Launches that spread the rows of matrices reading one run of tokens, a warp to a row, `rows` of them all.
+    FirstChunk {
+        #[serde(rename = "type")]
+        kind: Kind,
+        rows: u32,
+        columns: u32,
+    },
     /// Launches that spread the rows of matrices whose levels stand in tables, each of `rows` rows with tokens of its own,
     /// for each power of two of their tokens; `grouped` where the products are the floats of the grouped kernels.
     SpreadLoads {
@@ -219,6 +226,9 @@ pub enum Way {
     WarpARow,
     /// Spread over the GPU.
     Spread,
+    /// The tokens staged before the rows decode, or each warp's first chunk decoded before that.
+    TokensFirst,
+    ChunkFirst,
     /// A row's words loaded one at a time, or 8 bytes at a time.
     ByWords,
     #[serde(rename = "by_8_bytes")]
@@ -433,6 +443,7 @@ impl Choice {
         match self {
             Self::FewTokens { .. } => &[Way::WarpARow, Way::Spread, Way::InBulk],
             Self::SpreadBlocks { .. } | Self::BlocksBeside { .. } => &Way::MOST_WARPS,
+            Self::FirstChunk { .. } => &[Way::TokensFirst, Way::ChunkFirst],
             Self::SpreadLoads { .. } => &[Way::ByWords, Way::By8Bytes],
             Self::StreamRead { .. } => &[
                 Way::ByRows,
