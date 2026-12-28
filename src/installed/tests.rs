@@ -25,6 +25,7 @@ fn whole(root: &Path) -> Entry {
             scale: 0.5,
         }],
         chat_template: Some(root.join("c.jinja")),
+        mmproj: Some(root.join("e.gguf")),
     }
 }
 
@@ -268,11 +269,11 @@ fn a_version_is_what_sets_a_file_apart() {
 fn files_that_are_not_there_are_named() {
     let dir = tempfile::tempdir().unwrap();
     let entry = whole(dir.path());
-    assert_eq!(entry.missing().len(), 6);
+    assert_eq!(entry.missing().len(), 7);
     fs::write(&entry.model, "").unwrap();
     fs::write(&entry.lora[0].path, "").unwrap();
     let missing = entry.missing();
-    assert_eq!(missing.len(), 4);
+    assert_eq!(missing.len(), 5);
     assert!(!missing.contains(&entry.model));
 }
 

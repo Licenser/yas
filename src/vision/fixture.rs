@@ -7,12 +7,13 @@ use crate::vision::picture::{Picture, Size};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
-/// The settings of the made encoder. Counts and widths that mean different things are different numbers.
-fn metadata() -> Vec<(String, Value)> {
+/// The settings of the made encoder, for a model whose rows have `out` values. Counts and widths that mean different
+/// things are different numbers.
+fn metadata(out: u32) -> Vec<(String, Value)> {
     let colours = Value::Array(vec![Value::F32(0.5); 3]);
     let settings = [
         ("projector_type", Value::String("qwen3vl_merger".into())),
-        ("vision.projection_dim", Value::U32(128)),
+        ("vision.projection_dim", Value::U32(out)),
         ("vision.image_size", Value::U32(24)),
         ("vision.patch_size", Value::U32(4)),
         ("vision.image_min_pixels", Value::U32(256)),
@@ -36,7 +37,12 @@ fn metadata() -> Vec<(String, Value)> {
 
 /// The made encoder, the same every time.
 pub fn tiny() -> ModelFiles {
-    let metadata = metadata();
+    tiny_for(128)
+}
+
+/// The made encoder for a model whose rows have `out` values.
+pub fn tiny_for(out: u32) -> ModelFiles {
+    let metadata = metadata(out);
     let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
     let mut draw = Drawing::new(7);
     let (dim, patch, joined) = (

@@ -15,7 +15,7 @@ use crate::prompt::PromptError;
 use crate::stats::{Experts, Heat, Stats};
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::middleware::{self, Next};
@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::spawn_blocking;
 
 mod live;
 mod loading;
@@ -48,6 +49,9 @@ pub use switching::{Models, Refusal, Switch};
 
 /// The owner `/v1/models` names for the loaded model.
 const OWNER: &str = "yas";
+
+/// The most bytes of a request for an answer: a conversation sends its pictures again with each.
+const LARGEST: usize = 128 << 20;
 
 /// What every request handler shares.
 struct Api {
@@ -70,7 +74,10 @@ pub fn router(load: Arc<Load>, models: Models, key: Option<ApiKey>) -> Router {
     };
     let routes = Router::new()
         .route("/v1/models", get(list))
-        .route("/v1/chat/completions", post(chat_completions))
+        .route(
+            "/v1/chat/completions",
+            post(chat_completions).layer(DefaultBodyLimit::max(LARGEST)),
+        )
         .route("/api/markdown", post(markdown))
         .route("/api/stats", get(stats))
         .route("/api/experts", get(experts))
@@ -360,7 +367,19 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
         .stream_options
         .as_ref()
         .is_some_and(|options| options.include_usage);
-    let Taken { events, warnings } = engine.submit(request)?;
+    // Decoding pictures takes a while, in which the other clients' answers go on.
+    let taken = if request
+        .messages
+        .iter()
+        .any(|m| m.pictures().next().is_some())
+    {
+        let submitting = Arc::clone(&engine);
+        let submitted = spawn_blocking(move || submitting.submit(request)).await;
+        submitted.unwrap_or(Err(SubmitError::Stopped))
+    } else {
+        engine.submit(request)
+    };
+    let Taken { events, warnings } = taken?;
     let answer = Answer {
         id: CompletionId(format!(
             "chatcmpl-{}",

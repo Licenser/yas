@@ -16,6 +16,7 @@ use crate::payoff::{Chooser, Phase, Plan};
 use crate::progress::LoadProgress;
 use crate::quant::stq::Rate;
 use crate::tokens::{TokenCount, TokenId};
+use crate::vision::fixture::tiny_for;
 use crate::{nemochonk, qwen4};
 use serde_json::json;
 use std::fs;
@@ -405,6 +406,32 @@ fn another_models_drafter_is_refused() {
         }
         assert!(!opens(&file("tiny.gguf"), layer), "DeepSeek");
     }
+}
+
+/// A model is shown pictures by an encoder that makes rows of its width, where its file names the token that stands for
+/// them; one that is shown none opens without the encoder.
+#[test]
+fn an_image_encoder_goes_with_its_model() {
+    let qwen4 = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    let seeing = qwen4::fixture::seeing(&qwen4);
+    let path = |gguf: &ModelFiles| gguf.paths().next().unwrap().to_owned();
+    let opens = |its: &Path, out: u32| {
+        let asked = Asked {
+            mmproj: Some(path(&tiny_for(out))),
+            ..nothing()
+        };
+        let opened = Opened::open(its, asked, &Arc::default());
+        opened.map(|(opened, _)| opened.sight().is_some())
+    };
+    assert!(opens(&path(&seeing), 256).unwrap());
+    let other = opens(&path(&seeing), 128);
+    let wrong = LoadError::EncoderWidth { out: 128, dim: 256 };
+    assert_eq!(other.unwrap_err().to_string(), wrong.to_string());
+    for blind in [path(&qwen4), file("tiny.gguf")] {
+        assert!(!opens(&blind, 256).unwrap());
+    }
+    let (alone, _) = Opened::open(&path(&seeing), nothing(), &Arc::default()).unwrap();
+    assert!(alone.sight().is_none());
 }
 
 /// A model drafts with its own next-token layer where its files hold one, unless it is given a drafter. One whose

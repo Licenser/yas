@@ -114,6 +114,8 @@ pub struct PleSizes {
     pub taps: usize,
     /// The token that cuts the n-grams before it.
     pub eos: TokenId,
+    /// The token that n-grams hold for each row of a picture, where the file names one.
+    pub picture: Option<TokenId>,
     /// Width of a row of the table.
     pub head_dim: usize,
     pub multipliers: Vec<i64>,
@@ -347,6 +349,9 @@ fn ple(read: &Settings, dim: usize, trunk: usize) -> Result<PleSizes, ConfigErro
         heads,
         taps: read.size("ple.conv_kernel")?,
         eos: TokenId(read.integer("ple.eos_token_id")?),
+        picture: read
+            .optional("ple.image_token_id", Settings::integer)?
+            .map(TokenId),
         head_dim,
         multipliers: read.integers("ple.layer_multipliers")?,
         offsets: read.integers("ple.head_offsets")?,

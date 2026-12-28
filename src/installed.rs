@@ -198,6 +198,9 @@ pub struct Entry {
     pub lora: Vec<lora::Source>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template: Option<PathBuf>,
+    /// The image encoder that the model is shown pictures by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<PathBuf>,
     #[serde(default)]
     pub about: About,
 }
@@ -216,6 +219,7 @@ impl Entry {
         (one.chain(&mut self.drafter).chain(&mut self.tables))
             .chain(lora)
             .chain(&mut self.chat_template)
+            .chain(&mut self.mmproj)
     }
 
     /// The files it names that are not there.

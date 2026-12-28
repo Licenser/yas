@@ -5,6 +5,7 @@ mod between;
 pub mod choices;
 mod following;
 pub(crate) mod learned;
+mod pictures;
 mod queue;
 mod readying;
 mod remembered;
@@ -17,6 +18,7 @@ pub mod trial;
 mod unused;
 
 pub use learned::{Counted, Learned, LearnedError, name};
+pub use pictures::{EncodeError, Encoding};
 pub use queue::Queue;
 pub use teller::Teller;
 
@@ -27,6 +29,7 @@ use crate::generate::{self, Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
 use crate::logits::{Logits, Needs};
+use crate::lookup::given::Given;
 use crate::lookup::remembered::Remembered;
 use crate::model::{Drafting, Model, Saved, SavedDrafting, Sequence};
 use crate::openai::{
@@ -35,7 +38,7 @@ use crate::openai::{
 use crate::payoff::Phase;
 use crate::probes;
 use crate::prompt::form::{Answer, Form};
-use crate::prompt::pictures::Pictures;
+use crate::prompt::pictures::{PictureId, Pictures, Shown};
 use crate::prompt::{Prompt, PromptError, Prompter};
 use crate::sampler::Recommended;
 use crate::sequence::MARKS;
@@ -432,6 +435,8 @@ pub(crate) struct Held<S, D> {
     read: Vec<TokenId>,
     /// The pictures of the last prompt, those that the tokens read stand for among them.
     pictures: Pictures,
+    /// The rows that each of them enters the model as.
+    rows: Vec<(PictureId, Arc<[f32]>)>,
     /// The logits at the ends of the latest prompts the sequence holds, by their positions,
     /// earliest first.
     marked: Vec<(Position, Vec<f32>)>,
@@ -458,6 +463,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             drafts,
             read: Vec::new(),
             pictures: Pictures::default(),
+            rows: Vec::new(),
             marked: Vec::new(),
             trailer: None,
             last_user: None,
@@ -470,8 +476,10 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// Starts a new sequence of `model` for the conversation, whose ways and pictures stay known.
     fn restart(&mut self, model: &Model) {
         let drafts = self.drafts.as_ref().map(Drafting::fresh);
+        let given = self.sequence.given().clone();
         *self = Self {
             pictures: mem::take(&mut self.pictures),
+            rows: mem::take(&mut self.rows),
             trailer: self.trailer,
             last_user: self.last_user,
             several: self.several,
@@ -479,6 +487,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             spacing: self.spacing,
             ..Self::new(model, drafts)
         };
+        self.sequence.give(given);
     }
 
     /// Learns from `prompt`, which shares `shared` tokens with the sequence, whether the
@@ -694,6 +703,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             drafts,
             read: self.read.clone(),
             pictures: self.pictures.clone(),
+            rows: self.rows.clone(),
             marked: self.marked.clone(),
             trailer: self.trailer,
             last_user: self.last_user,
@@ -716,6 +726,7 @@ impl<'d, 'a> SavedConversation<'d, 'a> {
             drafts: drafts.transpose()?,
             read: self.read,
             pictures: self.pictures,
+            rows: self.rows,
             marked: self.marked,
             trailer: self.trailer,
             last_user: self.last_user,
@@ -736,8 +747,9 @@ impl<S, D> Held<S, D> {
     /// Host memory a copy of the conversation takes whose sequence and drafts take `held`.
     fn bytes_with(&self, held: Bytes) -> Bytes {
         let logits: usize = self.marked.iter().map(|(_, l)| l.len()).sum();
+        let rows: usize = self.rows.iter().map(|(_, rows)| rows.len()).sum();
         let read = self.read.len() * size_of::<TokenId>();
-        Bytes(held.0 + read + logits * size_of::<f32>())
+        Bytes(held.0 + read + (logits + rows) * size_of::<f32>())
     }
 
     /// How many tokens the sequence has read as `prompt` starts, those of a picture only where the prompt
@@ -889,6 +901,8 @@ struct Idle<'d, 'a> {
     most: Option<Bytes>,
     /// The bytes of the model's files that it reads there.
     files: Bytes,
+    /// What encodes pictures for the model, whose memory goes before that of the conversations.
+    encoding: Option<Encoding<'a>>,
 }
 
 impl<'d, 'a> Idle<'d, 'a> {
@@ -898,6 +912,59 @@ impl<'d, 'a> Idle<'d, 'a> {
             most: holding.saved,
             files: holding.files,
             ..Self::default()
+        }
+    }
+
+    /// Has the tokens of the pictures in `prompt` enter `model` as their rows in `conversation`: those that it has
+    /// from the prompt before, and new ones for the others.
+    fn show(&mut self, conversation: &mut Conversation<'d, 'a>, prompt: &Prompt, model: &Model) {
+        let before = mem::take(&mut conversation.rows);
+        if prompt.shown.is_empty() && before.is_empty() {
+            return;
+        }
+        let mut given = Given::default();
+        for (shown, at) in prompt.shown.iter().zip(prompt.pictures.places()) {
+            let mut known = before.iter().chain(&conversation.rows);
+            let rows = match known.find(|(id, _)| *id == shown.id) {
+                Some((_, rows)) => Arc::clone(rows),
+                None => self.encode(shown, model),
+            };
+            given.give_in(shown.grid, at, Arc::clone(&rows));
+            conversation.rows.push((shown.id, rows));
+        }
+        conversation.sequence.give(given);
+    }
+
+    /// The rows that the tokens of `shown` enter `model` as.
+    fn encode(&mut self, shown: &Shown, model: &Model) -> Arc<[f32]> {
+        let started = Instant::now();
+        let mut encoding = self
+            .encoding
+            .take()
+            .expect("an encoder for a prompt's pictures");
+        let rows = encoding.rows(shown, |gpu, needs| self.clear(gpu, needs, model));
+        self.encoding = Some(encoding);
+        let rows = rows.unwrap_or_else(|err| panic!("cannot encode a picture: {err}"));
+        let (tokens, ms) = (
+            shown.grid.rows * shown.grid.columns,
+            started.elapsed().as_millis(),
+        );
+        tracing::debug!("a picture of {tokens} tokens is encoded in {ms} ms");
+        rows.into()
+    }
+
+    /// Frees `needs` on `gpu`: the experts of `model` give back what they were lent, then the least recently used
+    /// conversations leave.
+    fn clear(&mut self, gpu: &Gpu, needs: Bytes, model: &Model) {
+        let lacks = || loop {
+            let lacks = gpu.lacks(needs)?;
+            if lacks == Bytes(0) || !model.places().give_back(lacks)? {
+                return Ok::<_, GpuError>(lacks);
+            }
+        };
+        match lacks() {
+            Ok(lacks) => self.leave_for(lacks, model),
+            Err(err) => tracing::warn!("cannot free GPU memory for a picture: {err}"),
         }
     }
 
@@ -969,6 +1036,9 @@ impl<'d, 'a> Idle<'d, 'a> {
 
     /// Keeps `conversation` of `model` on the GPU as the most recently used.
     fn put(&mut self, conversation: Conversation<'d, 'a>, model: &Model) {
+        if let Some(encoding) = &mut self.encoding {
+            encoding.answered();
+        }
         let held = model.holds(&conversation.sequence);
         self.answering = Bytes(0);
         self.gpu.push(Resting::new(conversation, held));
@@ -976,16 +1046,29 @@ impl<'d, 'a> Idle<'d, 'a> {
         tracing::debug!("{} conversations on the GPU hold {mib} MiB", self.gpu.len());
     }
 
-    /// Lets the least recently used conversations leave the GPU, saved to host memory, where it
-    /// lacks the memory for `sequence` to read the positions `reads`.
+    /// Lets the image encoder, then the least recently used conversations leave the GPU, these saved to host
+    /// memory, where it lacks the memory for `sequence` to read the positions `reads`.
     fn fit(&mut self, model: &Model, sequence: &mut Sequence, reads: &Range<Position>) {
-        if self.gpu.is_empty() {
+        let encodes = self.encoding.as_ref().is_some_and(Encoding::is_loaded);
+        if self.gpu.is_empty() && !encodes {
             return;
         }
-        let lacks = model.lacks(sequence, reads).unwrap_or_else(|err| {
-            tracing::warn!("cannot tell how much memory the GPU has left: {err}");
-            Bytes(0)
-        });
+        let mut lacks = || {
+            model.lacks(sequence, reads).unwrap_or_else(|err| {
+                tracing::warn!("cannot tell how much memory the GPU has left: {err}");
+                Bytes(0)
+            })
+        };
+        let mut lacking = lacks();
+        if lacking > Bytes(0) && self.encoding.as_mut().is_some_and(Encoding::leave) {
+            lacking = lacks();
+        }
+        self.leave_for(lacking, model);
+    }
+
+    /// Lets as many of the least recently used conversations leave the GPU, saved to host memory, as hold the
+    /// memory that it `lacks`.
+    fn leave_for(&mut self, lacks: Bytes, model: &Model) {
         let held: Vec<Bytes> = self.gpu.iter().map(|resting| resting.held).collect();
         self.leave(model, leaving(&held, lacks));
     }
@@ -1080,12 +1163,12 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// learns the picks, tells the board what somebody looks at, copies the conversations on the GPU to
 /// host memory, reads the rows of the n-grams `remembered`, and times the forms of the GPUs' tiles,
 /// the ways of their launches in passes of the model, and the ways experts go that the last answer
-/// left unused. What it timed of the GPUs' kernels goes to `store`.
+/// left unused. What it timed of the GPUs' kernels goes to `store`, and `encoding` encodes the pictures of prompts.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
 )]
-pub fn serve(
+pub fn serve<'a>(
     queue: Queue<Job>,
     model: &mut Model,
     tokenizer: &Tokenizer,
@@ -1093,15 +1176,19 @@ pub fn serve(
     mut learned: Option<Learned>,
     mut remembered: Option<Remembered>,
     log: Option<CallLog>,
-    drafts: Option<&Drafting>,
+    drafts: Option<&Drafting<'_, 'a>>,
     mut teller: Teller,
     cards: &[Gpu],
     store: Option<Store>,
+    encoding: Option<Encoding<'a>>,
 ) {
     let mut tiles = Tiles::new(cards, store.clone());
     let mut choices = Choices::new(cards, tokenizer, model.context(), store);
     let mut unused = Unused::new();
-    let idle = Idle::new(holding);
+    let idle = Idle {
+        encoding,
+        ..Idle::new(holding)
+    };
     let mut desk = Desk { model, idle };
     let long_reads = TokenCount::of(PREFETCH_TOKENS);
     let mut following = Following::new(Instant::now(), long_reads);
@@ -1202,6 +1289,7 @@ fn answer<'d, 'a>(
     context: TokenCount,
 ) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, model, &job.form);
+    idle.show(conversation, &job.prompt, model);
     (model.places()).answers();
     let mut before = conversation.counts();
     let mut gave: Option<Instant> = None;

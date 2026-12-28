@@ -843,7 +843,8 @@ impl Host {
             metadata,
             Arc::clone(&tokenizer),
             opened.context(),
-        )?;
+        )?
+        .with_sight(opened.sight());
         let id = ModelId(match &chosen.name {
             Some(name) => name.to_string(),
             None => metadata.str("general.name")?.to_owned(),
@@ -1052,6 +1053,7 @@ impl Loading {
         let Loaded {
             mut model,
             drafter,
+            encoding,
             holding,
             remembered,
         } = match self.opened.load(&cards) {
@@ -1084,6 +1086,7 @@ impl Loading {
             teller,
             &cards.0,
             self.store,
+            encoding,
         );
     }
 }

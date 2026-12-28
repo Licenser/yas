@@ -162,6 +162,14 @@ pub fn tiny_with(kinds: Kinds, vocab: usize, changed: &[(&str, usize)]) -> Model
     model(&metadata, &draw.tensors)
 }
 
+/// `gguf`, a made model, with the setting that names the token of a picture's rows.
+pub fn seeing(gguf: &ModelFiles) -> ModelFiles {
+    let (mut settings, tensors) = parts(gguf);
+    let key = format!("{ARCHITECTURE}.ple.image_token_id");
+    settings.push((key, Value::U32(3)));
+    model(&settings, &tensors)
+}
+
 /// `gguf` with the projections that read the same input in a tensor each, as some files store them:
 /// in the type they share, or the second of each pair `decoded` to f32.
 pub fn apart(gguf: &ModelFiles, decoded: bool) -> ModelFiles {

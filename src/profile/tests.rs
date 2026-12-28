@@ -130,6 +130,7 @@ fn options_tell_no_paths() {
             fp8_products: true,
         },
         rounded_connections: false,
+        mmproj: Some(secret.into()),
         #[cfg(feature = "share-weights")]
         shared_weights: Some(secret.into()),
     };
@@ -138,6 +139,7 @@ fn options_tell_no_paths() {
     assert_eq!(told["tables"], 1);
     assert_eq!(told["loras"], 1);
     assert_eq!(told["expert_profile"], true);
+    assert_eq!(told["mmproj"], true);
     assert_eq!(told["expert_ram_bytes"], 1 << 30);
     assert_eq!(told["ada"], true);
     assert_eq!(told["fp8_products"], true);

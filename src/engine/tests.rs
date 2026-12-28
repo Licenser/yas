@@ -4,8 +4,9 @@ use super::learned::START;
 use super::queue::{Entry, queue};
 use super::unused::Unused;
 use super::{
-    Conversation, Counted, Desk, ENDS, Event, Holding, Idle, Job, Learned, Offer, Queue, Reply,
-    SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, saved_room, serve, trial,
+    Conversation, Counted, Desk, ENDS, Encoding, Event, Holding, Idle, Job, Learned, Offer, Queue,
+    Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, saved_room, serve,
+    trial,
 };
 use crate::calls::CallLog;
 use crate::chat::ChatTemplate;
@@ -16,6 +17,7 @@ use crate::experts::{ExpertId, Picks};
 use crate::generate::Answered;
 use crate::gpu::{Bytes, GpuError, own_of_each_architecture};
 use crate::logits::{Logits, Needs};
+use crate::lookup::given::Given;
 use crate::model::fixture::{
     BEGIN, CONTEXT, END, QWEN4, Tiny, deepseek41, deepseek41_files, drafts_of, each_of, ids,
     on_each, on_each_counting, thinker,
@@ -25,7 +27,8 @@ use crate::openai::Timings;
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::prompt::Prompt;
 use crate::prompt::form::Form;
-use crate::prompt::pictures::PictureId;
+use crate::prompt::pictures::tests as picture;
+use crate::prompt::pictures::{PictureId, Sight};
 use crate::qwen4::config::Config;
 use crate::qwen4::fixture::{LEVELS, VOCAB, among, tiny};
 use crate::replay::greedy;
@@ -33,6 +36,9 @@ use crate::sequence::tests::{Steps, steps};
 use crate::stats::{Board, ConversationCount, Heat};
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{Position, TokenCount, TokenId};
+use crate::vision::Encoder;
+use crate::vision::config::Config as Sizes;
+use crate::vision::fixture::tiny_for;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -180,6 +186,7 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         untold(),
         &[],
         None,
+        None,
     );
 }
 
@@ -226,6 +233,7 @@ fn each_answer_is_told_with_what_it_came_to() {
             telling(&board),
             &[],
             None,
+            None,
         );
         // The first answer feeds the first of its two tokens; the second prompt goes on after it.
         let told: Vec<_> = (recent(&board).iter())
@@ -267,6 +275,7 @@ fn each_answer_is_logged_with_what_the_model_holds() {
             None,
             untold(),
             &[],
+            None,
             None,
         );
         let lines: Vec<serde_json::Value> = (fs::read_to_string(&path).unwrap().lines())
@@ -431,6 +440,7 @@ fn answered(tiny: &mut Tiny, jobs: Vec<Job>, with_drafts: bool, holding: Holding
         drafts.as_ref(),
         untold(),
         &[],
+        None,
         None,
     );
 }
@@ -1735,6 +1745,87 @@ fn a_prompt_goes_on_in_the_conversation_that_shows_its_picture() {
     });
 }
 
+/// How many tokens of `prompt` the `conversation` of `model` has read, and the logits after the others, its pictures
+/// encoded as `idle` does.
+fn asked<'d, 'a>(
+    idle: &mut Idle<'d, 'a>,
+    conversation: &mut Conversation<'d, 'a>,
+    prompt: &Prompt,
+    model: &Model,
+) -> (TokenCount, Vec<f32>) {
+    let (held, marks) = conversation.resume(prompt, model, &FORM);
+    idle.show(conversation, prompt, model);
+    let tokens = &prompt.tokens[held.0 as usize..];
+    let logits = conversation.feed(tokens, Phase::Answer, Needs::All, model, &marks);
+    (held, logits.unwrap().into_all())
+}
+
+/// The tokens of a picture enter the model as the rows that the encoder makes of it, also where a conversation is read
+/// again from its start. They are made once for a conversation, which sends the picture again with each prompt.
+#[test]
+fn a_conversation_has_its_pictures_encoded_once() {
+    let files = deepseek41_files();
+    let tiny = deepseek41(&files, &[]);
+    let model = &tiny.model;
+    let encoder = tiny_for(u32::try_from(files[0].config().dim).unwrap());
+    let config = Sizes::from_metadata(encoder.metadata()).unwrap();
+    let sight = Sight::new(config.clone(), TokenId(4));
+    // A prompt with a picture `width` pixels wide, and `later` after it.
+    let prompt = |width: u32, later: &[u32]| {
+        let shown = vec![
+            sight
+                .look(&picture::sent(&picture::png(width, 24)))
+                .unwrap(),
+        ];
+        let tokens = ids(&[&[0, 5, 2, 10, 1, 2, 4, 11, 1, 2, 3], later].concat());
+        let (tokens, pictures) = sight.place(&tokens, &shown).unwrap();
+        Prompt {
+            tokens,
+            pictures,
+            shown,
+            ..Prompt::default()
+        }
+    };
+    let mut idle = Idle::new(holding(1));
+    idle.encoding = Some(Encoding::new(&encoder, &config, None));
+    let fresh = || Conversation::new(model, None);
+
+    // As the rows of the encoder, given by hand.
+    let (first, other) = (prompt(40, &[]), prompt(24, &[]));
+    let mut conversation = fresh();
+    let (_, answer) = asked(&mut idle, &mut conversation, &first, model);
+    let mut by_hand = Encoder::open(&encoder).unwrap();
+    by_hand.read(&encoder).unwrap();
+    let [shown] = &first.shown[..] else {
+        unreachable!("one picture")
+    };
+    let mut given = Given::default();
+    let rows = by_hand.rows(&shown.patches(&config));
+    given.give_in(
+        shown.grid,
+        first.pictures.places().next().unwrap(),
+        rows.into(),
+    );
+    let mut plain = fresh();
+    let (_, marks) = plain.resume(&first, model, &FORM);
+    plain.sequence.give(given);
+    let want = plain.feed(&first.tokens, Phase::Answer, Needs::All, model, &marks);
+    assert_eq!(answer, want.unwrap().into_all());
+    assert_ne!(answer, asked(&mut idle, &mut fresh(), &other, model).1);
+
+    // The next prompt goes on without the encoder, and so does a read from the start.
+    let next = prompt(40, &[40, 1, 2, 12, 1, 2, 3]);
+    let (_, whole) = asked(&mut idle, &mut fresh(), &next, model);
+    idle.encoding = None;
+    let (held, went_on) = asked(&mut idle, &mut conversation, &next, model);
+    assert_eq!(held, TokenCount::of(first.tokens.len()));
+    tiny.assert_agree(&went_on, &whole, "the next prompt");
+    conversation.restart(model);
+    let (_, marks) = conversation.resume(&next, model, &FORM);
+    let again = conversation.feed(&next.tokens, Phase::Answer, Needs::All, model, &marks);
+    tiny.assert_agree(&again.unwrap().into_all(), &whole, "read again");
+}
+
 /// The token that begins a user's message in DeepSeek-V4.1's layout.
 const USER: TokenId = TokenId(738);
 /// The token that begins an answer there.
@@ -2013,6 +2104,7 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
                 Some(&drafting),
                 untold(),
                 &[],
+                None,
                 None,
             );
             let places = model.places();

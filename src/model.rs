@@ -13,6 +13,7 @@ use crate::deepseek41;
 use crate::experts::places::Places;
 use crate::gpu::{Bytes, GpuError};
 use crate::logits::{Logits, Needs};
+use crate::lookup::given::Given;
 use crate::lookup::remembered::Lookups;
 use crate::nemochonk;
 pub use crate::pass::Zeros;
@@ -44,6 +45,26 @@ pub enum Saved {
 }
 
 impl Sequence {
+    /// Has the tokens of later passes enter as the rows of `given` at its positions, and as their embeddings at
+    /// all others.
+    pub fn give(&mut self, given: Given) {
+        match self {
+            Self::DeepSeek(sequence) => sequence.give(given),
+            Self::Qwen4(sequence) => sequence.give(given),
+            Self::NemoChonk(sequence) => sequence.give(given),
+        }
+    }
+
+    /// The rows that some of its tokens enter as.
+    #[must_use]
+    pub fn given(&self) -> &Given {
+        match self {
+            Self::DeepSeek(sequence) => sequence.given(),
+            Self::Qwen4(sequence) => sequence.given(),
+            Self::NemoChonk(sequence) => sequence.given(),
+        }
+    }
+
     /// The most tokens of a pass it takes back inside: a step's token and its drafts.
     #[must_use]
     pub fn back(&self) -> usize {

@@ -15,7 +15,7 @@ use crate::config::TimedModel;
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
 use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
-use crate::engine::{Counted, Holding, Learned, name};
+use crate::engine::{Counted, Encoding, Holding, Learned, name};
 use crate::experts::limits::SPARE;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
@@ -28,11 +28,13 @@ use crate::model_files::{
 };
 use crate::nemochonk;
 use crate::progress::{LoadProgress, Phase};
+use crate::prompt::pictures::Sight;
 use crate::quant::WeightType;
 use crate::qwen4;
 use crate::settings;
 use crate::tensors::of_experts;
-use crate::tokens::TokenCount;
+use crate::tokens::{TokenCount, TokenId};
+use crate::vision;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{error, fs, io, iter};
@@ -50,6 +52,12 @@ pub enum LoadError {
     Config(#[source] Failure),
     #[error("cannot open the drafter: {0}")]
     DrafterFile(#[source] FileError),
+    #[error("cannot open the image encoder: {0}")]
+    EncoderFile(#[source] FileError),
+    #[error(
+        "the image encoder is of another model: it makes rows of {out} values, and the model reads {dim}"
+    )]
+    EncoderWidth { out: usize, dim: usize },
     #[error(transparent)]
     Lora(#[from] LoraError),
     #[error("cannot read the expert profile {}: {source}", path.display())]
@@ -94,6 +102,14 @@ enum Architecture {
     DeepSeek(deepseek41::config::Config),
     Qwen4(qwen4::config::Config),
     NemoChonk(nemochonk::config::Config),
+}
+
+/// The file of an image encoder beside a model, which was looked through as the model was opened.
+struct Beside {
+    files: ModelFiles,
+    config: vision::config::Config,
+    /// The token of the model that stands for each row of a picture.
+    token: TokenId,
 }
 
 /// Reads an architecture's settings.
@@ -278,11 +294,42 @@ impl Architecture {
                     f16_products: halves,
                     ada: Answer::Acts,
                     fp8_products: fp8,
+                    mmproj: BLIND,
                 }
             }
-            Self::Qwen4(config) => drafting_itself(config.next.is_some(), [halves, fp8]),
+            Self::Qwen4(config) => Answers {
+                mmproj: match config.ple.picture {
+                    Some(_) => Answer::Acts,
+                    None => Answer::Cannot("the model's file names no token for a picture's rows"),
+                },
+                ..drafting_itself(config.next.is_some(), [halves, fp8])
+            },
             Self::NemoChonk(config) => drafting_itself(config.next, [halves, fp8]),
         })
+    }
+
+    /// The image encoder in the file at `path`, if one is given and the model can be shown pictures.
+    fn shown_by(&self, path: Option<&Path>) -> Result<Option<Beside>, LoadError> {
+        let (dim, token) = match self {
+            Self::Qwen4(config) => (config.dim, config.ple.picture),
+            Self::DeepSeek(_) | Self::NemoChonk(_) => return Ok(None),
+        };
+        let (Some(path), Some(token)) = (path, token) else {
+            return Ok(None);
+        };
+        let files = ModelFiles::open(path).map_err(LoadError::EncoderFile)?;
+        let encoder = vision::Encoder::open(&files);
+        let encoder = encoder.map_err(|err| LoadError::weights("image encoder", &files, err))?;
+        let config = encoder.config;
+        if config.out != dim {
+            let out = config.out;
+            return Err(LoadError::EncoderWidth { out, dim });
+        }
+        Ok(Some(Beside {
+            files,
+            config,
+            token,
+        }))
     }
 
     /// The network that drafts from the file at `path`, opened as `drafter`: beside the model, or
@@ -474,8 +521,13 @@ fn drafting_itself(has: bool, [halves, fp8]: [Answer; 2]) -> Answers {
         f16_products: halves,
         ada: Answer::Cannot("without --fp8-products only DeepSeek-V4.1 has kernels for Ada cards"),
         fp8_products: fp8,
+        mmproj: BLIND,
     }
 }
+
+// TODO: read the image encoders of DeepSeek-V4.1 and Mistral 5, Aether's in the model's own file.
+/// The answer on [`Asked::mmproj`] of a model whose image encoder yas does not run.
+const BLIND: Answer = Answer::Cannot("yas runs the image encoder of Qwen4's models alone");
 
 /// Says in the log what `--rounded-connections` did, which found `taken` matrices.
 fn tell_taken(taken: usize) {
@@ -507,6 +559,8 @@ pub struct Opened {
     architecture: Architecture,
     /// The file of a drafter beside the model.
     drafter: Option<ModelFiles>,
+    /// The image encoder beside the model.
+    encoder: Option<Beside>,
     /// The profile that places the experts.
     profile: Option<Profile>,
     /// What is asked that the model acts on.
@@ -526,6 +580,8 @@ pub struct Cards(pub Vec<Gpu>);
 pub struct Loaded<'a> {
     pub model: Model<'a>,
     pub drafter: Option<Drafter<'a>>,
+    /// What encodes the pictures that the model is shown.
+    pub encoding: Option<Encoding<'a>>,
     pub holding: Holding,
     /// The n-grams that text read most, where the model reads their rows from disk.
     pub remembered: Option<Remembered>,
@@ -614,6 +670,7 @@ impl Opened {
             }
             (None, _) => None,
         };
+        let encoder = architecture.shown_by(asked.mmproj.as_deref())?;
         architecture = architecture.stored_as(&files);
         if let Some(loras) = &loras {
             loras.fit(&files)?;
@@ -633,6 +690,7 @@ impl Opened {
             loras,
             architecture,
             drafter,
+            encoder,
             profile,
             asked,
             cards,
@@ -688,6 +746,13 @@ impl Opened {
     #[must_use]
     pub fn metadata(&self) -> &Metadata {
         self.files.metadata()
+    }
+
+    /// How the model is shown pictures, where it has an image encoder.
+    #[must_use]
+    pub fn sight(&self) -> Option<Sight> {
+        let encoder = self.encoder.as_ref()?;
+        Some(Sight::new(encoder.config.clone(), encoder.token))
     }
 
     /// The most tokens a conversation of the model holds, however much memory there is.
@@ -840,9 +905,13 @@ impl Opened {
             saved: self.asked.cache_ram,
             files: Bytes(files.map(|file| file.read_in_place().0).sum()),
         };
+        let encoder = self.encoder.as_ref();
+        let encoding =
+            encoder.map(|beside| Encoding::new(&beside.files, &beside.config, cards.first()));
         Ok(Loaded {
             model,
             drafter,
+            encoding,
             holding,
             remembered,
         })
@@ -850,7 +919,8 @@ impl Opened {
 
     /// Says which options the load made no use of, and which settings of its files.
     fn tell_unused(&self) {
-        for file in iter::once(&self.files).chain(&self.drafter) {
+        let encoder = self.encoder.iter().map(|beside| &beside.files);
+        for file in iter::once(&self.files).chain(&self.drafter).chain(encoder) {
             settings::tell_unread(file.metadata());
         }
         for tables in &self.asked.tables {

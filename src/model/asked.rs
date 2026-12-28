@@ -109,6 +109,8 @@ pub struct Asked {
     pub on_ada: OnAda,
     /// Whether the hyper-connections run in the copies rounded to 8 bits that the file holds.
     pub rounded_connections: bool,
+    /// The file of the image encoder that the model is shown pictures by.
+    pub mmproj: Option<PathBuf>,
     /// The memory of a running `share-weights` that keeps the weights.
     #[cfg(feature = "share-weights")]
     pub shared_weights: Option<PathBuf>,
@@ -163,6 +165,7 @@ pub(super) struct Answers {
     /// Without [`OnAda::fp8_products`], which acts by kernels of Ada's own for every model it acts on.
     pub ada: Answer,
     pub fp8_products: Answer,
+    pub mmproj: Answer,
 }
 
 /// What the start says of an option given that the model does not act on.
@@ -244,6 +247,7 @@ impl Asked {
                 fp8_products: fp8_products.is_some(),
             },
             cache_precision: precision.keep("--cache-precision", self.cache_precision, &mut notes),
+            mmproj: answers.mmproj.keep("--mmproj", self.mmproj, &mut notes),
             ..self
         };
         (asked, notes)

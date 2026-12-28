@@ -219,9 +219,8 @@ impl Profile {
 /// What was asked of the model that changes its speed, and what drafts for it.
 #[derive(Debug, PartialEq, Serialize)]
 struct Options {
-    tables: usize,
-    loras: usize,
-    expert_profile: bool,
+    #[serde(flatten)]
+    beside: Beside,
     expert_ram_bytes: Option<Bytes>,
     free_memory_bytes: Option<Bytes>,
     expert_bonus: Option<ExpertBonus>,
@@ -234,6 +233,15 @@ struct Options {
     #[serde(flatten)]
     on_ada: OnAda,
     rounded_connections: bool,
+}
+
+/// The files that go with those of the model.
+#[derive(Debug, PartialEq, Serialize)]
+struct Beside {
+    tables: usize,
+    loras: usize,
+    expert_profile: bool,
+    mmproj: bool,
 }
 
 /// The drafts the model decodes with.
@@ -273,6 +281,7 @@ impl Options {
             f16_products,
             on_ada,
             rounded_connections,
+            mmproj,
             #[cfg(feature = "share-weights")]
                 shared_weights: _,
         } = asked;
@@ -292,9 +301,12 @@ impl Options {
             }
         });
         Self {
-            tables: tables.len(),
-            loras: loras.len(),
-            expert_profile: expert_profile.is_some(),
+            beside: Beside {
+                tables: tables.len(),
+                loras: loras.len(),
+                expert_profile: expert_profile.is_some(),
+                mmproj: mmproj.is_some(),
+            },
             expert_ram_bytes: *expert_ram,
             free_memory_bytes: *free_memory,
             expert_bonus: *expert_bonus,

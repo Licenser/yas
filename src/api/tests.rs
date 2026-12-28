@@ -806,6 +806,21 @@ async fn bad_requests_are_refused_with_the_reason() {
     }
 }
 
+/// A picture makes a request larger than those of text get, and one for a model that sees none is refused for that.
+#[tokio::test]
+async fn a_request_holds_pictures_of_many_bytes() {
+    let image = json!({"url": format!("data:image/png;base64,{}", "A".repeat(3 << 20))});
+    let parts = json!([{"type": "image_url", "image_url": image}]);
+    let messages = json!([{"role": "user", "content": parts}]);
+    let (engine, _jobs) = handle(1000, 1);
+    let asked = chat(&json!({"messages": messages}));
+    let (status, error) = call(app(loaded(engine)), asked).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let error = json_of(&error);
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("image encoder"), "{message}");
+}
+
 /// What of a request has no effect comes beside the answer, in a stream's first chunk alone; a
 /// request that has its effect whole gets the answer by itself.
 #[tokio::test]

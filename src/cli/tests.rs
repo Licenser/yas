@@ -163,6 +163,8 @@ fn a_model_is_chosen_by_its_name() {
         "/m.gguf",
         "--drafter",
         "/d.gguf",
+        "--mmproj",
+        "/i.gguf",
         "--tables",
         "/t.gguf",
     ];
@@ -183,12 +185,16 @@ fn a_model_is_chosen_by_its_name() {
         assert_eq!(chosen.name, Some(name.clone()));
         assert_eq!(chosen.path, Path::new("/m.gguf"));
         let asked = chosen.options.asked();
-        (asked.drafts.unwrap().from, asked.tables)
+        (asked.drafts.unwrap().from, asked.mmproj, asked.tables)
     };
-    let (drafter, tables) = (DraftSource::File("/d.gguf".into()), vec!["/t.gguf".into()]);
-    assert_eq!(by_name(&[]), (drafter, tables.clone()));
-    let other = DraftSource::File("/e.gguf".into());
-    assert_eq!(by_name(&["--drafter", "/e.gguf"]), (other, tables));
+    let file = |path: &str| DraftSource::File(path.into());
+    let (encoder, tables) = (Some(PathBuf::from("/i.gguf")), vec!["/t.gguf".into()]);
+    let own = (file("/d.gguf"), encoder.clone(), tables.clone());
+    assert_eq!(by_name(&[]), own);
+    let other = (file("/e.gguf"), encoder, tables.clone());
+    assert_eq!(by_name(&["--drafter", "/e.gguf"]), other);
+    let other = (file("/d.gguf"), Some("/o.gguf".into()), tables);
+    assert_eq!(by_name(&["--mmproj", "/o.gguf"]), other);
     let full = ["yas", "run", "tiny", "--full-drafter-precision"];
     assert!(choose(&full, &installed).is_ok());
 
@@ -316,6 +322,8 @@ fn the_next_model_keeps_what_was_asked_of_the_machine() {
         "/first.gguf",
         "--drafter",
         "/d.gguf",
+        "--mmproj",
+        "/i.gguf",
         "--tables",
         "/t.gguf",
         "--expert-profile",
@@ -342,6 +350,7 @@ fn the_next_model_keeps_what_was_asked_of_the_machine() {
     };
     assert_eq!(plain.drafts, Some(own));
     assert_eq!((plain.tables, plain.expert_profile), (vec![], None));
+    assert_eq!(plain.mmproj, None);
     assert_eq!(
         plain.max_context.map(TokenCount::from),
         Some(TokenCount(8192))

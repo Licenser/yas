@@ -181,7 +181,7 @@ pub enum Manage {
         #[arg(long, required_unless_present = "lora_family")]
         model: Option<PathBuf>,
         #[command(flatten)]
-        parts: Parts,
+        parts: Box<Parts>,
         /// What the model is a version of, such as "Qwen4 35B"; the versions share their LoRAs. Without it, what
         /// `yas catalog` has the model under, or else the family there whose architecture and sizes it has.
         #[arg(long)]
@@ -191,7 +191,7 @@ pub enum Manage {
             long = "for",
             value_name = "FAMILY",
             requires = "lora",
-            conflicts_with_all = ["model", "tables", "chat_template", "drafter", "family"]
+            conflicts_with_all = ["model", "tables", "chat_template", "drafter", "mmproj", "family"]
         )]
         lora_family: Option<Family>,
     },
@@ -257,6 +257,11 @@ pub struct Parts {
     /// the model's own file, where it holds one.
     #[arg(long, env = "YAS_DRAFTER")]
     drafter: Option<PathBuf>,
+
+    /// The GGUF file of the model's image encoder, by which requests can show Qwen4's models pictures. It takes
+    /// memory only while pictures come.
+    #[arg(long, env = "YAS_MMPROJ")]
+    mmproj: Option<PathBuf>,
 }
 
 /// A LoRA on the command line.
@@ -538,6 +543,7 @@ impl Parts {
             drafter: self.drafter,
             tables: self.tables,
             chat_template: self.chat_template,
+            mmproj: self.mmproj,
             ..Entry::default()
         }
     }
@@ -593,6 +599,7 @@ impl Parts {
             f16_products: false,
             on_ada: OnAda::default(),
             rounded_connections: false,
+            mmproj: self.mmproj.clone(),
             #[cfg(feature = "share-weights")]
             shared_weights: None,
         }
@@ -618,6 +625,7 @@ impl Parts {
             lora: given(self.lora, args(entry.lora)),
             chat_template: self.chat_template.or(entry.chat_template),
             drafter: self.drafter.or(entry.drafter),
+            mmproj: self.mmproj.or(entry.mmproj),
         }
     }
 }
@@ -659,12 +667,14 @@ impl ModelOptions {
             lora,
             chat_template,
             drafter,
+            mmproj,
         } = &self.parts;
         let given = [
             (!tables.is_empty(), "--tables"),
             (!lora.is_empty(), "--lora"),
             (chat_template.is_some(), "--chat-template"),
             (drafter.is_some(), "--drafter"),
+            (mmproj.is_some(), "--mmproj"),
             (self.expert_profile.is_some(), "--expert-profile"),
         ];
         let mut given = given.into_iter().filter(|(given, _)| *given);
@@ -754,6 +764,7 @@ impl ModelOptions {
             f16_products: self.f16_products,
             on_ada: self.on_ada.into(),
             rounded_connections: self.rounded_connections,
+            mmproj: self.parts.mmproj.clone(),
             #[cfg(feature = "share-weights")]
             shared_weights: self.shared_weights.clone(),
         }

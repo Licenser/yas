@@ -8,7 +8,7 @@ use super::patches::Patches;
 use super::places::{Turns, nearest};
 use super::{Block, Encoder, LayerNorm, Linear};
 use crate::backend::Vision;
-use crate::gpu::{Buffer, Function, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice};
+use crate::gpu::{Buffer, Bytes, Function, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice};
 use crate::matrix::Matrix;
 use crate::rows::{self, RowKernels, int, spread};
 use crate::weights::Weights;
@@ -397,6 +397,15 @@ impl<'g> GpuEncoder<'g> {
             kernels,
             config,
         })
+    }
+
+    /// The memory that encoding `patches` patches takes beside the encoder of `config`, a little more than it is.
+    #[must_use]
+    pub fn work(config: &Config, patches: usize) -> Bytes {
+        let (dim, part) = (config.dim, patches.min(AT_ONCE));
+        // The rows and the heads of all patches, and what the products of a part of them read and write.
+        let all = patches * dim * (size_of::<f32>() + 3 * size_of::<f16>());
+        Bytes(all + part * (4 * dim + 2 * config.hidden) * size_of::<f32>())
     }
 
     /// The rows that the tokens of the picture in `patches` enter the model as, one after another.

@@ -34,6 +34,7 @@ pub fn nothing() -> Asked {
         f16_products: false,
         on_ada: OnAda::default(),
         rounded_connections: false,
+        mmproj: None,
         #[cfg(feature = "share-weights")]
         shared_weights: None,
     }
@@ -75,17 +76,18 @@ proptest! {
     /// What a model cannot act on of what is asked is left out and told once by the option's name, and
     /// what it acts on is kept as given. No option asks for the model's own layer, only for its precision.
     #[test]
-    fn each_option_is_acted_on_or_told(acts in any::<[bool; 7]>(), own in any::<bool>(), full in any::<bool>()) {
+    fn each_option_is_acted_on_or_told(acts in any::<[bool; 8]>(), own in any::<bool>(), full in any::<bool>()) {
         let from = if own { DraftSource::Own } else { DraftSource::File("drafter".into()) };
         let asked = Asked {
             drafts: Some(Drafts { from, full_precision: full, card: Some(Ordinal(2)) }),
             cache_precision: Some(Precision::Bytes),
             f16_products: true,
             on_ada: OnAda { kernels: true, fp8_products: true },
+            mmproj: Some("encoder".into()),
             ..nothing()
         };
         let given = acts.map(|acts| if acts { Answer::Acts } else { Answer::Cannot("why") });
-        let [drafter, draft_card, own_drafts, cache_precision, f16_products, ada, fp8_products] = given;
+        let [drafter, draft_card, own_drafts, cache_precision, f16_products, ada, fp8_products, mmproj] = given;
         let answers = Answers {
             drafter,
             draft_card,
@@ -94,9 +96,10 @@ proptest! {
             f16_products,
             ada,
             fp8_products,
+            mmproj,
         };
         let (kept, notes) = asked.clone().within(answers, CONTEXT);
-        let [file, card, itself, precision, products, own_kernels, fp8] = acts;
+        let [file, card, itself, precision, products, own_kernels, fp8, encoder] = acts;
         // Products in FP8 are kernels of Ada's own.
         let own_kernels = own_kernels || fp8;
         let drafting = if own { itself } else { file };
@@ -107,6 +110,7 @@ proptest! {
         prop_assert_eq!(kept.drafts, drafts);
         prop_assert_eq!(kept.cache_precision, precision.then_some(Precision::Bytes));
         prop_assert_eq!(kept.f16_products, products);
+        prop_assert_eq!(kept.mmproj, encoder.then(|| "encoder".into()));
         prop_assert_eq!(kept.on_ada, OnAda { kernels: own_kernels, fp8_products: fp8 });
         let source = if own { "--full-drafter-precision" } else { "--drafter" };
         let options = [
@@ -116,6 +120,7 @@ proptest! {
             (fp8, "--fp8-products"),
             (own_kernels, "--ada"),
             (precision, "--cache-precision"),
+            (encoder, "--mmproj"),
         ];
         let named: Vec<_> = notes.iter().map(|note| note.option).collect();
         let missed: Vec<_> = options.iter().filter(|(acts, _)| !acts).map(|(_, o)| *o).collect();
@@ -133,6 +138,7 @@ const ON_ALL: Answers = Answers {
     f16_products: Answer::Acts,
     ada: Answer::Acts,
     fp8_products: Answer::Acts,
+    mmproj: Answer::Acts,
 };
 
 /// Products in FP8 asked for without the kernels that make them do nothing, and the start names the option they need.
