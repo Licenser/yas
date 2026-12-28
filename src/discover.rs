@@ -5,7 +5,8 @@ mod tests;
 
 use crate::catalog::{self, Catalogs, Item, Offer};
 use crate::cli::Parts;
-use crate::installed::{Entry, Installed, InstalledError, ModelName};
+use crate::installed::{Entry, Family, Installed, InstalledError, ModelName};
+use crate::lora;
 use crate::model::load::{Kind, Lack, LoadError, Opened};
 use crate::model_files::{in_container, names_in, shard_name, shard_paths};
 use rayon::prelude::*;
@@ -63,9 +64,36 @@ pub struct Discovered<'a> {
     pub models: Vec<Found<'a>>,
     /// The installed models that nothing drafted for, with what does now.
     pub drafted: Vec<(ModelName, Entry)>,
+    /// The other installed models that were of no family, with the one they are of.
+    pub joined: Vec<(ModelName, Entry)>,
     /// The other models that are installed already.
     pub there: Vec<(ModelName, PathBuf)>,
     pub unused: Vec<(PathBuf, Unused)>,
+}
+
+impl Discovered<'_> {
+    /// Gives each model without a family the one that its files show.
+    fn join(&mut self, installed: &Installed, catalogs: &Catalogs) -> Result<(), InstalledError> {
+        let new = self.models.par_iter_mut().map(|found| &mut found.entry);
+        let drafted = self.drafted.par_iter_mut().map(|(_, entry)| entry);
+        let alone = new.chain(drafted).filter(|entry| entry.family.is_none());
+        alone.try_for_each(|entry| {
+            entry.family = family_of(entry, installed, catalogs)?;
+            Ok::<_, InstalledError>(())
+        })?;
+        let joined = self.there.par_iter().map(|(name, _)| {
+            let entry = installed.find(name)?;
+            let Some(mut entry) = entry.filter(|entry| entry.family.is_none()) else {
+                return Ok(None);
+            };
+            entry.family = family_of(&entry, installed, catalogs)?;
+            Ok(entry.family.is_some().then(|| (name.clone(), entry)))
+        });
+        let joined = joined.collect::<Result<Vec<_>, InstalledError>>()?;
+        self.joined = joined.into_iter().flatten().collect();
+        (self.there).retain(|(name, _)| self.joined.iter().all(|(joined, _)| joined != name));
+        Ok(())
+    }
 }
 
 /// Does `work` without a word in the log.
@@ -183,7 +211,42 @@ pub fn discover<'a>(
     let rest = parts.chain(drafters);
     (discovered.unused).extend(rest.filter(|(path, _)| !used.contains(&real(path))));
     discovered.unused.sort_by(|(a, _), (b, _)| a.cmp(b));
+    discovered.join(installed, catalogs)?;
     Ok(discovered)
+}
+
+/// The family of the model of `entry`: the one that `catalogs` have its file in, or else the one whose shape it has. It
+/// is of none where a LoRA `installed` for that family does not fit it.
+///
+/// # Errors
+///
+/// [`InstalledError`] when what is installed cannot be read.
+pub fn family_of(
+    entry: &Entry,
+    installed: &Installed,
+    catalogs: &Catalogs,
+) -> Result<Option<Family>, InstalledError> {
+    let Ok(opened) = open(entry) else {
+        return Ok(None);
+    };
+    let listed = catalogs.of(&entry.model).next();
+    let listed = listed.map(|offer| &offer.family.name);
+    let shown = || catalogs.family_of(opened.metadata(), &entry.model);
+    let Some(family) = listed.or_else(shown) else {
+        return Ok(None);
+    };
+    let family = installed.family(family)?.unwrap_or(family.clone());
+    let loras = installed.lora_entries()?;
+    let mut its = (loras.into_iter()).filter(|(_, lora)| lora.family == family);
+    let fit = its.all(|(_, lora)| {
+        let mut entry = entry.clone();
+        entry.lora.push(lora::Source {
+            path: lora.lora,
+            scale: lora.scale,
+        });
+        open(&entry).is_ok()
+    });
+    Ok(fit.then_some(family))
 }
 
 /// The file itself that `path` leads to.

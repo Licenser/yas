@@ -183,7 +183,7 @@ pub enum Manage {
         #[command(flatten)]
         parts: Parts,
         /// What the model is a version of, such as "Qwen4 35B"; the versions share their LoRAs. Without it, what
-        /// `yas catalog` has the model under, if it does.
+        /// `yas catalog` has the model under, or else the family there whose architecture and sizes it has.
         #[arg(long)]
         family: Option<Family>,
         /// The family of installed models that the LoRA of --lora is for, which installs it by itself.
@@ -201,7 +201,8 @@ pub enum Manage {
     Models,
     /// Installs the models found in a folder and those within it, each with the drafter and tables there that go with
     /// it. A model of the catalog goes by its name there, any other by its file's. One that is installed already stays
-    /// as it is, but gets a drafter if nothing drafts for it.
+    /// as it is, but gets a drafter if nothing drafts for it, and a family if it has none and one of the catalog has
+    /// its architecture and sizes.
     Discover {
         /// The folder to look in; by default that of --model-folder.
         folder: Option<PathBuf>,

@@ -1,6 +1,8 @@
 # The models and LoRAs tested with yas, as [<family>.model.<name>] and [<family>.lora.<name>]. The first file of a
 # model is the one yas opens, and `drafter` and `tables` name those of its family that it was tested with. A LoRA goes
-# with every model of its family, and `does` tells what for. `own-drafts` has yas 0.3.7 and older draft with the layer in
+# with every model of its family, and `does` tells what for. The `shape` of a family is what the files of its models
+# tell alike, by which yas knows those that are not listed: the width is that of a token's embedding, and `named` is in
+# the files' names where another release has the same shape. `own-drafts` has yas 0.3.7 and older draft with the layer in
 # the model's own file.
 
 [deepseek-v41-flash-1214]
@@ -8,6 +10,7 @@ name = "DeepSeek V4.1 Flash 1214"
 trained-by = "DeepSeek"
 license = "MIT"
 context = 1048576
+shape = { architecture = "deepseek41", width = 5120, experts = 384, named = "1214" }
 
 [deepseek-v41-flash-1214.model.gsq-rco-iq2-xxs]
 name = "GSQ-RCO IQ2_XXS"
@@ -50,6 +53,7 @@ name = "Mistral 5 Nano"
 trained-by = "Mistral AI"
 license = "Mistral 5 ecosystem open-weight"
 context = 1048576
+shape = { architecture = "nemochonk", width = 3072, experts = 512 }
 
 [mistral-5-nano.model.compact]
 name = "Compact"
@@ -138,6 +142,7 @@ name = "Qwen3.8 Flash Next"
 trained-by = "Qwen"
 license = "Qwen Community 1.0"
 context = 262144
+shape = { architecture = "qwen4exp", width = 2560, experts = 512 }
 
 [qwen38-flash-next.model.ud-iq2-xs]
 name = "UD-IQ2_XS"
@@ -166,6 +171,7 @@ name = "Qwen4 35B"
 trained-by = "Qwen"
 license = "Apache 2.0"
 context = 1048576
+shape = { architecture = "qwen4exp", width = 2048, experts = 256 }
 
 [qwen4-35b.model.ud-q4-k-xl]
 name = "UD-Q4_K_XL"

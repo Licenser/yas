@@ -110,9 +110,30 @@ fn a_file_written_by_hand_stays_so_with_a_drafter() {
         let mut entry = installed.find(&name("mine")).unwrap().unwrap();
         entry.drafter = Some("/d.gguf".into());
         entry.about.bytes = Some(9);
-        installed.draft(&name("mine"), entry).unwrap();
+        installed.complete(&name("mine"), entry).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text, format!("{mine}drafter = \"/d.gguf\"\n{after}"));
+    }
+}
+
+/// A model gets a family where its file names none, and keeps the one that is there.
+#[test]
+fn a_file_written_by_hand_keeps_its_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = Installed(dir.path().to_owned());
+    fs::create_dir(dir.path().join("models")).unwrap();
+    let path = installed.path(&name("mine"));
+    for (family, after) in [
+        ("", "family = \"M\"\n"),
+        ("family = \"N\" # mine\n", "family = \"N\" # mine\n"),
+    ] {
+        let model = "model = \"m.gguf\"\n";
+        fs::write(&path, format!("{model}{family}")).unwrap();
+        let mut entry = installed.find(&name("mine")).unwrap().unwrap();
+        entry.family = Some("M".parse().unwrap());
+        installed.complete(&name("mine"), entry).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{model}{after}"));
     }
 }
 

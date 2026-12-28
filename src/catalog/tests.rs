@@ -2,6 +2,8 @@ use super::{
     Catalog, CatalogError, Catalogs, Fault, File, Hex, Item, Key, Repo, RepoPath, Sha256, size,
 };
 use crate::installed::About;
+use crate::model_files::fixture::model;
+use crate::model_files::{ModelFiles, Value};
 use proptest::prelude::*;
 use semver::Version;
 use std::collections::HashMap;
@@ -57,6 +59,7 @@ fn the_built_in_catalog_is_sound() {
     let yas = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     let mut known = HashMap::<String, &File>::new();
     for family in catalog.families.values() {
+        assert!(family.shape.is_some(), "{}", family.name);
         let models = (family.models.iter()).map(|(key, model)| (key, &model.yas));
         let loras = (family.loras.iter()).map(|(key, lora)| (key, &lora.yas));
         for (key, its) in models.chain(loras) {
@@ -129,6 +132,61 @@ fn a_model_is_known_by_its_first_file() {
     };
     offer.tell(&mut about);
     assert_eq!(about, expected);
+}
+
+/// A file that no catalog has is of the family whose architecture and sizes it states, and of none where a name is
+/// asked for that it lacks or where families are alike.
+#[test]
+fn a_family_is_known_by_its_shape() {
+    let shaped = |more: &str| {
+        let shape = format!("context = 8\nshape = {{ architecture = \"a\", width = 4{more} }}");
+        one_of_each("").replace("context = 8", &shape)
+    };
+    let file = |architecture: &str, width, experts: Option<u32>| {
+        let sizes = [("embedding_length", Some(width)), ("expert_count", experts)];
+        let sizes = sizes
+            .into_iter()
+            .filter_map(|(key, size)| Some((format!("{architecture}.{key}"), Value::U32(size?))));
+        let name = Value::String(architecture.to_owned());
+        let settings = [("general.architecture".to_owned(), name)];
+        model(&settings.into_iter().chain(sizes).collect::<Vec<_>>(), &[])
+    };
+    let of = |catalogs: &Catalogs, file: &ModelFiles| {
+        let family = catalogs.family_of(file.metadata(), Path::new("/1214/m-0901.gguf"));
+        family.map(ToString::to_string)
+    };
+    let large = Some("Large M".to_owned());
+    let one = |more: &str| catalogs(&[(None, &shaped(more))]);
+    let experts = one(", experts = 2");
+    assert_eq!(of(&experts, &file("a", 4, Some(2))), large);
+    for other in [
+        file("b", 4, Some(2)),
+        file("a", 5, Some(2)),
+        file("a", 4, Some(3)),
+        file("a", 4, None),
+    ] {
+        assert_eq!(of(&experts, &other), None);
+    }
+    let dense = file("a", 4, None);
+    assert_eq!(of(&one(""), &dense), large);
+    assert_eq!(of(&one(", named = \"0901\""), &dense), large);
+    assert_eq!(
+        of(&one(", named = \"1214\""), &dense),
+        None,
+        "its folder's name"
+    );
+    assert_eq!(of(&catalogs(&[(None, &one_of_each(""))]), &dense), None);
+    let own = shaped("");
+    let same = own.replace("Large M", "large m");
+    let other = own.replace("Large M", "N");
+    assert_eq!(
+        of(&catalogs(&[(None, &own), (Some("b"), &same)]), &dense),
+        large
+    );
+    assert_eq!(
+        of(&catalogs(&[(None, &own), (Some("b"), &other)]), &dense),
+        None
+    );
 }
 
 /// A name leads to the model or the LoRA that the catalog has by it, and any other to nothing.

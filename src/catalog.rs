@@ -8,6 +8,7 @@ pub use sources::{Lack, Place, Source, SourceError, Sources};
 
 use crate::gpu::Bytes;
 use crate::installed::{self, About, ModelName};
+use crate::model_files::Metadata;
 use crate::tokens::TokenCount;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -212,6 +213,36 @@ pub struct Lora {
     pub yas: Releases,
 }
 
+/// What the files of a family's models tell alike.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Shape {
+    pub architecture: String,
+    /// The numbers of a token's embedding.
+    pub width: u64,
+    /// The experts of a layer, where it has any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experts: Option<u64>,
+    /// What the files' names hold, where another release has the same sizes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named: Option<String>,
+}
+
+impl Shape {
+    /// Whether it is that of the model with `metadata` whose first file is `file`.
+    fn is_of(&self, metadata: &Metadata, file: &Path) -> bool {
+        let size = |key| metadata.u64(&format!("{}.{key}", self.architecture)).ok();
+        let holds = |text: &String| {
+            let name = file.file_name();
+            name.is_some_and(|name| name.to_string_lossy().contains(text))
+        };
+        metadata.str("general.architecture").ok() == Some(&self.architecture)
+            && size("embedding_length") == Some(self.width)
+            && size("expert_count") == self.experts
+            && self.named.as_ref().is_none_or(holds)
+    }
+}
+
 /// The versions of one trained model, and what goes with each of them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -221,6 +252,9 @@ pub struct Family {
     pub license: String,
     /// The most tokens of a conversation.
     pub context: TokenCount,
+    /// What tells its models that the catalog does not have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Shape>,
     #[serde(default, rename = "model", skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<Key, Model>,
     #[serde(default, rename = "lora", skip_serializing_if = "BTreeMap::is_empty")]
@@ -493,6 +527,18 @@ impl Catalogs {
     pub fn named(&self, name: &ModelName) -> Option<Offer<'_>> {
         let mut offers = self.offers().into_iter().flat_map(|(_, offers)| offers);
         offers.find(|offer| offer.name == *name)
+    }
+
+    /// The family that the model with `metadata` whose first file is `file` has the shape of, if it is one alone.
+    #[must_use]
+    pub fn family_of(&self, metadata: &Metadata, file: &Path) -> Option<&installed::Family> {
+        let families = (self.0.values()).flat_map(|catalog| catalog.families.values());
+        let mut alike = families.filter(|family| {
+            let shape = family.shape.as_ref();
+            shape.is_some_and(|shape| shape.is_of(metadata, file))
+        });
+        let first = &alike.next()?.name;
+        alike.all(|other| other.name.is(first)).then_some(first)
     }
 
     /// The models that yas opens `file` for, those of yas's own catalog first, going by the file's name and size.

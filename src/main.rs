@@ -247,12 +247,22 @@ fn manage(asked: Manage, console: &Console) -> Result<(), StartError> {
             let catalogs = Catalogs::built_in()?;
             let known = catalogs.of(&model).next();
             let entry = parts.found(&installed, None)?.entry(model);
+            let shown = match (&family, &known) {
+                (None, None) => discover::family_of(&entry, &installed, &catalogs)?,
+                _ => None,
+            };
+            let family = family.or(shown.clone());
             let path = add(&installed, &name, entry, family, known.as_ref())?;
             if let Some(offer) = known {
                 println!(
                     "the catalog has it as {} {}",
                     offer.family.name,
                     offer.own().name
+                );
+            }
+            if let Some(family) = shown {
+                println!(
+                    "it is installed as a version of {family}, whose architecture and sizes it has"
                 );
             }
             println!("installed {name} in {}", path.display());
@@ -360,12 +370,12 @@ fn add(
     Ok(installed.add(name, entry)?)
 }
 
-/// Lets the installed model `name` draft with what `entry` has for it.
+/// Gives the installed model `name` what `entry` has for it and its file lacks.
 fn complete(installed: &Installed, name: &ModelName, mut entry: Entry) -> Result<(), StartError> {
     let family = entry.family(name);
     let (opened, _) = open(entry.clone())?;
     entry.about = About::read(&family, opened.metadata(), opened.context(), opened.paths());
-    Ok(installed.draft(name, entry)?)
+    Ok(installed.complete(name, entry)?)
 }
 
 /// Installs the LoRA `entry` as `name`, once each installed model of its family is found to take it.
@@ -445,7 +455,8 @@ fn list(installed: &Installed) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Installs the models in `folder`, lets those installed before draft, and says what became of each file there.
+/// Installs the models in `folder`, gives those installed before the drafter and the family they lack, and says what
+/// became of each file there.
 fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result<(), StartError> {
     tracing::info!("looking for models in {}", folder.display());
     let found = discover::discover(folder, installed, catalogs)?;
@@ -461,19 +472,29 @@ fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result
         let drafter = drafter.map(|path| format!("\n    drafter {}", within(path)));
         let tables = entry.tables.iter();
         let tables = tables.map(|path| format!("\n    tables {}", within(path)));
-        let files: String = own.into_iter().chain(drafter).chain(tables).collect();
-        within(&entry.model) + &files
+        let family = entry.family.iter();
+        let family = family.map(|family| format!("\n    family {family}"));
+        let rest: String = (own.into_iter().chain(drafter).chain(tables))
+            .chain(family)
+            .collect();
+        within(&entry.model) + &rest
     };
     let (mut new, mut drafted, mut unused) = (Vec::new(), Vec::new(), Vec::new());
     for (name, entry) in found.drafted {
         drafted.push((name.to_string(), told(&entry, false)));
         silently(|| complete(installed, &name, entry))?;
     }
+    let mut joined = Vec::new();
+    for (name, entry) in found.joined {
+        joined.extend((entry.family.as_ref()).map(|family| (name.to_string(), family.to_string())));
+        installed.complete(&name, entry)?;
+    }
     let added = found.models.into_par_iter().map(|model| {
         let told = told(&model.entry, model.itself);
         let path = within(&model.entry.model);
         let offer = model.offer.as_ref();
-        match silently(|| add(installed, &model.name, model.entry, None, offer)) {
+        let family = model.entry.family.clone();
+        match silently(|| add(installed, &model.name, model.entry, family, offer)) {
             Ok(_) => Ok((model.name.to_string(), told)),
             Err(err) => Err((path, err.to_string())),
         }
@@ -496,6 +517,7 @@ fn discover(installed: &Installed, folder: &Path, catalogs: &Catalogs) -> Result
     for (title, rows) in [
         ("installed", new),
         ("drafting from now on", drafted),
+        ("of a family from now on", joined),
         ("installed before", there.collect()),
         ("left out", unused),
     ] {

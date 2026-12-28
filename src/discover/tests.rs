@@ -1,7 +1,7 @@
 use super::{Discovered, Unused, discover, files, name_of, with_drafter};
 use crate::catalog::Catalogs;
 use crate::catalog::tests::catalogs;
-use crate::installed::{Entry, Installed};
+use crate::installed::{Entry, Family, Installed, LoraEntry};
 use crate::model::load::tests::split;
 use crate::model_files::ModelFiles;
 use crate::model_files::fixture::{model, parts};
@@ -265,6 +265,56 @@ fn an_installed_model_gets_a_drafter() {
     install("drafting", drafting);
     let keeps = found();
     assert!(keeps.drafted.is_empty() && keeps.there.len() == 2);
+}
+
+/// A model that no catalog has gets the family whose shape it has, also once it is installed, unless it has one or a
+/// LoRA of that family does not fit it.
+#[test]
+fn a_model_gets_the_family_of_its_shape() {
+    let place = Place::new();
+    let [trunk, ..] = qwen4();
+    place.write("q.gguf", &trunk);
+    for file in ["known.gguf", "d.gguf", "t.gguf"] {
+        fs::write(place.path(&format!(".else/{file}")), "").unwrap();
+    }
+    let text = place.catalog([".else/known.gguf", ".else/d.gguf", ".else/t.gguf"]);
+    let size = |key: &str| trunk.metadata().u64(&format!("qwen4exp.{key}")).unwrap();
+    let (width, experts) = (size("embedding_length"), size("expert_count"));
+    let shape = format!(
+        "context = 8\nshape = {{ architecture = \"qwen4exp\", width = {width}, experts = {experts} }}\n"
+    );
+    let catalogs = catalogs(&[(None, &text.replace("context = 8\n", &shape))]);
+    let found = || discover(place.dir.path(), &place.installed, &catalogs).unwrap();
+    let family = |text: &str| Some(text.parse::<Family>().unwrap());
+    assert_eq!(found().models[0].entry.family, family("M"));
+
+    let entry = |family: Option<Family>| Entry {
+        model: place.path("q.gguf"),
+        family,
+        ..Entry::default()
+    };
+    let name = "q".parse().unwrap();
+    let install = |its| place.installed.add(&name, entry(its)).unwrap();
+    install(family("mine"));
+    assert!(found().joined.is_empty() && found().there.len() == 1);
+    place.installed.remove(&name).unwrap();
+    install(None);
+    let joins = found();
+    assert_eq!(joins.joined, [(name, entry(family("M")))]);
+    assert_eq!(joins.there, []);
+
+    let other = lora::fixture::settings("nemochonk", None);
+    let unfit = lora::fixture::source(&other, &[], 1.0);
+    let lora = LoraEntry {
+        lora: unfit.path,
+        scale: unfit.scale,
+        family: "M".parse().unwrap(),
+    };
+    place
+        .installed
+        .add_lora(&"l".parse().unwrap(), lora)
+        .unwrap();
+    assert!(found().joined.is_empty() && found().there.len() == 1);
 }
 
 /// A model has the same drafter whether its own folder is looked through or one around it.
