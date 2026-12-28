@@ -1,9 +1,11 @@
 use super::{
-    Cpu, Cpus, Crew, Told, engine, keep_engine_core, leave_engine_core, leave_engine_threads,
+    Cpu, Cpus, Crew, Told, engine, interrupted, keep_engine_core, leave_engine_core,
+    leave_engine_threads,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
+use std::fs;
 use std::iter;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -21,7 +23,12 @@ fn cpus_of(cores: &[core_affinity::CoreId]) -> Vec<Cpu> {
 
 fn told(cpu: usize, core: usize, speed: usize) -> Told {
     let (cpu, core) = (Cpu(cpu), Cpu(core));
-    Told { cpu, core, speed }
+    Told {
+        cpu,
+        core,
+        speed,
+        interrupted: false,
+    }
 }
 
 /// The engine thread keeps the first of cores alike, and the fastest where they differ.
@@ -34,6 +41,51 @@ fn the_engine_thread_keeps_the_fastest_core() {
     let differing = [told(0, 0, 400), told(1, 1, 1024), told(2, 2, 1024)];
     assert_eq!(engine(&differing).engine, Cpu(1));
     assert_eq!(engine(&differing).crew, cpus(&[2, 0]));
+}
+
+/// A thread keeps off the CPU that a GPU interrupts where its core has another, and the engine thread off such a core
+/// where another is as fast; the crew has a thread on each core all the same.
+#[test]
+fn threads_keep_off_the_cpus_that_gpus_interrupt() {
+    let of = |cpu, core, interrupted| Told {
+        interrupted,
+        ..told(cpu, core, 1024)
+    };
+    let among = |told: &[Told]| Cpus::among(told, 8).unwrap();
+    let siblings = [(0, 0, true), (1, 1, false), (2, 0, false), (3, 1, false)];
+    let siblings = among(&siblings.map(|(cpu, core, interrupted)| of(cpu, core, interrupted)));
+    assert_eq!((siblings.engine, siblings.crew), (Cpu(1), cpus(&[2])));
+    let single = among(&[of(0, 0, true), of(1, 1, false), of(2, 2, true)]);
+    assert_eq!((single.engine, single.crew), (Cpu(1), cpus(&[0, 2])));
+}
+
+/// The CPUs that serve a GPU's interrupts are those told of its messages, not those of other devices, and none where
+/// the system tells nothing.
+#[test]
+fn a_gpu_tells_the_cpus_it_interrupts() {
+    let folder = tempfile::tempdir().unwrap();
+    let (devices, interrupts) = (folder.path().join("devices"), folder.path().join("irq"));
+    assert!(interrupted(&devices, &interrupts).is_empty());
+    let served = [
+        ("gpu", "0x030200", 40, "17"),
+        ("gpu", "0x030200", 41, "19-20"),
+        ("disk", "0x010802", 42, "3"),
+    ];
+    for (device, class, irq, cpus) in served {
+        let device = devices.join(device);
+        fs::create_dir_all(device.join("msi_irqs")).unwrap();
+        fs::write(device.join("class"), format!("{class}\n")).unwrap();
+        fs::write(device.join("msi_irqs").join(irq.to_string()), "msi\n").unwrap();
+        let of = interrupts.join(irq.to_string());
+        fs::create_dir_all(&of).unwrap();
+        fs::write(of.join("effective_affinity_list"), format!("{cpus}\n")).unwrap();
+    }
+    // One whose interrupt has no folder.
+    fs::write(devices.join("gpu/msi_irqs/43"), "msi\n").unwrap();
+    assert_eq!(
+        interrupted(&devices, &interrupts),
+        cpus(&[17, 19, 20]).into_iter().collect()
+    );
 }
 
 /// This machine tells its CPUs, and the engine's are among those the process may use.
@@ -74,10 +126,11 @@ fn a_thread_the_engine_starts_leaves_its_core() {
 }
 
 /// The CPUs of up to 16 cores of one or two siblings, numbered together or apart, some of them
-/// faster, of which the process may use any.
+/// faster, some CPUs interrupted by a GPU, of which the process may use any.
 fn topology() -> impl Strategy<Value = Vec<Told>> {
     let shape = (1_usize..16, 1_usize..3, any::<bool>());
-    (shape, vec((any::<bool>(), 1_usize..3), 32), any::<u32>()).prop_map(|(shape, of, order)| {
+    let of = vec((any::<bool>(), 1_usize..3, any::<bool>()), 32);
+    (shape, of, any::<u32>()).prop_map(|(shape, of, order)| {
         let (cores, smt, interleaved) = shape;
         let number = |core: usize, thread: usize| {
             if interleaved {
@@ -87,7 +140,10 @@ fn topology() -> impl Strategy<Value = Vec<Told>> {
             }
         };
         let all = (0..cores).flat_map(|core| (0..smt).map(move |thread| (core, thread)));
-        let all = all.map(|(core, thread)| told(number(core, thread), number(core, 0), of[core].1));
+        let all = all.map(|(core, thread)| Told {
+            interrupted: of[number(core, thread)].2,
+            ..told(number(core, thread), number(core, 0), of[core].1)
+        });
         let mut told: Vec<Told> = all.filter(|told| of[told.cpu.0].0).collect();
         told.sort_by_key(|told| told.cpu.0.wrapping_mul(order as usize | 1) % 37);
         told
@@ -118,9 +174,12 @@ proptest! {
         for (told_first, next) in taken.iter().zip(&taken[1..]) {
             prop_assert!(told_first.speed >= next.speed, "the fastest first");
         }
-        let lowest = |told: &&Told| told.core == taken[0].core;
-        prop_assert_eq!(told.iter().filter(lowest).map(|told| told.cpu).min(), Some(engine));
-        let apart = told.iter().filter(|told| !lowest(told)).map(|told| told.cpu);
+        for taken in &taken {
+            let its = told.iter().filter(|told| told.core == taken.core);
+            let first = its.min_by_key(|told| (told.interrupted, told.cpu));
+            prop_assert_eq!(first, Some(taken), "the lowest that no GPU interrupts");
+        }
+        let apart = told.iter().filter(|told| told.core != taken[0].core).map(|told| told.cpu);
         prop_assert_eq!(elsewhere, apart.collect::<Vec<_>>(), "all but the engine's core");
     }
 }

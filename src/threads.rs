@@ -10,7 +10,7 @@ use crate::instructions;
 use crate::timings::Timings;
 use std::cell::Cell;
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hint::spin_loop;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -51,6 +51,8 @@ struct Told {
     core: Cpu,
     /// How fast it is beside the others, in no unit.
     speed: usize,
+    /// Whether it serves the interrupts of a GPU, which stop the thread that runs on it.
+    interrupted: bool,
 }
 
 /// The CPUs the engine's threads keep to, each on a core of its own.
@@ -66,29 +68,30 @@ impl Cpus {
     /// The CPUs of this machine for the process, as many as it may keep busy.
     fn of_machine() -> Result<Self, ThreadsError> {
         let allowed = core_affinity::get_core_ids().ok_or(ThreadsError::NoCpus)?;
+        // TODO: tell them again once the cards are open, as a driver may ask for its interrupts only then and irqbalance may move them.
+        let interrupted = interrupted(Path::new("/sys/bus/pci/devices"), Path::new("/proc/irq"));
         let told = (allowed.iter())
-            .map(|core| Told::of(Cpu(core.id)))
+            .map(|core| Told::of(Cpu(core.id), &interrupted))
             .collect::<Result<Vec<_>, _>>()?;
         // A control group may grant less time than its CPUs have.
         let most = thread::available_parallelism().map_or(told.len(), usize::from);
         Self::among(&told, most).ok_or(ThreadsError::NoCpus)
     }
 
-    /// The lowest CPU of each core of `told`, the fastest cores first and at most `most`: the first
-    /// is the engine thread's. `None` without a CPU.
+    /// A CPU of each core of `told`, the lowest that no GPU interrupts where there is one, the fastest cores first and
+    /// at most `most`: the first is the engine thread's. `None` without a CPU.
     // TODO: have yas time a second thread on each core, which some weight types gain by and others lose by.
     // TODO: have yas time a launch from each core for the engine thread's: a Threadripper 3960X launches to an A40 in 2.10 us from CPUs 6 to 11 and 2.14 from CPU 0, at most 0.04 ms a token on Flash-Next (calculated).
-    // TODO: leave out the cores that serve the GPU's interrupts: under 0.02 ms a token less on DeepSeek (calculated).
     fn among(told: &[Told], most: usize) -> Option<Self> {
         let mut cores: BTreeMap<Cpu, Told> = BTreeMap::new();
         for told in told {
             let first = cores.entry(told.core).or_insert(*told);
-            if told.cpu < first.cpu {
+            if (told.interrupted, told.cpu) < (first.interrupted, first.cpu) {
                 *first = *told;
             }
         }
         let mut cores: Vec<Told> = cores.into_values().collect();
-        cores.sort_by_key(|core| (Reverse(core.speed), core.cpu));
+        cores.sort_by_key(|core| (Reverse(core.speed), core.interrupted, core.cpu));
         let mut cpus = cores.into_iter().map(|core| core.cpu).take(most.max(1));
         let engine = cpus.next()?;
         let core = |cpu| {
@@ -105,8 +108,31 @@ impl Cpus {
     }
 }
 
+/// The CPUs that serve the interrupts of the GPUs among the PCI devices in `devices`, as far as the folder of each
+/// interrupt in `interrupts` tells.
+fn interrupted(devices: &Path, interrupts: &Path) -> BTreeSet<Cpu> {
+    let entries = |folder: &Path| fs::read_dir(folder).into_iter().flatten().flatten();
+    let is_gpu = |device: &Path| {
+        // The class of display controllers.
+        fs::read_to_string(device.join("class")).is_ok_and(|class| class.starts_with("0x03"))
+    };
+    let gpus = entries(devices).map(|device| device.path());
+    let of_gpus = gpus.filter(|device| is_gpu(device)).flat_map(|device| {
+        let messages = entries(&device.join("msi_irqs")).map(|irq| irq.file_name());
+        messages.collect::<Vec<_>>()
+    });
+    of_gpus
+        .filter_map(|irq| {
+            let serving = interrupts.join(irq).join("effective_affinity_list");
+            host::list(fs::read_to_string(serving).ok()?.trim())
+        })
+        .flatten()
+        .map(Cpu)
+        .collect()
+}
+
 impl Told {
-    fn of(cpu: Cpu) -> Result<Self, ThreadsError> {
+    fn of(cpu: Cpu, interrupted: &BTreeSet<Cpu>) -> Result<Self, ThreadsError> {
         let folder = format!("/sys/devices/system/cpu/cpu{}", cpu.0);
         let read = |name: &str| fs::read_to_string(Path::new(&folder).join(name));
         let list = read("topology/thread_siblings_list").map_err(ThreadsError::Topology)?;
@@ -119,6 +145,7 @@ impl Told {
             cpu,
             core: siblings.first().copied().map_or(cpu, Cpu),
             speed: speed.unwrap_or(0),
+            interrupted: interrupted.contains(&cpu),
         })
     }
 }
