@@ -1,4 +1,4 @@
-use super::fixture::{tiny, tiny_mistral};
+use super::fixture::{deepseeks_parts, tiny, tiny_mistral};
 use super::{Encoder, Linear, LoadError, Norm};
 use crate::model_files::ModelFiles;
 use crate::model_files::fixture::{model, parts};
@@ -104,11 +104,41 @@ fn mistrals_encoder_holds_the_weights_of_its_file() {
     }
 }
 
+/// Every weight of DeepSeek's encoder is that of its place in the file, with the rows that stand around a picture's.
+#[test]
+fn deepseeks_encoder_holds_the_weights_of_its_file() {
+    let (settings, tensors) = deepseeks_parts();
+    let files = model(&settings, &tensors);
+    let encoder = Encoder::open(&files).unwrap();
+    assert_eq!(encoder.blocks.len(), encoder.config.blocks);
+    for (l, block) in encoder.blocks.iter().enumerate() {
+        let name = |part: &str| format!("v.blk.{l}.{part}");
+        is_norm(&files, &block.before_attention, &name("ln1"));
+        is_linear(&files, &block.qkv, &name("attn_qkv"));
+        is_linear(&files, &block.out, &name("attn_out"));
+        is_norm(&files, &block.before_mlp, &name("ln2"));
+        is_linear(&files, block.gate.as_ref().unwrap(), &name("ffn_gate"));
+        is_linear(&files, &block.up, &name("ffn_up"));
+        is_linear(&files, &block.down, &name("ffn_down"));
+    }
+    is_norm(&files, &encoder.norm, "v.post_ln");
+    is_linear(&files, &encoder.join[1], "mm.2");
+    let first = &encoder.join[0];
+    assert_eq!((first.weights.cols(), first.weights.rows()), (9 * 64, 128));
+    assert_eq!(first.bias, Some(floats(&files, "mm.1.bias")));
+    let bias = encoder.patches.bias.unwrap();
+    assert_eq!(bias, floats(&files, "v.patch_embd.bias"));
+    assert!(encoder.places.is_none() && encoder.first.is_none() && encoder.merge.is_none());
+    let marks = encoder.marks.unwrap();
+    assert_eq!(marks.start, floats(&files, "v.token_embd.img_start"));
+    assert_eq!(marks.line, floats(&files, "v.image_newline"));
+    assert_eq!(marks.end, floats(&files, "v.token_embd.img_end"));
+}
+
 /// A file that lacks any of an encoder's tensors is refused by the name of the one.
 #[test]
 fn a_file_without_one_of_the_tensors_is_refused_by_its_name() {
-    for files in [tiny(), tiny_mistral()] {
-        let (settings, tensors) = parts(&files);
+    for (settings, tensors) in [parts(&tiny()), parts(&tiny_mistral()), deepseeks_parts()] {
         for at in 0..tensors.len() {
             let mut others = tensors.clone();
             let lacks = others.remove(at).name;

@@ -18,7 +18,7 @@ use crate::model_files::{ModelFiles, NumberFormat};
 use crate::tensors::{TensorError, Tensors};
 use crate::weights::plan::ReadError;
 use crate::weights::{Weights, read_in};
-use config::{Config, ConfigError, Feed, Norms};
+use config::{Biased, Config, ConfigError, Feed, Join, Norms};
 
 /// Why an image encoder cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +46,19 @@ pub struct Encoder<'a> {
     pub merge: Option<Linear<'a>>,
     /// To the token's row, in two steps: from the one that joins its patches', or from theirs one after another.
     pub join: [Linear<'a>; 2],
+    /// The rows around those of a picture, where the encoder learned them.
+    pub marks: Option<Marks>,
+}
+
+/// The rows that a picture's tokens stand between, each as wide as theirs.
+#[derive(Debug)]
+pub struct Marks {
+    /// Before the first token.
+    pub start: Vec<f32>,
+    /// After each row of tokens.
+    pub line: Vec<f32>,
+    /// After all of them.
+    pub end: Vec<f32>,
 }
 
 /// A block of the transformer: attention among all patches, then a feed-forward network.
@@ -88,15 +101,23 @@ impl<'a> Encoder<'a> {
         let (dim, out, parts) = (config.dim, config.out, config.parts);
         let all = dim * config.merge * config.merge;
         let norm = |name| Norm::open(tensors, name, dim, parts.norms);
-        let linear = |name, shape| Linear::open(tensors, name, shape, parts.biased);
+        let biased = parts.biased != Biased::Nowhere;
+        let linear = |name, shape| Linear::open(tensors, name, shape, biased);
         let places = |grid| tensors.floats("v.position_embd.weight", &[dim, grid * grid]);
-        let (after, merge, join) = if parts.merged {
-            let merge = linear("mm.patch_merger", [all, dim])?;
-            let join = [linear("mm.1", [dim, out])?, linear("mm.2", [out, out])?];
-            ("mm.input_norm", Some(merge), join)
-        } else {
-            let join = [linear("mm.0", [all, all])?, linear("mm.2", [all, out])?];
-            ("v.post_ln", None, join)
+        let (after, merge, join) = match parts.join {
+            Join::Wide => {
+                let join = [linear("mm.0", [all, all])?, linear("mm.2", [all, out])?];
+                ("v.post_ln", None, join)
+            }
+            Join::Narrow => {
+                let join = [linear("mm.1", [all, out])?, linear("mm.2", [out, out])?];
+                ("v.post_ln", None, join)
+            }
+            Join::Merged => {
+                let merge = linear("mm.patch_merger", [all, dim])?;
+                let join = [linear("mm.1", [dim, out])?, linear("mm.2", [out, out])?];
+                ("mm.input_norm", Some(merge), join)
+            }
         };
         Ok(Self {
             patches: patches(tensors, &config)?,
@@ -108,6 +129,7 @@ impl<'a> Encoder<'a> {
             norm: norm(after)?,
             merge,
             join,
+            marks: (parts.marked.then(|| Marks::open(tensors, out))).transpose()?,
             config,
         })
     }
@@ -148,7 +170,12 @@ fn patches<'a>(tensors: &Tensors, config: &Config) -> Result<Linear<'a>, TensorE
     let matrix = Matrix::new(NumberFormat::F32, &dims, &bytes).expect("values of its shape");
     Ok(Linear {
         weights: Weights::Host(Resident::copy(matrix)),
-        bias: bias(tensors, "v.patch_embd", dim, config.parts.biased)?,
+        bias: bias(
+            tensors,
+            "v.patch_embd",
+            dim,
+            config.parts.biased != Biased::Nowhere,
+        )?,
     })
 }
 
@@ -169,17 +196,19 @@ impl<'a> Block<'a> {
         let name = |part: &str| format!("v.blk.{number}.{part}");
         let (dim, hidden, parts) = (config.dim, config.hidden, config.parts);
         let norm = |part| Norm::open(tensors, &name(part), dim, parts.norms);
-        let linear = |part, shape| Linear::open(tensors, &name(part), shape, parts.biased);
+        let linear = |part, shape, biased| Linear::open(tensors, &name(part), shape, biased);
+        let biased = parts.biased != Biased::Nowhere;
+        let feed = |part, shape| linear(part, shape, parts.biased == Biased::Everywhere);
         Ok(Self {
             before_attention: norm("ln1")?,
-            qkv: linear("attn_qkv", [dim, 3 * dim])?,
-            out: linear("attn_out", [dim, dim])?,
+            qkv: linear("attn_qkv", [dim, 3 * dim], biased)?,
+            out: linear("attn_out", [dim, dim], biased)?,
             before_mlp: norm("ln2")?,
             gate: (parts.feed == Feed::Gated)
-                .then(|| linear("ffn_gate", [dim, hidden]))
+                .then(|| feed("ffn_gate", [dim, hidden]))
                 .transpose()?,
-            up: linear("ffn_up", [dim, hidden])?,
-            down: linear("ffn_down", [hidden, dim])?,
+            up: feed("ffn_up", [dim, hidden])?,
+            down: feed("ffn_down", [hidden, dim])?,
         })
     }
 }
@@ -195,6 +224,18 @@ impl<'a> Linear<'a> {
         Ok(Self {
             weights: tensors.weights(&format!("{name}.weight"), cols, rows)?,
             bias: bias(tensors, name, rows, biased)?,
+        })
+    }
+}
+
+impl Marks {
+    /// The learned rows of `width` values.
+    fn open(tensors: &Tensors, width: usize) -> Result<Self, TensorError> {
+        let row = |name| tensors.floats(name, &[width]);
+        Ok(Self {
+            start: row("v.token_embd.img_start")?,
+            line: row("v.image_newline")?,
+            end: row("v.token_embd.img_end")?,
         })
     }
 }

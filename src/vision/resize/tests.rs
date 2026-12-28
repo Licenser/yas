@@ -1,4 +1,4 @@
-use super::resize;
+use super::{Weighed, framed, resize};
 use crate::vision::fixture::{digest, picture};
 use crate::vision::picture::{Picture, Size};
 use proptest::prelude::*;
@@ -52,7 +52,7 @@ fn a_resized_picture_is_that_of_torchvision() {
             width: wide,
             height: high,
         };
-        let resized = resize(&picture(width, height), size);
+        let resized = resize(&picture(width, height), size, Weighed::Short);
         assert_eq!(resized.size, size);
         assert_eq!(
             digest(&resized.pixels),
@@ -66,11 +66,81 @@ fn size() -> impl Strategy<Value = Size> {
     (1..80_usize, 1..80_usize).prop_map(|(width, height)| Size { width, height })
 }
 
+/// The digests are of what Pillow 13.0.0 makes of the same pictures: `resize` with `BICUBIC`.
+#[test]
+fn a_finely_resized_picture_is_that_of_pillow() {
+    for ([width, height], [wide, high], want) in [
+        (
+            [23, 17],
+            [5, 4],
+            "f71fc86b25b1c290e760c70b84fd1c4aa723ce9c2d2f2de5a34cb615d2eeb0b9",
+        ),
+        (
+            [23, 17],
+            [64, 48],
+            "4295ce21f6fd139fbe1dead4a5b1b06ce39351e22dfd75e5261fefe945e98cde",
+        ),
+        (
+            [61, 47],
+            [60, 48],
+            "e3e3e11b2de5ba9f0b9cb18a3fe86fc1550d4f09df3f6babe18883672c192c24",
+        ),
+        (
+            [301, 211],
+            [96, 64],
+            "e0994c0f051a74b33a1291e0e4a33e8acd28758d361933130a01f88fe3e9cc67",
+        ),
+    ] {
+        let size = Size {
+            width: wide,
+            height: high,
+        };
+        let resized = resize(&picture(width, height), size, Weighed::Long);
+        assert_eq!(digest(&resized.pixels), want, "{size:?}");
+    }
+}
+
+/// The digests are of what Pillow 13.0.0 makes of the same pictures: `ImageOps.pad` with a colour of 127.
+#[test]
+fn a_framed_picture_is_that_of_pillow() {
+    for ([width, height], [wide, high], want) in [
+        (
+            [23, 17],
+            [64, 48],
+            "b68215bbb3b6d0bb485934173092629538fe85cc3e47562846f13508791e72ad",
+        ),
+        (
+            [23, 17],
+            [64, 20],
+            "e3bc4f876b71288d39d050a5df70273866b5dd6a2f1169f3b4db931dcfb3023d",
+        ),
+        (
+            [23, 17],
+            [9, 40],
+            "c1f9c9a1740d77fce51b8d19cd420473d94d9e8079e68d44acf6e2c4959e7a60",
+        ),
+        (
+            [301, 211],
+            [96, 66],
+            "6199aa9f3ccbe7d1a8852c47ade01aad1870401bcd9d6f5d6de1e3af1e314d3d",
+        ),
+    ] {
+        let size = Size {
+            width: wide,
+            height: high,
+        };
+        let framed = framed(&picture(width, height), size);
+        assert_eq!(digest(&framed.pixels), want, "{size:?}");
+    }
+}
+
 proptest! {
     /// Weights that did not add up to 1 would darken or brighten a picture.
     #[test]
     fn a_picture_of_one_colour_keeps_it(from in size(), to in size(), colour: [u8; 3]) {
         let of = |size: Size| Picture { size, pixels: colour.repeat(size.width * size.height) };
-        prop_assert_eq!(resize(&of(from), to), of(to));
+        for weighed in [Weighed::Short, Weighed::Long] {
+            prop_assert_eq!(resize(&of(from), to, weighed), of(to));
+        }
     }
 }

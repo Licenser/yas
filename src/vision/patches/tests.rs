@@ -1,6 +1,7 @@
 use super::{Patches, fitting, places};
-use crate::vision::config::{Config, Sizes};
-use crate::vision::fixture::{digest, picture, tiny, tiny_mistral};
+use crate::model_files::fixture::model;
+use crate::vision::config::{Config, Fitted, Parts, Sizes};
+use crate::vision::fixture::{deepseeks_parts, digest, picture, tiny, tiny_mistral};
 use crate::vision::picture::{PictureError, Size};
 use proptest::prelude::*;
 use std::sync::LazyLock;
@@ -22,6 +23,20 @@ static MISTRALS: LazyLock<Config> = LazyLock::new(|| Config {
     merge: 2,
     sizes: Sizes::Sides(1540),
     ..Config::from_metadata(tiny_mistral().metadata()).unwrap()
+});
+
+/// The settings of DeepSeek's made encoder, but for the sizes, which are those that DeepSeek publishes.
+static DEEPSEEKS: LazyLock<Config> = LazyLock::new(|| {
+    let (settings, tensors) = deepseeks_parts();
+    Config {
+        patch: 14,
+        merge: 3,
+        sizes: Sizes::Tokens {
+            min: 295_936,
+            most: 1024,
+        },
+        ..Config::from_metadata(model(&settings, &tensors).metadata()).unwrap()
+    }
 });
 
 /// The sizes are those that `smart_resize` of transformers 5.20.2 gives.
@@ -127,6 +142,78 @@ fn a_picture_is_cut_as_mistrals_processor_cuts_it() {
     }
 }
 
+/// The sizes are those that `plan_image_grid` of DeepSeek's `image_processor.py` gives.
+#[test]
+fn a_picture_gets_the_size_that_deepseeks_processor_gives_it() {
+    for ((width, height), want) in [
+        ((1024, 1024), [1036, 1036]),
+        ((640, 480), [644, 490]),
+        ((100, 60), [714, 434]),
+        ((1, 1), [546, 546]),
+        ((544, 544), [546, 546]),
+        ((543, 545), [546, 546]),
+        ((1302, 1302), [1302, 1302]),
+        ((1288, 1330), [1260, 1288]),
+        ((6000, 4000), [1568, 1050]),
+        ((12000, 9000), [1512, 1134]),
+        ((20, 4000), [42, 7700]),
+        ((4000, 20), [7700, 42]),
+        ((3, 599), [42, 7686]),
+        ((200, 1), [7700, 42]),
+        ((1999, 1501), [1498, 1134]),
+        ((30000, 150), [16800, 84]),
+    ] {
+        let size = fitting(Size { width, height }, &DEEPSEEKS).unwrap();
+        assert_eq!([size.width, size.height], want, "{width} by {height}");
+    }
+}
+
+/// The digests are of the patches that `load_image` of DeepSeek's `image_processor.py` makes of the same pictures, as
+/// bytes: those of a token together, fewer where the picture ends within one.
+#[test]
+fn a_picture_is_cut_as_deepseeks_processor_cuts_it() {
+    for ([width, height], grid, want) in [
+        (
+            [100, 60],
+            [31, 51],
+            "8ac163706339ed1731ff11c27b6fbe4df56ceafe6c05a5d70878be9e6e635421",
+        ),
+        (
+            [300, 260],
+            [37, 42],
+            "94f2aa8ffb845dbec7e14147db0de6f4576f05cccfde4f36206cc476646b39bb",
+        ),
+        (
+            [1700, 900],
+            [65, 122],
+            "aebd0310416d943fbd6fb3329107940db46ab3ac60e77141f8af5adb95a57d39",
+        ),
+    ] {
+        let patches = Patches::of(&picture(width, height), &DEEPSEEKS).unwrap();
+        assert_eq!([patches.rows, patches.columns], grid);
+        assert_eq!(digest(&patches.bytes), want, "{width} by {height}");
+    }
+}
+
+#[test]
+fn a_token_at_the_edge_has_the_patches_that_are_left() {
+    let order: Vec<_> = places(4, 5, 3).collect();
+    let above = [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+    ];
+    let right = [(0, 3), (0, 4), (1, 3), (1, 4), (2, 3), (2, 4)];
+    let below = [(3, 0), (3, 1), (3, 2), (3, 3), (3, 4)];
+    assert_eq!(order, [&above[..], &right, &below].concat());
+}
+
 #[test]
 fn the_patches_of_a_token_stand_together() {
     let order: Vec<_> = places(4, 4, 2).collect();
@@ -165,6 +252,32 @@ fn a_patchs_values_are_normed_by_colour() {
     assert_eq!(parts, [0.0, -1.0, -4.0, 1.0, 1.0, 0.0]);
 }
 
+/// Values of a framed picture have the 8 bits of a bf16's fraction, those of others all that an f32 has.
+#[test]
+fn a_framed_pictures_values_are_rounded() {
+    let patches = Patches {
+        rows: 1,
+        columns: 1,
+        bytes: vec![100; 3 * 16 * 16],
+    };
+    for (fitted, want) in [
+        (Fitted::Stretched, 100.0 / 255.0 * 2.0 - 1.0),
+        (Fitted::Framed, -0.215_820_31_f32),
+    ] {
+        let config = Config {
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            parts: Parts {
+                fitted,
+                ..PUBLISHED.parts
+            },
+            ..PUBLISHED.clone()
+        };
+        let value = patches.values(&config)[0];
+        assert!((value - want).abs() < 1e-7, "{fitted:?}: {value}");
+    }
+}
+
 proptest! {
     /// An encoder takes whole tokens only, and no more pixels than it was made for.
     #[test]
@@ -178,6 +291,10 @@ proptest! {
             let of = fitting(size, &MISTRALS).unwrap();
             prop_assert!(of.width.is_multiple_of(28) && of.height.is_multiple_of(28), "{:?}", of);
             prop_assert!((28..=1540).contains(&of.width) && (28..=1540).contains(&of.height), "{:?}", of);
+            let of = fitting(size, &DEEPSEEKS).unwrap();
+            prop_assert!(of.width.is_multiple_of(14) && of.height.is_multiple_of(14), "{:?}", of);
+            let [rows, columns] = [of.height, of.width].map(|side| side.div_ceil(42));
+            prop_assert!(rows > 0 && columns > 0 && rows * (columns + 1) + 2 <= 1024, "{:?}", of);
         }
     }
 }

@@ -10,9 +10,10 @@ use crate::settings::Settings;
 /// The `general.architecture` of image encoders' GGUFs, which prefixes their settings.
 pub const ARCHITECTURE: &str = "clip";
 
-/// The `projector_type` of the encoder that Qwen's models since Qwen3-VL share, and of Mistral 5's.
+/// The `projector_type` of the encoder that Qwen's models since Qwen3-VL share, of Mistral 5's and of DeepSeek V4.1's.
 const QWEN: &str = "qwen3vl_merger";
 pub const MISTRAL: &str = "nemochonk";
+pub const DEEPSEEK: &str = "deepseek41v";
 
 /// The pixels that Qwen's processor resizes a picture to at least and at most, where a file states none.
 const PIXELS: [usize; 2] = [1 << 16, 1 << 24];
@@ -21,6 +22,12 @@ const PIXELS: [usize; 2] = [1 << 16, 1 << 24];
 const MISTRALS_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
 const MISTRALS_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
 const MISTRALS_EPS: f32 = 1e-5;
+
+/// The most tokens that DeepSeek's processor lets a picture take, which files leave out.
+const DEEPSEEKS_TOKENS: usize = 1024;
+
+/// The setting of DeepSeek's encoder for the patches a side that make a token.
+pub const MERGE: &str = "vision.projector.scale_factor";
 
 /// The first pair of a head's values turns almost this many times as fast as its last.
 pub(super) const SLOWEST: f32 = 10_000.0;
@@ -59,6 +66,8 @@ pub enum Sizes {
     Pixels { min: usize, max: usize },
     /// With neither side longer than so many pixels.
     Sides(usize),
+    /// Of at least about `min` pixels, and of at most so many tokens, those that start and end it and its rows counted.
+    Tokens { min: usize, most: usize },
 }
 
 /// What an encoder's parts are, in which those of different makers differ.
@@ -69,14 +78,15 @@ pub struct Parts {
     pub norms: Norms,
     /// Whether the patches' rows are normed before the first block.
     pub normed_first: bool,
-    /// Whether something is added to what products make.
-    pub biased: bool,
+    pub biased: Biased,
     pub columns: Columns,
     pub feed: Feed,
-    /// Whether a product makes one row of those of a token's patches before the last two products.
-    pub merged: bool,
+    pub join: Join,
     /// The curve between the last two products.
     pub last: Curve,
+    /// Whether it learned the rows that stand around those of a picture.
+    pub marked: bool,
+    pub fitted: Fitted,
 }
 
 /// What a norm does to a row.
@@ -86,6 +96,15 @@ pub enum Norms {
     Layer,
     /// It scales the row to a mean square of one, and then each value.
     Rms,
+}
+
+/// Where something is added to what products make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Biased {
+    Nowhere,
+    /// Everywhere but in the feed-forward networks of blocks.
+    OutsideFeed,
+    Everywhere,
 }
 
 /// How fast heads turn by a patch's column, against how they turn by its row.
@@ -106,6 +125,26 @@ pub enum Feed {
     Gated,
 }
 
+/// How the rows of a token's patches become the token's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    /// By a product as wide as all of them, then one to the model's width.
+    Wide,
+    /// By a product of all of them to the model's width, then one as wide.
+    Narrow,
+    /// By a product of all of them to the width of one, then one to the model's width and one as wide.
+    Merged,
+}
+
+/// How a picture gets the size that it is read in, as its maker's processor does it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fitted {
+    /// Stretched to it, with the rounding of torchvision.
+    Stretched,
+    /// At its own proportions in a grey frame, with the rounding of Pillow, and its values rounded to bf16.
+    Framed,
+}
+
 /// A curve that values are put on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Curve {
@@ -119,21 +158,37 @@ impl Parts {
         frames: 2,
         norms: Norms::Layer,
         normed_first: false,
-        biased: true,
+        biased: Biased::Everywhere,
         columns: Columns::Alike,
         feed: Feed::Curved(Curve::GeluByTanh),
-        merged: false,
+        join: Join::Wide,
         last: Curve::Gelu,
+        marked: false,
+        fitted: Fitted::Stretched,
     };
     const MISTRALS: Self = Self {
         frames: 1,
         norms: Norms::Rms,
         normed_first: true,
-        biased: false,
+        biased: Biased::Nowhere,
         columns: Columns::Between,
         feed: Feed::Gated,
-        merged: true,
+        join: Join::Merged,
         last: Curve::GeluByTanh,
+        marked: false,
+        fitted: Fitted::Stretched,
+    };
+    const DEEPSEEKS: Self = Self {
+        frames: 1,
+        norms: Norms::Rms,
+        normed_first: false,
+        biased: Biased::OutsideFeed,
+        columns: Columns::Alike,
+        feed: Feed::Gated,
+        join: Join::Narrow,
+        last: Curve::Gelu,
+        marked: true,
+        fitted: Fitted::Framed,
     };
 }
 
@@ -150,10 +205,13 @@ impl Config {
         let parts = match read.string("projector_type")? {
             QWEN => Parts::QWENS,
             MISTRAL => Parts::MISTRALS,
+            DEEPSEEK => Parts::DEEPSEEKS,
             _ => return Err(read.invalid("projector_type", reason)),
         };
         read.honoured("has_vision_encoder", Settings::bool, |has| has)?;
-        read.honoured("use_gelu", Settings::bool, |gelu| gelu)?;
+        let gated = parts.feed == Feed::Gated;
+        read.honoured("use_gelu", Settings::bool, |gelu| gelu != gated)?;
+        read.honoured("use_silu", Settings::bool, |silu| silu == gated)?;
         let deepstack = "vision.is_deepstack_layers";
         read.honoured(deepstack, Settings::bools, |layers| !layers.contains(&true))?;
         read.honoured("vision.rope.freq_base", Settings::float, |base| {
@@ -187,6 +245,7 @@ impl Config {
             "vision.image_mean",
             "vision.image_std",
         );
+        let least = "vision.image_min_pixels";
         let (grid, sizes, norm_eps, mean, std) = match parts {
             Parts::MISTRALS => (
                 None,
@@ -195,6 +254,16 @@ impl Config {
                 read.optional(mean, colours)?.unwrap_or(MISTRALS_MEAN),
                 read.optional(std, colours)?.unwrap_or(MISTRALS_STD),
             ),
+            Parts::DEEPSEEKS => (
+                None,
+                Sizes::Tokens {
+                    min: positive(least)?,
+                    most: DEEPSEEKS_TOKENS,
+                },
+                read.float(eps)?,
+                colours(read, mean)?,
+                colours(read, std)?,
+            ),
             _ => (
                 Some(side / patch),
                 pixels(read)?,
@@ -202,6 +271,10 @@ impl Config {
                 colours(read, mean)?,
                 colours(read, std)?,
             ),
+        };
+        let merge = match parts {
+            Parts::DEEPSEEKS => MERGE,
+            _ => "vision.spatial_merge_size",
         };
         let divides = std.iter().all(|&value| value > 0.0);
         read.check("vision.image_std", divides, "must be positive")?;
@@ -213,7 +286,7 @@ impl Config {
             norm_eps,
             patch,
             grid,
-            merge: positive("vision.spatial_merge_size")?,
+            merge: positive(merge)?,
             sizes,
             out: positive("vision.projection_dim")?,
             mean,

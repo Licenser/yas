@@ -1,11 +1,12 @@
-//! A picture as an image encoder takes it: resized to whole tokens and cut into patches.
+//! A picture as an image encoder takes it: resized to whole patches and cut into them.
 
 #[cfg(test)]
 mod tests;
 
-use crate::vision::config::{Config, Sizes};
+use crate::vision::config::{Config, Fitted, Sizes};
 use crate::vision::picture::{Picture, PictureError, Size};
-use crate::vision::resize::resize;
+use crate::vision::resize::{Weighed, framed, resize};
+use half::bf16;
 
 /// How many times its shorter side a picture's longer one may be, as Qwen's processor has it.
 const NARROWEST: usize = 200;
@@ -29,7 +30,11 @@ impl Patches {
     /// [`PictureError::Narrow`] when one side is too long for the other.
     pub fn of(picture: &Picture, config: &Config) -> Result<Self, PictureError> {
         let size = fitting(picture.size, config)?;
-        let (picture, patch) = (resize(picture, size), config.patch);
+        let picture = match config.parts.fitted {
+            Fitted::Stretched => resize(picture, size, Weighed::Short),
+            Fitted::Framed => framed(picture, size),
+        };
+        let patch = config.patch;
         let (rows, columns) = (size.height / patch, size.width / patch);
         let (pixels, _) = picture.pixels.as_chunks::<3>();
         let mut bytes = Vec::with_capacity(picture.pixels.len());
@@ -57,26 +62,33 @@ impl Patches {
     pub fn values(&self, config: &Config) -> Vec<f32> {
         let mut values = Vec::with_capacity(self.bytes.len());
         let parts = self.bytes.chunks_exact(config.patch * config.patch);
+        let rounded = |value: f32| match config.parts.fitted {
+            Fitted::Stretched => value,
+            Fitted::Framed => bf16::from_f32(value).to_f32(),
+        };
         for (part, bytes) in parts.enumerate() {
             let (mean, std) = (config.mean[part % 3], config.std[part % 3]);
-            values.extend((bytes.iter()).map(|&byte| (f32::from(byte) / 255.0 - mean) / std));
+            let of = |&byte: &u8| rounded((f32::from(byte) / 255.0 - mean) / std);
+            values.extend(bytes.iter().map(of));
         }
         values
     }
 }
 
 /// The row and the column of each of `rows` by `columns` patches in the order the encoder takes them: those that
-/// make a token, `merge` a side, stand together.
+/// make a token, `merge` a side or as many as are left at the edges, stand together.
 pub fn places(rows: usize, columns: usize, merge: usize) -> impl Iterator<Item = (usize, usize)> {
-    let tokens = (0..rows / merge)
-        .flat_map(move |row| (0..columns / merge).map(move |column| (row * merge, column * merge)));
-    tokens.flat_map(move |(row, column)| {
+    let starts = (0..rows).step_by(merge);
+    let tokens =
+        starts.flat_map(move |row| (0..columns).step_by(merge).map(move |column| (row, column)));
+    let patches = tokens.flat_map(move |(row, column)| {
         (0..merge * merge).map(move |patch| (row + patch / merge, column + patch % merge))
-    })
+    });
+    patches.filter(move |&(row, column)| row < rows && column < columns)
 }
 
-/// The size that a picture of `size` is resized to for the encoder of `config`: whole tokens a side, rounded as the
-/// model's own processor does.
+/// The size that a picture of `size` is resized to for the encoder of `config`: whole tokens or patches a side, rounded
+/// as the model's own processor does.
 fn fitting(size: Size, config: &Config) -> Result<Size, PictureError> {
     let (long, short) = (size.width.max(size.height), size.width.min(size.height));
     if short == 0 || long > NARROWEST * short {
@@ -86,6 +98,7 @@ fn fitting(size: Size, config: &Config) -> Result<Size, PictureError> {
     let [width, height] = match config.sizes {
         Sizes::Pixels { min, max } => of_pixels(sides, token, [min, max]),
         Sizes::Sides(longest) => within(sides, token, longest),
+        Sizes::Tokens { min, most } => of_tokens(sides, [config.patch, token], [min, most]),
     };
     Ok(Size { width, height })
 }
@@ -124,7 +137,35 @@ fn within(sides: [usize; 2], token: usize, longest: usize) -> [usize; 2] {
     })
 }
 
-/// The number of tokens or pixels that `whole` is, a whole number.
+/// `sides` in whole patches of `patch` pixels a side: those that hold the picture once it is grown to about `min`
+/// pixels, or fewer where its tokens, `token` pixels a side, would be more than `most`, as DeepSeek's
+/// `plan_image_grid` has them.
+#[expect(clippy::cast_precision_loss, reason = "sizes are far below 2^52")]
+fn of_tokens(sides: [usize; 2], [patch, token]: [usize; 2], [min, most]: [usize; 2]) -> [usize; 2] {
+    let pixels = sides[0] * sides[1];
+    let grow = (min as f64 / pixels as f64).sqrt().max(1.0);
+    let sides = sides.map(|side| tokens((side as f64 * grow).floor()));
+    let [width, height] = sides.map(|side| side.div_ceil(patch) * patch);
+    // A token ends each row, and one each starts and ends the picture.
+    if height.div_ceil(token) * (width.div_ceil(token) + 1) + 2 <= most {
+        return [width, height];
+    }
+    let sides = sides.map(|side| side as f64);
+    let tall = sides[1] / sides[0];
+    let columns = ((most - 2) as f64 / tall + 0.25).sqrt() - 0.5;
+    let rows = columns * tall;
+    if columns < 1.0 {
+        return [token, (most - 2) / 2 * token];
+    }
+    if rows < 1.0 {
+        return [(most - 3) * token, token];
+    }
+    let shrink = [columns, rows].map(|most| most.floor() * token as f64);
+    let shrink = (shrink[0] / sides[0]).min(shrink[1] / sides[1]);
+    sides.map(|side| tokens((side * shrink / patch as f64).floor()) * patch)
+}
+
+/// The number of tokens, patches or pixels that `whole` is, a whole number.
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn tokens(whole: f64) -> usize {
     whole as usize

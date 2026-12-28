@@ -1,8 +1,10 @@
-//! Image encoders made up for the tests: the parts of Qwen's or Mistral's, few and small, with random weights.
+//! Image encoders made up for the tests: the parts of each maker's, few and small, with random weights.
 
-use crate::model_files::fixture::{Drawing, model};
+use crate::model_files::fixture::{Drawing, Spec, model};
 use crate::model_files::{ModelFiles, NumberFormat, Value};
-use crate::vision::config::{ARCHITECTURE, Config, Feed, MISTRAL, Norms};
+use crate::vision::config::{
+    ARCHITECTURE, Biased, Config, DEEPSEEK, Feed, Join, MERGE, MISTRAL, Norms,
+};
 use crate::vision::picture::{Picture, Size};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -44,6 +46,26 @@ fn mistrals() -> Vec<(String, Value)> {
     ])
 }
 
+/// The settings of DeepSeek's made encoder.
+fn deepseeks() -> Vec<(String, Value)> {
+    let colours = Value::Array(vec![Value::F32(0.5); 3]);
+    stated(vec![
+        ("projector_type", Value::String(DEEPSEEK.into())),
+        ("vision.projection_dim", Value::U32(128)),
+        ("vision.image_size", Value::U32(24)),
+        ("vision.patch_size", Value::U32(4)),
+        ("vision.image_min_pixels", Value::U32(256)),
+        ("vision.embedding_length", Value::U32(64)),
+        ("vision.feed_forward_length", Value::U32(96)),
+        ("vision.block_count", Value::U32(2)),
+        ("vision.attention.head_count", Value::U32(4)),
+        ("vision.attention.layer_norm_epsilon", Value::F32(1e-6)),
+        ("vision.image_mean", colours.clone()),
+        ("vision.image_std", colours),
+        (MERGE, Value::U32(3)),
+    ])
+}
+
 /// `settings` as a file states them.
 fn stated(settings: Vec<(&str, Value)>) -> Vec<(String, Value)> {
     let settings = settings.into_iter();
@@ -62,22 +84,32 @@ pub fn tiny() -> ModelFiles {
 
 /// Qwen's made encoder for a model whose rows have `out` values.
 pub fn tiny_for(out: u32) -> ModelFiles {
-    made(&qwens(out))
+    let settings = qwens(out);
+    model(&settings, &drawn(&settings))
 }
 
 /// Mistral's made encoder, the same every time.
 pub fn tiny_mistral() -> ModelFiles {
-    made(&mistrals())
+    let settings = mistrals();
+    model(&settings, &drawn(&settings))
 }
 
-/// An encoder with the settings `metadata` and random weights.
-fn made(metadata: &[(String, Value)]) -> ModelFiles {
+/// The settings and tensors of DeepSeek's made encoder as a file has them, the same every time.
+pub fn deepseeks_parts() -> (Vec<(String, Value)>, Vec<Spec>) {
+    let settings = deepseeks();
+    let tensors = drawn(&settings);
+    (settings, tensors)
+}
+
+/// The tensors of an encoder with the settings `metadata`, of random values.
+fn drawn(metadata: &[(String, Value)]) -> Vec<Spec> {
     let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
     let (dim, patch, hidden, out) = (config.dim, config.patch, config.hidden, config.out);
     let (all, parts) = (dim * config.merge * config.merge, config.parts);
     let mut draw = Drawing::new(7);
     let bias = |draw: &mut Drawing, name: &str, width: usize| {
-        if parts.biased {
+        let feeds = name.contains(".ffn_") && parts.biased == Biased::OutsideFeed;
+        if parts.biased != Biased::Nowhere && !feeds {
             draw.floats(&format!("{name}.bias"), &[width], -0.1..0.1);
         }
     };
@@ -115,17 +147,35 @@ fn made(metadata: &[(String, Value)]) -> ModelFiles {
         linear(&mut draw, &name("ffn_up"), [dim, hidden]);
         linear(&mut draw, &name("ffn_down"), [hidden, dim]);
     }
-    if parts.merged {
-        norm(&mut draw, "mm.input_norm");
-        linear(&mut draw, "mm.patch_merger", [all, dim]);
-        linear(&mut draw, "mm.1", [dim, out]);
-        linear(&mut draw, "mm.2", [out, out]);
-    } else {
-        norm(&mut draw, "v.post_ln");
-        linear(&mut draw, "mm.0", [all, all]);
-        linear(&mut draw, "mm.2", [all, out]);
+    let (after, joins) = match parts.join {
+        Join::Wide => (
+            "v.post_ln",
+            vec![("mm.0", [all, all]), ("mm.2", [all, out])],
+        ),
+        Join::Narrow => (
+            "v.post_ln",
+            vec![("mm.1", [all, out]), ("mm.2", [out, out])],
+        ),
+        Join::Merged => {
+            let merge = ("mm.patch_merger", [all, dim]);
+            let joins = vec![merge, ("mm.1", [dim, out]), ("mm.2", [out, out])];
+            ("mm.input_norm", joins)
+        }
+    };
+    norm(&mut draw, after);
+    for (name, shape) in joins {
+        linear(&mut draw, name, shape);
     }
-    model(metadata, &draw.tensors)
+    if parts.marked {
+        for name in [
+            "v.token_embd.img_start",
+            "v.image_newline",
+            "v.token_embd.img_end",
+        ] {
+            draw.floats(name, &[out], -1.0..1.0);
+        }
+    }
+    draw.tensors
 }
 
 /// A picture made up of `width` by `height` pixels: every line, column and colour has values of its own.

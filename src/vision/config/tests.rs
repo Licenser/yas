@@ -128,6 +128,57 @@ fn mistrals_metadata_reads_as_its_shape() {
     assert!(named, "{refused:?}");
 }
 
+/// The settings of the encoder beside DeepSeek V4.1 Flash 1214 as its GGUF states them.
+#[test]
+fn deepseeks_metadata_reads_as_its_shape() {
+    let floats = |value| Value::Array(vec![Value::F32(value); 3]);
+    let settings = [
+        ("has_vision_encoder", Value::Bool(true)),
+        ("vision.projection_dim", Value::U32(5120)),
+        ("vision.image_size", Value::U32(672)),
+        ("vision.patch_size", Value::U32(14)),
+        ("vision.embedding_length", Value::U32(1024)),
+        ("vision.feed_forward_length", Value::U32(2816)),
+        ("vision.block_count", Value::U32(32)),
+        ("vision.attention.head_count", Value::U32(16)),
+        ("vision.image_mean", floats(0.5)),
+        ("vision.image_std", floats(0.5)),
+        ("projector_type", Value::String("deepseek41v".into())),
+        ("vision.attention.layer_norm_epsilon", Value::F32(1e-6)),
+        ("use_silu", Value::Bool(true)),
+        ("vision.projector.scale_factor", Value::U32(3)),
+        ("vision.image_min_pixels", Value::U32(295_936)),
+    ];
+    let settings = settings.into_iter();
+    let metadata: Metadata = settings
+        .map(|(key, value)| (format!("clip.{key}"), value))
+        .collect();
+    let want = Config {
+        dim: 1024,
+        hidden: 2816,
+        heads: 16,
+        blocks: 32,
+        norm_eps: 1e-6,
+        patch: 14,
+        grid: None,
+        merge: 3,
+        sizes: Sizes::Tokens {
+            min: 295_936,
+            most: 1024,
+        },
+        out: 5120,
+        mean: [0.5; 3],
+        std: [0.5; 3],
+        parts: Parts::DEEPSEEKS,
+    };
+    assert_eq!(Config::from_metadata(&metadata).unwrap(), want);
+    assert_eq!(metadata.unread("clip."), Vec::<&str>::new());
+    let curved = metadata.with("clip.use_silu", Value::Bool(false));
+    let refused = Config::from_metadata(&curved);
+    let named = matches!(&refused, Err(ConfigError::Invalid { key, .. }) if key == "clip.use_silu");
+    assert!(named, "{refused:?}");
+}
+
 #[test]
 fn an_encoder_that_yas_does_not_run_is_refused_by_the_setting() {
     let number = |key, n| (key, Value::U32(n));
@@ -137,6 +188,7 @@ fn an_encoder_that_yas_does_not_run_is_refused_by_the_setting() {
         ("has_vision_encoder", Value::Bool(false)),
         ("projector_type", Value::String("pixtral".into())),
         ("use_gelu", Value::Bool(false)),
+        ("use_silu", Value::Bool(true)),
         ("vision.is_deepstack_layers", flags(true)),
         number("vision.attention.head_count", 0),
         // A head whose width is no multiple of 4, and one of heads of unequal widths.

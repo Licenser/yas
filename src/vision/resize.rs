@@ -1,5 +1,5 @@
-//! Resizing a picture as Qwen's processor does: bicubic, over all the pixels that a smaller one covers, with
-//! the rounding of torchvision.
+//! Resizing a picture as models' processors do: bicubic, over all the pixels that a smaller one covers, with
+//! the rounding of torchvision or of Pillow.
 
 #[cfg(test)]
 mod tests;
@@ -9,16 +9,51 @@ use crate::vision::picture::{Picture, Size};
 /// The most bits of a weight that can hold its fraction: a sum of weighted bytes then fits in 32 bits.
 const MOST_BITS: u32 = 22;
 
-/// `picture` in `size`.
-pub fn resize(picture: &Picture, size: Size) -> Picture {
+/// The value of each colour of a frame.
+const GREY: u8 = 127;
+
+/// How finely pixels are weighed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weighed {
+    /// In 16 bits, as by torchvision.
+    Short,
+    /// In as many bits as a sum has room for, as by Pillow.
+    Long,
+}
+
+/// `picture` in the middle of a grey one of `size`, as large as fits there at its own proportions: Pillow's
+/// `ImageOps.pad`.
+#[expect(clippy::cast_precision_loss, reason = "sides are far below 2^52")]
+pub fn framed(picture: &Picture, size: Size) -> Picture {
+    let [of, frame] = [picture.size, size].map(|size| [size.width as f64, size.height as f64]);
+    let nearest = |pixels: f64| whole(pixels.round_ties_even());
+    let mut inner = size;
+    if of[0] / of[1] > frame[0] / frame[1] {
+        inner.height = nearest(of[1] / of[0] * frame[0]).max(1);
+    } else {
+        inner.width = nearest(of[0] / of[1] * frame[1]).max(1);
+    }
+    let picture = resize(picture, inner, Weighed::Long);
+    let left = nearest((size.width - inner.width) as f64 * 0.5);
+    let above = nearest((size.height - inner.height) as f64 * 0.5);
+    let mut pixels = vec![GREY; 3 * size.width * size.height];
+    let lines = pixels.chunks_exact_mut(3 * size.width).skip(above);
+    for (line, own) in lines.zip(picture.pixels.chunks_exact(3 * inner.width)) {
+        line[3 * left..][..own.len()].copy_from_slice(own);
+    }
+    Picture { size, pixels }
+}
+
+/// `picture` in `size`, its pixels `weighed` so finely.
+pub fn resize(picture: &Picture, size: Size, weighed: Weighed) -> Picture {
     let from = picture.size;
     let wide = (from.width != size.width)
-        .then(|| Axis::new(from.width, size.width).across(&picture.pixels, from.width));
+        .then(|| Axis::new(from.width, size.width, weighed).across(&picture.pixels, from.width));
     let pixels = wide.as_ref().unwrap_or(&picture.pixels);
     let pixels = if from.height == size.height {
         pixels.clone()
     } else {
-        Axis::new(from.height, size.height).down(pixels, 3 * size.width)
+        Axis::new(from.height, size.height, weighed).down(pixels, 3 * size.width)
     };
     Picture { size, pixels }
 }
@@ -32,9 +67,9 @@ struct Axis {
 }
 
 impl Axis {
-    /// `to` pixels where there were `from`.
+    /// `to` pixels where there were `from`, `weighed` so finely.
     #[expect(clippy::cast_precision_loss, reason = "sides are far below 2^52")]
-    fn new(from: usize, to: usize) -> Self {
+    fn new(from: usize, to: usize, weighed: Weighed) -> Self {
         let scale = from as f64 / to as f64;
         // A smaller picture's pixel takes from all those it covers.
         let spread = scale.max(1.0);
@@ -51,12 +86,14 @@ impl Axis {
                 (first, weights.iter().map(|weight| weight / sum).collect())
             })
             .collect();
-        let largest =
-            (pixels.iter().flat_map(|(_, weights)| weights)).fold(0.0, |a: f64, &b| a.max(b));
+        let weights = pixels.iter().flat_map(|(_, weights)| weights);
+        let largest = weights.fold(0.0, |a: f64, &b| a.max(b));
         // As many bits as leave the largest weight within 16.
-        let bits = (0..MOST_BITS)
-            .find(|&bits| fixed(largest, bits + 1) >= 1 << 15)
-            .unwrap_or(MOST_BITS);
+        let short = |&bits: &u32| fixed(largest, bits + 1) >= 1 << 15;
+        let bits = match weighed {
+            Weighed::Short => (0..MOST_BITS).find(short).unwrap_or(MOST_BITS),
+            Weighed::Long => MOST_BITS,
+        };
         let fix = |weights: Vec<f64>| {
             weights
                 .into_iter()
