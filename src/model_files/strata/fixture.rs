@@ -1,10 +1,10 @@
 //! Makes files of Strata's for the tests.
 
-use super::{CODES, ENTRY, EXPERT, FOLDER, TABLE, VERSION};
+use super::{CODES, ENCODER, ENTRY, EXPERT, FOLDER, PARAMETERS, TABLE, VERSION};
 use crate::model_files::fixture::Spec;
 use crate::quant::E8P_GRID;
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
-use serde_json::json;
+use serde_json::{Value as Json, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -35,19 +35,7 @@ pub fn written(
     tensors: &[Spec],
     (layers, experts): (&[usize], &[Vec<[Spec; 2]>]),
 ) -> PathBuf {
-    let grid: Vec<u8> = E8P_GRID.iter().flat_map(|row| row.to_le_bytes()).collect();
-    let (mut trunk, mut listed) = (Vec::new(), Vec::new());
-    let own = tensors.iter().map(|tensor| {
-        let shape: Vec<u64> = tensor.dims.iter().rev().copied().collect();
-        (&*tensor.name, tensor.kind.name(), shape, &tensor.data)
-    });
-    for (name, format, shape, data) in own.chain([("sq.e8p_tables", "U8", vec![256, 8], &grid)]) {
-        listed.push(json!({
-            "name": name, "format": format, "shape": shape, "offset": trunk.len(), "bytes": data.len(),
-        }));
-        trunk.extend(data);
-        trunk.resize(trunk.len().next_multiple_of(256), 0);
-    }
+    let (trunk, listed) = trunk(tensors);
     let (mut directory, mut slabs) = (Vec::new(), Vec::new());
     for (id, matrices) in experts.iter().flat_map(|of| of.iter().enumerate()) {
         let code = |of: &Spec| CODES.iter().find(|(_, kind)| *kind == of.kind).unwrap().0;
@@ -70,11 +58,63 @@ pub fn written(
         "format_version": VERSION, "trunk_tensors": listed, "moe_layer_ids": layers,
         "num_experts_per_layer": experts.first().map_or(0, Vec::len),
     });
-    let manifest = compress_to_vec(manifest.to_string().as_bytes(), CompressionLevel::Fastest);
-    let sections = [(0_u32, manifest), (1, trunk), (3, directory), (4, slabs)];
+    let sections = [
+        (0, compressed(&manifest)),
+        (1, trunk),
+        (3, directory),
+        (4, slabs),
+    ];
+    let folder = dir.join(FOLDER);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("tekken.json"), tekken()).unwrap();
+    fs::write(folder.join(PARAMETERS), parameters).unwrap();
+    fs::write(folder.join("chat_template.jinja"), "{{ messages }}").unwrap();
+    let path = dir.join("made.strata");
+    fs::write(&path, in_sections(sections.into())).unwrap();
+    path
+}
+
+/// A file in `dir` that holds the `tensors` of an image encoder of the made `architecture`.
+pub fn written_encoder(dir: &Path, architecture: &str, tensors: &[Spec]) -> PathBuf {
+    let (trunk, listed) = trunk(tensors);
+    let manifest = json!({
+        "architecture": architecture, "profile": ENCODER, "format_version": VERSION, "trunk_tensors": listed,
+    });
+    let path = dir.join("made-encoder.strata");
+    let sections = vec![(0, compressed(&manifest)), (1, trunk)];
+    fs::write(&path, in_sections(sections)).unwrap();
+    path
+}
+
+/// The bytes of `tensors` and of the table every file has beside them, with what the manifest says of each.
+fn trunk(tensors: &[Spec]) -> (Vec<u8>, Vec<Json>) {
+    let grid: Vec<u8> = E8P_GRID.iter().flat_map(|row| row.to_le_bytes()).collect();
+    let (mut trunk, mut listed) = (Vec::new(), Vec::new());
+    let own = tensors.iter().map(|tensor| {
+        let shape: Vec<u64> = tensor.dims.iter().rev().copied().collect();
+        (&*tensor.name, tensor.kind.name(), shape, &tensor.data)
+    });
+    for (name, format, shape, data) in own.chain([("sq.e8p_tables", "U8", vec![256, 8], &grid)]) {
+        listed.push(json!({
+            "name": name, "format": format, "shape": shape, "offset": trunk.len(), "bytes": data.len(),
+        }));
+        trunk.extend(data);
+        trunk.resize(trunk.len().next_multiple_of(256), 0);
+    }
+    (trunk, listed)
+}
+
+/// `manifest` as a file holds it.
+fn compressed(manifest: &Json) -> Vec<u8> {
+    compress_to_vec(manifest.to_string().as_bytes(), CompressionLevel::Fastest)
+}
+
+/// The file of `sections`, each with its id.
+fn in_sections(sections: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    let count = u8::try_from(sections.len()).unwrap();
     let mut file = b"STRATA\0\x01".to_vec();
     file.extend(1_u32.to_le_bytes());
-    file.extend([0, 0, 4, 0]);
+    file.extend([0, 0, count, 0]);
     file.resize(TABLE, 0);
     let mut start = TABLE + sections.len() * ENTRY;
     for (id, bytes) in &sections {
@@ -88,12 +128,5 @@ pub fn written(
     for (_, bytes) in sections {
         file.extend(bytes);
     }
-    let folder = dir.join(FOLDER);
-    fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("tekken.json"), tekken()).unwrap();
-    fs::write(folder.join("params.json"), parameters).unwrap();
-    fs::write(folder.join("chat_template.jinja"), "{{ messages }}").unwrap();
-    let path = dir.join("made.strata");
-    fs::write(&path, file).unwrap();
-    path
+    file
 }

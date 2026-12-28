@@ -1,10 +1,11 @@
 //! Reads Strata's container: a table of sections, among them a manifest that lists the tensors besides the
 //! experts, a directory of the experts, and the bytes of both. The model's settings and its tokenizer lie in
-//! a folder beside the file.
+//! a folder beside the file. An image encoder comes in a file of its own, without experts.
 
-use super::names::tekken;
+use super::names::{pictures, tekken};
 use super::{Header, Held, NumberFormat, Order, Parsed, Shape, Value};
 use crate::quant::E8P_GRID;
+use crate::vision;
 use ruzstd::decoding::StreamingDecoder;
 use serde::Deserialize;
 use std::fs;
@@ -36,6 +37,15 @@ pub(super) const KNOWN: [(&str, &str); 2] = [
     ("nemochonk_mistral5_nano_95b_a7b", MISTRAL_5_NANO),
     ("nemochonk_mistral5_nano_95b_a7b_dmtp5", MISTRAL_5_NANO),
 ];
+
+/// As [`KNOWN`], for the files of image encoders.
+const KNOWN_ENCODERS: [(&str, &str); 1] = [(
+    "nemochonk_pixtral_vision_30l",
+    include_str!("strata/mistral-5-nano-encoder.json"),
+)];
+
+/// The profile of a file that holds an image encoder.
+const ENCODER: &str = "PROFILE_VISION_SHARD";
 
 /// The sections by their ids.
 #[derive(Clone, Copy)]
@@ -93,13 +103,15 @@ pub enum StrataProblem {
 struct Manifest {
     #[serde(default)]
     architecture: String,
+    #[serde(default)]
+    profile: String,
     format_version: String,
     trunk_tensors: Vec<Listed>,
     /// The layers that have experts, in the directory's order; the next-token layer has them where none is
     /// named.
     moe_layer_ids: Option<Vec<usize>>,
     #[serde(alias = "num_experts_per_layer")]
-    num_experts: usize,
+    num_experts: Option<usize>,
 }
 
 /// A tensor of the manifest, its dimensions outermost first.
@@ -135,11 +147,14 @@ pub(super) fn parse(path: &Path, file: &[u8]) -> Result<Header, StrataProblem> {
         }
         tensors.push(listed.parsed(bytes)?);
     }
-    let experts = experts(file, &manifest)?;
-    tensors.extend(experts);
-    let metadata = beside(path, &manifest.architecture)?.into_iter().collect();
+    let settings = if manifest.profile == ENCODER {
+        of_encoder(path, &manifest.architecture)?
+    } else {
+        tensors.extend(experts(file, &manifest)?);
+        beside(path, &manifest.architecture)?
+    };
     Ok(Header {
-        metadata,
+        metadata: settings.into_iter().collect(),
         tensors,
         rounded: Vec::new(),
         encoder: None,
@@ -220,13 +235,15 @@ fn tensor(
 
 /// The matrices of every expert that the directory of `file` lists, named by their layer and number.
 fn experts(file: &[u8], manifest: &Manifest) -> Result<Vec<Parsed>, StrataProblem> {
+    let number = (manifest.num_experts)
+        .ok_or_else(|| StrataProblem::Manifest("it gives no number of experts".to_owned()))?;
     let directory = section(file, Section::Directory)?;
     let within = section(file, Section::Experts)?;
     let layers = manifest.moe_layer_ids.as_ref().map_or_else(
         || vec!["mtp_layers.0".to_owned()],
         |ids| ids.iter().map(|id| format!("layers.{id}")).collect(),
     );
-    let mut tensors = Vec::with_capacity(2 * layers.len() * manifest.num_experts);
+    let mut tensors = Vec::with_capacity(2 * layers.len() * number);
     for (row, layer) in layers.iter().enumerate() {
         let project = format!("{layer}.routed_expert_down_proj.weight");
         let mut listed = manifest.trunk_tensors.iter();
@@ -235,9 +252,9 @@ fn experts(file: &[u8], manifest: &Manifest) -> Result<Vec<Parsed>, StrataProble
             .and_then(|tensor| tensor.shape.first().copied())
             .filter(|&width| width > 0)
             .ok_or(StrataProblem::Shape(project))?;
-        for expert in 0..manifest.num_experts {
+        for expert in 0..number {
             let what = "its directory of experts";
-            let at = (row * manifest.num_experts + expert) * EXPERT;
+            let at = (row * number + expert) * EXPERT;
             let entry = part(&directory, at, EXPERT).ok_or(StrataProblem::Truncated(what))?;
             let entry = &file[entry];
             let id = u16_at(entry, 0, what)?;
@@ -273,32 +290,76 @@ fn experts(file: &[u8], manifest: &Manifest) -> Result<Vec<Parsed>, StrataProble
 /// `architecture` need not be there.
 fn beside(path: &Path, architecture: &str) -> Result<Vec<(String, Value)>, StrataProblem> {
     let folder = path.with_file_name(FOLDER);
-    let read = |name: &str| {
-        let path = folder.join(name);
-        fs::read_to_string(&path).map_err(|err| StrataProblem::Beside {
-            path,
-            why: err.to_string(),
-        })
-    };
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    let mut settings = tekken::settings(&read("tekken.json")?).map_err(|err| {
-        let path = folder.join("tekken.json");
-        let why = err.to_string();
-        StrataProblem::Beside { path, why }
-    })?;
-    let parameters = read("params.json").or_else(|missing| {
-        let mut known = KNOWN.iter();
-        let known = known.find(|(named, _)| *named == architecture);
-        known.map(|(_, text)| (*text).to_owned()).ok_or(missing)
-    })?;
+    let mut settings = tekken::settings(&read(&folder, "tekken.json")?)
+        .map_err(|err| unread(&folder, "tekken.json", &err))?;
     let texts = [
         ("general.architecture", "nemochonk".to_owned()),
         ("general.name", name.into_owned()),
-        ("nemochonk.params_json", parameters),
-        ("tokenizer.chat_template", read("chat_template.jinja")?),
+        (
+            "nemochonk.params_json",
+            parameters(&folder, architecture, &KNOWN)?,
+        ),
+        (
+            "tokenizer.chat_template",
+            read(&folder, "chat_template.jinja")?,
+        ),
     ];
     settings.extend(texts.map(|(key, text)| (key.to_owned(), Value::String(text))));
     Ok(settings)
+}
+
+/// The settings of the image encoder in the file at `path`, under the names of GGUF: what the parameters of its model
+/// say of it, which need not be there for a known `architecture`.
+fn of_encoder(path: &Path, architecture: &str) -> Result<Vec<(String, Value)>, StrataProblem> {
+    let folder = path.with_file_name(FOLDER);
+    let parameters = parameters(&folder, architecture, &KNOWN_ENCODERS)?;
+    let parameters: Parameters =
+        serde_json::from_str(&parameters).map_err(|err| unread(&folder, PARAMETERS, &err))?;
+    let texts = [
+        (
+            "general.architecture",
+            vision::config::ARCHITECTURE.to_owned(),
+        ),
+        (pictures::PARAMETERS, parameters.vision_encoder.to_string()),
+    ];
+    Ok(texts
+        .map(|(key, text)| (key.to_owned(), Value::String(text)))
+        .into())
+}
+
+/// The file of Mistral's parameters in the folder beside a model.
+const PARAMETERS: &str = "params.json";
+
+/// What yas reads of them for an image encoder.
+#[derive(Deserialize)]
+struct Parameters {
+    vision_encoder: serde_json::Value,
+}
+
+/// The text of Mistral's parameters in `folder`, or where they are not there those `known` of `architecture`.
+fn parameters(
+    folder: &Path,
+    architecture: &str,
+    known: &[(&str, &str)],
+) -> Result<String, StrataProblem> {
+    read(folder, PARAMETERS).or_else(|missing| {
+        let known = known.iter().find(|(named, _)| *named == architecture);
+        known.map(|(_, text)| (*text).to_owned()).ok_or(missing)
+    })
+}
+
+/// The text of the file `name` in `folder`.
+fn read(folder: &Path, name: &str) -> Result<String, StrataProblem> {
+    fs::read_to_string(folder.join(name)).map_err(|err| unread(folder, name, &err))
+}
+
+/// That the file `name` in `folder` cannot be read, for `why`.
+fn unread(folder: &Path, name: &str, why: &impl ToString) -> StrataProblem {
+    StrataProblem::Beside {
+        path: folder.join(name),
+        why: why.to_string(),
+    }
 }
 
 /// The `N` bytes of `bytes` at `at`, which lie in `what`.

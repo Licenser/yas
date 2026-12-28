@@ -1,11 +1,13 @@
-use super::fixture::written;
-use super::{FOLDER, KNOWN, StrataProblem, beside, parse};
+use super::fixture::{written, written_encoder};
+use super::{FOLDER, KNOWN, KNOWN_ENCODERS, StrataProblem, beside, of_encoder, parse};
 use crate::catalog::Catalogs;
 use crate::model_files::fixture::{Spec, planes, spec};
+use crate::model_files::names::pictures;
 use crate::model_files::{ModelFiles, NumberFormat, Value};
 use crate::quant::fixture::drawn;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use serde_json::{Value as Json, json};
 use std::fs;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -117,6 +119,36 @@ fn a_known_model_opens_without_its_parameters() {
     for (architecture, known) in KNOWN {
         assert_eq!(parameters(architecture), is(known));
     }
+}
+
+/// An image encoder's file holds it under the names of Mistral's release. Its settings are what the parameters beside
+/// it say, or those that yas knows where there are none.
+#[test]
+fn an_encoders_file_gives_the_encoder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (known, says) = KNOWN_ENCODERS[0];
+    let path = written_encoder(dir.path(), known, &pictures::tests::released());
+    let stated = |path| {
+        let settings = of_encoder(path, known).unwrap();
+        let mut texts = settings.into_iter();
+        let text = texts.find_map(|(key, text)| match text {
+            Value::String(text) if key == pictures::PARAMETERS => Some(text),
+            _ => None,
+        });
+        serde_json::from_str::<Json>(&text.unwrap()).unwrap()
+    };
+    let says: Json = serde_json::from_str(says).unwrap();
+    assert_eq!(stated(&path), says["vision_encoder"]);
+
+    let folder = path.with_file_name(FOLDER);
+    fs::create_dir(&folder).unwrap();
+    let parameters = json!({"dim": 256, "vision_encoder": pictures::tests::parameters()});
+    fs::write(folder.join("params.json"), parameters.to_string()).unwrap();
+    assert_eq!(stated(&path), parameters["vision_encoder"]);
+    pictures::tests::check(&ModelFiles::open(&path).unwrap());
+    fs::write(folder.join("params.json"), "{}").unwrap();
+    let error = ModelFiles::open(&path).unwrap_err().to_string();
+    assert!(error.contains("vision_encoder"), "{error}");
 }
 
 /// yas opens a model of the catalog with nothing beside it but what the catalog lists.

@@ -1,0 +1,17 @@
+{
+  "vision_encoder": {
+    "hidden_size": 2048,
+    "intermediate_size": 6144,
+    "num_hidden_layers": 30,
+    "num_attention_heads": 16,
+    "num_channels": 3,
+    "patch_size": 14,
+    "max_image_size": 1540,
+    "spatial_merge_size": 2,
+    "rope_theta": 10000.0,
+    "mm_projector_id": "patch_merge",
+    "add_pre_mm_projector_layer_norm": true,
+    "adapter_bias": false,
+    "projector_gelu_tanh_approximate": true
+  }
+}
