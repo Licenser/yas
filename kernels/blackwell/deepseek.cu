@@ -12,21 +12,26 @@
 FP8_KERNELS(Blackwell)
 ATTEND_TILES(Blackwell)
 
-// Cluster (token) of `gridDim.x` blocks: the token's row of `picks` and its count as `candidate_pick` gives them.
-extern "C" __global__ void __launch_bounds__(HIGHEST_THREADS)
-    candidate_pick_in_cluster(const float* scores, int stride, const unsigned* candidates, const int* candidate_counts,
-                              int keep, int block, unsigned* picks, int* counts, int k, int key_count, int start,
-                              int ratio) {
-    Blackwell::cluster_arrive();
-    const int token = blockIdx.y, visible = seen(start + token, ratio, key_count);
-    const unsigned* blocks = candidates + static_cast<size_t>(token) * keep;
-    const int n = rows_in_blocks(blocks, candidate_counts[token], block, visible);
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        counts[token] = min(n, k);
+// Cluster (token) of `gridDim.x` blocks: the token's row of `picks` and its count as `candidate_pick_8` gives them; a
+// thread loads AHEAD scores at once.
+#define CANDIDATE_PICK_IN_CLUSTER(AHEAD)                                                                         \
+    extern "C" __global__ void __launch_bounds__(HIGHEST_THREADS)                                                \
+        candidate_pick_in_cluster_##AHEAD(const float* scores, int stride, const unsigned* candidates,           \
+                                          const int* candidate_counts, int keep, int block, unsigned* picks,     \
+                                          int* counts, int k, int key_count, int start, int ratio) {             \
+        Blackwell::cluster_arrive();                                                                             \
+        const int token = blockIdx.y, visible = seen(start + token, ratio, key_count);                           \
+        const unsigned* blocks = candidates + static_cast<size_t>(token) * keep;                                 \
+        const int n = rows_in_blocks(blocks, candidate_counts[token], block, visible);                           \
+        if (blockIdx.x == 0 && threadIdx.x == 0) {                                                               \
+            counts[token] = min(n, k);                                                                           \
+        }                                                                                                        \
+        highest_in_cluster<Blackwell, AHEAD>(scores + static_cast<size_t>(token) * stride, n,                    \
+                                             InBlocks{blocks, block}, picks + static_cast<size_t>(token) * k, k);\
     }
-    highest_in_cluster<Blackwell>(scores + static_cast<size_t>(token) * stride, n, InBlocks{blocks, block},
-                                  picks + static_cast<size_t>(token) * k, k);
-}
+
+CANDIDATE_PICK_IN_CLUSTER(8)
+CANDIDATE_PICK_IN_CLUSTER(16)
 
 // The warps of a block of index_keys_in_cluster, and the widest key whose squares it sums in the order of norm_rows.
 constexpr int KEY_WARPS = 16, MOST_INDEX_KEY = 256;

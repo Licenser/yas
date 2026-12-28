@@ -14,63 +14,61 @@ __device__ __forceinline__ unsigned ordered(float value) {
     return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
 }
 
-// Values of a thread of `highest` that load at once.
-// TODO: time 16, and 4,096 values held in registers: 3,350 in 9.43 us for 10.68 on an A40, 1,000 tokens' 9% more on an RTX 2080 Ti.
-constexpr int HIGHEST_AHEAD = 8;
-
-// The values `values[place(i)]` as `ordered` gives them, for HIGHEST_AHEAD i from `from` on, `step` apart; `in` whether
-// each i is below `n`.
-template <typename Place>
-__device__ __forceinline__ void ordered_ahead(const float* values, Place place, int from, int step, int n,
-                                              unsigned (&u)[HIGHEST_AHEAD], bool (&in)[HIGHEST_AHEAD]) {
-    unsigned at[HIGHEST_AHEAD];
-    float value[HIGHEST_AHEAD];
+// The values `values[place(i)]` as `ordered` gives them, for AHEAD i from `from` on, `step` apart, loaded at once;
+// gives how many of these i are below `n`: the values past those are none.
+template <int AHEAD, typename Place>
+__device__ __forceinline__ int ordered_ahead(const float* values, Place place, int from, int step, int n,
+                                             unsigned (&u)[AHEAD]) {
+    const int held = n > from ? (n - from + step - 1) / step : 0;
+    unsigned at[AHEAD];
+    float value[AHEAD];
+    place.ahead(from, step, held, at);
 #pragma unroll
-    for (int j = 0; j < HIGHEST_AHEAD; ++j) {
-        const int i = from + step * j;
-        in[j] = i < n;
-        at[j] = place(in[j] ? i : 0);
+    for (int j = 0; j < AHEAD; ++j) {
+        value[j] = 0.0f;
+        if (j < held) {
+            value[j] = values[at[j]];
+        }
     }
 #pragma unroll
-    for (int j = 0; j < HIGHEST_AHEAD; ++j) {
-        value[j] = values[at[j]];
-    }
-#pragma unroll
-    for (int j = 0; j < HIGHEST_AHEAD; ++j) {
+    for (int j = 0; j < AHEAD; ++j) {
         u[j] = ordered(value[j]);
     }
+    return held;
 }
 
 // The warps of a block that finds the highest values, and its threads.
 constexpr int HIGHEST_WARPS = 8, HIGHEST_THREADS = 32 * HIGHEST_WARPS;
 
-// What a block of HIGHEST_THREADS threads holds of the `n` values `values[place(i)]` as `ordered` gives them.
-template <typename Place>
+// What a block of HIGHEST_THREADS threads holds of the `n` values `values[place(i)]` as `ordered` gives them, of which a
+// thread loads AHEAD at once, at most 64.
+template <int AHEAD, typename Place>
 struct OrderedValues {
     const float* values;
     Place place;
-    int n;
-    unsigned u[HIGHEST_AHEAD];
-    bool in[HIGHEST_AHEAD], loaded;
+    int n, held;
+    unsigned u[AHEAD];
+    bool loaded;
+    static_assert(AHEAD <= 64);
 
     __device__ __forceinline__ OrderedValues(const float* values, Place place, int n)
-        : values(values), place(place), n(n), loaded(false) {}
+        : values(values), place(place), n(n), held(0), loaded(false) {}
 
     // Loads the thread's values from `from` on, once where the block holds all of them.
     __device__ __forceinline__ void load(int from) {
         if (!loaded) {
-            ordered_ahead(values, place, from, HIGHEST_THREADS, n, u, in);
-            loaded = n <= HIGHEST_THREADS * HIGHEST_AHEAD;
+            held = ordered_ahead(values, place, from, HIGHEST_THREADS, n, u);
+            loaded = n <= HIGHEST_THREADS * AHEAD;
         }
     }
 
     // Adds the values whose bits above the byte at `shift` are `above` to the warp's `count` of that byte.
     __device__ __forceinline__ void count_bytes(int* count, int shift, unsigned above) {
-        for (int i = threadIdx.x; i < n; i += HIGHEST_THREADS * HIGHEST_AHEAD) {
+        for (int i = threadIdx.x; i < n; i += HIGHEST_THREADS * AHEAD) {
             load(i);
 #pragma unroll
-            for (int j = 0; j < HIGHEST_AHEAD; ++j) {
-                if (in[j] && (shift == 24 || u[j] >> (shift + 8) == above)) {
+            for (int j = 0; j < AHEAD; ++j) {
+                if (j < held && (shift == 24 || u[j] >> (shift + 8) == above)) {
                     atomicAdd(&count[u[j] >> shift & 255u], 1);
                 }
             }
@@ -88,14 +86,14 @@ struct OrderedValues {
         // For 32 * WORDS values at a time: a bit each whether above the k-th, and whether its equal, then their places.
         for (int first = 0; first < n && written < k; first += 32 * WORDS) {
             const int end = min(n, first + 32 * WORDS);
-            for (int i = first + thread - lane; i < end; i += THREADS * HIGHEST_AHEAD) {
+            for (int i = first + thread - lane; i < end; i += THREADS * AHEAD) {
                 load(i + lane);
 #pragma unroll
-                for (int j = 0; j < HIGHEST_AHEAD; ++j) {
-                    const unsigned above = __ballot_sync(0xffffffffu, in[j] && u[j] >> shift > kth);
-                    const unsigned equal = __ballot_sync(0xffffffffu, in[j] && u[j] >> shift == kth);
+                for (int j = 0; j < AHEAD; ++j) {
+                    const unsigned above = __ballot_sync(0xffffffffu, j < held && u[j] >> shift > kth);
+                    const unsigned equal = __ballot_sync(0xffffffffu, j < held && u[j] >> shift == kth);
                     const int word = (i - first) / 32 + WARPS * j;
-                    if (lane == j && word < WORDS) {
+                    if (lane == j % 32 && word < WORDS) {
                         above_bits[word] = above;
                         equal_bits[word] = equal;
                     }
@@ -200,9 +198,9 @@ __device__ __forceinline__ void find_bucket(const int (&count)[SOURCES][256], in
 
 // The places `place(i)` of the `k` highest of `values[place(i)]`, i below `n`, in order of i, into `out`, the
 // first equals of the k-th highest before later ones; a block of 256 threads finds the k-th a byte at a time from the
-// highest, until every value left in its bucket is taken.
+// highest, until every value left in its bucket is taken. A thread loads AHEAD values at once, at most 64.
 // TODO: for few blocks, find it 12 bits at a time: 4 us less for 6,656 values on an A40, but 1 us more for 1,793.
-template <typename Place>
+template <int AHEAD, typename Place>
 __device__ void highest(const float* __restrict__ values, int n, Place place, unsigned* __restrict__ out, int k) {
     __shared__ int count[HIGHEST_WARPS][256], found[3];
     const int thread = threadIdx.x, warp = thread / 32;
@@ -215,7 +213,7 @@ __device__ void highest(const float* __restrict__ values, int n, Place place, un
     if (k == 0) {
         return;
     }
-    OrderedValues<Place> held(values, place, n);
+    OrderedValues<AHEAD, Place> held(values, place, n);
     unsigned kth = 0;
     int need = k, shift = 24;
     for (;; shift -= 8) {
@@ -238,6 +236,16 @@ __device__ void highest(const float* __restrict__ values, int n, Place place, un
     held.write(out, k, kth, shift, 0, need);
 }
 
+// Each value at its own i.
 struct Plain {
     __device__ unsigned operator()(int i) const { return static_cast<unsigned>(i); }
+
+    // The places of AHEAD i from `from` on, `step` apart, of which the first `held` are there.
+    template <int AHEAD>
+    __device__ __forceinline__ void ahead(int from, int step, int, unsigned (&at)[AHEAD]) const {
+#pragma unroll
+        for (int j = 0; j < AHEAD; ++j) {
+            at[j] = from + step * j;
+        }
+    }
 };

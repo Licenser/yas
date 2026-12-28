@@ -25,30 +25,31 @@ inline uint place_of(Place place, int i) {
     return place.blocks == 0 ? (uint)i : place.blocks[i / place.block] * place.block + i % place.block;
 }
 
-// Values of a thread of `highest` that load at once.
-#define HIGHEST_AHEAD 8
+// The most values a thread of `highest` loads at once.
+#define MOST_AHEAD 64
 
-// The values `values[place(i)]` as `ordered` gives them, for HIGHEST_AHEAD i from `from` on, `step` apart; `in`
-// whether each i is below `n`; once all `n` fit a load, they load only the first time.
-inline void ordered_ahead(__global const float* values, Place place, int from, int step, int n, uint* u, bool* in,
-                          bool* loaded) {
+// The values `values[place(i)]` as `ordered` gives them, for `ahead` i from `from` on, `step` apart, loaded at once;
+// `held` is how many of these i are below `n`: the values past those are none. Once all `n` fit a load, they load only
+// the first time.
+inline void ordered_ahead(__global const float* values, Place place, int from, int step, int n, const int ahead,
+                          uint* u, int* held, bool* loaded) {
     if (*loaded) {
         return;
     }
-    uint at[HIGHEST_AHEAD];
-    float value[HIGHEST_AHEAD];
-    for (int j = 0; j < HIGHEST_AHEAD; ++j) {
+    *held = n > from ? (n - from + step - 1) / step : 0;
+    uint at[MOST_AHEAD];
+    float value[MOST_AHEAD];
+    for (int j = 0; j < ahead; ++j) {
         const int i = from + step * j;
-        in[j] = i < n;
-        at[j] = place_of(place, in[j] ? i : 0);
+        at[j] = place.blocks == 0 ? (uint)i : place_of(place, j < *held ? i : 0);
     }
-    for (int j = 0; j < HIGHEST_AHEAD; ++j) {
-        value[j] = values[at[j]];
+    for (int j = 0; j < ahead; ++j) {
+        value[j] = j < *held ? values[at[j]] : 0.0f;
     }
-    for (int j = 0; j < HIGHEST_AHEAD; ++j) {
+    for (int j = 0; j < ahead; ++j) {
         u[j] = ordered(value[j]);
     }
-    *loaded = n <= step * HIGHEST_AHEAD;
+    *loaded = n <= step * ahead;
 }
 
 // The bits of word `w` of the values from `from` to `to`.
@@ -65,9 +66,9 @@ struct HighestShared {
 
 // The places `place(i)` of the `k` highest of `values[place(i)]`, i below `n`, in order of i, into `out`, the
 // first equals of the k-th highest before later ones; a block of 256 threads finds the k-th a byte at a time
-// from the highest, until every value left in its bucket is taken.
+// from the highest, until every value left in its bucket is taken. A thread loads `ahead` values at once, a constant.
 inline void highest(__global const float* restrict values, int n, Place place, __global uint* restrict out, int k,
-                    __local struct HighestShared* s) {
+                    const int ahead, __local struct HighestShared* s) {
     // WORDS: the runs of 32 values whose places the block writes at a time.
     const int WARPS = 8, THREADS = 32 * WARPS, WORDS = 2 * THREADS;
     const int thread = threadIdx_x, lane = thread % 32, warp = thread / 32;
@@ -80,9 +81,10 @@ inline void highest(__global const float* restrict values, int n, Place place, _
     if (k == 0) {
         return;
     }
-    // Up to THREADS * HIGHEST_AHEAD values load once.
-    uint u[HIGHEST_AHEAD];
-    bool in[HIGHEST_AHEAD], loaded = false;
+    // Up to THREADS * ahead values load once.
+    uint u[MOST_AHEAD];
+    int held = 0;
+    bool loaded = false;
     uint kth = 0;
     int need = k, shift = 24;
     for (;; shift -= 8) {
@@ -90,10 +92,10 @@ inline void highest(__global const float* restrict values, int n, Place place, _
             s->count[w][thread] = 0;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        for (int i = thread; i < n; i += THREADS * HIGHEST_AHEAD) {
-            ordered_ahead(values, place, i, THREADS, n, u, in, &loaded);
-            for (int j = 0; j < HIGHEST_AHEAD; ++j) {
-                if (in[j] && (shift == 24 || u[j] >> (shift + 8) == kth)) {
+        for (int i = thread; i < n; i += THREADS * ahead) {
+            ordered_ahead(values, place, i, THREADS, n, ahead, u, &held, &loaded);
+            for (int j = 0; j < ahead; ++j) {
+                if (j < held && (shift == 24 || u[j] >> (shift + 8) == kth)) {
                     atomic_inc(&s->count[warp][u[j] >> shift & 255u]);
                 }
             }
@@ -143,13 +145,13 @@ inline void highest(__global const float* restrict values, int n, Place place, _
     int written = 0;
     for (int first = 0; first < n && written < k; first += 32 * WORDS) {
         const int end = min(n, first + 32 * WORDS);
-        for (int i = first + thread - lane; i < end; i += THREADS * HIGHEST_AHEAD) {
-            ordered_ahead(values, place, i + lane, THREADS, n, u, in, &loaded);
-            for (int j = 0; j < HIGHEST_AHEAD; ++j) {
-                const uint above = ballot(in[j] && u[j] >> shift > kth);
-                const uint equal = ballot(in[j] && u[j] >> shift == kth);
+        for (int i = first + thread - lane; i < end; i += THREADS * ahead) {
+            ordered_ahead(values, place, i + lane, THREADS, n, ahead, u, &held, &loaded);
+            for (int j = 0; j < ahead; ++j) {
+                const uint above = ballot(j < held && u[j] >> shift > kth);
+                const uint equal = ballot(j < held && u[j] >> shift == kth);
                 const int word = (i - first) / 32 + WARPS * j;
-                if (lane == j && word < WORDS) {
+                if (lane == j % 32 && word < WORDS) {
                     s->above_bits[word] = above;
                     s->equal_bits[word] = equal;
                 }

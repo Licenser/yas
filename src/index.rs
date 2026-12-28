@@ -54,6 +54,27 @@ impl Seen {
         let start = i32::try_from(self.start.0).expect("positions fit in i32");
         [int(self.keys), int(self.tokens), start, int(self.ratio)]
     }
+
+    /// The most index keys that one of the tokens sees.
+    pub(crate) fn most(self) -> usize {
+        ((self.start.0 as usize + self.tokens) / self.ratio).min(self.keys)
+    }
+}
+
+/// Of a picking kernel's `forms`, whose threads load 8, 16, 32 and 64 scores at once, the fastest
+/// for tokens of `scores` scores each, `many` of them or few: the first that holds them all, as it
+/// loads them once. For few tokens that of 64 costs more than the three loads of 16 it saves, but not
+/// four. More scores than any holds go to that of 16.
+// TODO: have yas time them: over 4,300 to 5,800 scores of a token, 32 takes 1.2 us less than 8 on an A40, 0.5 more on an RTX 2080 Ti.
+pub(crate) fn picking<F>(forms: [&F; 4], scores: usize, many: bool) -> &F {
+    let [eight, sixteen, thirty_two, sixty_four] = forms;
+    match scores.div_ceil(8 * THREADS as usize) {
+        0..=1 => eight,
+        3..=4 => thirty_two,
+        5..=6 if many => sixty_four,
+        7..=8 => sixty_four,
+        _ => sixteen,
+    }
 }
 
 /// The narrowest floats that hold an indexer's query heads and index keys as they are. A model
@@ -80,7 +101,8 @@ pub struct IndexHeads {
 pub struct IndexKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Index<Function>,
-    pick_in_cluster: Option<Function>,
+    /// By how many scores a thread loads at once: 8 or 16.
+    pick_in_cluster: Option<[Function; 2]>,
     /// What a block of `index_scores` takes.
     block: ScoreBlock,
     /// How it scores keys [`INDEX_TILE_DIMS`] wide that f16 holds.
@@ -100,7 +122,10 @@ impl<'g> IndexKernels<'g> {
         functions.index_scores = gpu.function_sharing(entries.index_scores, block.shared)?;
         let clustered = gpu.backend().clustered();
         let pick_in_cluster = clustered
-            .map(|kernels| load(kernels.index_pick))
+            .map(|kernels| {
+                let [eight, sixteen] = kernels.index_pick;
+                Ok::<_, GpuError>([load(eight)?, load(sixteen)?])
+            })
             .transpose()?;
         let wide = match gpu.backend().index_wide() {
             IndexWide::Tiles { all, few } => IndexWide::Tiles {
@@ -340,8 +365,15 @@ impl<'g> IndexKernels<'g> {
     ) -> Result<(), GpuError> {
         let [key_count, _, start, ratio] = seen.args();
         let (stride, k) = (int(seen.keys), int(k));
-        let functions = (&self.functions.index_pick, self.pick_in_cluster.as_ref());
-        let sizes = (seen.tokens, seen.keys);
+        let f = &self.functions;
+        let forms = [
+            &f.index_pick_8,
+            &f.index_pick_16,
+            &f.index_pick_32,
+            &f.index_pick_64,
+        ];
+        let functions = (forms, self.pick_in_cluster.as_ref());
+        let sizes = (seen.tokens, seen.most());
         pick_keys(self.gpu, functions, sizes, false, |mut launch, config| {
             launch.arg(scores).arg(&stride);
             launch
@@ -360,14 +392,15 @@ impl<'g> IndexKernels<'g> {
     }
 }
 
-/// Values from which a pick begins in a cluster: more than a block loads at once.
+/// Values from which a pick begins in a cluster: more than 8 for each thread of a block.
 const CLUSTER_FROM: usize = 2048;
 
 /// Picks the best of up to `keys` keys for each of `tokens` tokens, those `of_blocks` or not, by `launch_by`: given a
-/// launch of the function that takes a block a token, or of the one that takes a cluster, whichever is sooner.
+/// launch of the one of `forms` that [`picking`] gives, a block a token, or of one that takes a cluster, whichever is
+/// sooner.
 pub(crate) fn pick_keys<'a>(
     gpu: &'a Gpu,
-    (spread, clustered): (&'a Function, Option<&'a Function>),
+    (forms, clustered): ([&'a Function; 4], Option<&'a [Function; 2]>),
     (tokens, keys): (usize, usize),
     of_blocks: bool,
     launch_by: impl FnOnce(Launch<'a>, LaunchConfig) -> Result<(), GpuError>,
@@ -390,12 +423,22 @@ pub(crate) fn pick_keys<'a>(
     };
     let runs = |way| way == Way::Spread || (way == Way::InCluster && clustered.is_some());
     gpu.choose(choice, tokens, begun, runs, |way| match clustered {
-        Some(function) if way == Way::InCluster => {
+        Some([eight, sixteen]) if way == Way::InCluster => {
             let blocks = gpu.cluster(CLUSTER);
+            let held_by_eight = 8 * (THREADS * blocks) as usize;
+            let function = if keys <= held_by_eight {
+                eight
+            } else {
+                sixteen
+            };
             let launch = gpu.clustered_launcher(function, blocks);
             launch_by(launch, config((blocks, count(tokens), 1)))
         }
-        _ => launch_by(gpu.launcher(spread), config((count(tokens), 1, 1))),
+        _ => {
+            let many = tokens > gpu.multiprocessors() as usize;
+            let launch = gpu.launcher(picking(forms, keys, many));
+            launch_by(launch, config((count(tokens), 1, 1)))
+        }
     })
 }
 

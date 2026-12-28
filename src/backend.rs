@@ -599,7 +599,10 @@ group! {
     Index in index {
         index_scores,
         index_scores_few,
-        index_pick,
+        index_pick_8,
+        index_pick_16,
+        index_pick_32,
+        index_pick_64,
     }
 }
 
@@ -633,9 +636,15 @@ group! {
         fp4_rows,
         write_fours,
         pool_groups,
-        candidate_pick,
+        candidate_pick_8,
+        candidate_pick_16,
+        candidate_pick_32,
+        candidate_pick_64,
         block_best,
-        candidate_blocks,
+        candidate_blocks_8,
+        candidate_blocks_16,
+        candidate_blocks_32,
+        candidate_blocks_64,
         key_lists,
         halves,
     }
@@ -1804,10 +1813,10 @@ pub(crate) struct Clustered {
     pub(crate) likeliest: Entry,
     /// [`Rows::write_and_read_streams`] with a cluster to each token.
     pub(crate) write_and_read_streams: Entry,
-    /// [`Index::index_pick`] with a cluster to each token.
-    pub(crate) index_pick: Entry,
-    /// [`DeepSeek::candidate_pick`] with a cluster to each token.
-    pub(crate) candidate_pick: Entry,
+    /// [`Index::index_pick_8`] and [`Index::index_pick_16`] with a cluster to each token.
+    pub(crate) index_pick: [Entry; 2],
+    /// [`DeepSeek::candidate_pick_8`] and [`DeepSeek::candidate_pick_16`] with a cluster to each token.
+    pub(crate) candidate_pick: [Entry; 2],
     /// DeepSeek-V4.1's index keys from their latents, with a cluster to each group.
     pub(crate) index_keys: Entry,
     /// [`Delta::delta_scan_128`] and [`Delta::delta_scan_128_64_3`] with a cluster to each value head.

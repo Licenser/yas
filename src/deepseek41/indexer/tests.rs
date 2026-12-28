@@ -1,9 +1,21 @@
 use super::{Indexer, candidate_blocks, top};
 use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::deepseek41::kernels::{Blocks, Kernels};
 use crate::deepseek41::load::Loader;
+use crate::gpu::each_architecture;
+use crate::index::Seen;
+use crate::tokens::Position;
 use crate::weights::read_in;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::select;
+use std::sync::LazyLock;
+
+/// The model's kernels on each of [`each_architecture`].
+static KERNELS: LazyLock<Vec<Kernels<'static>>> = LazyLock::new(|| {
+    let gpus = each_architecture().iter();
+    gpus.map(|gpu| Kernels::new(gpu).unwrap()).collect()
+});
 
 #[test]
 fn keys_match_the_reference() {
@@ -62,6 +74,50 @@ proptest! {
         let weakest = picked.iter().map(|&p| scores[p]).fold(f32::MAX, f32::min);
         for left in allowed.iter().filter(|p| !picked.contains(p)) {
             prop_assert!(scores[*left] <= weakest, "{left} beats a pick");
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// The GPU keeps the blocks of keys that the host keeps for each token, and picks what the host picks among them.
+    #[test]
+    fn candidates_and_the_picks_among_them_are_the_hosts(
+        kernels in select(KERNELS.iter().collect::<Vec<_>>()),
+        tokens in 1_usize..4,
+        order in (1_u16..20_000).prop_flat_map(|keys| Just((0..keys).collect::<Vec<_>>()).prop_shuffle()),
+        (keep, block) in (1_usize..3000, 1_usize..9),
+        k in 1_usize..600,
+        unseen in 0_usize..4,
+    ) {
+        let (gpu, keys) = (kernels.gpu, order.len());
+        // No two scores of a token are equal, as the host takes any of equal ones.
+        let row = |token: usize| order.iter().cycle().skip(token * 7).take(keys).map(|&score| f32::from(score));
+        let scores: Vec<f32> = (0..tokens).flat_map(row).collect();
+        let start = Position(u32::try_from(keys.saturating_sub(unseen)).unwrap());
+        let seen = Seen { start, tokens, ratio: 1, keys };
+        let on_gpu = gpu.upload(&scores).unwrap();
+        let room = |slots: usize| (gpu.zeroed::<u32>(tokens * slots).unwrap(), gpu.zeroed::<i32>(tokens).unwrap());
+        let ((mut list, mut held), (mut picks, mut counts)) = (room(keep), room(k));
+        let (list_to, held_to) = (&mut list.slice_mut(..), &mut held.slice_mut(..));
+        kernels.candidate_blocks(&on_gpu, seen, block, keep, list_to, held_to).unwrap();
+        let blocks = Blocks { list: &list.slice(..), counts: &held.slice(..), keep, block };
+        let (picks_to, counts_to) = (&mut picks.slice_mut(..), &mut counts.slice_mut(..));
+        kernels.index_pick(&on_gpu, seen, Some(blocks), k, picks_to, counts_to).unwrap();
+        let ids = |rows: &[u32], counts: &[i32], slots: usize, token: usize| -> Vec<usize> {
+            let count = usize::try_from(counts[token]).unwrap();
+            rows[token * slots..][..count].iter().map(|&id| id as usize).collect()
+        };
+        let (list, held) = (gpu.download(&list).unwrap(), gpu.download(&held).unwrap());
+        let (picks, counts) = (gpu.download(&picks).unwrap(), gpu.download(&counts).unwrap());
+        for token in 0..tokens {
+            let visible = (start.0 as usize + token + 1).min(keys);
+            let row = &scores[token * keys..][..visible];
+            let want = candidate_blocks(row, keep, block);
+            prop_assert_eq!(&ids(&list, &held, keep, token), &want);
+            let allowed = want.iter().flat_map(|b| b * block..((b + 1) * block).min(visible)).collect();
+            prop_assert_eq!(ids(&picks, &counts, k, token), top(row, allowed, k));
         }
     }
 }

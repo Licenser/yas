@@ -15,13 +15,19 @@ struct From {
     Place place;
     int first;
     __device__ unsigned operator()(int i) const { return place(first + i); }
+
+    // As Plain's.
+    template <int AHEAD>
+    __device__ __forceinline__ void ahead(int from, int step, int held, unsigned (&at)[AHEAD]) const {
+        place.ahead(first + from, step, held, at);
+    }
 };
 
 // `highest` by the cluster of `gridDim.x` blocks of HIGHEST_THREADS threads that this one is in, to its places: a block
 // holds a run of the values, the first one finds the bytes of the k-th highest from the counts of all, and each writes
-// the places of its own. The caller has told the cluster that this block runs.
+// the places of its own. A thread loads AHEAD values at once. The caller has told the cluster that this block runs.
 // TODO: have the counts tell their arrival by `st.async`, as Aether's do, in place of a barrier of the whole cluster.
-template <Architecture Arch, typename Place>
+template <Architecture Arch, int AHEAD, typename Place>
 __device__ void highest_in_cluster(const float* __restrict__ values, int n, Place place, unsigned* __restrict__ out,
                                    int k) {
     constexpr int BLOCKS = 8;
@@ -37,7 +43,7 @@ __device__ void highest_in_cluster(const float* __restrict__ values, int n, Plac
         return;
     }
     const int per = (n + blocks - 1) / blocks, first = min(n, own * per);
-    OrderedValues<From<Place>> held(values, {place, first}, min(per, n - first));
+    OrderedValues<AHEAD, From<Place>> held(values, {place, first}, min(per, n - first));
     for (int b = blocks; b < BLOCKS; ++b) {
         of_blocks[b][thread] = 0;
     }

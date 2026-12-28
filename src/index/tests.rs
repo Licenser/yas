@@ -1,4 +1,4 @@
-use super::{Exact, IndexHeads, IndexKernels, MOST_SCORES, Seen, THREADS, runs};
+use super::{Exact, IndexHeads, IndexKernels, MOST_SCORES, Seen, THREADS, picking, runs};
 use crate::fixture::values;
 use crate::gpu::{
     Architecture, LaunchConfig, Slice, architecture, each_architecture, own_blackwell,
@@ -175,6 +175,55 @@ fn visible(position: usize, ratio: usize, keys: usize) -> usize {
     ((position + 1) / ratio).min(keys)
 }
 
+/// Scores go to the form that holds them all with the fewest a thread, few tokens' past 8,192 to that of 64 only once that
+/// of 16 loads four times, and what no form holds to that of 16.
+#[test]
+fn scores_go_to_the_form_that_holds_them() {
+    for (scores, few, many) in [
+        (0, 8, 8),
+        (2048, 8, 8),
+        (2049, 16, 16),
+        (4096, 16, 16),
+        (4097, 32, 32),
+        (8192, 32, 32),
+        (8193, 16, 64),
+        (12_288, 16, 64),
+        (12_289, 64, 64),
+        (16_384, 64, 64),
+        (16_385, 16, 16),
+    ] {
+        let picked = |many| *picking([&8, &16, &32, &64], scores, many);
+        assert_eq!(
+            (picked(false), picked(true)),
+            (few, many),
+            "{scores} scores"
+        );
+    }
+}
+
+/// Tokens, the keys that each has a score of, and the first token's position: some see fewer than a thread each, some
+/// more than the threads of any form hold.
+fn picks() -> impl Strategy<Value = (usize, usize, usize)> {
+    prop_oneof![
+        (1_usize..20, 1_usize..3000, 0_usize..3000),
+        (1_usize..4, 2000_usize..20_000, Just(1 << 17)),
+    ]
+}
+
+proptest! {
+    /// The most keys a run is said to see are those of the token that sees the most.
+    #[test]
+    fn a_run_sees_the_most_that_a_token_sees(
+        (start, tokens) in (0_u32..3000, 1_usize..300),
+        ratio in 1_usize..5,
+        keys in 0_usize..3000,
+    ) {
+        let seen = Seen { start: Position(start), tokens, ratio, keys };
+        let of_tokens = (0..tokens).map(|token| visible(start as usize + token, ratio, keys));
+        prop_assert_eq!(Some(seen.most()), of_tokens.max());
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
@@ -225,22 +274,23 @@ proptest! {
     #[test]
     fn tokens_pick_their_best_keys_earliest_first(
         architecture in architecture(),
-        (tokens, keys, scores) in (1_usize..20, 1_usize..3000, any::<bool>()).prop_flat_map(|(tokens, keys, few)| (
-            Just(tokens),
-            Just(keys),
+        ((tokens, keys, start), scores) in (picks(), any::<bool>()).prop_flat_map(|(picks, few)| {
             // Few values, so that equal scores are common, or any of a range.
-            if few {
-                vec((0_u8..8).prop_map(f32::from), tokens * keys).boxed()
+            let scores = if few {
+                vec((0_u8..8).prop_map(f32::from), picks.1).boxed()
             } else {
-                vec(-100.0_f32..100.0, tokens * keys).boxed()
-            },
-        )),
-        k in 1_usize..600,
-        start in 0_usize..3000,
+                vec(-100.0_f32..100.0, picks.1).boxed()
+            };
+            (Just(picks), scores)
+        }),
+        k in prop_oneof![1_usize..600, 1_usize..3000],
         ratio in 1_usize..5,
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
+        // Each token has the scores of the one before, seven keys on.
+        let scores: Vec<f32> =
+            (0..tokens).flat_map(|token| scores.iter().cycle().skip(token * 7).take(keys).copied()).collect();
         let seen = Seen { start: Position(u32::try_from(start).unwrap()), tokens, ratio, keys };
         let on_gpu = gpu.upload(&scores).unwrap();
         let (mut picks, mut counts) = (gpu.zeroed::<u32>(tokens * k).unwrap(), gpu.zeroed::<i32>(tokens).unwrap());
@@ -259,18 +309,19 @@ proptest! {
         }
     }
 
-    /// A cluster picks the keys that a block picks: few values with many ties or any, up to more than a cluster loads at
-    /// once.
+    /// A cluster picks the keys that a block picks, by either kernel: few values with many ties or any, up to more than a
+    /// cluster loads at once.
     #[test]
     fn a_cluster_picks_the_keys_that_a_block_picks(
         (keys, k) in prop_oneof![(1_usize..3000, 0_usize..600), (16_000_usize..40_000, 1_usize..600)],
         (tokens, start) in (1_usize..4, 0_usize..40_000),
         few in any::<bool>(),
+        ahead in 0_usize..2,
         seed in any::<u64>(),
     ) {
         let Some(gpu) = own_blackwell() else { return Ok(()) };
         let kernels = KERNELS_IN_CLUSTERS.as_ref().expect("the kernels of the same GPU");
-        let clustered = kernels.pick_in_cluster.as_ref().expect("a kernel in clusters");
+        let clustered = &kernels.pick_in_cluster.as_ref().expect("kernels in clusters")[ahead];
         let mut scores = values(seed, tokens * keys, 100.0);
         if few {
             for score in &mut scores {
@@ -289,7 +340,7 @@ proptest! {
             let (mut launch, grid_dim) = if in_cluster {
                 (gpu.clustered_launcher(clustered, blocks), (blocks, count(tokens), 1))
             } else {
-                (gpu.launcher(&kernels.functions.index_pick), (count(tokens), 1, 1))
+                (gpu.launcher(&kernels.functions.index_pick_8), (count(tokens), 1, 1))
             };
             launch.arg(&on_gpu).arg(&stride).arg(&mut picks).arg(&mut counts);
             launch.arg(&most).arg(&key_count).arg(&first).arg(&ratio);

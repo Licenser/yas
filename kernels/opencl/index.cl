@@ -119,14 +119,20 @@ KERNEL void index_scores_few(__global float* scores, int stride, __global const 
 }
 
 // Block t, 256 threads: the `k` keys with the highest scores of those token t sees, the first token at `start`,
-// in key order, into its `k` slots of `picks`, and how many into `counts`.
-KERNEL void index_pick(__global const float* scores, int stride, __global uint* picks, __global int* counts, int k,
-                       int key_count, int start, int ratio) {
-    __local struct HighestShared shared;
-    const int token = blockIdx_x, n = seen(start + token, ratio, key_count);
-    const Place plain = {0, 1};
-    highest(scores + (size_t)token * stride, n, plain, picks + (size_t)token * k, k, &shared);
-    if (threadIdx_x == 0) {
-        counts[token] = min(n, k);
+// in key order, into its `k` slots of `picks`, and how many into `counts`; a thread loads AHEAD scores at once.
+#define INDEX_PICK(AHEAD)                                                                                        \
+    KERNEL void index_pick_##AHEAD(__global const float* scores, int stride, __global uint* picks,               \
+                                   __global int* counts, int k, int key_count, int start, int ratio) {           \
+        __local struct HighestShared shared;                                                                     \
+        const int token = blockIdx_x, n = seen(start + token, ratio, key_count);                                 \
+        const Place plain = {0, 1};                                                                              \
+        highest(scores + (size_t)token * stride, n, plain, picks + (size_t)token * k, k, AHEAD, &shared);        \
+        if (threadIdx_x == 0) {                                                                                  \
+            counts[token] = min(n, k);                                                                           \
+        }                                                                                                        \
     }
-}
+
+INDEX_PICK(8)
+INDEX_PICK(16)
+INDEX_PICK(32)
+INDEX_PICK(64)

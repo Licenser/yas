@@ -244,8 +244,14 @@ impl Backend for Blackwell {
         self.own.then_some(Clustered {
             likeliest: rows::LIKELIEST_IN_CLUSTER,
             write_and_read_streams: rows::WRITE_AND_READ_IN_CLUSTER,
-            index_pick: index::INDEX_PICK_IN_CLUSTER,
-            candidate_pick: deepseek::CANDIDATE_PICK_IN_CLUSTER,
+            index_pick: [
+                index::INDEX_PICK_IN_CLUSTER_8,
+                index::INDEX_PICK_IN_CLUSTER_16,
+            ],
+            candidate_pick: [
+                deepseek::CANDIDATE_PICK_IN_CLUSTER_8,
+                deepseek::CANDIDATE_PICK_IN_CLUSTER_16,
+            ],
             index_keys: deepseek::INDEX_KEYS_IN_CLUSTER,
             delta_scan_128: delta::DELTA_SCAN_IN_CLUSTER_128,
             delta_scan_128_64_3: delta::DELTA_SCAN_IN_CLUSTER_128_64_3,

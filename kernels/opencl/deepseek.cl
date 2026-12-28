@@ -688,20 +688,27 @@ KERNEL void pool_groups(__global const float* keys, __global const float* scores
 
 // As the shared `index_pick`, among the rows of the token's `candidate_counts[t]` blocks of `block` rows in its
 // `keep` slots of `candidates` alone.
-KERNEL void candidate_pick(__global const float* scores, int stride, __global const uint* candidates,
-                           __global const int* candidate_counts, int keep, int block, __global uint* picks,
-                           __global int* counts, int k, int key_count, int start, int ratio) {
-    __local struct HighestShared shared;
-    const int token = blockIdx_x, visible = seen(start + token, ratio, key_count);
-    __global const uint* blocks = candidates + (size_t)token * keep;
-    const int held = candidate_counts[token];
-    const int n = held == 0 ? 0 : (held - 1) * block + min(block, visible - (int)blocks[held - 1] * block);
-    const Place in_blocks = {blocks, block};
-    highest(scores + (size_t)token * stride, n, in_blocks, picks + (size_t)token * k, k, &shared);
-    if (threadIdx_x == 0) {
-        counts[token] = min(n, k);
+#define CANDIDATE_PICK(AHEAD)                                                                                        \
+    KERNEL void candidate_pick_##AHEAD(__global const float* scores, int stride, __global const uint* candidates,    \
+                                       __global const int* candidate_counts, int keep, int block,                    \
+                                       __global uint* picks, __global int* counts, int k, int key_count,             \
+                                       int start, int ratio) {                                                       \
+        __local struct HighestShared shared;                                                                         \
+        const int token = blockIdx_x, visible = seen(start + token, ratio, key_count);                               \
+        __global const uint* blocks = candidates + (size_t)token * keep;                                             \
+        const int held = candidate_counts[token];                                                                    \
+        const int n = held == 0 ? 0 : (held - 1) * block + min(block, visible - (int)blocks[held - 1] * block);      \
+        const Place in_blocks = {blocks, block};                                                                     \
+        highest(scores + (size_t)token * stride, n, in_blocks, picks + (size_t)token * k, k, AHEAD, &shared);        \
+        if (threadIdx_x == 0) {                                                                                      \
+            counts[token] = min(n, k);                                                                               \
+        }                                                                                                            \
     }
-}
+
+CANDIDATE_PICK(8)
+CANDIDATE_PICK(16)
+CANDIDATE_PICK(32)
+CANDIDATE_PICK(64)
 
 // The highest score of each block of `block` keys a token sees, into its row of `best`. A thread a block.
 KERNEL void block_best(__global const float* scores, int stride, __global float* best, int best_stride, int block,
@@ -725,27 +732,34 @@ KERNEL void block_best(__global const float* scores, int stride, __global float*
 
 // Block t, 256 threads: the blocks a later indexer may pick from for token t, in order, into its `keep` slots of
 // `candidates`, and how many into `counts`: every block the token sees when they are at most `keep`, else the
-// newest and the `keep - 1` others with the highest best scores.
-KERNEL void candidate_blocks(__global const float* best, int best_stride, __global uint* candidates,
-                             __global int* counts, int keep, int block, int key_count, int start, int ratio) {
-    __local struct HighestShared shared;
-    const int token = blockIdx_x, blocks = (seen(start + token, ratio, key_count) + block - 1) / block;
-    __global uint* out = candidates + (size_t)token * keep;
-    if (blocks <= keep) {
-        for (int i = threadIdx_x; i < blocks; i += blockDim_x) {
-            out[i] = (uint)i;
-        }
-    } else {
-        const Place plain = {0, 1};
-        highest(best + (size_t)token * best_stride, blocks - 1, plain, out, keep - 1, &shared);
-        if (threadIdx_x == 0) {
-            out[keep - 1] = (uint)(blocks - 1);
-        }
+// newest and the `keep - 1` others with the highest best scores, of which a thread loads AHEAD at once.
+#define CANDIDATE_BLOCKS(AHEAD)                                                                                      \
+    KERNEL void candidate_blocks_##AHEAD(__global const float* best, int best_stride, __global uint* candidates,     \
+                                         __global int* counts, int keep, int block, int key_count, int start,        \
+                                         int ratio) {                                                                \
+        __local struct HighestShared shared;                                                                         \
+        const int token = blockIdx_x, blocks = (seen(start + token, ratio, key_count) + block - 1) / block;          \
+        __global uint* out = candidates + (size_t)token * keep;                                                      \
+        if (blocks <= keep) {                                                                                        \
+            for (int i = threadIdx_x; i < blocks; i += blockDim_x) {                                                 \
+                out[i] = (uint)i;                                                                                    \
+            }                                                                                                        \
+        } else {                                                                                                     \
+            const Place plain = {0, 1};                                                                              \
+            highest(best + (size_t)token * best_stride, blocks - 1, plain, out, keep - 1, AHEAD, &shared);           \
+            if (threadIdx_x == 0) {                                                                                  \
+                out[keep - 1] = (uint)(blocks - 1);                                                                  \
+            }                                                                                                        \
+        }                                                                                                            \
+        if (threadIdx_x == 0) {                                                                                      \
+            counts[token] = min(blocks, keep);                                                                       \
+        }                                                                                                            \
     }
-    if (threadIdx_x == 0) {
-        counts[token] = min(blocks, keep);
-    }
-}
+
+CANDIDATE_BLOCKS(8)
+CANDIDATE_BLOCKS(16)
+CANDIDATE_BLOCKS(32)
+CANDIDATE_BLOCKS(64)
 
 // Each of `tokens` tokens' key rows as `attend_part` numbers them, the first token at `start`: its window's
 // oldest first, from the ring's `slots` slots or the chunk's keys, then the compressed rows of its picks, `k`

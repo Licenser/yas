@@ -434,13 +434,20 @@ __device__ __forceinline__ void index_tiles_few_block(float* scores, int stride,
     }
 
 // Block t, 256 threads: the `k` keys with the highest scores of those token t sees, the first token at
-// `start`, in key order, into its `k` slots of `picks`, and how many into `counts`.
-extern "C" __global__ void __launch_bounds__(256)
-    index_pick(const float* scores, int stride, unsigned* picks, int* counts, int k, int key_count, int start,
-               int ratio) {
-    const int token = blockIdx.x, n = seen(start + token, ratio, key_count);
-    highest(scores + static_cast<size_t>(token) * stride, n, Plain{}, picks + static_cast<size_t>(token) * k, k);
-    if (threadIdx.x == 0) {
-        counts[token] = min(n, k);
+// `start`, in key order, into its `k` slots of `picks`, and how many into `counts`; a thread loads AHEAD scores at once.
+#define INDEX_PICK(AHEAD)                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256)                                                            \
+        index_pick_##AHEAD(const float* scores, int stride, unsigned* picks, int* counts, int k, int key_count,  \
+                           int start, int ratio) {                                                               \
+        const int token = blockIdx.x, n = seen(start + token, ratio, key_count);                                 \
+        highest<AHEAD>(scores + static_cast<size_t>(token) * stride, n, Plain{},                                 \
+                       picks + static_cast<size_t>(token) * k, k);                                               \
+        if (threadIdx.x == 0) {                                                                                  \
+            counts[token] = min(n, k);                                                                           \
+        }                                                                                                        \
     }
-}
+
+INDEX_PICK(8)
+INDEX_PICK(16)
+INDEX_PICK(32)
+INDEX_PICK(64)

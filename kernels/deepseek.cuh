@@ -744,6 +744,26 @@ struct InBlocks {
     const unsigned* blocks;
     int block;
     __device__ unsigned operator()(int i) const { return blocks[i / block] * block + i % block; }
+
+    // As Plain's; the blocks load at once, and each block and row in it follow from those `step` before undivided.
+    template <int AHEAD>
+    __device__ __forceinline__ void ahead(int from, int step, int held, unsigned (&at)[AHEAD]) const {
+        const int blocks_a_step = step / block, rows_a_step = step % block;
+        int nth = from / block, row = from % block, rows[AHEAD];
+        unsigned of[AHEAD];
+#pragma unroll
+        for (int j = 0; j < AHEAD; ++j) {
+            of[j] = blocks[j < held ? nth : 0];
+            rows[j] = row;
+            const bool next = row + rows_a_step >= block;
+            nth += blocks_a_step + next;
+            row += rows_a_step - (next ? block : 0);
+        }
+#pragma unroll
+        for (int j = 0; j < AHEAD; ++j) {
+            at[j] = of[j] * block + rows[j];
+        }
+    }
 };
 
 // The rows of a token's `held` candidate blocks at `blocks`, of `block` rows each, of which it sees `visible`.
@@ -753,18 +773,26 @@ __device__ __forceinline__ int rows_in_blocks(const unsigned* blocks, int held, 
 
 // As the shared `index_pick`, among the rows of the token's `candidate_counts[t]` blocks of `block` rows in its `keep`
 // slots of `candidates` alone.
-extern "C" __global__ void __launch_bounds__(256)
-    candidate_pick(const float* scores, int stride, const unsigned* candidates, const int* candidate_counts, int keep,
-                   int block, unsigned* picks, int* counts, int k, int key_count, int start, int ratio) {
-    const int token = blockIdx.x, visible = seen(start + token, ratio, key_count);
-    const unsigned* blocks = candidates + static_cast<size_t>(token) * keep;
-    const int n = rows_in_blocks(blocks, candidate_counts[token], block, visible);
-    highest(scores + static_cast<size_t>(token) * stride, n, InBlocks{blocks, block},
-            picks + static_cast<size_t>(token) * k, k);
-    if (threadIdx.x == 0) {
-        counts[token] = min(n, k);
+// TODO: try 8 in 64 registers for 68 on Turing: the index of 1,024 tokens over 1,793 keys may take 21 us less of 3,493 on an RTX 2080 Ti.
+#define CANDIDATE_PICK(AHEAD)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(256)                                                            \
+        candidate_pick_##AHEAD(const float* scores, int stride, const unsigned* candidates,                      \
+                               const int* candidate_counts, int keep, int block, unsigned* picks, int* counts,   \
+                               int k, int key_count, int start, int ratio) {                                     \
+        const int token = blockIdx.x, visible = seen(start + token, ratio, key_count);                           \
+        const unsigned* blocks = candidates + static_cast<size_t>(token) * keep;                                 \
+        const int n = rows_in_blocks(blocks, candidate_counts[token], block, visible);                           \
+        highest<AHEAD>(scores + static_cast<size_t>(token) * stride, n, InBlocks{blocks, block},                 \
+                       picks + static_cast<size_t>(token) * k, k);                                               \
+        if (threadIdx.x == 0) {                                                                                  \
+            counts[token] = min(n, k);                                                                           \
+        }                                                                                                        \
     }
-}
+
+CANDIDATE_PICK(8)
+CANDIDATE_PICK(16)
+CANDIDATE_PICK(32)
+CANDIDATE_PICK(64)
 
 // The highest score of each block of `block` keys a token sees, into its row of `best`. A thread a block.
 extern "C" __global__ void block_best(const float* scores, int stride, float* best, int best_stride, int block,
@@ -788,26 +816,32 @@ extern "C" __global__ void block_best(const float* scores, int stride, float* be
 
 // Block t, 256 threads: the blocks a later indexer may pick from for token t, in order, into its `keep` slots
 // of `candidates`, and how many into `counts`: every block the token sees when they are at most `keep`, else
-// the newest and the `keep - 1` others with the highest best scores.
-extern "C" __global__ void __launch_bounds__(256)
-    candidate_blocks(const float* best, int best_stride, unsigned* candidates, int* counts, int keep, int block,
-                     int key_count, int start, int ratio) {
-    const int token = blockIdx.x, blocks = (seen(start + token, ratio, key_count) + block - 1) / block;
-    unsigned* out = candidates + static_cast<size_t>(token) * keep;
-    if (blocks <= keep) {
-        for (int i = threadIdx.x; i < blocks; i += blockDim.x) {
-            out[i] = static_cast<unsigned>(i);
-        }
-    } else {
-        highest(best + static_cast<size_t>(token) * best_stride, blocks - 1, Plain{}, out, keep - 1);
-        if (threadIdx.x == 0) {
-            out[keep - 1] = static_cast<unsigned>(blocks - 1);
-        }
+// the newest and the `keep - 1` others with the highest best scores, of which a thread loads AHEAD at once.
+#define CANDIDATE_BLOCKS(AHEAD)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256)                                                            \
+        candidate_blocks_##AHEAD(const float* best, int best_stride, unsigned* candidates, int* counts, int keep, \
+                                 int block, int key_count, int start, int ratio) {                               \
+        const int token = blockIdx.x, blocks = (seen(start + token, ratio, key_count) + block - 1) / block;      \
+        unsigned* out = candidates + static_cast<size_t>(token) * keep;                                          \
+        if (blocks <= keep) {                                                                                    \
+            for (int i = threadIdx.x; i < blocks; i += blockDim.x) {                                             \
+                out[i] = static_cast<unsigned>(i);                                                               \
+            }                                                                                                    \
+        } else {                                                                                                 \
+            highest<AHEAD>(best + static_cast<size_t>(token) * best_stride, blocks - 1, Plain{}, out, keep - 1); \
+            if (threadIdx.x == 0) {                                                                              \
+                out[keep - 1] = static_cast<unsigned>(blocks - 1);                                               \
+            }                                                                                                    \
+        }                                                                                                        \
+        if (threadIdx.x == 0) {                                                                                  \
+            counts[token] = min(blocks, keep);                                                                   \
+        }                                                                                                        \
     }
-    if (threadIdx.x == 0) {
-        counts[token] = min(blocks, keep);
-    }
-}
+
+CANDIDATE_BLOCKS(8)
+CANDIDATE_BLOCKS(16)
+CANDIDATE_BLOCKS(32)
+CANDIDATE_BLOCKS(64)
 
 // Each of `tokens` tokens' key rows as `attend_part` numbers them, the first token at `start`: its window's
 // oldest first, from the ring's `slots` or the chunk's keys, then the compressed rows of its picks, `k` slots a

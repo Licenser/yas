@@ -10,7 +10,7 @@ use crate::gpu::{
     self, Access, Buffer, Choice, DeviceRepr, Function, Gpu, GpuError, GpuMatrix, LaunchConfig,
     Queue, Slice, View, ViewMut, Way, int8_row_bytes,
 };
-use crate::index::{IndexKernels, Seen, pick_keys};
+use crate::index::{IndexKernels, Seen, pick_keys, picking};
 use crate::products::Written;
 use crate::quant::WeightType;
 use crate::rows::{Norm, RowKernels, THREADS, int, spread};
@@ -223,7 +223,8 @@ pub struct Kernels<'g> {
     pub(crate) index: IndexKernels<'g>,
     /// How it attends with heads [`TILE_DIMS`] wide.
     attend_wide: AttendWide<Function>,
-    candidate_pick_in_cluster: Option<Function>,
+    /// By how many scores a thread loads at once: 8 or 16.
+    candidate_pick_in_cluster: Option<[Function; 2]>,
     index_keys_in_cluster: Option<Function>,
 }
 
@@ -428,7 +429,10 @@ impl<'g> Kernels<'g> {
         };
         let clustered = backend.clustered();
         let candidate_pick_in_cluster = clustered
-            .map(|kernels| gpu.function(kernels.candidate_pick))
+            .map(|kernels| {
+                let [eight, sixteen] = kernels.candidate_pick;
+                Ok::<_, GpuError>([gpu.function(eight)?, gpu.function(sixteen)?])
+            })
             .transpose()?;
         let index_keys_in_cluster = clustered
             .map(|kernels| gpu.function(kernels.index_keys))
@@ -759,14 +763,20 @@ impl<'g> Kernels<'g> {
         let [key_count, _, start, ratio] = seen.args();
         let (stride, k) = (int(seen.keys), int(k));
         let (keep, block) = (int(blocks.keep), int(blocks.block));
-        let clustered = self.candidate_pick_in_cluster.as_ref();
-        let functions = (&self.functions.candidate_pick, clustered);
-        let keys = seen.keys.min(blocks.keep * blocks.block);
+        let f = &self.functions;
+        let forms = [
+            &f.candidate_pick_8,
+            &f.candidate_pick_16,
+            &f.candidate_pick_32,
+            &f.candidate_pick_64,
+        ];
+        let functions = (forms, self.candidate_pick_in_cluster.as_ref());
+        let scores_each = seen.most().min(blocks.keep * blocks.block);
         // TODO: keep a token's candidate blocks by a cluster too, where it sees many.
         pick_keys(
             self.gpu,
             functions,
-            (seen.tokens, keys),
+            (seen.tokens, scores_each),
             true,
             |mut launch, config| {
                 launch.arg(scores).arg(&stride);
@@ -810,6 +820,7 @@ impl<'g> Kernels<'g> {
     ) -> Result<(), GpuError> {
         let [key_count, tokens, start, ratio] = seen.args();
         let best_stride = seen.keys.div_ceil(block).max(1);
+        let blocks_each = seen.most().div_ceil(block);
         // SAFETY: block_best writes the best of each block a token sees, of which candidate_blocks
         // reads all but the newest.
         let mut best = unsafe { self.gpu.unwritten::<f32>(seen.tokens * best_stride) }?;
@@ -828,7 +839,15 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch(spread(seen.tokens * best_stride)) }?;
             Ok(())
         })?;
-        let mut launch = self.gpu.launcher(&self.functions.candidate_blocks);
+        let f = &self.functions;
+        let forms = [
+            &f.candidate_blocks_8,
+            &f.candidate_blocks_16,
+            &f.candidate_blocks_32,
+            &f.candidate_blocks_64,
+        ];
+        let many = seen.tokens > self.gpu.multiprocessors() as usize;
+        let mut launch = self.gpu.launcher(picking(forms, blocks_each, many));
         launch
             .arg(&best)
             .arg(&best_width)
