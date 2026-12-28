@@ -578,6 +578,7 @@ KERNEL void attend_merge(HeadGroups out, __global const float* parts, __global c
 
 // Averages the `copies` streams of each of `tokens` tokens, `dim` floats a stream, in the host's order into the token's
 // row of `out`, `stride` floats a token. A thread a column.
+// TODO: load the copies together, as the CUDA kernel does, timed on an Arc card.
 KERNEL void average_streams(__global const float* streams, __global float* out, int tokens, int copies, int dim,
                             int stride) {
     const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;

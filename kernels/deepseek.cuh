@@ -619,8 +619,8 @@ __device__ __forceinline__ void attend_merge_block(const HeadGroups& out, const 
     }
 }
 
-// Averages the `copies` streams of each of `tokens` tokens, `dim` floats a stream, in the host's order into the token's
-// row of `out`, `stride` floats a token. A thread a column.
+// Averages the `copies` streams, COPIES at most, of each of `tokens` tokens, `dim` floats a stream, in the host's order
+// into the token's row of `out`, `stride` floats a token. A thread a column.
 extern "C" __global__ void average_streams(const float* streams, float* out, int tokens, int copies, int dim,
                                            int stride) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -628,9 +628,15 @@ extern "C" __global__ void average_streams(const float* streams, float* out, int
         return;
     }
     const size_t t = i / dim, j = i % dim;
-    float sum = 0.0f;
-    for (int copy = 0; copy < copies; ++copy) {
-        sum += streams[(t * copies + copy) * dim + j];
+    // The streams load together, then add up in order.
+    float held[COPIES], sum = 0.0f;
+#pragma unroll
+    for (int copy = 0; copy < COPIES; ++copy) {
+        held[copy] = copy < copies ? streams[(t * copies + copy) * dim + j] : 0.0f;
+    }
+#pragma unroll
+    for (int copy = 0; copy < COPIES; ++copy) {
+        sum += held[copy];
     }
     out[t * stride + j] = sum / static_cast<float>(copies);
 }

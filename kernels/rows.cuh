@@ -232,7 +232,6 @@ __device__ __forceinline__ void each_step(int n, const auto& at) {
 // of 4, which lie one after another in `streams`, each times its float of `weights`, and norms the sum by the `n` floats
 // of `norm` as norm_rows does, its squares summed in float; the row goes where write_row writes it, the parts are as
 // there.
-// TODO: time a body of its own for floats alone: 14,183 tokens in 1.105 ms for 1.152 on an A40 (Mistral 5 Nano).
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     read_streams(const float* streams, const float* weights, const float* norm, int count, int n, float eps,
                  float* floats, __half* halves, uint8_t* plain, uint8_t* rotated) {
@@ -248,6 +247,96 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         read.write(from, norm, token, count, n, eps, blockIdx.y, gridDim.y, floats, halves, plain, rotated);
     });
 }
+
+// The most streams that read_few_streams takes, which it loads three steps of at once.
+constexpr int FEW_STREAMS = 3, STEPS_AT_ONCE = 3;
+
+// Block (token, part): the row of read_streams from up to FEW_STREAMS streams, its first STEPS steps and their norm
+// loaded before the block's sum; `put` takes four values from value `j` of the row on.
+template <int STEPS>
+__device__ __forceinline__ void read_few_streams(const float* streams, const float* weights, const float* norm,
+                                                 int count, int n, float eps, const auto& put) {
+    const float* from = streams + static_cast<size_t>(blockIdx.x) * count * n;
+    const int first = threadIdx.x * NEIGHBOURS, stretch = blockDim.x * NEIGHBOURS;
+    const int part = blockIdx.y, parts = gridDim.y;
+    float by[FEW_STREAMS], kept[STEPS][NEIGHBOURS] = {}, scales[STEPS][NEIGHBOURS], squares = 0.0f;
+    load_weights<FEW_STREAMS>(weights, count, by);
+    const auto add = [&](const float(&held)[FEW_STREAMS][NEIGHBOURS], float(&sums)[NEIGHBOURS]) {
+        add_streams<FEW_STREAMS>(held, by, count, sums);
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            squares = fmaf(sums[k], sums[k], squares);
+        }
+    };
+#pragma unroll
+    for (int step = 0; step < STEPS; step += STEPS_AT_ONCE) {
+        float held[STEPS_AT_ONCE][FEW_STREAMS][NEIGHBOURS];
+#pragma unroll
+        for (int i = 0; i < STEPS_AT_ONCE; ++i) {
+            load_streams<FEW_STREAMS>(from, count, n, first + (step + i) * stretch, held[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < STEPS_AT_ONCE; ++i) {
+            const int at = step + i;
+            load_neighbours(norm, at % parts == part ? n : 0, first + at * stretch, scales[at]);
+        }
+#pragma unroll
+        for (int i = 0; i < STEPS_AT_ONCE; ++i) {
+            add(held[i], kept[step + i]);
+        }
+    }
+    for (int j = first + STEPS * stretch; j < n; j += stretch) {
+        float held[FEW_STREAMS][NEIGHBOURS], sums[NEIGHBOURS] = {};
+        load_streams<FEW_STREAMS>(from, count, n, j, held);
+        add(held, sums);
+    }
+    const float factor = rsqrtf(block_sum(squares) / n + eps);
+    const auto finish = [&](int j, float(&values)[NEIGHBOURS], const float(&scales)[NEIGHBOURS]) {
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            values[k] = __fmul_rn(__fmul_rn(values[k], factor), scales[k]);
+        }
+        put(j, values);
+    };
+#pragma unroll
+    for (int step = 0; step < STEPS; ++step) {
+        if (step % parts == part && step * stretch < n) {
+            finish(first + step * stretch, kept[step], scales[step]);
+        }
+    }
+    for (int step = STEPS; step * stretch < n; ++step) {
+        if (step % parts == part) {
+            const int j = first + step * stretch;
+            float held[FEW_STREAMS][NEIGHBOURS], sums[NEIGHBOURS] = {}, scales[NEIGHBOURS];
+            load_streams<FEW_STREAMS>(from, count, n, j, held);
+            load_neighbours(norm, n, j, scales);
+            add_streams<FEW_STREAMS>(held, by, count, sums);
+            finish(j, sums, scales);
+        }
+    }
+}
+
+// read_few_streams into each form, and into floats alone in registers that let BLOCKS blocks run on a multiprocessor.
+#define FEW_STREAMS_READS(STEPS, BLOCKS)                                                                              \
+    extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)                                                     \
+        read_few_streams_##STEPS(const float* streams, const float* weights, const float* norm, int count, int n,     \
+                                 float eps, float* floats, __half* halves, uint8_t* plain, uint8_t* rotated) {        \
+        read_few_streams<STEPS>(streams, weights, norm, count, n, eps, [&](int j, float(&values)[NEIGHBOURS]) {       \
+            write_row(values, blockIdx.x, j, n, floats, halves, plain, rotated, nullptr);                             \
+        });                                                                                                           \
+    }                                                                                                                 \
+    extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS, BLOCKS)                                             \
+        read_few_streams_floats_##STEPS(const float* streams, const float* weights, const float* norm, int count,     \
+                                        int n, float eps, float* floats) {                                            \
+        float* row = floats + static_cast<size_t>(blockIdx.x) * n;                                                    \
+        read_few_streams<STEPS>(streams, weights, norm, count, n, eps, [&](int j, const float(&values)[NEIGHBOURS]) { \
+            if (j < n) {                                                                                              \
+                *reinterpret_cast<float4*>(row + j) = {values[0], values[1], values[2], values[3]};                   \
+            }                                                                                                         \
+        });                                                                                                           \
+    }
+FEW_STREAMS_READS(3, 4)
+FEW_STREAMS_READS(6, 3)
 
 // Replaces each of a token's `count` streams of `n` floats, an even number, which lie one after another in `streams`, by
 // the sum of them all and of the token's row of `update`, by the stream's `count + 1` floats of `weights`. A thread two
@@ -286,6 +375,7 @@ extern "C" __global__ void write_streams(float* streams, const float* update, co
 
 // Block (token, part): as write_streams of `update`, `beside` added unless null, into `written`, and read_streams there
 // once or twice. A block stores every gridDim.y-th step, so `written` is `streams` only where a token is one block.
+// TODO: load ahead as read_few_streams does, for yas to time: 5,632 floats 7 to 12% less on an A40, 15% less to 10% more on an RTX 2080 Ti.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     write_and_read_streams(const float* streams, float* written, const float* update, const float* beside,
                            const float* turns, int count, int n, const float* weights, const float* norm, float eps,

@@ -99,6 +99,7 @@ impl<W> Writes<W> {
 
 /// Whether a write to `floats` floats of a pass's streams runs in the launch of the `reads` reads after it until both
 /// ways are timed.
+// TODO: begin apart at one token: a pass of Mistral 5 Nano takes 0.1 ms less so on an A40 and on an RTX 2080 Ti.
 fn joins(backend: &dyn Backend, floats: usize, reads: usize) -> bool {
     let apart = backend.streams_apart();
     reads > 1 || !apart.contains(&Bytes(floats * size_of::<f32>()))

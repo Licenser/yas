@@ -191,6 +191,92 @@ KERNEL void read_streams(__global const float* streams, __global const float* we
                   rotated);
 }
 
+// The most streams that read_few_streams takes, which it loads three steps of at once, and the most steps it keeps.
+#define FEW_STREAMS 3
+#define STEPS_AT_ONCE 3
+#define MOST_STEPS 6
+
+// Block (token, part): the row of read_streams from up to FEW_STREAMS streams, its first `steps` steps and their norm
+// loaded before the block's sum.
+inline void read_few_streams(const int steps, __global const float* streams, __global const float* weights,
+                             __global const float* norm, int count, int n, float eps, __local float* partial,
+                             __global float* floats, __global ushort* halves, __global uchar* plain,
+                             __global uchar* rotated) {
+    const size_t token = blockIdx_x;
+    const int first = threadIdx_x * NEIGHBOURS, stretch = blockDim_x * NEIGHBOURS;
+    const int part = blockIdx_y, parts = gridDim_y;
+    __global const float* from = streams + token * count * n;
+    float by[FEW_STREAMS], squares = 0.0f;
+    float4 kept[MOST_STEPS], scales[MOST_STEPS];
+    #pragma unroll
+    for (int c = 0; c < FEW_STREAMS; ++c) {
+        by[c] = c < count ? weights[c] : 0.0f;
+    }
+    #pragma unroll
+    for (int step = 0; step < steps; step += STEPS_AT_ONCE) {
+        float4 held[STEPS_AT_ONCE][FEW_STREAMS];
+        #pragma unroll
+        for (int i = 0; i < STEPS_AT_ONCE; ++i) {
+            const int j = first + (step + i) * stretch;
+            #pragma unroll
+            for (int c = 0; c < FEW_STREAMS; ++c) {
+                held[i][c] = c < count && j < n ? vload4(0, from + (size_t)c * n + j) : (float4)(0.0f);
+            }
+            scales[step + i] = (step + i) % parts == part && j < n ? vload4(0, norm + j) : (float4)(0.0f);
+        }
+        #pragma unroll
+        for (int i = 0; i < STEPS_AT_ONCE; ++i) {
+            float4 sums = (float4)(0.0f);
+            #pragma unroll
+            for (int c = 0; c < FEW_STREAMS; ++c) {
+                if (c < count) {
+                    sums = fma((float4)(by[c]), held[i][c], sums);
+                }
+            }
+            squares += dot(sums, sums);
+            kept[step + i] = sums;
+        }
+    }
+    for (int j = first + steps * stretch; j < n; j += stretch) {
+        const float4 sums = stream_sums(from, by, count, n, j);
+        squares += dot(sums, sums);
+    }
+    const float factor = rsqrt(block_sum(squares, partial) / n + eps);
+    #pragma unroll
+    for (int step = 0; step < steps; ++step) {
+        if (step % parts == part && step * stretch < n) {
+            const float4 values = fmul4_rn(fmul4_rn(kept[step], factor), scales[step]);
+            write_row(values, token, first + step * stretch, n, floats, halves, plain, rotated, 0);
+        }
+    }
+    for (int step = steps; step * stretch < n; ++step) {
+        const int j = first + step * stretch;
+        if (step % parts == part) {
+            const float4 sums = j < n ? stream_sums(from, by, count, n, j) : (float4)(0.0f);
+            const float4 scale = j < n ? vload4(0, norm + j) : (float4)(0.0f);
+            write_row(fmul4_rn(fmul4_rn(sums, factor), scale), token, j, n, floats, halves, plain, rotated, 0);
+        }
+    }
+}
+
+// read_few_streams into each form, and into floats alone.
+#define FEW_STREAMS_READS(STEPS)                                                                                 \
+    KERNEL void read_few_streams_##STEPS(__global const float* streams, __global const float* weights,           \
+                                         __global const float* norm, int count, int n, float eps,                \
+                                         __global float* floats, __global ushort* halves, __global uchar* plain, \
+                                         __global uchar* rotated) {                                              \
+        __local float partial[32];                                                                               \
+        read_few_streams(STEPS, streams, weights, norm, count, n, eps, partial, floats, halves, plain, rotated); \
+    }                                                                                                            \
+    KERNEL void read_few_streams_floats_##STEPS(__global const float* streams, __global const float* weights,    \
+                                                __global const float* norm, int count, int n, float eps,         \
+                                                __global float* floats) {                                        \
+        __local float partial[32];                                                                               \
+        read_few_streams(STEPS, streams, weights, norm, count, n, eps, partial, floats, 0, 0, 0);                \
+    }
+FEW_STREAMS_READS(3)
+FEW_STREAMS_READS(6)
+
 // Replaces each of a token's `count` streams of `n` floats, an even number, which lie one after another in `streams`, by
 // the sum of them all and of the token's row of `update`, by the stream's `count + 1` floats of `weights`. A thread two
 // neighbours of the `floats` of `update`.

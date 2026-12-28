@@ -46,6 +46,7 @@ extern "C" __global__ void hyper_low_half(const float* __restrict__ projected, _
 // The read of a hyper-connection: each of a token's `dim` values is the mean over its `copies` streams of the normed
 // stream `normed` gated by the sigmoid of `gates`; unless `rows` is null, the token's int8 row goes there, `dim` a
 // multiple of 32. A thread a value.
+// TODO: load the four copies and their gates together: 1.5 to 6% less a launch up to 32 tokens on an A40 and an RTX 2080 Ti.
 extern "C" __global__ void hyper_mix(const float* __restrict__ normed, const float* __restrict__ gates,
                                      float* __restrict__ mixed, int dim, int copies, int tokens, uint8_t* rows) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -87,6 +88,7 @@ __device__ __forceinline__ void norm_stream_half(const float* from, const float*
 }
 
 // Block (stream of a token): the stream normed with the bits of norm_rows, in f16, and the factor of its norm.
+// TODO: load the weights before the sum, for yas to time: 1 to 9% less on an A40, 8% less to 2% more on an RTX 2080 Ti.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     hyper_norm_half(const float* streams, const float* weight, __half* normed, float* factors, int dim,
                     int copies, float eps) {

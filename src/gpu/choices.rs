@@ -145,6 +145,12 @@ pub enum Choice {
     /// How many tokens at once that whole read takes, after the write before it: what a launch writes is still in the
     /// GPU's caches when the next one reads it, where it fits.
     TokensOfARead { streams: u32, columns: u32 },
+    /// A read of `streams` streams a token of `columns` floats summed by their weights, its rows as floats alone or not.
+    SummedStreams {
+        streams: u32,
+        columns: u32,
+        floats_alone: bool,
+    },
     /// Many tokens' routes by a router.
     ManyRoutes {
         #[serde(rename = "type")]
@@ -256,6 +262,9 @@ pub enum Way {
     Tokens2048,
     #[serde(rename = "4096_tokens")]
     Tokens4096,
+    /// Several steps through a row loaded before their sums, or each before its own.
+    StepsAhead,
+    StepByStep,
     /// From logits in f16, those near the limit worked out again, or from f32.
     FromF16,
     FromF32,
@@ -413,6 +422,7 @@ impl Choice {
                 Way::Tokens2048,
                 Way::Tokens4096,
             ],
+            Self::SummedStreams { .. } => &[Way::StepsAhead, Way::StepByStep],
             Self::ManyRoutes { .. } => &[Way::FromF16, Way::FromF32],
         }
     }

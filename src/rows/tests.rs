@@ -298,7 +298,7 @@ proptest! {
     fn streams_are_read_and_written_by_their_weights(
         architecture in architecture(),
         count in prop_oneof![4 => 1_usize..=4, 1 => 5..=MOST_STREAMS],
-        (n, tokens) in (select(vec![4_usize, 128, 300, 3072, 5120, 5632]), 1_usize..4),
+        (n, tokens) in (select(vec![4_usize, 128, 300, 3072, 5120, 5632, 7168]), 1_usize..4),
         forms in forms(),
         seed in any::<u64>(),
     ) {
@@ -320,6 +320,11 @@ proptest! {
         let among = kernels.read_streams(&up(&streams.repeat(64)), &reads, Forms::FLOATS).unwrap().into_floats();
         prop_assert_eq!(bits(&got), bits(&gpu.download(&among).unwrap()[..got.len()]));
         let forms = rounded_in_whole_runs(forms, n);
+        for forms in [Forms::FLOATS, forms] {
+            let by_step = kernels.read_streams_by(super::Way::StepByStep, (&on_gpu, tokens), &reads, forms).unwrap();
+            let want = rows_in(gpu, &Formed::of(gpu, &alone, n, forms));
+            prop_assert_eq!(rows_in(gpu, &by_step), want, "step by step, {:?}", forms);
+        }
         let formed = kernels.read_streams(&on_gpu, &reads, forms).unwrap();
         prop_assert_eq!(rows_in(gpu, &formed), rows_in(gpu, &Formed::of(gpu, &alone, n, forms)), "{:?}", forms);
         let (update, weights) = (drawn(3, tokens * n, 3.0), drawn(4, count * (count + 1), 1.5));
@@ -338,7 +343,7 @@ proptest! {
     fn streams_are_written_and_read_in_one_launch_as_in_several(
         architecture in architecture(),
         count in prop_oneof![4 => 1_usize..=4, 1 => 5..=MOST_STREAMS],
-        n in select(vec![4_usize, 128, 300, 3072, 5120, 5632]),
+        n in select(vec![4_usize, 128, 300, 3072, 5120, 5632, 7168]),
         tokens in prop_oneof![3 => 1_usize..9, 1 => select(vec![30_usize, 96])],
         (forms, besides) in ([forms(), forms()], any::<bool>()),
         parts in 1_usize..=6,

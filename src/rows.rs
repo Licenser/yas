@@ -10,8 +10,9 @@ pub use ngram::{Match, Ngrams};
 use crate::backend::{ManyRoutes, Rows};
 use crate::experts::activation::Activation;
 use crate::gpu::{
-    Buffer, Bytes, DeviceRepr, Download, EachRounding, Formed, Forms, Function, Gpu, GpuError,
-    GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats, View, ViewMut, int8_row_bytes,
+    Buffer, Bytes, Choice, DeviceRepr, Download, EachRounding, Formed, Forms, Function, Gpu,
+    GpuError, GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats, View, ViewMut, Way,
+    int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
 use crate::quant::{Rounding, WeightType};
@@ -26,6 +27,10 @@ pub(crate) const THREADS: u32 = 256;
 
 /// Floats of a stream that a thread of `read_streams` takes at once.
 const READ_AT_ONCE: usize = 4;
+/// The most streams that `read_few_streams_3` and its siblings take.
+const FEW_STREAMS: usize = 3;
+/// The floats of a stream that a block of `read_few_streams_3` keeps, in three steps.
+const NARROW_READ: usize = 3 * READ_AT_ONCE * THREADS as usize;
 
 /// Floats of a stream that a thread of `write_streams` takes.
 const WRITTEN_AT_ONCE: usize = 2;
@@ -507,15 +512,56 @@ impl<'g> RowKernels<'g> {
         assert!(streams.len().is_multiple_of(count * n), "whole tokens");
         assert!(n.is_multiple_of(READ_AT_ONCE), "whole threads");
         let tokens = streams.len() / (count * n);
-        // SAFETY: read_streams writes every value of the rows in each form.
+        let few = count <= FEW_STREAMS;
+        let choice = Choice::SummedStreams {
+            streams: int(count).cast_unsigned(),
+            columns: int(n).cast_unsigned(),
+            floats_alone: forms == Forms::FLOATS,
+        };
+        let begun = if few {
+            Way::StepsAhead
+        } else {
+            Way::StepByStep
+        };
+        let runs = |way| few || way == Way::StepByStep;
+        gpu.choose(choice, tokens, begun, runs, |way| {
+            self.read_streams_by(way, (streams, tokens), read, forms)
+        })
+    }
+
+    /// [`RowKernels::read_streams`] of `tokens` tokens by `way`, up to [`FEW_STREAMS`] streams with steps loaded ahead.
+    fn read_streams_by(
+        &self,
+        way: Way,
+        (streams, tokens): (&Slice<f32>, usize),
+        read: &StreamRead,
+        forms: Forms,
+    ) -> Result<Formed, GpuError> {
+        let (gpu, functions) = (self.gpu, &self.functions);
+        let (count, n) = (read.weights.len(), read.norm.len());
+        // SAFETY: each kernel writes every value of the rows in each form.
         let mut rows = unsafe { Formed::unwritten(gpu, tokens, n, forms) }?;
-        // TODO: time a read in the fewest blocks that store as few steps each, as the joined launch has them.
-        let config = blocks((tokens, self.parts(tokens, n / READ_AT_ONCE)));
+        let steps = n.div_ceil(READ_AT_ONCE * THREADS as usize);
+        // TODO: let yas time floats alone in fewer blocks from 16 tokens: 2 to 10% less for a write and its read on an A40.
+        let parts = fewest_parts(self.parts(tokens, n / READ_AT_ONCE), steps);
+        let config = blocks((tokens, parts));
+        let (ahead, narrow) = (way == Way::StepsAhead, n <= NARROW_READ);
+        let alone = ahead && forms == Forms::FLOATS;
         let [count, n] = [count, n].map(int);
-        let mut launch = gpu.launcher(&self.functions.read_streams);
+        let mut launch = gpu.launcher(match (ahead, alone, narrow) {
+            (false, _, _) => &functions.read_streams,
+            (true, true, true) => &functions.read_few_streams_floats_3,
+            (true, true, false) => &functions.read_few_streams_floats_6,
+            (true, false, true) => &functions.read_few_streams_3,
+            (true, false, false) => &functions.read_few_streams_6,
+        });
         launch.arg(streams).arg(read.weights).arg(read.norm);
         launch.arg(&count).arg(&n).arg(&read.eps);
-        rows.push_to(&mut launch);
+        if alone {
+            launch.arg(rows.floats.as_mut());
+        } else {
+            rows.push_to(&mut launch);
+        }
         gpu.timed(c"read_streams", 0, || {
             // SAFETY: a block reads its token's streams, the weights and the norm, and writes its
             // part of the token's row in each form.
