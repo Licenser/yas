@@ -18,6 +18,7 @@ made-by = "AtomicChat"
 yas = { min = "0.3.0", tested = "0.3.0" }
 drafter = "dspark"
 tables = "maya-xs"
+mmproj = "bf16"
 repo = "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
 commit = "9186e7a54f02a25b8853b21ce8af438806eaf36f"
 files = [
@@ -46,6 +47,15 @@ commit = "a868d1ecdeaa7d88e41385741642980992134234"
 files = [
   { path = "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf", bytes = 80641295472, sha256 = "eb5522d10145c7fe7a292fd80d192d04695405ad875e17c33d224395d366d20a" },
   { path = "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf", bytes = 80643503412, sha256 = "f8312f9dbc60ce6442840e0dc6c3bb34c8d57b7d171d5fffc0e68a0a8d81f72c" },
+]
+
+[deepseek-v41-flash-1214.mmproj.bf16]
+name = "BF16"
+made-by = "AtomicChat"
+repo = "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+commit = "9186e7a54f02a25b8853b21ce8af438806eaf36f"
+files = [
+  { path = "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf", bytes = 972208064, sha256 = "f64f55130b490ef480df81e86a6cfcdc03e644e0213168428633bc1cca7d1437" },
 ]
 
 [mistral-5-nano]
