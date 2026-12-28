@@ -108,6 +108,7 @@ extern "C" __global__ void __launch_bounds__(PICK_THREADS)
     }
 }
 
+// TODO: time a cluster for `norm_sums` too, whose block adds up a token's picked rows 1,024 values after another.
 // Cluster (token) of `gridDim.x` blocks: write_and_read_streams in place, `written` being `streams`, to its bits. A block
 // takes every gridDim.x-th step of the row from its own on, and the first one sums the squares of all in their order. A
 // block's shared memory holds a float4 for each thread of each step of each read.

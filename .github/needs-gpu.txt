@@ -107,6 +107,7 @@ rows::tests::streams_are_read_and_written_by_their_weights
 rows::tests::streams_are_written_and_read_in_one_launch_as_in_several
 rows::tests::streams_take_their_ngrams_value_as_far_as_they_match
 rows::tests::sums_add_in_place
+rows::tests::sums_normalize_as_once_they_are_summed
 vision::gpu::tests::patches_attend_as_on_the_cpu
 vision::gpu::tests::rows_finish_as_on_the_cpu
 vision::gpu::tests::rows_get_their_learned_places

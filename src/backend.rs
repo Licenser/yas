@@ -602,6 +602,7 @@ group! {
         scatter_add_rows,
         add_picks,
         add_given_picks,
+        norm_sums,
         route,
         activate,
         activate_given,

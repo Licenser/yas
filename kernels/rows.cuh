@@ -508,16 +508,16 @@ extern "C" __global__ void route(const float* logits, const float* bias, unsigne
 // Picks a thread of `add_picks` loads at once.
 constexpr int PICKS_AHEAD = 8;
 
-// Adds a token's rows of `from` in order to its row of `to`, `from_zero` to zeros: those that `pick` gives for each of
-// `per_token` places a token; one past `count` ends them.
+// Adds a token's rows of `from` in order to its row of `to`: those that `pick` gives for each of `per_token` places a
+// token; one past `count` ends them.
 __device__ __forceinline__ void add_picked(const float* from, const auto& pick, float* to, int per_token, int count,
-                                           int width, int tokens, int from_zero) {
+                                           int width, int tokens) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(tokens) * width) {
         return;
     }
     const size_t token = i / width, column = i % width;
-    float sum = from_zero ? 0.0f : to[i];
+    float sum = to[i];
     bool more = true;
     for (int first = 0; first < per_token && more; first += PICKS_AHEAD) {
         unsigned rows[PICKS_AHEAD];
@@ -544,15 +544,67 @@ __device__ __forceinline__ void add_picked(const float* from, const auto& pick, 
 
 // add_picked by `picks`, which lie in memory.
 extern "C" __global__ void add_picks(const float* from, const unsigned* picks, float* to, int per_token, int count,
-                                     int width, int tokens, int from_zero) {
-    add_picked(from, [=](size_t at) { return picks[at]; }, to, per_token, count, width, tokens, from_zero);
+                                     int width, int tokens) {
+    add_picked(from, [=](size_t at) { return picks[at]; }, to, per_token, count, width, tokens);
 }
 
 // add_picked by the picks of `given`.
 extern "C" __global__ void add_given_picks(const float* from, const __grid_constant__ GivenOrder given, float* to,
-                                           int per_token, int count, int width, int tokens, int from_zero) {
+                                           int per_token, int count, int width, int tokens) {
     const auto pick = [&](size_t at) -> unsigned { return given.picks[at] == NO_PICK ? ~0u : given.picks[at]; };
-    add_picked(from, pick, to, per_token, count, width, tokens, from_zero);
+    add_picked(from, pick, to, per_token, count, width, tokens);
+}
+
+// Rows that a thread of `norm_sums` loads at once.
+constexpr int SUMMED_AHEAD = 8;
+
+// TODO: join the warps' sums behind one barrier: norm_rows gained 0.32 us a launch by that and loads begun together, for Mistral 5's sum (A40).
+// Block (token): adds up the token's `each` rows of `from`, `n` floats each, one after another's, norms the sum by the `n`
+// floats of `weight` as norm_rows does, its squares summed in float, and writes it as write_row does. `n` a multiple of 4.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    norm_sums(const float* from, int each, const float* weight, int n, float eps, float* floats, __half* halves,
+              uint8_t* plain, uint8_t* rotated) {
+    extern __shared__ __align__(16) float sums[];
+    const size_t token = blockIdx.x;
+    const int first = threadIdx.x * NEIGHBOURS, step = blockDim.x * NEIGHBOURS;
+    from += token * each * n;
+    for (int at = first; at < n; at += step) {
+        float4 sum = {};
+        for (int row = 0; row < each; row += SUMMED_AHEAD) {
+            float ahead[SUMMED_AHEAD][NEIGHBOURS];
+#pragma unroll
+            for (int k = 0; k < SUMMED_AHEAD; ++k) {
+                load_neighbours(from + static_cast<size_t>(row + k) * n, row + k < each ? n : 0, at, ahead[k]);
+            }
+#pragma unroll
+            for (int k = 0; k < SUMMED_AHEAD; ++k) {
+                if (row + k < each) {
+                    sum = {__fadd_rn(sum.x, ahead[k][0]), __fadd_rn(sum.y, ahead[k][1]), __fadd_rn(sum.z, ahead[k][2]),
+                           __fadd_rn(sum.w, ahead[k][3])};
+                }
+            }
+        }
+        *reinterpret_cast<float4*>(sums + at) = sum;
+    }
+    float values[NEIGHBOURS];
+    load_neighbours(weight, n, first, values);
+    __syncthreads();
+    float squares = 0.0f;
+    for (int at = threadIdx.x; at < n; at += blockDim.x) {
+        squares = fma(sums[at], sums[at], squares);
+    }
+    const float factor = rsqrtf(block_sum(squares) / n + eps);
+    // Past the row's end too, as each warp rounds together.
+    for (int at = first; at / step * step < n; at += step) {
+        if (at != first) {
+            load_neighbours(weight, n, at, values);
+        }
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            values[k] = at < n ? __fmul_rn(values[k], __fmul_rn(sums[at + k], factor)) : 0.0f;
+        }
+        write_row(values, token, at, n, floats, halves, plain, rotated, nullptr);
+    }
 }
 
 // The first of its four values that a thread of an activation takes of its row.

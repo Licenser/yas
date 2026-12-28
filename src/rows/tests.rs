@@ -360,6 +360,49 @@ proptest! {
         }
     }
 
+    /// Each token's rows add up from zero and normalize in one launch to the bits they give added and then normed, in
+    /// each form that is asked for.
+    #[test]
+    fn sums_normalize_as_once_they_are_summed(
+        architecture in architecture(),
+        ((n, tokens, each), from, weight) in
+            (select(vec![4_usize, 64, 300, 768, 1280, 4224]), 1_usize..9, 1_usize..12).prop_flat_map(|(n, tokens, each)| (
+                Just((n, tokens, each)),
+                vec(prop_oneof![9 => -10.0_f32..10.0, 1 => Just(-0.0)], tokens * each * n),
+                vec(-2.0_f32..2.0, n),
+            )),
+        forms in forms(),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let (from, weight) = (gpu.upload(&from).unwrap(), gpu.upload(&weight).unwrap());
+        let norm = Norm { weight: &weight, width: n, eps: 1e-6, squares: Squares::Floats };
+        let order: Vec<u32> = (0..u32::try_from(tokens * each).unwrap()).collect();
+        let order = gpu.upload(&order).unwrap();
+        let mut summed = gpu.zeros(tokens * n).unwrap();
+        kernels.add_picks(&from, &order.slice(..), &mut summed, each).unwrap();
+        let want = kernels.normed_rows(&summed, &norm, false).unwrap().into_floats();
+        let forms = rounded_in_whole_runs(forms, n);
+        let got = kernels.normed_sums(&from, each, &norm, forms).unwrap();
+        let rounded = |rounding| {
+            let rows = gpu.rounded(rounding, &want, n).unwrap();
+            gpu.download(&rows).unwrap().into_iter().map(u32::from).collect()
+        };
+        let halves = || {
+            let halves = gpu.halved(&want.slice(..), tokens * n).unwrap();
+            gpu.download(&halves).unwrap().iter().map(|v| v.to_bits().into()).collect()
+        };
+        let [plain, rotated] = [Rounding::Plain, Rounding::Rotated]
+            .map(|rounding| forms.int8.find(rounding).map(|()| rounded(rounding)));
+        let want = [
+            forms.floats.then(|| bits(&gpu.download(&want).unwrap())),
+            forms.halves.then(halves),
+            plain,
+            rotated,
+        ];
+        prop_assert_eq!(rows_in(gpu, &got), want, "{:?}", forms);
+    }
+
     /// Rows move to a mean of zero and a variance of one before the weight and the bias, however far
     /// from zero they lie, to the same bits among any number of rows; with them come the int8 rows
     /// their products read.
@@ -628,9 +671,6 @@ proptest! {
                 kernels.add_picks(&from, given, &mut got, most).unwrap();
                 prop_assert_eq!(&bits(&gpu.download(&got).unwrap()), &want, "given picks");
             }
-            let got = kernels.sum_picks(&from, &padded.slice(..), most, width).unwrap();
-            let want = summed(vec![0.0; to.len()]);
-            prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
         }
 
         let mut want = to.clone();

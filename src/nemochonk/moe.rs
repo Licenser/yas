@@ -6,7 +6,7 @@ use super::streams::Read;
 use crate::experts::places::Held;
 use crate::experts::table::Picking;
 use crate::experts::{self, Early, Expert};
-use crate::gpu::{Buffer, Formed, Forms, Gpu, GpuError, Slice};
+use crate::gpu::{Buffer, Formed, Forms, Gpu, GpuError};
 use crate::rows::{Norm, RowKernels, Squares};
 use crate::weights::Weights;
 
@@ -60,7 +60,7 @@ impl<'a> Moe<'a> {
     }
 
     /// Queues what of the routed experts' work for the tokens of `x`, their read of the streams, waits
-    /// for no routes, the experts where `held` has them, `order` as [`Moe::finish`] takes it.
+    /// for no routes, the experts where `held` has them.
     ///
     /// # Errors
     ///
@@ -70,7 +70,6 @@ impl<'a> Moe<'a> {
         kernels: &RowKernels,
         held: &mut Held<'_, 'a>,
         x: &Formed,
-        order: &Slice<u32>,
     ) -> Result<Started<'a>, GpuError> {
         // TODO: multiply by `down` and the router in one launch in a long read: 235 us a layer for 393 at 512 tokens (RTX 2080 Ti).
         // TODO: time both beside each other for a few tokens: 16.8 us for 21.3 at one (A40), 18.3 for 21.4 (RTX 2080 Ti).
@@ -84,14 +83,13 @@ impl<'a> Moe<'a> {
             if waits {
                 return Ok(started);
             }
-            return (self.finish(kernels, held, started, order)).map(Started::Summed);
+            return (self.finish(kernels, held, started)).map(Started::Summed);
         }
         let early = held.start(&self.routed, x.tokens(), (&rows).into())?;
         Ok(Started::Routed { early, x: rows })
     }
 
-    /// The sum of each token's routed experts at the streams' width, after the work `started`;
-    /// `order` counts the picks of a few tokens from 0 on.
+    /// The sum of each token's routed experts at the streams' width, after the work `started`.
     ///
     /// # Errors
     ///
@@ -101,25 +99,25 @@ impl<'a> Moe<'a> {
         kernels: &RowKernels,
         held: &mut Held<'_, 'a>,
         started: Started<'a>,
-        order: &Slice<u32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, width) = (kernels.gpu, self.norm.len());
-        let sums = match started {
-            Started::Summed(update) => return Ok(update),
-            Started::Routed { early, x } => held.finish(&self.routed, (&x).into(), early)?,
-            Started::Picked { picking, tokens } => {
-                let used = self.routed.router().used();
-                let picked = held.finish_picks(&self.routed, picking, tokens)?;
-                kernels.sum_picks(&picked, &order.slice(..tokens * used), used, width)?
-            }
-        };
         let norm = Norm {
             weight: &self.norm,
             width,
             eps: self.read_shared.eps,
             squares: Squares::Floats,
         };
-        // TODO: sum the picks, norm the sum and write the f16 rows `up` may read in one launch.
+        let sums = match started {
+            Started::Summed(update) => return Ok(update),
+            Started::Routed { early, x } => held.finish(&self.routed, (&x).into(), early)?,
+            Started::Picked { picking, tokens } => {
+                let used = self.routed.router().used();
+                let picked = held.finish_picks(&self.routed, picking, tokens)?;
+                let forms = self.up.reads(gpu, tokens);
+                let normed = kernels.normed_sums(&picked, used, &norm, forms)?;
+                return self.up.apply_on_gpu(gpu, normed.tokens());
+            }
+        };
         let int8 = self.up.takes_int8(gpu, sums.len() / width);
         let normed = kernels.normed_rows(&sums, &norm, int8)?;
         self.up.apply_on_gpu(gpu, normed.tokens())

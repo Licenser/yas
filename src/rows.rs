@@ -465,6 +465,54 @@ impl<'g> RowKernels<'g> {
         Ok(TokenFloats::new(floats, rounded))
     }
 
+    /// The sums of each token's `each` rows of `from`, which lie one after another's, normed by `norm`, in `forms`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `from` is not whole tokens, a row not whole fours or its sums more than shared memory holds, the norm has
+    /// several parts or sums as the host does, or rows to round are not whole int8 groups.
+    pub(crate) fn normed_sums(
+        &self,
+        from: &Slice<f32>,
+        each: usize,
+        norm: &Norm,
+        forms: Forms,
+    ) -> Result<Formed, GpuError> {
+        let (gpu, n) = (self.gpu, norm.width);
+        assert!(
+            norm.weight.len() == n && norm.squares == Squares::Floats,
+            "a norm of one part, summed in f32"
+        );
+        assert!(n.is_multiple_of(4), "whole fours");
+        let tokens = from.len() / (each * n);
+        assert_eq!(from.len(), tokens * each * n, "each token's rows");
+        // TODO: time blocks of a thread a value: one token 0.13 us a launch less, 4 tokens 0.77 more (A40), one 0.15 more (2080 Ti).
+        // SAFETY: norm_sums writes every value of the rows in each form.
+        let mut normed = unsafe { Formed::unwritten(gpu, tokens, n, forms) }?;
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(tokens).expect("tokens fit in u32"), 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: u32::try_from(n * size_of::<f32>())
+                .expect("a row's bytes fit in u32"),
+        };
+        let [each, n] = [each, n].map(int);
+        let mut launch = gpu.launcher(&self.functions.norm_sums);
+        launch.arg(from).arg(&each).arg(norm.weight);
+        launch.arg(&n).arg(&norm.eps);
+        normed.push_to(&mut launch);
+        gpu.timed(c"norm_sums", 0, || {
+            // SAFETY: a block reads its token's rows and the weight, writes the token's row in each form
+            // that the buffers hold, and keeps its sums in the shared memory of the configuration.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(normed)
+    }
+
     /// The blocks that share each of `rows` rows of `width` floats while a norm writes it.
     fn parts(&self, rows: usize, width: usize) -> usize {
         // A block sums a whole row whatever its part: parts pay while the GPU has blocks idle.
@@ -1252,49 +1300,18 @@ impl<'g> RowKernels<'g> {
         to: &mut Slice<f32>,
         per_token: usize,
     ) -> Result<(), GpuError> {
-        self.queue_picks(from, &picks.into(), to, per_token, false)
-    }
-
-    /// The sum of the rows of `from`, `width` floats each, that each token's `per_token` entries of
-    /// `picks` name, in order; an entry past the rows of `from` ends a token's.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn sum_picks(
-        &self,
-        from: &Slice<f32>,
-        picks: &View<u32>,
-        per_token: usize,
-        width: usize,
-    ) -> Result<Buffer<f32>, GpuError> {
-        // SAFETY: the kernel writes every sum, which it begins at zero.
-        let mut to = unsafe { self.gpu.unwritten(picks.len() / per_token * width) }?;
-        self.queue_picks(from, &picks.into(), &mut to, per_token, true)?;
-        Ok(to)
-    }
-
-    /// Queues the sums of picked rows into `to`, `from_zero` or from the values there.
-    fn queue_picks(
-        &self,
-        from: &Slice<f32>,
-        picks: &PickOrder,
-        to: &mut Slice<f32>,
-        per_token: usize,
-        from_zero: bool,
-    ) -> Result<(), GpuError> {
+        let picks = picks.into();
         let tokens = picks.len() / per_token;
         let width = to.len() / tokens;
         let count = from.len() / width;
         let config = spread(to.len());
-        let [per_token, count, width, tokens, from_zero] =
-            [per_token, count, width, tokens, usize::from(from_zero)].map(int);
-        let mut launch = self.gpu.launcher(match picks {
+        let [per_token, count, width, tokens] = [per_token, count, width, tokens].map(int);
+        let mut launch = self.gpu.launcher(match &picks {
             PickOrder::Sent(_) => &self.functions.add_picks,
             PickOrder::Given(..) => &self.functions.add_given_picks,
         });
         launch.arg(from);
-        match picks {
+        match &picks {
             PickOrder::Sent(picks) => launch.arg(picks),
             PickOrder::Given(picks, _) => launch.arg(*picks),
         };
@@ -1303,8 +1320,7 @@ impl<'g> RowKernels<'g> {
             .arg(&per_token)
             .arg(&count)
             .arg(&width)
-            .arg(&tokens)
-            .arg(&from_zero);
+            .arg(&tokens);
         self.gpu.timed(c"add_picks", 0, || {
             // SAFETY: a thread reads its token's picked rows of `from` and writes one value of `to`.
             unsafe { launch.launch(config) }?;

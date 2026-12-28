@@ -90,8 +90,6 @@ pub struct Model<'a> {
     output: Weights<'a>,
     /// The output's first rows for the head of its next-token layer's drafts.
     rough: Option<RoughHead>,
-    /// The places of a few tokens' picks in their order.
-    order: Buffer<u32>,
     /// Each block's work up to its routes, captured.
     graphs: Graphs,
 }
@@ -208,7 +206,6 @@ impl<'a> Model<'a> {
             output: tensors.weights("output.weight", config.dim, embedding.rows())?,
             embedding,
             head,
-            order: gpu.upload(&order(FEW * config.moe.used))?,
             graphs: Graphs::new(trunk.blocks.len()),
             trunk,
             next,
@@ -839,12 +836,6 @@ impl<'a> Model<'a> {
     }
 }
 
-/// The places of `picks` picks in their order.
-fn order(picks: usize) -> Vec<u32> {
-    let place = |pick| u32::try_from(pick).expect("a few tokens' picks fit in u32");
-    (0..picks).map(place).collect()
-}
-
 /// A block queued up to its routes: the routed experts' work, and the shared expert's output.
 struct Waiting<'g> {
     routed: Started<'g>,
@@ -940,7 +931,7 @@ impl<'p, 'a> Pass<'p, 'a> {
             self.run_plain(layer)?;
         }
         let (moe, model, tokens) = (&block.moe, self.model, self.tokens());
-        let (rows, order) = (&model.kernels.rows, &model.order);
+        let rows = &model.kernels.rows;
         let forms = moe.reads(rows.gpu, tokens);
         let (routed, shared) = if let Some(read) = &moe.read {
             // The routed experts read the streams before the mixer writes, so they can run beside it.
@@ -959,19 +950,19 @@ impl<'p, 'a> Pass<'p, 'a> {
                 let down = (moe.shared.down().matrix_on(rows.gpu))
                     .expect("a shared expert on the GPU of its layer");
                 let experts = (moe.routed.count(), moe.routed.router().used());
-                let routed = || moe.start(rows, held, &x, order);
+                let routed = || moe.start(rows, held, &x);
                 rows.gpu.in_blocks_beside(down, experts, tokens, || {
                     (rows.gpu).beside(routed, || self.mix_and_share(block, next))
                 })?
             } else {
-                let routed = moe.start(rows, held, &x, order)?;
+                let routed = moe.start(rows, held, &x)?;
                 drop(x);
                 (routed, self.mix_and_share(block, next)?)
             }
         } else {
             let forms = forms | moe.shared.reads(rows.gpu, tokens);
             let x = self.mix_and_read(block, None, forms)?;
-            let routed = moe.start(rows, held, &x, order)?;
+            let routed = moe.start(rows, held, &x)?;
             (routed, moe.shared.alone_on_gpu(rows, x.tokens())?)
         };
         let waiting = Waiting { routed, shared };
@@ -991,7 +982,7 @@ impl<'p, 'a> Pass<'p, 'a> {
     ) -> Result<(), GpuError> {
         let (model, Waiting { routed, shared }) = (self.model, waiting);
         let rows = &model.kernels.rows;
-        let update = block.moe.finish(rows, held, routed, &model.order)?;
+        let update = block.moe.finish(rows, held, routed)?;
         self.streams
             .write(rows, update, Some(shared), &block.write)?;
         probes::moe_done(block.mixed.number);
