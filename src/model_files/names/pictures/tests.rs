@@ -87,6 +87,53 @@ pub fn aethers() -> Vec<Spec> {
     named.collect()
 }
 
+/// The made encoder's tensors as Mistral's release holds them.
+pub fn released() -> Vec<Spec> {
+    let mut named = Vec::new();
+    for tensor in mistrals() {
+        let name = tensor.name.strip_suffix(".weight").unwrap();
+        let alone = match name {
+            "v.patch_embd" => Some("vision_encoder.patch_conv"),
+            "v.pre_ln" => Some("vision_encoder.ln_pre"),
+            "mm.input_norm" => Some("pre_mm_projector_norm"),
+            "mm.patch_merger" => Some("patch_merger.merging_layer"),
+            "mm.1" => Some("vision_language_adapter.w_in"),
+            "mm.2" => Some("vision_language_adapter.w_out"),
+            _ => None,
+        };
+        if let Some(name) = alone {
+            let name = format!("{name}.weight");
+            named.push(Spec { name, ..tensor });
+            continue;
+        }
+        let (block, part) = name
+            .strip_prefix("v.blk.")
+            .unwrap()
+            .split_once('.')
+            .unwrap();
+        let parts: &[&str] = match part {
+            "ln1" => &["attention_norm"],
+            "attn_qkv" => &["attention.wq", "attention.wk", "attention.wv"],
+            "attn_out" => &["attention.wo"],
+            "ln2" => &["ffn_norm"],
+            "ffn_gate" => &["feed_forward.w1"],
+            "ffn_down" => &["feed_forward.w2"],
+            "ffn_up" => &["feed_forward.w3"],
+            _ => panic!("{part}"),
+        };
+        let mut dims = tensor.dims.clone();
+        *dims.last_mut().unwrap() /= parts.len() as u64;
+        let each = tensor.data.chunks_exact(tensor.data.len() / parts.len());
+        named.extend(parts.iter().zip(each).map(|(part, data)| Spec {
+            name: format!("vision_encoder.transformer.layers.{block}.{part}.weight"),
+            dims: dims.clone(),
+            data: data.to_vec(),
+            ..tensor
+        }));
+    }
+    named
+}
+
 /// Whether `encoder` is the made one.
 pub fn check(encoder: &ModelFiles) {
     let sizes = [encoder, &TINY].map(|files| Config::from_metadata(files.metadata()).unwrap());
@@ -109,8 +156,10 @@ fn stating(parameters: &Json) -> [(String, Value); 2] {
 }
 
 #[test]
-fn an_encoder_with_aethers_names_is_the_same_encoder() {
-    check(&model(&stating(&parameters()), &aethers()));
+fn an_encoder_with_the_names_of_aether_or_of_the_release_is_the_same_encoder() {
+    for tensors in [aethers(), released()] {
+        check(&model(&stating(&parameters()), &tensors));
+    }
 }
 
 #[test]

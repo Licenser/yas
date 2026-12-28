@@ -1,5 +1,5 @@
-//! The names of Mistral 5's image encoder in Aether's files, whose matrices of the same inputs lie in one. Its settings
-//! are those of Mistral's release.
+//! The names of Mistral 5's image encoder: those of Mistral's release, which some makers of files keep, and those of
+//! Aether's files, where the matrices of the same inputs lie in one. Its settings are the release's.
 
 use super::{Named, NamesError, split};
 use crate::model_files::{Listing, MakeError, Metadata, Value};
@@ -11,21 +11,42 @@ use std::ops::Range;
 /// The setting that holds what `params.json` says of the encoder.
 pub(in crate::model_files) const PARAMETERS: &str = "nemochonk.vision_encoder_json";
 
-/// The tensors outside of blocks, each with its name in Aether's files.
-const ALONE: [(&str, &str); 5] = [
-    ("v.patch_embd.weight", "v.patch_embd"),
-    ("v.pre_ln.weight", "v.ln_pre"),
-    ("mm.input_norm.weight", "v.pre_proj_norm"),
-    ("mm.1.weight", "v.adapter_in"),
-    ("mm.2.weight", "v.adapter_out"),
+/// The names of a tensor, in Mistral's release and in Aether's files.
+type Theirs = [&'static str; 2];
+
+/// The tensors outside of blocks, each with its names there.
+const ALONE: [(&str, Theirs); 5] = [
+    (
+        "v.patch_embd.weight",
+        ["vision_encoder.patch_conv.weight", "v.patch_embd"],
+    ),
+    (
+        "v.pre_ln.weight",
+        ["vision_encoder.ln_pre.weight", "v.ln_pre"],
+    ),
+    (
+        "mm.input_norm.weight",
+        ["pre_mm_projector_norm.weight", "v.pre_proj_norm"],
+    ),
+    (
+        "mm.1.weight",
+        ["vision_language_adapter.w_in.weight", "v.adapter_in"],
+    ),
+    (
+        "mm.2.weight",
+        ["vision_language_adapter.w_out.weight", "v.adapter_out"],
+    ),
 ];
 
-/// The tensors of a block, each with its name there.
-const OF_BLOCKS: [(&str, &str); 4] = [
-    ("ln1.weight", "attn_norm"),
-    ("attn_out.weight", "attn_out"),
-    ("ln2.weight", "ffn_norm"),
-    ("ffn_down.weight", "ffn_down"),
+/// The product that joins the patches of a token.
+const MERGER: Theirs = ["patch_merger.merging_layer.weight", "v.merger"];
+
+/// The tensors of a block, each with its names there.
+const OF_BLOCKS: [(&str, Theirs); 4] = [
+    ("ln1.weight", ["attention_norm.weight", "attn_norm"]),
+    ("attn_out.weight", ["attention.wo.weight", "attn_out"]),
+    ("ln2.weight", ["ffn_norm.weight", "ffn_norm"]),
+    ("ffn_down.weight", ["feed_forward.w2.weight", "ffn_down"]),
 ];
 
 /// The settings of `vision_encoder` in `params.json` that yas reads.
@@ -58,27 +79,33 @@ pub(super) fn translate(metadata: &Metadata, tensors: &Listing) -> Result<Named,
     parameters.check()?;
     let mut own = Listing::default();
     for (name, theirs) in ALONE {
-        own.take(name.to_owned(), tensors, theirs);
+        for theirs in theirs {
+            own.take(name.to_owned(), tensors, theirs);
+        }
     }
     let patches = parameters.spatial_merge_size.pow(2) as usize;
-    let merge = "mm.patch_merger.weight".to_owned();
-    own.regrouped(merge, tensors, "v.merger", patches)?;
-    for block in 0..parameters.num_hidden_layers {
-        let block = format!("v.blk.{block}");
-        for (part, theirs) in OF_BLOCKS {
-            own.take(
-                format!("{block}.{part}"),
-                tensors,
-                &format!("{block}.{theirs}"),
-            );
-        }
-        parameters.heads(&mut own, tensors, &block)?;
-        let (joined, hidden) = (format!("{block}.ffn_gate_up"), parameters.intermediate_size);
-        let parts =
-            ["gate", "up"].map(|part| (format!("{block}.ffn_{part}.weight"), hidden as usize));
-        split(&mut own, tensors, &[&joined], parts)?;
+    for theirs in MERGER {
+        let merge = "mm.patch_merger.weight".to_owned();
+        own.regrouped(merge, tensors, theirs, patches)?;
     }
-    let out = u32::try_from(tensors.height("v.adapter_out")).unwrap_or(u32::MAX);
+    for number in 0..parameters.num_hidden_layers {
+        let block = format!("v.blk.{number}");
+        let release = format!("vision_encoder.transformer.layers.{number}");
+        for (part, theirs) in OF_BLOCKS {
+            for (block_there, theirs) in [&release, &block].into_iter().zip(theirs) {
+                let theirs = format!("{block_there}.{theirs}");
+                own.take(format!("{block}.{part}"), tensors, &theirs);
+            }
+        }
+        parameters.heads(&mut own, tensors, &block, &release)?;
+        let joined = format!("{block}.ffn_gate_up");
+        let [w1, w3] = ["w1", "w3"].map(|part| format!("{release}.feed_forward.{part}.weight"));
+        let hidden = parameters.intermediate_size as usize;
+        let parts = ["gate", "up"].map(|part| (format!("{block}.ffn_{part}.weight"), hidden));
+        split(&mut own, tensors, &[&joined, &w1, &w3], parts)?;
+    }
+    let out = own.height("mm.2.weight");
+    let out = u32::try_from(out).unwrap_or(u32::MAX);
     Ok((parameters.settings(out), own))
 }
 
@@ -133,9 +160,16 @@ impl Parameters {
             .collect()
     }
 
-    /// Lists in `own` the matrix of the queries, keys and values of `block`. Neighbouring values of a query or key turn
-    /// as a pair, for yas a value and the one half a head on.
-    fn heads(&self, own: &mut Listing, tensors: &Listing, block: &str) -> Result<(), MakeError> {
+    /// Lists in `own` the matrix of the queries, keys and values of `block`, which Mistral's release has apart as
+    /// parts of the block `release`. Neighbouring values of a query or key turn as a pair, for yas a value and the one
+    /// half a head on.
+    fn heads(
+        &self,
+        own: &mut Listing,
+        tensors: &Listing,
+        block: &str,
+        release: &str,
+    ) -> Result<(), MakeError> {
         let (dim, heads) = (self.hidden_size as usize, self.num_attention_heads as usize);
         let width = dim / heads.max(1);
         let turned = (0..2 * dim).map(|row| {
@@ -143,9 +177,17 @@ impl Parameters {
             start + at % (width / 2) * 2 + at / (width / 2)
         });
         let whole = format!("{block}.attn_qkv");
+        let apart = ["wq", "wk", "wv"].map(|part| format!("{release}.attention.{part}.weight"));
+        let held = |run: Range<usize>| {
+            if tensors.has(&whole) {
+                return (whole.as_str(), run);
+            }
+            let (part, start) = (run.start / dim, run.start % dim);
+            (apart[part].as_str(), start..start + run.len())
+        };
         let values = iter::once(2 * dim..3 * dim);
         let runs = turned.map(|row| row..row + 1).chain(values);
-        let runs: Vec<(&str, Range<usize>)> = runs.map(|run| (whole.as_str(), run)).collect();
+        let runs: Vec<(&str, Range<usize>)> = runs.map(held).collect();
         own.rows(format!("{whole}.weight"), tensors, &runs)
     }
 }
