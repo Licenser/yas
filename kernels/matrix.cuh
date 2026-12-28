@@ -857,7 +857,7 @@ extern "C" __global__ void FOUR_BLOCKS matrix_q6_k(const BlockQ6_K* w, const flo
 __device__ uint8_t ksigns_iq2xs[128];
 __device__ uint64_t iq2xxs_grid[256];
 __device__ uint64_t iq2xs_grid[512];
-__device__ uint64_t e8p_grid[256];
+__device__ uint32_t e8p_nibbles[256];
 __device__ uint64_t iq1s_grid[2048];
 
 // Eight grid magnitudes times `scale`, each negated where its bit of `signs` is set.
@@ -1374,7 +1374,18 @@ extern "C" __global__ void __launch_bounds__(256) round_to_int8_rotated(uint8_t*
     round_groups(values, out + token * int8_row_bytes(cols), cols, at, lane);
 }
 
+// Four signs, a bit each, as masks: each bit goes to the top of a byte, which selectors 8 to 11 spread over it.
+__device__ __forceinline__ uint32_t sign_masks(uint32_t signs) {
+    return pick_bytes(signs * 0x10204080u, 0, 0xBA98);
+}
+
+// The four bytes of `grid` negated where those of `masks` are ones.
+__device__ __forceinline__ int negated_bytes(uint32_t grid, uint32_t masks) {
+    return static_cast<int>(__vsub4(grid ^ masks, masks));
+}
+
 // The four bytes of `grid` negated where their bits of `signs` are set.
+// TODO: `sign_masks` here for IQ3_XXS: 1 to 8 tokens' packed picks take up to 2% less on an A40, 5% on a 2080 Ti.
 __device__ __forceinline__ int signed_bytes(uint32_t grid, uint32_t signs) {
     const uint32_t mask = ((signs * 0x00204081u) & 0x01010101u) * 0xFFu;
     return static_cast<int>(__vsub4(grid ^ mask, mask));
@@ -1424,6 +1435,7 @@ __device__ __forceinline__ int signed_dot(uint32_t grid, uint32_t signs, int x, 
     return __dp4a(static_cast<int>(grid ^ (ones * 0xFFu)), x, __dp4a(static_cast<int>(ones), x, acc));
 }
 
+// TODO: give packed picks the IQ grids in 4 bits a value: IQ2_XXS takes 6 to 22% less for 1 to 8 tokens on a 2080 Ti.
 struct Iq2XxsLevels {
     using Block = BlockIQ2_XXS;
     static constexpr int VALUES = 256;
@@ -1497,7 +1509,14 @@ struct BlockS2_E8P {
 };
 static_assert(sizeof(BlockS2_E8P) == 70, "an S2_E8P block is 70 bytes");
 
-struct S2E8PLevels {
+// The entries of S2_E8P's grid from global memory.
+struct GlobalNibbles {
+    __device__ static uint32_t at(uint32_t entry) { return e8p_nibbles[entry]; }
+};
+
+// S2_E8P's levels, its grid's entries by `Nibbles`.
+template <typename Nibbles>
+struct S2E8PLevelsBy {
     using Block = BlockS2_E8P;
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
@@ -1512,12 +1531,17 @@ struct S2E8PLevels {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const uint32_t code = words[e / 2] >> (16 * (e % 2));
-            const uint64_t grid = e8p_grid[code & 0xFF];
-            q[2 * e] = signed_bytes(static_cast<uint32_t>(grid), code >> 8 & 0xF);
-            q[2 * e + 1] = signed_bytes(static_cast<uint32_t>(grid >> 32), code >> 12 & 0xF);
+            // The first four magnitudes are the low nibbles of the entry's bytes, the last four the high ones.
+            const uint32_t eight = Nibbles::at(code & 0xFF);
+            q[2 * e] = negated_bytes(eight & 0x0F0F0F0Fu, sign_masks(code >> 8 & 0xF));
+            q[2 * e + 1] = negated_bytes(eight >> 4 & 0x0F0F0F0Fu, sign_masks(code >> 12 & 0xF));
         }
     }
 };
+
+// TODO: time the whole grid in `int8_experts_few_*` too: by this one 16 tokens of 4096x768 take 3.0% more on an A40.
+// TODO: time it in `int8_spread_s2_e8p` too: by this one a token of 4096x768 takes 6.7% more on an A40.
+using S2E8PLevels = S2E8PLevelsBy<GlobalNibbles>;
 
 struct Iq2XsLevels {
     using Block = BlockIQ2_XS;

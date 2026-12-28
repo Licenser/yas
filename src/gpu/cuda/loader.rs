@@ -87,7 +87,7 @@ fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<()
     let grids: [(&str, Vec<u8>); 11] = [
         ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
         ("iq2xxs_grid", le_bytes(&grids::IQ2XXS_GRID)),
-        ("e8p_grid", le_bytes(&grids::E8P_GRID)),
+        ("e8p_nibbles", nibbles(&grids::E8P_GRID)),
         ("iq2xs_grid", le_bytes(&grids::IQ2XS_GRID)),
         ("iq1s_grid", le_bytes(&grids::IQ1S_GRID)),
         (
@@ -118,6 +118,16 @@ fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<()
 /// `words` as the GPU reads them: each one's bytes, least significant first.
 fn le_bytes(words: &[u64]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// The entries of `grid`, eight values below 16 each, as four bytes: the first four values their low nibbles, the last
+/// four their high ones.
+fn nibbles(grid: &[u64]) -> Vec<u8> {
+    let entry = |entry: &u64| {
+        let values = entry.to_le_bytes();
+        std::array::from_fn::<_, 4, _>(|i| values[i] | values[i + 4] << 4)
+    };
+    grid.iter().flat_map(entry).collect()
 }
 
 /// The entries of `grid`, eight of three ascending values each, as two bits a value: its rank.

@@ -431,6 +431,31 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
     }
 }
 
+/// Each architecture's kernels read every code of `S2_E8P`, a place in the grid and the signs of its eight values, as
+/// the CPU does: one token's, a few's and those of tiles.
+#[test]
+fn every_code_of_s2_e8p_multiplies_as_decoded() {
+    let codes: Vec<u16> = (0..=u16::MAX).collect();
+    let bytes: Vec<u8> = (codes.chunks(32))
+        .flat_map(|codes| {
+            let head = [0x00, 0x3C, 0xFF, 0xFF, 0xFF, 0xFF];
+            head.into_iter()
+                .chain(codes.iter().flat_map(|code| code.to_le_bytes()))
+        })
+        .collect();
+    let matrix = Matrix::new(NumberFormat::S2_E8P, &[256, 1 << 11], &bytes).unwrap();
+    let mut rng = StdRng::seed_from_u64(31);
+    for gpu in each_architecture() {
+        for tokens in [1, 3, 40] {
+            let x: Vec<f32> = (0..tokens * matrix.cols())
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let off = off_from_decoded(gpu, &matrix, &x, &products_on(gpu, &matrix, &x));
+            assert_eq!(off, None, "{tokens} tokens on {gpu:?}");
+        }
+    }
+}
+
 /// On each architecture, matrices of each int8 type in one launch each give the decoded rows' dot
 /// products with their own rows of a single token or a few, rounded to int8, also when the
 /// matrices' rows fill no whole block.

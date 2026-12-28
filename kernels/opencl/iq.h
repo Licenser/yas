@@ -542,6 +542,19 @@ inline void decode_s2_e8p(__global const Block_s2_e8p* blocks, int col, int* q, 
         q[2 * e + 1] = signed_bytes((uint)(grid >> 32), code >> 12);
     }
 }
+// TODO: have build.rs write the grid in 4 bits a value: up to 0.08 ms a pass less for 1 to 4 tokens on a 2080 Ti.
+inline void dots_s2_e8p(__global const Block_s2_e8p* blocks, int col, const int* x, int* dots, float* d, float* m) {
+    __global const Block_s2_e8p* block = blocks + col / 256;
+    const int quarter = (col % 256) / 64;
+    d[0] = d[1] = quarter_scale(block->d, block->scales, quarter, 1.0f / 255.0f);
+    dots[0] = dots[1] = 0;
+    for (int e = 0; e < 8; ++e) {
+        const uint code = block->qs[8 * quarter + e];
+        const ulong grid = e8p_grid[code & 0xFF];
+        dots[e / 4] = signed_dot((uint)grid, code >> 8 & 0xF, x[2 * e], dots[e / 4]);
+        dots[e / 4] = signed_dot((uint)(grid >> 32), code >> 12, x[2 * e + 1], dots[e / 4]);
+    }
+}
 
 // The types whose single-token steps take the dot products straight from their grids.
 #define DOTS_IQ2_XXS dots_iq2_xxs
@@ -551,7 +564,7 @@ inline void decode_s2_e8p(__global const Block_s2_e8p* blocks, int col, int* q, 
 #define DOTS_IQ1_S dots_iq1_s
 #define DOTS_IQ3_S dots_iq3_s
 #define DOTS_IQ2_S dots_iq2_s
-#define DOTS_S2_E8P dots_by_decode_s2_e8p
+#define DOTS_S2_E8P dots_s2_e8p
 #define DOTS_MXFP4 dots_by_decode_mxfp4
 #define DOTS_IQ4_NL dots_by_decode_iq4_nl
 #define DOTS_IQ4_XS dots_by_decode_iq4_xs
