@@ -219,6 +219,19 @@ proptest! {
     }
 }
 
+/// What a trial found for a count of tokens tells for less than twice as many, and any count is timed in its passes.
+#[test]
+fn times_tell_for_less_than_twice_the_tokens() {
+    let mut choices = Choices::default();
+    let timed = ranked(4, &[Way::WarpARow, Way::Spread], Way::WarpARow);
+    choices.know(FEW, [timed]);
+    choices.leave_untimed(of(FEW, 8));
+    let told = |choices: &Choices| [3, 4, 7, 8, 9].map(|tokens| choices.times(of(FEW, tokens)));
+    assert_eq!(told(&choices), [false, true, true, false, false]);
+    choices.trial.get_or_insert_default().runs = true;
+    assert_eq!(told(&choices), [true; 5]);
+}
+
 /// Where the way that a rule names stayed, the rule names those of the counts of tokens after it too.
 #[test]
 fn a_rule_goes_on_where_its_way_stayed() {

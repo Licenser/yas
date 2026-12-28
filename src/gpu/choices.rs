@@ -233,6 +233,9 @@ pub enum Way {
     UpTo8Tokens,
     UpTo16Tokens,
     UpTo32Tokens,
+    /// All experts in pieces of up to so many tokens, as many as go in such blocks first.
+    PiecesOf16Tokens,
+    PiecesOf32Tokens,
     /// Blocks of so many warps, each taking so many columns at a time.
     #[serde(rename = "4_warps_of_128_columns")]
     Warps4Of128Columns,
@@ -411,6 +414,8 @@ impl Choice {
                 Way::UpTo8Tokens,
                 Way::UpTo16Tokens,
                 Way::UpTo32Tokens,
+                Way::PiecesOf16Tokens,
+                Way::PiecesOf32Tokens,
             ],
             Self::PromptBlocks { .. } => &Way::BLOCKS,
             Self::StreamWrite { .. } => &[Way::Apart, Way::Together, Way::TogetherInParts],
@@ -566,6 +571,16 @@ impl Choices {
         ranked
             .and_then(|ranked| ranked.soonest(runs))
             .unwrap_or(begun)
+    }
+
+    /// Whether the ways of `of` were timed for its tokens or more than half as many, or may be in the pass under way.
+    fn times(&self, of: ChoiceFor) -> bool {
+        let mut known = self.known.get(&of.choice).into_iter().flatten();
+        self.trial.as_ref().is_some_and(|trial| trial.runs)
+            || known.any(|known| {
+                let near = known.tokens <= of.tokens && of.tokens.0 / 2 < known.tokens.0;
+                near && known.ranked.is_some()
+            })
     }
 
     /// The race of `of` in the trial under way, unless all its ways were timed.
@@ -787,6 +802,13 @@ impl Gpu {
                 .map_or(begun, |trial| trial.races[at].taken()),
             None => choices.way(of, begun, runs),
         }
+    }
+
+    /// Whether the ways of `choice` were timed for `tokens` tokens or more than half as many, or may be in the pass under
+    /// way.
+    pub(super) fn times(&self, choice: Choice, tokens: usize) -> bool {
+        let tokens = TokenCount::of(tokens);
+        self.choices().times(ChoiceFor { choice, tokens })
     }
 
     /// Begins launches as [`Gpu::choose`] does, up to [`Gpu::end`].

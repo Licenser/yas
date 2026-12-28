@@ -14,6 +14,9 @@ use crate::tokens::TokenCount;
 /// Rows of a matrix that a warp multiplies.
 const WARP_ROWS: u32 = 16;
 
+/// Tokens that a warp multiplies at once.
+const WARP_TOKENS: usize = 8;
+
 /// Columns the kernels take a whole number of.
 const COLUMNS: usize = 128;
 
@@ -122,8 +125,39 @@ const fn most_tokens(way: Way) -> Option<TokenCount> {
         Way::UpTo8Tokens => Some(TokenCount(8)),
         Way::UpTo16Tokens => Some(TokenCount(16)),
         Way::UpTo32Tokens => Some(TokenCount(32)),
+        _ => piece_tokens(way),
+    }
+}
+
+/// The most tokens of a piece in `way`, where it takes experts in pieces.
+const fn piece_tokens(way: Way) -> Option<TokenCount> {
+    match way {
+        Way::PiecesOf16Tokens => Some(TokenCount(16)),
+        Way::PiecesOf32Tokens => Some(TokenCount(32)),
         _ => None,
     }
+}
+
+/// `matrices` with their `spans` of tokens, each in the fewest pieces of up to `most` tokens, as even as whole
+/// [`WARP_TOKENS`] make them.
+fn in_pieces<M: Copy>(
+    matrices: &[M],
+    spans: &[(usize, usize)],
+    most: TokenCount,
+) -> (Vec<M>, Vec<(usize, usize)>) {
+    let of_each = matrices.iter().zip(spans);
+    let pieces = of_each.flat_map(|(&matrix, &(first, tokens))| {
+        let (pieces, steps) = (
+            tokens.div_ceil(most.0 as usize),
+            tokens.div_ceil(WARP_TOKENS),
+        );
+        let start = move |piece: usize| (piece * steps).div_ceil(pieces) * WARP_TOKENS;
+        (0..pieces).map(move |piece| {
+            let end = start(piece + 1).min(tokens);
+            (matrix, (first + start(piece), end - start(piece)))
+        })
+    });
+    pieces.unzip()
 }
 
 /// Bytes between rows of tokens of `cols` values in a block's shared memory, the kernels' `few_stride`.
@@ -160,18 +194,16 @@ fn shared_bytes<K>(
 
 impl Gpu {
     /// Runs `launch`, the products of `matrices`, all of one shape, with their `spans` of tokens for `sums`, by the way
-    /// that those of few tokens go, none where that is the backend's own for each type.
-    pub(super) fn for_few_tokens<T>(
+    /// that those of few tokens go, none where that is the backend's own for each type, and in the pieces of that way.
+    pub(super) fn for_few_tokens<'m, T>(
         &self,
         sums: Sums,
-        matrices: &[&GpuMatrix],
+        matrices: &[&'m GpuMatrix],
         spans: &[(usize, usize)],
-        launch: impl FnOnce(Option<Way>) -> Result<T, GpuError>,
+        launch: impl FnOnce(Option<Way>, (&[&'m GpuMatrix], &[(usize, usize)])) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
-        let largest = matrices.iter().max_by_key(|matrix| matrix.at.len());
-        let few = largest.and_then(|largest| self.blocks_of_few(sums, largest));
-        let (Some(largest), Some((few, blocks))) = (largest, few) else {
-            return launch(None);
+        let Some(largest) = matrices.iter().max_by_key(|matrix| matrix.at.len()) else {
+            return launch(None, (matrices, spans));
         };
         let choice = Choice::PromptExperts {
             kind: Kind::Rows(largest.row_type()),
@@ -179,16 +211,37 @@ impl Gpu {
             columns: largest.cols.unsigned_abs(),
             halves: matches!(sums, Sums::Halves),
         };
-        let spreads = self.takes_spread(sums, largest);
-        let begun = match blocks.most {
-            TokenCount(8) if few.outruns_spread => Way::UpTo8Tokens,
-            TokenCount(16) if few.outruns_spread => Way::UpTo16Tokens,
-            TokenCount(32) if few.outruns_spread => Way::UpTo32Tokens,
+        let few = self.blocks_of_few(sums, largest);
+        let begun = match few {
+            Some((few, blocks)) if few.outruns_spread => match blocks.most {
+                TokenCount(8) => Way::UpTo8Tokens,
+                TokenCount(16) => Way::UpTo16Tokens,
+                TokenCount(32) => Way::UpTo32Tokens,
+                _ => Way::SpreadFirst,
+            },
             _ => Way::SpreadFirst,
         };
-        let runs = |way| most_tokens(way).map_or(spreads, |most| most <= blocks.most);
-        self.choose(choice, rows_of(spans), begun, runs, |way| {
-            launch((way != begun).then_some(way))
+        let spreads = self.takes_spread(sums, largest);
+        let longest = spans.iter().map(|&(_, tokens)| tokens).max().unwrap_or(0);
+        let tokens = rows_of(spans);
+        // Pieces that gain for some tokens lose for many more, so they go by the times of about as many.
+        // TODO: time them for reads too long for passes: Flash-Next's gates and ups, 128 tokens in 692 us a layer for 780 (A40).
+        let timed = self.times(choice, tokens);
+        let runs = |way| match piece_tokens(way) {
+            Some(most) => timed && TokenCount::of(longest) > most,
+            None => few.is_some_and(|(_, blocks)| {
+                most_tokens(way).map_or(spreads, |most| most <= blocks.most)
+            }),
+        };
+        self.choose(choice, tokens, begun, runs, |way| {
+            let named = (way != begun).then_some(way);
+            match piece_tokens(way) {
+                Some(most) => {
+                    let (matrices, spans) = in_pieces(matrices, spans, most);
+                    launch(named, (&matrices, &spans))
+                }
+                None => launch(named, (matrices, spans)),
+            }
         })
     }
 

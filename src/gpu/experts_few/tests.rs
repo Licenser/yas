@@ -1,15 +1,16 @@
 use super::super::tests::off_from_decoded;
-use super::{FewWays, Launch, Sums, Tile};
+use super::{FewWays, Launch, Sums, Tile, WARP_TOKENS, in_pieces, rows_of};
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
 #[cfg(feature = "cuda")]
 use crate::gpu::Bytes;
 use crate::gpu::fixture::in_turn;
-use crate::gpu::{Form, Gpu, GpuMatrix, Roundings, TokenRows, Way};
+use crate::gpu::{Choice, Form, Gpu, GpuMatrix, Kind, Ranked, Roundings, TokenRows, Way};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use crate::quant::fixture::drawn;
+use crate::tokens::TokenCount;
 use half::f16;
 use proptest::collection::vec;
 use proptest::option::of;
@@ -49,6 +50,41 @@ proptest! {
             }
         }
         prop_assert!(named.iter().all(|&times| times == 1));
+    }
+}
+
+proptest! {
+    /// The pieces of each span are its tokens in order beside its own matrix, as few as hold them, and only the last one
+    /// of a span ends within tokens that a warp multiplies together.
+    #[test]
+    fn pieces_are_their_spans_tokens_in_order(
+        counts in vec(0..600_usize, 0..20),
+        most in select(vec![8_u32, 16, 32, 64]),
+    ) {
+        let spans: Vec<(usize, usize)> = (counts.iter())
+            .scan(0, |next, &count| {
+                *next += count;
+                Some((*next - count, count))
+            })
+            .collect();
+        let matrices: Vec<usize> = (0..spans.len()).collect();
+        let (of, pieces) = in_pieces(&matrices, &spans, TokenCount(most));
+        prop_assert_eq!(of.len(), pieces.len());
+        for (matrix, &(first, count)) in spans.iter().enumerate() {
+            let its: Vec<(usize, usize)> = (of.iter().zip(&pieces))
+                .filter(|&(&of, _)| of == matrix)
+                .map(|(_, &piece)| piece)
+                .collect();
+            prop_assert_eq!(its.len(), count.div_ceil(most as usize));
+            let mut next = first;
+            for (i, &(at, tokens)) in its.iter().enumerate() {
+                prop_assert_eq!(at, next);
+                prop_assert!((1..=most as usize).contains(&tokens));
+                prop_assert!(i + 1 == its.len() || tokens.is_multiple_of(WARP_TOKENS));
+                next += tokens;
+            }
+            prop_assert_eq!(next, first + count);
+        }
     }
 }
 
@@ -309,6 +345,68 @@ proptest! {
                 for (kind, [few, tiled]) in few_and_tiled((gpu, sums), (rows, cols), &picks, blocks, seed) {
                     prop_assert_eq!(&few[..], &tiled[..few.len()], "{:?}", kind);
                 }
+            }
+        }
+    }
+}
+
+/// Has `gpu` multiply `tokens` tokens of a prompt's experts like `matrix` in `way` for `sums` from now on, none as before
+/// any was timed.
+fn take(gpu: &Gpu, sums: Sums, matrix: &GpuMatrix, tokens: usize, way: Option<Way>) {
+    let choice = Choice::PromptExperts {
+        kind: Kind::Rows(matrix.row_type()),
+        rows: matrix.rows.unsigned_abs(),
+        columns: matrix.cols.unsigned_abs(),
+        halves: matches!(sums, Sums::Halves),
+    };
+    let ranked = Ranked {
+        tokens: TokenCount::of(rows_of(&[(0, tokens)])),
+        ways: way.into_iter().collect(),
+        begun: Way::SpreadFirst,
+    };
+    gpu.know_choices([(choice, vec![ranked])]);
+}
+
+/// Every type's products in pieces of 16 and 32 tokens are the bits of those of whole spans, which end within a warp's
+/// tokens, a narrow tile and a long one.
+#[test]
+fn pieces_give_the_bits_of_whole_spans() {
+    let mut rng = StdRng::seed_from_u64(33);
+    let (rows, cols) = (130, 256);
+    let dims = [cols as u64, rows as u64];
+    for (gpu, sums) in in_turn().flat_map(|gpu| [(gpu, Sums::Grouped), (gpu, Sums::Halves)]) {
+        for &kind in WeightType::ALL {
+            let bytes = drawn(kind.format(), rows, cols, &mut rng);
+            let on = gpu.matrix(&Matrix::new(kind.format(), &dims, &bytes).unwrap());
+            let on = on.unwrap();
+            let takes = match sums {
+                Sums::Halves => gpu.halves(kind),
+                Sums::Single | Sums::Grouped => gpu.groups(&on),
+            };
+            if !takes {
+                continue;
+            }
+            for tokens in [17, 33, 64, 97, 200] {
+                let x: Vec<f32> = (0..tokens * cols)
+                    .map(|_| rng.random_range(-1.0..1.0))
+                    .collect();
+                let x = self::rows(gpu, sums, &[&on], &x, cols);
+                let ways = [
+                    None,
+                    Some(Way::PiecesOf16Tokens),
+                    Some(Way::PiecesOf32Tokens),
+                ];
+                let [whole, of_16, of_32] = ways.map(|way| {
+                    take(gpu, sums, &on, tokens, way);
+                    let mut out = gpu.zeros(tokens * rows).unwrap();
+                    gpu.grouped(&[&on], &[(0, tokens)], &x, None, &mut out)
+                        .unwrap();
+                    let out = gpu.download(&out).unwrap();
+                    out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                });
+                take(gpu, sums, &on, tokens, None);
+                assert!(whole == of_16, "{kind:?}, {tokens} tokens in 16s");
+                assert!(whole == of_32, "{kind:?}, {tokens} tokens in 32s");
             }
         }
     }
