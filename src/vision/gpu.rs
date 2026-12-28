@@ -3,14 +3,15 @@
 #[cfg(test)]
 mod tests;
 
-use super::config::Config;
+use super::config::{self, Config, Feed};
 use super::patches::Patches;
 use super::places::{Turns, nearest};
 use super::{Block, Encoder, Linear, Norm};
 use crate::backend::Vision;
+use crate::experts::activation::Activation;
 use crate::gpu::{Buffer, Bytes, Function, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice};
 use crate::matrix::Matrix;
-use crate::rows::{self, RowKernels, Squares, int, spread};
+use crate::rows::{self, Activated, RowKernels, Squares, int, spread};
 use crate::weights::Weights;
 use half::f16;
 
@@ -34,6 +35,15 @@ enum Curve {
     Straight = 0,
     Gelu = 1,
     GeluByTanh = 2,
+}
+
+impl From<config::Curve> for Curve {
+    fn from(curve: config::Curve) -> Self {
+        match curve {
+            config::Curve::Gelu => Self::Gelu,
+            config::Curve::GeluByTanh => Self::GeluByTanh,
+        }
+    }
 }
 
 /// The kernels of image encoders, loaded onto a GPU.
@@ -253,7 +263,9 @@ fn too_wide(width: usize) -> GpuError {
 /// A product with a matrix on the GPU, and what is added to it.
 struct GpuLinear {
     weights: GpuMatrix,
+    /// Zeros where the encoder adds nothing.
     bias: Buffer<f32>,
+    biased: bool,
 }
 
 impl GpuLinear {
@@ -265,18 +277,39 @@ impl GpuLinear {
     fn padded(gpu: &Gpu, linear: &Linear, [rows, cols]: [usize; 2]) -> Result<Self, GpuError> {
         let mut bias = linear.bias.clone().unwrap_or_default();
         bias.resize(rows, 0.0);
-        let matrix = matrix_of(&linear.weights);
-        let weights = if [rows, cols] == [matrix.rows(), matrix.cols()] {
-            gpu.matrix(&matrix)?
-        } else {
+        let weights = with_matrix(&linear.weights, |matrix| {
+            if [rows, cols] == [matrix.rows(), matrix.cols()] {
+                return gpu.matrix(&matrix);
+            }
             let bytes = padded(&matrix, [rows, cols]);
             let padded = Matrix::new(matrix.kind(), &[cols as u64, rows as u64], &bytes);
-            gpu.matrix(&padded.expect("bytes made of its shape"))?
-        };
+            gpu.matrix(&padded.expect("bytes made of its shape"))
+        })?;
         Ok(Self {
             weights,
             bias: gpu.upload(&bias)?,
+            biased: linear.bias.is_some(),
         })
+    }
+
+    /// What it makes of each row in `x`, put on `curve`.
+    fn of(&self, kernels: &Kernels, x: &Slice<f32>, curve: Curve) -> Result<Buffer<f32>, GpuError> {
+        let mut out = self.products(kernels.gpu, x)?;
+        if self.biased || curve != Curve::Straight {
+            kernels.finish(&mut out, &self.bias, curve, None)?;
+        }
+        Ok(out)
+    }
+
+    /// Adds what it makes of each row in `x` to those of `rows`.
+    fn onto(
+        &self,
+        kernels: &Kernels,
+        x: &Slice<f32>,
+        rows: &mut Buffer<f32>,
+    ) -> Result<(), GpuError> {
+        let mut change = self.products(kernels.gpu, x)?;
+        kernels.finish(&mut change, &self.bias, Curve::Straight, Some(rows))
     }
 
     /// The products of the rows in `x`, nothing added yet.
@@ -290,10 +323,13 @@ impl GpuLinear {
     }
 }
 
-/// The matrix of `weights`, in memory or still in its file.
-fn matrix_of<'w>(weights: &'w Weights) -> Matrix<'w> {
+/// What `read` makes of the matrix of `weights`: in memory, still in its file or put together for it.
+fn with_matrix<T>(weights: &Weights, read: impl FnOnce(Matrix) -> T) -> T {
+    if let Weights::Made(made) = weights {
+        return made.read(read);
+    }
     let matrix = weights.mapped().or_else(|| weights.in_memory());
-    matrix.expect("an encoder's matrices, in memory or in its file")
+    read(matrix.expect("an encoder's matrices, in memory or in its file"))
 }
 
 /// The bytes of `matrix` with zeros up to `rows` and `cols`.
@@ -355,6 +391,8 @@ struct GpuBlock {
     qkv: GpuLinear,
     out: GpuLinear,
     before_mlp: GpuNorm,
+    /// What gates the products of `up`, where something does.
+    gate: Option<GpuLinear>,
     up: GpuLinear,
     down: GpuLinear,
 }
@@ -365,8 +403,10 @@ pub struct GpuEncoder<'g> {
     config: Config,
     patches: GpuLinear,
     places: Option<Buffer<f32>>,
+    first: Option<GpuNorm>,
     blocks: Vec<GpuBlock>,
     norm: GpuNorm,
+    merge: Option<GpuLinear>,
     join: [GpuLinear; 2],
 }
 
@@ -385,12 +425,14 @@ impl<'g> GpuEncoder<'g> {
         let hidden = config.hidden.next_multiple_of(COLUMNS);
         // TODO: read by `weights::plan`, 0.6 s in place of 1.3 s for a file that is not cached.
         let block = |block: &Block| {
+            let inner = |linear| GpuLinear::padded(gpu, linear, [hidden, config.dim]);
             Ok(GpuBlock {
                 before_attention: norm(&block.before_attention)?,
                 qkv: GpuLinear::new(gpu, &block.qkv)?,
                 out: GpuLinear::new(gpu, &block.out)?,
                 before_mlp: norm(&block.before_mlp)?,
-                up: GpuLinear::padded(gpu, &block.up, [hidden, config.dim])?,
+                gate: block.gate.as_ref().map(inner).transpose()?,
+                up: inner(&block.up)?,
                 down: GpuLinear::padded(gpu, &block.down, [config.dim, hidden])?,
             })
         };
@@ -400,12 +442,16 @@ impl<'g> GpuEncoder<'g> {
             places: (encoder.places.as_ref())
                 .map(|places| gpu.upload(places))
                 .transpose()?,
+            first: encoder.first.as_ref().map(norm).transpose()?,
             blocks: encoder
                 .blocks
                 .iter()
                 .map(block)
                 .collect::<Result<_, GpuError>>()?,
             norm: norm(&encoder.norm)?,
+            merge: (encoder.merge.as_ref())
+                .map(|merge| GpuLinear::new(gpu, merge))
+                .transpose()?,
             join: [GpuLinear::new(gpu, first)?, GpuLinear::new(gpu, second)?],
             kernels,
             config,
@@ -418,7 +464,11 @@ impl<'g> GpuEncoder<'g> {
         let (dim, part) = (config.dim, patches.min(AT_ONCE));
         // The rows and the heads of all patches, and what the products of a part of them read and write.
         let all = patches * dim * (size_of::<f32>() + 3 * size_of::<f16>());
-        Bytes(all + part * (4 * dim + 2 * config.hidden) * size_of::<f32>())
+        let inner = match config.parts.feed {
+            Feed::Curved(_) => 2,
+            Feed::Gated => 3,
+        };
+        Bytes(all + part * (4 * dim + inner * config.hidden) * size_of::<f32>())
     }
 
     /// The rows that the tokens of the picture in `patches` enter the model as, one after another.
@@ -454,11 +504,14 @@ impl<'g> GpuEncoder<'g> {
         let parts = values.chunks(each * values.len() / (patches.rows * patches.columns));
         let parts = parts.enumerate().map(|(part, values)| {
             let gpu = self.kernels.gpu;
-            let mut rows = self.patches.products(gpu, &*gpu.upload(values)?)?;
-            (self.kernels).finish(&mut rows, &self.patches.bias, Curve::Straight, None)?;
+            let values = gpu.upload(values)?;
+            let mut rows = self.patches.of(&self.kernels, &values, Curve::Straight)?;
             if let (Some(places), Some(nearest)) = (&self.places, &nearest) {
                 let own = nearest.chunks(each).nth(part).expect("places of each part");
                 self.kernels.add_places(&mut rows, places, own)?;
+            }
+            if let Some(norm) = &self.first {
+                rows = norm.of(&self.kernels, &rows)?;
             }
             Ok(rows)
         });
@@ -467,15 +520,13 @@ impl<'g> GpuEncoder<'g> {
 
     /// The rows of the tokens that the patches of `rows` make after the last block.
     fn joined(&self, rows: &Slice<f32>) -> Result<Buffer<f32>, GpuError> {
-        let (gpu, [first, second]) = (self.kernels.gpu, &self.join);
-        let normed = self.norm.of(&self.kernels, rows)?;
-        let mut hidden = first.products(gpu, &normed)?;
-        self.kernels
-            .finish(&mut hidden, &first.bias, Curve::Gelu, None)?;
-        let mut out = second.products(gpu, &hidden)?;
-        self.kernels
-            .finish(&mut out, &second.bias, Curve::Straight, None)?;
-        Ok(out)
+        let (kernels, [first, second]) = (&self.kernels, &self.join);
+        let mut rows = self.norm.of(kernels, rows)?;
+        if let Some(merge) = &self.merge {
+            rows = merge.of(kernels, &rows, Curve::Straight)?;
+        }
+        let hidden = first.of(kernels, &rows, self.config.parts.last.into())?;
+        second.of(kernels, &hidden, Curve::Straight)
     }
 }
 
@@ -504,14 +555,38 @@ impl GpuBlock {
             let mut taken = unsafe { gpu.unwritten(rows.len()) }?;
             kernels.attend(&heads, first, &mut taken)?;
             first += rows.len() / dim;
-            let mut change = self.out.products(gpu, &taken)?;
-            kernels.finish(&mut change, &self.out.bias, Curve::Straight, Some(rows))?;
+            self.out.onto(kernels, &taken, rows)?;
             let normed = self.before_mlp.of(kernels, rows)?;
-            let mut hidden = self.up.products(gpu, &normed)?;
-            kernels.finish(&mut hidden, &self.up.bias, Curve::GeluByTanh, None)?;
-            let mut change = self.down.products(gpu, &hidden)?;
-            kernels.finish(&mut change, &self.down.bias, Curve::Straight, Some(rows))?;
+            let hidden = self.activations(kernels, config, &normed)?;
+            self.down.onto(kernels, &hidden, rows)?;
         }
         Ok(())
+    }
+
+    /// What the network's last product reads for each row of `normed`.
+    fn activations(
+        &self,
+        kernels: &Kernels,
+        config: &Config,
+        normed: &Slice<f32>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        match (config.parts.feed, &self.gate) {
+            (Feed::Curved(curve), None) => self.up.of(kernels, normed, curve.into()),
+            (Feed::Gated, Some(gate)) => {
+                let up = self.up.of(kernels, normed, Curve::Straight)?;
+                let mut gates = gate.of(kernels, normed, Curve::Straight)?;
+                let patches = normed.len() / config.dim;
+                let whole = kernels.rows.ones(patches)?;
+                kernels.rows.activate(
+                    &mut gates.slice_mut(..),
+                    Some(&up.slice(..)),
+                    &whole.slice(..patches),
+                    Activation::SwiGlu { limit: 0.0 },
+                    Activated::InPlace,
+                )?;
+                Ok(gates)
+            }
+            _ => unreachable!("a gate where the network has one"),
+        }
     }
 }
