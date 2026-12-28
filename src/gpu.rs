@@ -4685,6 +4685,7 @@ impl Gpu {
         if !fits {
             // Let go of it first, so that memory held by nothing else goes back to the pool.
             memory.0 = None;
+            // TODO: tell the experts' loan where this allocation fails, as `CopyMemory::slots` panics on a memory without bytes.
             // SAFETY: the copies write every byte the matrices read.
             memory.0 = Some(Arc::new(unsafe { self.copies.alloc::<u8>(end.max(1)) }?));
         }

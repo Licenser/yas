@@ -378,6 +378,23 @@ impl Moves {
     const fn nothing(self) -> bool {
         matches!(self, Self::Nothing | Self::Unnoticed)
     }
+
+    /// What a pass of `tokens` tokens does before it runs.
+    const fn before(self, tokens: usize) -> Before {
+        Before {
+            clears: tokens >= PREFETCH_TOKENS,
+            counts: !self.nothing(),
+        }
+    }
+}
+
+/// What a pass does before it runs.
+#[derive(Clone, Copy, Debug)]
+struct Before {
+    /// Whether lent copies leave the memories of long passes, as the pass copies experts there itself.
+    clears: bool,
+    /// Whether the loan follows its conversation, and the heats its picks.
+    counts: bool,
 }
 
 /// The places [`Places::place`] chose for experts, each expert's matrices still to be read there.
@@ -777,7 +794,11 @@ impl<'a> Places<'a> {
             turn.begin(Part::Begin, gpu.reached()?, state.waited());
         }
         state.arrive()?;
-        if !state.moves.nothing() {
+        let before = state.moves.before(tokens);
+        if before.clears {
+            state.clear();
+        }
+        if before.counts {
             state.score_read(step);
             state.make_room(tokens, lending)?;
             state.long.pass(tokens);
@@ -1479,20 +1500,15 @@ impl<'a> State<'a> {
         }
     }
 
-    /// Readies the memory that holds copies between long passes for one of `tokens` tokens: one that
-    /// copies experts ahead takes back the memory for those, and the loan becomes what `lending` leaves
-    /// the experts, none beside a long pass where that is unknown. Passes of few tokens fill what is free
-    /// again, some of it each.
+    /// Readies the memory that conversations lend experts for a pass of `tokens` tokens: the loan becomes what
+    /// `lending` leaves the experts, none beside a long pass where that is unknown. Passes of few tokens fill
+    /// what is free again, some of it each.
     fn make_room(&mut self, tokens: usize, lending: Option<Lending>) -> Result<(), GpuError> {
-        let long = tokens >= PREFETCH_TOKENS;
-        if long {
-            self.clear();
-        }
         let Some(lent) = self.streaming.as_mut().map(|streaming| &mut streaming.lent) else {
             return Ok(());
         };
         let Some(lending) = lending else {
-            if long {
+            if tokens >= PREFETCH_TOKENS {
                 self.give_back(Bytes(usize::MAX))?;
             }
             return Ok(());

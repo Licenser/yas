@@ -1,5 +1,6 @@
 use super::{Change, Fill, LONG, Lent, Memory};
 use crate::experts::limits::{LENT_PIECE, PREFETCH_TOKENS};
+use crate::experts::places::Moves;
 use crate::experts::{ExpertId, Owner};
 use crate::gpu::Bytes;
 use proptest::collection::vec;
@@ -199,6 +200,35 @@ fn empty_pieces_go_back_after_a_plan() {
     lent.plan(Bytes(0), || hottest(&sizes));
     let fills = next(&mut lent, &sizes);
     assert_eq!(fills, [(Memory::Long(2), vec![expert(0)])]);
+}
+
+/// What a plan cuts of the long passes' memories fits them after any long pass, a trial's too.
+#[test]
+fn a_plan_after_any_long_pass_cuts_what_its_memories_hold() {
+    let sizes = [100; 9];
+    let long = [mib(300); LONG];
+    // A memory that copies still hold gives way to one of the bytes that the pass copies.
+    let copied = mib(150);
+    for moves in [Moves::Picks, Moves::Plans, Moves::Nothing, Moves::Unnoticed] {
+        let mut lent = Lent::new(long, usize::MAX);
+        lent.plan(Bytes(0), || hottest(&sizes));
+        assert_eq!(next(&mut lent, &sizes).len(), LONG, "copies in each");
+        let empty = moves.before(PREFETCH_TOKENS).clears && lent.clear();
+        let holds = if empty { long } else { [copied; LONG] };
+        lent.give_back_empty(&[], [false; LONG]);
+        lent.plan(Bytes(0), || hottest(&sizes));
+        for (memory, experts) in lent.rest(|_| true, bytes(&sizes), Some) {
+            let Memory::Long(at) = memory else {
+                unreachable!("nothing is lent");
+            };
+            let cut: usize = experts.iter().map(|&it| bytes(&sizes)(it).0).sum();
+            let holds = holds[at];
+            assert!(
+                cut <= holds.0,
+                "{moves:?}: {cut} bytes of slots in {holds:?}"
+            );
+        }
+    }
 }
 
 proptest! {
