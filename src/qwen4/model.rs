@@ -1186,6 +1186,7 @@ impl<'a> Model<'a> {
         let at = sequence.next().0 as usize;
         sequence.make_room(Some(self.gpu), Position::after(at + most))?;
         let count = sequence.parts().notes.next.waiting() + 1;
+        // TODO: enter the layer before each draft, as `pass::run` does, to tell the executor that it runs again.
         let mut held = self.hold(trunk..trunk + 1, 1, sequence)?;
         let given = sequence.given().clone();
         let parts = sequence.parts_mut();
@@ -1329,6 +1330,7 @@ impl<'a> Model<'a> {
         kept: &View<f32>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Buffer<f32>, GpuError> {
+        // TODO: capture a later draft's launches while the one before is awaited: 280 us for 298 with Qwen4-35B (A40).
         let streams = self.next_streams(next, given, read, kept)?;
         let width = self.config.hyper.copies * self.config.dim;
         // TODO: read the tokens before the last in the last one's launches, about 80 us a pass (A40).

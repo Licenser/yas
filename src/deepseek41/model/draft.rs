@@ -9,7 +9,7 @@ mod tests;
 
 pub use fly::{Correction, FlyWeights, Fusion};
 
-use super::{Block, Hidden, Model, OnGpu, Pending, Sequence, Taps, first_alone};
+use super::{Block, Hidden, Model, OnGpu, Pending, Sequence, Started, Taps, first_alone};
 use crate::deepseek41::attention::{DraftBlock, Memory};
 use crate::deepseek41::config::{self, AttentionSizes, Config, ConfigError, Layer};
 use crate::deepseek41::hyper::{collapse, expand_and_collapse};
@@ -18,14 +18,19 @@ use crate::deepseek41::load::{LoadError, Loader, mixes_for_sublayers};
 use crate::deepseek41::rope::GpuTables;
 use crate::drafting;
 use crate::drafting::rough_head::{self, Lowered, Named, ROUGH_IDS, RoughHead, Scored};
+use crate::experts::Moe;
+use crate::experts::limits::STEP_TOKENS;
 use crate::experts::placement::{Cut, place_routers, plan_weights};
 #[cfg(test)]
 use crate::experts::places;
 use crate::experts::places::{Held, Places};
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Slice, Tokens};
+use crate::lookup::LookedUp;
 use crate::model_files::{Metadata, ModelFiles};
 use crate::ops::{dot, rms_norm};
 use crate::pass::family::{Family, Runs};
+use crate::pass::reach::Reach;
+use crate::pass::{self, Layers};
 use crate::payoff;
 use crate::rows::{Norm, RowKernels, candidates};
 use crate::sequence::{self, Parts, Walk};
@@ -924,23 +929,32 @@ impl<'a> Drafter<'a> {
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
         let tokens = self.settings.block;
         let ring = Ring::reaching(TokenCount::of(self.settings.stages.attention.window));
-        let mut block = DraftBlock::new(gpu, last, tokens, ring)?;
-        let mut streams = model.streams_on_gpu(kernels, self.block(anchor)[..].into())?;
-        let mut last = Pending {
+        let block = DraftBlock::new(gpu, last, tokens, ring)?;
+        let streams = model.streams_on_gpu(kernels, self.block(anchor)[..].into())?;
+        let last = Pending {
             output: None,
             coefficients: gpu.upload(&first_alone(tokens, COEFFICIENTS))?,
         };
-        // TODO: capture each stage's launches into a graph: at most 0.09 ms a token less before the capturing (A40, calculated).
-        for stage in &self.stages {
-            let vectors = &on_gpu.attention[stage.layer];
-            let attend = |x: Tokens| {
-                (stage.attention).draft_on_gpu(kernels, vectors, x, &mut block, windows)
-            };
-            let (output, c) = (last.output.as_deref(), &last.coefficients);
-            let started = stage.start_around(on_gpu, &mut streams, output, c, attend, held)?;
-            last = stage.finish_on_gpu(started, held)?;
-        }
-        Ok((streams, last))
+        let mut staged = Staged {
+            stages: &self.stages,
+            on_gpu,
+            windows,
+            tokens,
+            block,
+            streams,
+            last,
+        };
+        let captures = tokens <= STEP_TOKENS && gpu.captures();
+        let mut graphs = captures.then(|| on_gpu.graphs.of(tokens));
+        let mut looked_up = LookedUp::new(gpu, held.lane(), []);
+        pass::run(
+            gpu,
+            &mut staged,
+            &mut looked_up,
+            held,
+            graphs.as_deref_mut(),
+        )?;
+        Ok((staged.streams, staged.last))
     }
 
     /// The block `DFly2` drafts from `anchor`, the token the backbone picked after the last
@@ -1033,6 +1047,85 @@ impl<'a> Drafter<'a> {
             rms_norm(x, norm, config.norm_eps, out);
         }
         (x, normed)
+    }
+}
+
+/// A block on its way through a drafter's `stages` on the GPU of `on_gpu`.
+struct Staged<'p, 'a> {
+    stages: &'p [Block<'a>],
+    on_gpu: &'p OnGpu<'a>,
+    /// The keys of the tokens before it, by stage.
+    windows: &'p Memory,
+    tokens: usize,
+    block: DraftBlock,
+    /// Its tokens' streams, and what the stage before has still to add to them.
+    streams: Buffer<f32>,
+    last: Pending,
+}
+
+impl<'a> Layers<'a> for Staged<'_, 'a> {
+    type Started = Started<'a>;
+
+    fn count(&self) -> usize {
+        self.stages.len()
+    }
+
+    fn moe(&self, stage: usize) -> &Moe<'a> {
+        &self.stages[stage].moe
+    }
+
+    fn reach(&self, _: usize) -> Reach {
+        Reach {
+            tokens: self.tokens,
+            experts: self.tokens,
+        }
+    }
+
+    fn ready(&mut self, _: usize, _: &mut LookedUp) -> Result<(), GpuError> {
+        Ok(())
+    }
+
+    fn start(
+        &mut self,
+        stage: usize,
+        after: Option<&Started<'a>>,
+        held: &mut Held<'_, 'a>,
+    ) -> Result<Started<'a>, GpuError> {
+        let (stage, on_gpu) = (&self.stages[stage], self.on_gpu);
+        let (output, coefficients) = match after {
+            Some(after) => {
+                let output = after.experts.output();
+                let output = output.expect("the shared expert of a few tokens");
+                (Some(&**output), &after.mixes)
+            }
+            None => (self.last.output.as_deref(), &self.last.coefficients),
+        };
+        let (kernels, vectors) = (&on_gpu.kernels, &on_gpu.attention[stage.layer]);
+        let (block, windows) = (&mut self.block, self.windows);
+        let attend =
+            |x: Tokens| (stage.attention).draft_on_gpu(kernels, vectors, x, block, windows);
+        stage.start_around(
+            on_gpu,
+            &mut self.streams,
+            output,
+            coefficients,
+            attend,
+            held,
+        )
+    }
+
+    fn finish(
+        &mut self,
+        stage: usize,
+        started: Started<'a>,
+        held: &mut Held<'_, 'a>,
+    ) -> Result<(), GpuError> {
+        self.last = self.stages[stage].finish_on_gpu(started, held)?;
+        Ok(())
+    }
+
+    fn keep(&mut self, _: usize) -> Result<(), GpuError> {
+        unreachable!("every stage runs the whole block")
     }
 }
 
