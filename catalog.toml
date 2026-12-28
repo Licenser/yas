@@ -229,6 +229,54 @@ files = [
   { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
 ]
 
+[qwen4-35b.model.ud-q4-k-xl-v3-5]
+name = "UD-Q4_K_XL v3.5"
+made-by = "Unsloth"
+yas = { min = "0.3.8", tested = "0.3.8" }
+mmproj = "bf16"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+commit = "b068eeccbecff93347583944ec4d42bca763b8ce"
+files = [
+  { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", bytes = 25096552544, sha256 = "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce" },
+  { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[qwen4-35b.model.ud-q8-k-xl-v3-5]
+name = "UD-Q8_K_XL v3.5"
+made-by = "Unsloth"
+yas = { min = "0.3.8", tested = "0.3.8" }
+mmproj = "bf16"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+commit = "b068eeccbecff93347583944ec4d42bca763b8ce"
+files = [
+  { path = "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", bytes = 41651081312, sha256 = "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de" },
+  { path = "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf", bytes = 21760487616, sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e" },
+]
+
+[qwen4-35b.model.abliterated-ud-q4-k-xl-v3-5]
+name = "Abliterated UD-Q4_K_XL v3.5"
+made-by = "SC117"
+yas = { min = "0.3.8", tested = "0.3.8" }
+mmproj = "bf16"
+repo = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+commit = "bcecd41730a26cb047d276ed1597d60eeeff0214"
+files = [
+  { path = "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf", bytes = 25096552544, sha256 = "26828be3b0ad8be6681d51c2a79551b8adba0516a50fc72f536f30b07f96c5ba" },
+  { path = "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[qwen4-35b.model.abliterated-ud-q8-k-xl-v3-5]
+name = "Abliterated UD-Q8_K_XL v3.5"
+made-by = "SC117"
+yas = { min = "0.3.8", tested = "0.3.8" }
+mmproj = "bf16"
+repo = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+commit = "bcecd41730a26cb047d276ed1597d60eeeff0214"
+files = [
+  { path = "UD-Q8_K_XL/Qwen4-35B-A3B-abliterated-UD-Q8_K_XL-00001-of-00002.gguf", bytes = 41651081312, sha256 = "c27c80351b90d075d6e355ad38cfcca69f019becc6e53c1612c00165a31d0ea1" },
+  { path = "UD-Q8_K_XL/Qwen4-35B-A3B-abliterated-UD-Q8_K_XL-00002-of-00002.gguf", bytes = 21760487616, sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e" },
+]
+
 [qwen4-35b.model.single-gpu-aether]
 name = "Single-GPU Aether"
 made-by = "Hadrian Labs"
