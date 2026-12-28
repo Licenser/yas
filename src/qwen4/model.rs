@@ -2078,6 +2078,7 @@ impl<'a> Model<'a> {
         let (start, tokens) = (span.start, x.len() / self.config.dim);
         let seen = (start + tokens) / i.ratio;
         let budget = i.top_k / i.ratio;
+        // TODO: multiply by `q` and `k` in one launch in a long read: 146 us a layer for 236 at 512 tokens (RTX 2080 Ti).
         // The queries read the tokens alone, so they are made beside the keys.
         let queries = || gpu.fork(|| self.index_queries(indexer, x, span));
         let queries = (seen > budget).then(queries).transpose()?;

@@ -10,6 +10,7 @@ use crate::deepseek41::rope::{GpuTables, Rope};
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{Buffer, GpuError, Tokens};
 use crate::ops::rms_norm;
+use crate::products;
 use crate::rows::Norm;
 use crate::sequence::{Part, Walk};
 use crate::tokens::Position;
@@ -152,14 +153,14 @@ impl<'a> Compressor<'a> {
     ) -> Result<Option<GpuGroups>, GpuError> {
         let gpu = kernels.gpu;
         let (width, ratio) = (self.weights.kv.rows(), self.ratio());
-        let keys = self.weights.kv.apply_on_gpu(gpu, x)?;
         let mut latents = if ratio == 1 {
-            keys
+            self.weights.kv.apply_on_gpu(gpu, x)?
         } else {
             let pending = pending.expect("a group of more than one token");
             let gate = (self.weights.gate.as_ref()).expect("a gate for its scores");
+            // TODO: read a long read's f16 rows as attention's first products do: 42 us a layer less at 512 tokens, 162 at 2,048 (RTX 2080 Ti, by their launch).
+            let [keys, scores] = products::of_each(gpu, [&self.weights.kv, gate], x)?;
             let keys = pending.keys.joined_with(gpu, start, keys)?;
-            let scores = gate.apply_on_gpu(gpu, x)?;
             let scores = pending.scores.joined_with(gpu, start, scores)?;
             let whole = keys.whole();
             let latents = (!whole.is_empty()).then(|| {

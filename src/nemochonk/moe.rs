@@ -72,6 +72,8 @@ impl<'a> Moe<'a> {
         x: &Formed,
         order: &Slice<u32>,
     ) -> Result<Started<'a>, GpuError> {
+        // TODO: multiply by `down` and the router in one launch in a long read: 235 us a layer for 393 at 512 tokens (RTX 2080 Ti).
+        // TODO: time both beside each other for a few tokens: 16.8 us for 21.3 at one (A40), 18.3 for 21.4 (RTX 2080 Ti).
         let rows = self.down.apply_on_gpu(kernels.gpu, x.tokens())?;
         let tokens = rows.len() / self.down.rows();
         if held.picks_here(&self.routed, tokens) {

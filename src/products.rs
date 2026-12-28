@@ -133,7 +133,7 @@ impl Launch {
 
 /// The launches that multiply `tokens` tokens with matrices, each of which `reads` them in its form.
 fn launches(reads: &[Reads], tokens: usize) -> Vec<Launch> {
-    // TODO: one launch for the tiles of int8 matrices that read the same 9 or more tokens.
+    // TODO: one launch for the tiles of matrices that read the same 9 or more tokens: DeepSeek's `q_a` and `kv` take 287 us at 64 tokens and 381 at 512, one matrix of their rows 146 and 200 (A40).
     let mut launches: Vec<Launch> = Vec::with_capacity(reads.len());
     for (place, &reads) in reads.iter().enumerate() {
         let takes = |launch: &&mut Launch| {

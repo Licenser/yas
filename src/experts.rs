@@ -826,6 +826,7 @@ impl<'a> Expert<'a> {
         let matrices = self.few_matrices(gpu, tokens);
         let matrices = matrices.expect("a few tokens' matrices");
         let (inner, down, hidden) = (matrices.inner(), matrices.down, self.hidden());
+        // TODO: time a launch for each beside the other's: 8.2 us for 9.3 in one launch of `one_row_int8_products` at 3 tokens, 8.7 for 10.9 at 5 (A40), 12.6 for 11.4 at 5 (RTX 2080 Ti).
         // SAFETY: the products write every float before the activation reads it.
         let mut hiddens = unsafe { gpu.unwritten::<f32>(inner.len() * tokens * hidden) }?;
         if tokens == 1 {

@@ -13,7 +13,7 @@ use crate::deepseek41::kernels::{Columns, HeadRows, Heads, HeadsTo, Kernels, Key
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{
     Buffer, Bytes, Gpu, GpuError, GpuMatrix, Roundings, Slice, TokenFloats, Tokens, View,
-    int8_row_bytes,
+    int8_row_bytes, one_row_takes,
 };
 use crate::products::{self, Written};
 use crate::quant::Rounding;
@@ -236,9 +236,18 @@ impl Attention<'_> {
             let picked = reach.and(picks).map(GpuLists::picked);
             kernels.key_lists(picked, start, tokens, ring)
         };
-        // TODO: time both first products in one launch: 0.1 ms a token less at one (calculated), 2.2 us at 2, more from 3 on (A40).
+        // TODO: for yas to time by whole passes in graphs: one launch for both, 0.2 ms less at two tokens (RTX 2080 Ti); this block's own time does not show it.
+        let first = [&self.weights.q_a, &self.weights.kv];
+        let halves = || (first.iter()).all(|weights| weights.takes_halves(gpu, tokens));
+        // One launch for both is quicker where work runs in turn; in a graph each holds up only the work that reads it.
+        let joined = !gpu.is_capturing() && (one_row_takes(first.len(), tokens) || halves());
+        let [low_rank, new_keys] = if joined {
+            products::of_each(gpu, first, x)?.map(Some)
+        } else {
+            [None, None]
+        };
         // The low-rank queries start first: the pass waits for the queries the longest.
-        let low_rank = gpu.fork(|| self.low_rank_on_gpu(kernels, vectors, x))?;
+        let low_rank = gpu.fork(|| self.low_rank_on_gpu(kernels, vectors, x, low_rank))?;
         let keys = gpu.fork(|| {
             let ahead = || {
                 if indexes {
@@ -247,11 +256,13 @@ impl Attention<'_> {
                 lists(handoff.picks.as_ref()).map(Some)
             };
             let held = memory.windows[self.layer].on_gpu();
-            let (keys, lists) = self.keys_on_gpu(kernels, vectors, x, rotations, held, ahead)?;
+            let new = (x, new_keys);
+            let (keys, lists) = self.keys_on_gpu(kernels, vectors, new, rotations, held, ahead)?;
             self.compress_on_gpu(kernels, x, (start, tables), memory)?;
             Ok((keys, lists))
         })?;
         let low_rank = low_rank.join()?;
+        // TODO: begin the index queries, which wait for no keys, here: 0.07 to 0.11 ms a pass less at 1 to 8 tokens (A40).
         let queries = gpu.fork(|| self.weights.q_b.apply_on_gpu(gpu, low_rank.tokens()))?;
         let (keys, lists_ahead) = keys.join()?;
         let (low, candidates) = (low_rank.floats(), handoff.candidates.as_ref());
@@ -330,15 +341,16 @@ impl Attention<'_> {
         Ok(Some(picks))
     }
 
-    /// The normalized low-rank queries of the tokens of `x`.
+    /// The normalized low-rank queries of the tokens of `x`, from their `product` where it is made.
     fn low_rank_on_gpu(
         &self,
         kernels: &Kernels,
         vectors: &Vectors,
         x: Tokens,
+        product: Option<Buffer<f32>>,
     ) -> Result<TokenFloats, GpuError> {
         let gpu = kernels.gpu;
-        let low_rank = self.weights.q_a.apply_on_gpu(gpu, x)?;
+        let low_rank = product.map_or_else(|| self.weights.q_a.apply_on_gpu(gpu, x), Ok)?;
         let tokens = low_rank.len() / vectors.q_norm.len();
         let rounded = self.weights.q_b.takes_int8(gpu, tokens);
         let norm = Norm::as_host(&vectors.q_norm, self.norm_eps);
@@ -378,12 +390,13 @@ impl Attention<'_> {
     }
 
     /// The keys of the tokens of `x`, rotated by `rotations`, as a window holds them, with what
-    /// attention reads of them and `ring`; what `ahead` gives, its work beside the keys' product.
+    /// attention reads of them and `ring`; what `ahead` gives, its work beside the keys' product, which
+    /// is `product` where it is made.
     fn keys_on_gpu<T>(
         &self,
         kernels: &Kernels,
         vectors: &Vectors,
-        x: Tokens,
+        (x, product): (Tokens, Option<Buffer<f32>>),
         rotations: &Slice<f32>,
         ring: &Slice<f32>,
         ahead: impl FnOnce() -> Result<T, GpuError>,
@@ -395,7 +408,7 @@ impl Attention<'_> {
             let halves = unsafe { kernels.ring_halves(ring, self.slots(), tokens, self.heads()) }?;
             Ok((halves, ahead()?))
         })?;
-        let mut floats = kv.apply_on_gpu(gpu, x)?;
+        let mut floats = product.map_or_else(|| kv.apply_on_gpu(gpu, x), Ok)?;
         let (mut halves, ahead) = beside.join()?;
         self.finish_keys(kernels, vectors, &mut floats, rotations, halves.as_mut())?;
         Ok((ChunkKeys { floats, halves }, ahead))
@@ -505,9 +518,9 @@ impl Attention<'_> {
         let rotations = &*(block.rotations).of(gpu, &self.rope, block.start, tokens)?;
         let ring = memory.windows[self.layer].on_gpu();
         let ((keys, ()), mut queries) = gpu.beside(
-            || self.keys_on_gpu(kernels, vectors, x, rotations, ring, || Ok(())),
+            || self.keys_on_gpu(kernels, vectors, (x, None), rotations, ring, || Ok(())),
             || {
-                let low_rank = self.low_rank_on_gpu(kernels, vectors, x)?;
+                let low_rank = self.low_rank_on_gpu(kernels, vectors, x, None)?;
                 self.weights.q_b.apply_on_gpu(gpu, low_rank.tokens())
             },
         )?;
