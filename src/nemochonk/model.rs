@@ -945,9 +945,13 @@ impl<'p, 'a> Pass<'p, 'a> {
                 (self.streams.read(rows, read, forms)?, None)
             };
             if held.picks_here(&moe.routed, tokens) {
+                let down = (moe.shared.down().matrix_on(rows.gpu))
+                    .expect("a shared expert on the GPU of its layer");
+                let experts = (moe.routed.count(), moe.routed.router().used());
                 let routed = || moe.start(rows, held, &x, order);
-                rows.gpu
-                    .beside(routed, || self.mix_and_share(block, next))?
+                rows.gpu.in_blocks_beside(down, experts, tokens, || {
+                    (rows.gpu).beside(routed, || self.mix_and_share(block, next))
+                })?
             } else {
                 let routed = moe.start(rows, held, &x, order)?;
                 drop(x);

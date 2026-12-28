@@ -296,6 +296,51 @@ fn a_choice_within_another_is_timed_first() {
     assert!(!trial.races[outer].disturbed);
 }
 
+/// A launch that spreads rows takes the blocks that the work around it chooses, with the same bits in each, and is not
+/// timed by itself there.
+#[test]
+fn work_chooses_the_blocks_of_its_launches() {
+    for gpu in opened() {
+        let (rows, cols, tokens) = (4096, 1024, 3);
+        let mut rng = StdRng::seed_from_u64(7);
+        let bytes = drawn(NumberFormat::Q8_0, rows, cols, &mut rng);
+        let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
+        let on = (gpu.matrix(&Matrix::new(NumberFormat::Q8_0, &dims, &bytes).unwrap())).unwrap();
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let x = gpu.upload(&x).unwrap();
+        let pass = || {
+            gpu.begin_pass();
+            let mut out = gpu.zeros(tokens * rows).unwrap();
+            let work = || on.apply(&gpu, Tokens::Floats(&x), &mut out);
+            gpu.in_blocks_beside(&on, (8, 2), tokens, work).unwrap();
+            let left = gpu.end_pass(true).unwrap();
+            let out = gpu.download(&out).unwrap();
+            (left, out.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+        };
+        let (_, want) = pass();
+        let mut left = 1;
+        for _ in 0..100 {
+            let got = pass();
+            assert_eq!(got.1, want);
+            left = got.0;
+            if left == 0 {
+                break;
+            }
+        }
+        assert_eq!(left, 0, "all ways are timed");
+        gpu.end_trial();
+        let known = gpu.known_choices();
+        assert!(known.contains_key(&Choice::blocks_beside(&on, 8, 2)));
+        assert!(
+            !known
+                .keys()
+                .any(|choice| matches!(choice, Choice::SpreadBlocks { .. }))
+        );
+    }
+}
+
 /// What a way saves in a pass is the time of all its launches there.
 #[test]
 fn a_change_saves_the_time_of_all_launches() {

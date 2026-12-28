@@ -57,6 +57,16 @@ pub enum Choice {
         experts: u32,
         picks: u32,
     },
+    /// The blocks of all launches that spread rows for a few tokens in a layer whose `picks` of `experts` run beside its
+    /// mixer and its shared expert, whose last matrix this is.
+    BlocksBeside {
+        #[serde(rename = "type")]
+        kind: Kind,
+        rows: u32,
+        columns: u32,
+        experts: u32,
+        picks: u32,
+    },
     /// Products of the matrices of a type that a few tokens pick from a table on the GPU, `picks` a token in each of
     /// `runs` runs, whose own products wait for these where `awaited`.
     PickedRows {
@@ -327,6 +337,19 @@ impl Choice {
         }
     }
 
+    /// Of the blocks in a layer whose shared expert's last matrix is `down`, beside `picks` of `experts`.
+    pub(super) fn blocks_beside(down: &GpuMatrix, experts: usize, picks: usize) -> Self {
+        let [experts, picks] =
+            [experts, picks].map(|count| u32::try_from(count).expect("experts fit in u32"));
+        Self::BlocksBeside {
+            kind: down.kind,
+            rows: down.rows.unsigned_abs(),
+            columns: down.cols.unsigned_abs(),
+            experts,
+            picks,
+        }
+    }
+
     /// Of many tokens' routes by `router`.
     pub(crate) fn many_routes(router: &GpuMatrix) -> Self {
         Self::ManyRoutes {
@@ -340,7 +363,7 @@ impl Choice {
     pub(super) const fn ways(&self) -> &'static [Way] {
         match self {
             Self::FewTokens { .. } => &[Way::WarpARow, Way::Spread],
-            Self::SpreadBlocks { .. } => &Way::MOST_WARPS,
+            Self::SpreadBlocks { .. } | Self::BlocksBeside { .. } => &Way::MOST_WARPS,
             Self::StreamRead { .. } => &[
                 Way::ByRows,
                 Way::ByRowsInTwos,
@@ -444,6 +467,8 @@ pub(super) struct Choices {
     known: BTreeMap<Choice, Vec<Known>>,
     /// The choices whose launches take the ways that they took before any was timed.
     held_back: BTreeSet<ChoiceFor>,
+    /// The most warps of the blocks of launches that spread rows, in work that chooses them for all of these.
+    most_warps: Option<Warps>,
     trial: Option<Trial>,
     compared: Vec<Compared<ChoiceFor, Way>>,
 }
@@ -812,6 +837,16 @@ impl Gpu {
         trial.timed.push((at, [start, Arc::clone(&end)]));
         drop(choices);
         self.note(&end)
+    }
+
+    /// The most warps of the blocks of launches that spread rows, in work that chooses them for all of these.
+    pub(super) fn chosen_warps(&self) -> Option<Warps> {
+        self.choices().most_warps
+    }
+
+    /// Sets what [`Gpu::chosen_warps`] gives, and gives what it gave.
+    pub(super) fn choose_warps(&self, most: Option<Warps>) -> Option<Warps> {
+        mem::replace(&mut self.choices().most_warps, most)
     }
 
     /// Has the GPU note the time when it gets to `event`, in the work queued or captured now.

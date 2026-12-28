@@ -543,8 +543,38 @@ impl Gpu {
         (self.backend()).spread_warps(like.row_type(), like.cols())
     }
 
+    /// Runs `work`, a layer's for a few `tokens` whose `picks` of `experts` run beside its mixer and its shared expert, of
+    /// the last matrix `down`. From two tokens on, all of its launches that spread rows do so in blocks of up to as many
+    /// warps as it ran the soonest with, and until that is timed of up to the architecture's.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot time it in a trial, and `work`'s own errors.
+    pub(crate) fn in_blocks_beside<T>(
+        &self,
+        down: &GpuMatrix,
+        (experts, picks): (usize, usize),
+        tokens: usize,
+        work: impl FnOnce() -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        // TODO: choose the blocks of a single token's products too, where they spread.
+        if tokens == 1 {
+            return work();
+        }
+        let choice = Choice::blocks_beside(down, experts, picks);
+        let begun = Way::of_most_warps(self.most_warps(down));
+        let any = |_| true;
+        self.choose(choice, tokens, begun, any, |way| {
+            let outer = self.choose_warps(way.most_warps());
+            let done = work();
+            self.choose_warps(outer);
+            done
+        })
+    }
+
     /// Runs `launch` with the warps of each multiprocessor's block that deal `rows` rows like `like`'s for `tokens`
-    /// tokens: [`even_warps`] up to the most that ran the soonest, and until that is timed up to the architecture's.
+    /// tokens: [`even_warps`] up to the most that the work around it chose, or else that ran the soonest, and until that
+    /// is timed up to the architecture's.
     fn in_even_warps<T>(
         &self,
         like: &GpuMatrix,
@@ -555,6 +585,10 @@ impl Gpu {
         let most = self.most_warps(like);
         let warps =
             |way: Way| even_warps(rows, self.multiprocessors, way.most_warps().unwrap_or(most));
+        if let Some(chosen) = self.chosen_warps() {
+            let most = Warps(chosen.0.min(most.0));
+            return launch(even_warps(rows, self.multiprocessors, most));
+        }
         let begun = Way::of_most_warps(most);
         let choice = Choice::SpreadBlocks {
             kind: like.kind,
