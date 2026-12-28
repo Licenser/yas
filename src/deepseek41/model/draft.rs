@@ -1246,6 +1246,7 @@ impl Exact<'_> {
             rows,
             x: Tokens::Floats(low),
         });
+        // TODO: capture a pick while the one before is awaited, its products beside each other: 25 us less for two drafts (A40).
         let parts = [output, markov].into_iter().chain(change);
         Ok(rough_head::likeliest(kernels, &summed, parts)?.token)
     }
@@ -1331,7 +1332,6 @@ fn markov_on_gpu(
         if !reads_last(plan, &confidence) {
             break;
         }
-        // TODO: look the row up on the card, to wait for it once a draft: 0.05 ms a token less for 66 MB there (A40, calculated).
         let embedded = gpu.upload(&joined[dim..])?;
         previous = if let Some(exact) = &mut exact {
             exact.likeliest(kernels, &logits, i, &embedded)?
