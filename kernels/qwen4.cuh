@@ -117,44 +117,82 @@ __device__ __forceinline__ float renormed(float value, float factor, float scale
     return __fmul_rn(scale, __fmul_rn(value, factor));
 }
 
-// The block's stream `from`, whose values' `squares` sum to its norm, in f16 as norm_rows leaves it by its weights `by`,
-// into `normed`, and the factor of its norm.
-__device__ __forceinline__ void norm_stream_half(const float* from, const float* by, float squares, __half* normed,
-                                                 float* factors, int dim, float eps) {
+// Pairs of values that a thread of a block holds the weights of: all of a stream of up to 2,560 values.
+constexpr int NORM_PAIRS = 5;
+
+// The weights `by` that a block norms a stream of `dim` values by, of which a thread loads its first HELD pairs here.
+template <int HELD>
+struct NormWeights {
+    const float* by;
+    float2 held[HELD > 0 ? HELD : 1];
+
+    __device__ __forceinline__ NormWeights(const float* by, int dim) : by(by) {
+#pragma unroll
+        for (int k = 0; k < HELD; ++k) {
+            const int j = 2 * (threadIdx.x + k * blockDim.x);
+            held[k] = j < dim ? pair(j) : float2{};
+        }
+    }
+
+    // Those of values j and j + 1.
+    __device__ __forceinline__ float2 pair(int j) const { return *reinterpret_cast<const float2*>(by + j); }
+};
+
+// The block's stream `from`, whose values' `squares` sum to its norm, in f16 as norm_rows leaves it by its `weights`,
+// into `normed`, and the factor of its norm. The values of the weights that a thread holds load together.
+template <int HELD>
+__device__ __forceinline__ void norm_stream_half(const float* from, const NormWeights<HELD>& weights, float squares,
+                                                 __half* normed, float* factors, int dim, float eps) {
     const size_t row = blockIdx.x;
     const float factor = rsqrtf(squares / dim + eps);
     if (threadIdx.x == 0) {
         factors[row] = factor;
     }
-    for (int j = 2 * threadIdx.x; j < dim; j += 2 * blockDim.x) {
-        const float2 value = *reinterpret_cast<const float2*>(from + j);
-        const float2 scale = *reinterpret_cast<const float2*>(by + j);
+    const auto pair = [&](int j) { return *reinterpret_cast<const float2*>(from + j); };
+    const auto put = [&](int j, float2 value, float2 scale) {
         *reinterpret_cast<uint32_t*>(normed + row * dim + j) =
             pack_halves(renormed(value.x, factor, scale.x), renormed(value.y, factor, scale.y));
+    };
+    float2 values[HELD > 0 ? HELD : 1];
+#pragma unroll
+    for (int k = 0; k < HELD; ++k) {
+        const int j = 2 * (threadIdx.x + k * blockDim.x);
+        values[k] = j < dim ? pair(j) : float2{};
+    }
+#pragma unroll
+    for (int k = 0; k < HELD; ++k) {
+        const int j = 2 * (threadIdx.x + k * blockDim.x);
+        if (j < dim) {
+            put(j, values[k], weights.held[k]);
+        }
+    }
+    for (int j = 2 * (threadIdx.x + HELD * blockDim.x); j < dim; j += 2 * blockDim.x) {
+        put(j, pair(j), weights.pair(j));
     }
 }
 
 // Block (stream of a token): the stream normed with the bits of norm_rows, in f16, and the factor of its norm.
-// TODO: load the weights before the sum, for yas to time: 1 to 9% less on an A40, 8% less to 2% more on an RTX 2080 Ti.
-extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
-    hyper_norm_half(const float* streams, const float* weight, __half* normed, float* factors, int dim,
-                    int copies, float eps) {
+template <int HELD>
+__device__ __forceinline__ void norm_half(const float* streams, const float* weight, __half* normed, float* factors,
+                                          int dim, int copies, float eps) {
     const size_t row = blockIdx.x;
     const float* from = streams + row * dim;
+    const NormWeights<HELD> weights(weight + (row % copies) * dim, dim);
     // TODO: sum without tests for the row's end on Ampere: 4,096 rows in 127 us for 129 (A40), 130 for 128 (2080 Ti).
-    norm_stream_half(from, weight + (row % copies) * dim, norm_squares<float>(from, dim), normed, factors, dim, eps);
+    norm_stream_half(from, weights, norm_squares<float>(from, dim), normed, factors, dim, eps);
 }
 
-// Block (stream of a token): hyper_write's addition to the stream, then hyper_norm_half's norm of it.
-extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
-    hyper_write_norm_half(float* __restrict__ streams, const float* __restrict__ out,
-                          const float* __restrict__ projected, const float* __restrict__ weight,
-                          __half* __restrict__ normed, float* __restrict__ factors, int dim, int copies, int stride,
-                          int rank, float eps) {
-    const size_t token = blockIdx.x / copies;
-    const int copy = static_cast<int>(blockIdx.x % copies);
-    float* to = streams + static_cast<size_t>(blockIdx.x) * dim;
+// Block (stream of a token): hyper_write's addition to the stream, then norm_half's norm of it.
+template <int HELD>
+__device__ __forceinline__ void write_norm_half(float* __restrict__ streams, const float* __restrict__ out,
+                                                const float* __restrict__ projected, const float* __restrict__ weight,
+                                                __half* __restrict__ normed, float* __restrict__ factors, int dim,
+                                                int copies, int stride, int rank, float eps) {
+    const size_t row = blockIdx.x, token = row / copies;
+    const int copy = static_cast<int>(row % copies);
+    float* to = streams + row * dim;
     const float* from = out + token * dim;
+    const NormWeights<HELD> weights(weight + copy * dim, dim);
     const float by = write_weight(projected[token * stride + rank + copy], copies);
     const auto written = [&](int j) {
         const float value = to[j] + from[j] * by;
@@ -164,8 +202,26 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     // Tests for the rows' end pay off from more than 4 MB of them.
     const bool many = static_cast<size_t>(gridDim.x) * dim > 1 << 20;
     const float own = many ? own_squares_together<float>(dim, written) : own_squares_of<float>(dim, written, false);
-    norm_stream_half(to, weight + copy * dim, last_sum(own), normed, factors, dim, eps);
+    norm_stream_half(to, weights, last_sum(own), normed, factors, dim, eps);
 }
+
+// The kernels of norm_half and write_norm_half, whose threads hold the weights of HELD pairs before they sum.
+#define HYPER_NORM_HALF(HELD, suffix)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)                                                      \
+        hyper_norm_half##suffix(const float* streams, const float* weight, __half* normed, float* factors, int dim,    \
+                                int copies, float eps) {                                                               \
+        norm_half<HELD>(streams, weight, normed, factors, dim, copies, eps);                                           \
+    }                                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)                                                      \
+        hyper_write_norm_half##suffix(float* __restrict__ streams, const float* __restrict__ out,                      \
+                                      const float* __restrict__ projected, const float* __restrict__ weight,           \
+                                      __half* __restrict__ normed, float* __restrict__ factors, int dim, int copies,   \
+                                      int stride, int rank, float eps) {                                               \
+        write_norm_half<HELD>(streams, out, projected, weight, normed, factors, dim, copies, stride, rank, eps);       \
+    }
+
+HYPER_NORM_HALF(0, )
+HYPER_NORM_HALF(NORM_PAIRS, _ahead)
 
 // The 32 dims of a block's 128 tokens in the shared memory of a product's tiles, four dims of each token together.
 struct TokenDims {

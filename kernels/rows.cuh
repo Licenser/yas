@@ -13,6 +13,7 @@
 #include "route.cuh"
 #include "route_near.cuh"
 
+// TODO: load all weights ahead of the sum in rows of one or two blocks: 128 of 2,048 in 3.56 us for 4.69 on an A40, 5.53 for 6.13 on an RTX 2080 Ti.
 // Block (row, part): scales the row of `x`, `n` floats, to a root mean square of one, then by its `n` floats of
 // `weight`, which the rows take `groups` parts of in turn, into `out`. Where `as_host` the squares sum to the bits of a
 // sum in double, rounded as the host does, else in float. Unless `rows` is null, each `groups` rows also go there as one
@@ -58,6 +59,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     }
 }
 
+// TODO: the same for its weights and bias: 128 rows of 2,048 in 4.63 us for 7.19 on an A40, 4.41 for 5.99 on an RTX 2080 Ti.
 // Block (row, part): moves the row of `x`, `n` floats, to a mean of zero, scales it to a variance of one, then by its
 // `n` floats of `weight`, and adds those of `bias`, into `out`; the int8 rows and the parts are as in norm_rows.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)

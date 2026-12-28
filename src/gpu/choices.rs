@@ -169,6 +169,12 @@ pub enum Choice {
     },
     /// The mix of `streams` gated streams a token of `columns` floats, in a launch of its own.
     StreamMix { streams: u32, columns: u32 },
+    /// The norms in f16 of `streams` streams a token of `columns` floats, after a write into them or not.
+    HalfNorms {
+        streams: u32,
+        columns: u32,
+        written: bool,
+    },
     /// The likeliest token of rows of `logits` logits, a token each, and its chance or not.
     LikeliestToken { logits: u32, chance: bool },
     /// Tokens' best index keys among up to `keys`, a power of two, a launch a pass, or among those of the blocks that an
@@ -302,6 +308,9 @@ pub enum Way {
     /// The streams of a value loaded four at once, or each as the sum gets to it.
     StreamsAhead,
     StreamsInTurn,
+    /// The weights loaded before a stream's squares are summed, or after.
+    WeightsFirst,
+    WeightsAfter,
     /// From logits in f16, those near the limit worked out again, or from f32.
     FromF16,
     FromF32,
@@ -474,6 +483,7 @@ impl Choice {
             ],
             Self::SummedStreams { .. } => &[Way::StepsAhead, Way::StepByStep],
             Self::StreamMix { .. } => &[Way::StreamsAhead, Way::StreamsInTurn],
+            Self::HalfNorms { .. } => &[Way::WeightsFirst, Way::WeightsAfter],
             Self::LikeliestToken { .. }
             | Self::PickedKeys { .. }
             | Self::IndexKeys { .. }

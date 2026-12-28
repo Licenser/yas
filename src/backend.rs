@@ -477,9 +477,9 @@ impl ExpertsFew {
 pub(crate) struct ManyReads<K = Entry> {
     pub(crate) copies: usize,
     /// The streams normed.
-    pub(crate) norm: K,
+    pub(crate) norm: NormsHalf<K>,
     /// A block's write into the streams, then the same.
-    pub(crate) write_norm: K,
+    pub(crate) write_norm: NormsHalf<K>,
     /// The bottleneck in f16.
     pub(crate) low: K,
     /// The product with the up projection and the mix in f16, with `shared` bytes of shared memory a block.
@@ -491,6 +491,27 @@ pub(crate) struct ManyReads<K = Entry> {
     /// Whether that goes before rounding them in a launch of its own until yas has timed both.
     pub(crate) rounds_with_rows: bool,
     pub(crate) shared: u32,
+}
+
+/// A kernel that norms streams in f16 by weights that its threads load before they sum the stream's squares, and one
+/// that loads them after.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NormsHalf<K = Entry> {
+    pub(crate) weights_first: K,
+    pub(crate) weights_after: K,
+}
+
+impl NormsHalf {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+    ) -> Result<NormsHalf<L>, E> {
+        Ok(NormsHalf {
+            weights_first: load(self.weights_first)?,
+            weights_after: load(self.weights_after)?,
+        })
+    }
 }
 
 /// Declares a group of kernels named as in their source, [`Entry`]s or loaded onto a GPU, and the

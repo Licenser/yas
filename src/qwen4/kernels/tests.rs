@@ -1,7 +1,7 @@
 #[cfg(feature = "arc")]
 use super::NORM_WARPS;
 use super::{
-    BlockOutput, Kernels, MOST_COPIES, MoeParts, PERSIST_TOKENS, Persistent, Projections,
+    BlockOutput, Kernels, LongRead, MOST_COPIES, MoeParts, PERSIST_TOKENS, Persistent, Projections,
     ROUTE_SHAPE, ReadShape, Reading, Route, RouteShape, RoutedRead, SharedGates, Sharing, Source,
     Write, Written,
 };
@@ -1000,6 +1000,44 @@ proptest! {
                 }
             }
             gpu.end_trial();
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// A long read's norms have the bits of `norm_rows` in f16 whether a thread loads its weights before the sum or
+    /// after, for streams of which it holds all weights and for longer ones, and leave the streams as `hyper_write` does.
+    #[test]
+    fn a_long_reads_norms_are_those_of_norm_rows_either_way(
+        tokens in 1_usize..6,
+        dim in prop_oneof![(1_usize..9).prop_map(|n| 32 * n), (60_usize..100).prop_map(|n| 32 * n)],
+        written in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        for kernels in KERNELS.each() {
+            let (gpu, rank) = (kernels.gpu, 64);
+            for many in &kernels.many {
+                let copies = many.copies;
+                let start = values(seed, tokens * copies * dim, 3.0);
+                let weight = gpu.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
+                let out = gpu.upload(&values(seed ^ 2, tokens * dim, 2.0)).unwrap();
+                let projected = gpu.upload(&values(seed ^ 3, tokens * (rank + copies), 4.0)).unwrap();
+                let mut streams = gpu.upload(&start).unwrap();
+                if written {
+                    kernels.hyper_write(&mut streams, &out, &projected, rank, copies).unwrap();
+                }
+                let normed = floats(gpu, &normed_rows(kernels, &streams, &weight, dim, false).into_floats());
+                let write = written.then_some(Write { out: &*out, projected: &projected, rank });
+                let read = LongRead { many, weight: &weight, dim, copies, rank, eps: 1e-6 };
+                for way in [Way::WeightsFirst, Way::WeightsAfter] {
+                    let mut own = gpu.upload(&start).unwrap();
+                    let (got, _) = kernels.norm_in_half_by(way, &read, &mut own, write, &(0..tokens)).unwrap();
+                    prop_assert!(gpu.download(&got).unwrap() == halves(&normed), "normed, {way:?}");
+                    prop_assert!(bits_of(gpu, &own) == bits_of(gpu, &streams), "streams, {way:?}");
+                }
+            }
         }
     }
 }

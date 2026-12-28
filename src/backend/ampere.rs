@@ -3,7 +3,7 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
     DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8,
-    Grouped, IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, OtherColumns,
+    Grouped, IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, NormsHalf, OtherColumns,
     PickedTokens, Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, ScoreBlock, Stq,
     TileForm, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared,
     floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, squared, wider,
@@ -539,8 +539,14 @@ macro_rules! forms {
                 use crate::kernels::$kernels::qwen4;
                 &[ManyReads {
                     copies: 4,
-                    norm: qwen4::HYPER_NORM_HALF,
-                    write_norm: qwen4::HYPER_WRITE_NORM_HALF,
+                    norm: NormsHalf {
+                        weights_first: qwen4::HYPER_NORM_HALF_AHEAD,
+                        weights_after: qwen4::HYPER_NORM_HALF,
+                    },
+                    write_norm: NormsHalf {
+                        weights_first: qwen4::HYPER_WRITE_NORM_HALF_AHEAD,
+                        weights_after: qwen4::HYPER_WRITE_NORM_HALF,
+                    },
                     low: qwen4::HYPER_LOW_HALF,
                     up_mix_half: qwen4::HYPER_UP_MIX_HALF_4,
                     up_mix: qwen4::HYPER_UP_MIX_4,

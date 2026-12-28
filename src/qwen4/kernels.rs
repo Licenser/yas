@@ -479,8 +479,8 @@ impl<'g> Kernels<'g> {
         let many = (gpu.backend().many_reads().iter()).map(|many| {
             Ok(ManyReads {
                 copies: many.copies,
-                norm: gpu.function(many.norm)?,
-                write_norm: gpu.function(many.write_norm)?,
+                norm: many.norm.load(|entry| gpu.function(entry))?,
+                write_norm: many.write_norm.load(|entry| gpu.function(entry))?,
                 low: gpu.function(many.low)?,
                 up_mix_half: gpu.function_sharing(many.up_mix_half, many.shared)?,
                 up_mix: gpu.function_sharing(many.up_mix, many.shared)?,
@@ -1044,6 +1044,26 @@ impl<'g> Kernels<'g> {
         write: Option<Write>,
         of: &Range<usize>,
     ) -> Result<(Buffer<f16>, Buffer<f32>), GpuError> {
+        let choice = Choice::HalfNorms {
+            streams: int(read.copies).cast_unsigned(),
+            columns: int(read.dim).cast_unsigned(),
+            written: write.is_some(),
+        };
+        let both = |_| true;
+        (self.gpu).choose(choice, of.len(), Way::WeightsFirst, both, |way| {
+            self.norm_in_half_by(way, read, streams, write, of)
+        })
+    }
+
+    /// [`Kernels::norm_in_half`] by the kernel for `way`.
+    fn norm_in_half_by(
+        &self,
+        way: Way,
+        read: &LongRead,
+        streams: &mut Slice<f32>,
+        write: Option<Write>,
+        of: &Range<usize>,
+    ) -> Result<(Buffer<f16>, Buffer<f32>), GpuError> {
         let &LongRead {
             many, dim, copies, ..
         } = read;
@@ -1051,9 +1071,13 @@ impl<'g> Kernels<'g> {
         // SAFETY: the kernel writes every value of both.
         let (mut normed, mut factors) =
             unsafe { (gpu.unwritten(rows * dim)?, gpu.unwritten(rows)?) };
-        let (kernel, name) = match write {
+        let (kernels, name) = match write {
             Some(_) => (&many.write_norm, c"hyper_write_norm_half"),
             None => (&many.norm, c"hyper_norm_half"),
+        };
+        let kernel = match way {
+            Way::WeightsAfter => &kernels.weights_after,
+            _ => &kernels.weights_first,
         };
         let mut streams = streams.slice_mut(of.start * width..of.end * width);
         let stride = write.map_or(0, |write| write.rank + copies);
