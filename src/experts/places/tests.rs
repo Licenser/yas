@@ -11,6 +11,7 @@ use crate::experts::fixture::{
 };
 use crate::experts::heat::Heat;
 use crate::experts::limits::AHEAD_SHARE;
+use crate::experts::pictured::Pictured;
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, FirstTokens, Moe, Owner, Picked, Picks, PlaceId, STEP_TOKENS};
@@ -24,7 +25,7 @@ use crate::quant::stq::Rate;
 use crate::sequence::fixture::only;
 use crate::stats::ExpertCount;
 use crate::timings::count;
-use crate::tokens::{Position, TokenCount};
+use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Plan;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -33,6 +34,7 @@ use rand::{RngExt, SeedableRng};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, iter, slice};
@@ -175,7 +177,7 @@ fn hot_experts_move_forward_and_push_others_one_place_back() {
         |_| MEMORY,
     );
     let picks = |x: &[f32]| -> Vec<usize> {
-        let routes = host.moe.router.route(x);
+        let routes = host.moe.router.route(x, &Pictured::NONE);
         routes[0].iter().map(|choice| choice.expert.0).collect()
     };
     // Two tokens of four different experts.
@@ -753,7 +755,7 @@ fn experts_of_any_layer_make_way_for_those_of_any_other() {
         // Four tokens of each layer that pick more experts than memory has places to spare.
         let texts = texts.map(|row| {
             let text = iter::repeat_with(|| tokens(4, &mut rng)).find_map(|x| {
-                let routes = host[row].moe.router.route(&x);
+                let routes = host[row].moe.router.route(&x, &Pictured::NONE);
                 let picks: BTreeSet<usize> = (routes.iter().flatten())
                     .map(|choice| choice.expert.0)
                     .collect();
@@ -1466,6 +1468,33 @@ fn copies_without_use_give_their_places_to_experts_from_disk() {
         assert!(left < there, "{left} of {there} on disk");
         assert_eq!(there - left, 32 - twice, "a place for each");
     }
+}
+
+/// A layer that runs but the last tokens of a pass picks the experts of a picture's among them by their own bias.
+#[test]
+fn the_last_tokens_of_a_pass_keep_their_kind() {
+    let file = layer(948);
+    let mut moe = layer_in(file, 2, 0.0);
+    // Far enough apart that each token of a picture goes to the first two experts.
+    let bias = (0..moe.routed.count()).map(|id| if id < 2 { 100.0 } else { 0.0 });
+    moe.router = moe.router.with_pictures(bias.collect());
+    let laid = Laid::new(file, moe, [], Settings::default(), |_| MEMORY);
+    let run = |x: &[f32], of: usize, picture: Range<usize>| {
+        let shown: Vec<TokenId> = (0..of)
+            .map(|token| TokenId(u32::from(picture.contains(&token))))
+            .collect();
+        let mut held = laid.places.pass(None, 0..1, of, None).unwrap();
+        held.show(Pictured::among(&shown, Some(TokenId(1))));
+        let mut out = vec![0.0; x.len()];
+        held.apply(&laid.moe, x, x, &mut out).unwrap();
+        held.end().unwrap();
+        out
+    };
+    let x = tokens(4, &mut StdRng::seed_from_u64(20));
+    let (shown, text) = x.split_at(2 * DIM);
+    let want = [run(shown, 2, 0..2), run(text, 2, 0..0)].concat();
+    assert_ne!(want, run(&x, 4, 0..0), "a bias that tells");
+    assert_near(&run(&x, 10, 1..8), &want, "the last four of ten");
 }
 
 /// An expert whose file ends early fails its pass, and the next passes run.

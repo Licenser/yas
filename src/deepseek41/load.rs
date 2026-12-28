@@ -376,6 +376,12 @@ impl<'a> Loader<'a> {
                 normalize: sizes.normalize,
             },
         );
+        let of_pictures = format!("blk.{layer}.exp_probs_b_vl.bias");
+        let router = if self.tensors.has(&of_pictures) {
+            router.with_pictures(self.tensors.floats(&of_pictures, &[sizes.experts])?)
+        } else {
+            router
+        };
         Ok(Moe::new(router, &experts.collect::<Vec<_>>(), Some(shared)))
     }
 

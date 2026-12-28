@@ -1,7 +1,7 @@
 use super::{
     Activated, Biased, CANDIDATES, LIKELIEST_PART, LayerNorm, MOST_STREAMS, Match, Ngrams, Norm,
-    READ_AT_ONCE, RowKernels, Score, Squares, StreamRead, StreamWrite, THREADS, candidates,
-    fewest_parts, token,
+    READ_AT_ONCE, RoutedBy, RowKernels, Score, Squares, StreamRead, StreamWrite, THREADS,
+    candidates, fewest_parts, token,
 };
 #[cfg(feature = "cuda")]
 use super::{joined_parts, touched};
@@ -646,7 +646,8 @@ proptest! {
         let (logits, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&[0.0; 64]).unwrap());
         let (ids, weights) = kernels.route(&logits, &bias, used, true, 1.5, Score::SqrtSoftplus).unwrap();
         let (ids, weights) = (gpu.download(&ids).unwrap(), gpu.download(&weights).unwrap());
-        let on_host = kernels.route_to_host(&logits, &bias, used, true, 1.5, Score::SqrtSoftplus).unwrap();
+        let by = [RoutedBy { tokens: 0..tokens, bias: &bias }];
+        let on_host = kernels.route_to_host(&logits, &by, used, true, 1.5, Score::SqrtSoftplus).unwrap();
         prop_assert_eq!(on_host.values().unwrap(), [&ids[..], &bits(&weights)].concat());
         prop_assert_eq!(ids.len(), tokens * used);
         for (ids, weights) in ids.chunks_exact(used).zip(weights.chunks_exact(used)) {

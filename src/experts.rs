@@ -13,6 +13,7 @@ mod heat;
 pub(crate) mod limits;
 mod lists;
 pub mod matrices;
+pub mod pictured;
 pub(crate) mod placement;
 pub mod places;
 pub mod profile;
@@ -28,6 +29,7 @@ use crate::experts::costs::{Copying, Costs, Loose, Rows, Sharing, Timed, Told};
 use crate::experts::limits::{EARLY_TOKENS, SPARE};
 use crate::experts::lists::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::matrices::Matrices;
+use crate::experts::pictured::Pictured;
 use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::experts::squared::Squared;
@@ -46,7 +48,7 @@ use crate::products;
 use crate::program;
 use crate::quant::int8::{BLOCK, Q8Blocks};
 use crate::quant::{Rounding, WeightType};
-use crate::rows::{Activated, Biased, NearLogits, RowKernels, Score};
+use crate::rows::{Activated, Biased, NearLogits, RoutedBy, RowKernels, Score};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
 use crate::weights::Weights;
@@ -167,13 +169,33 @@ pub struct Choice {
 #[derive(Debug)]
 pub struct Router<'a> {
     project: Weights<'a>,
-    /// Steers which experts are picked, leaving their weights alone.
-    bias: Vec<f32>,
-    /// `bias` on each GPU that routes.
-    bias_on_gpu: PerGpu<Buffer<f32>>,
+    bias: Bias,
+    /// The bias for the tokens of a picture, where they have one of their own.
+    of_pictures: Option<Bias>,
     /// The norms of the rows of `project` on the GPU that holds it, once it routes many tokens.
     norms_on_gpu: OnceLock<Buffer<f32>>,
     picking: Picking,
+}
+
+/// Steers which experts are picked, leaving their weights alone.
+#[derive(Debug)]
+struct Bias {
+    values: Vec<f32>,
+    /// `values` on each GPU that routes.
+    on_gpu: PerGpu<Buffer<f32>>,
+}
+
+impl Bias {
+    fn new(values: Vec<f32>) -> Self {
+        Self {
+            values,
+            on_gpu: PerGpu::default(),
+        }
+    }
+
+    fn on(&self, gpu: &Gpu) -> Result<&Buffer<f32>, GpuError> {
+        (self.on_gpu).get(gpu.ordinal(), || gpu.upload(&self.values))
+    }
 }
 
 /// How a router scores experts, how many it picks for a token and how it weighs their outputs.
@@ -294,23 +316,62 @@ impl<'a> Router<'a> {
         assert!((1..=bias.len()).contains(&picking.used), "experts used");
         Self {
             project,
-            bias,
-            bias_on_gpu: PerGpu::default(),
+            bias: Bias::new(bias),
+            of_pictures: None,
             norms_on_gpu: OnceLock::new(),
             picking,
         }
     }
 
-    /// The experts each token of `x` goes to, highest biased score first.
+    /// The router with `bias` for the tokens of a picture.
+    ///
+    /// # Panics
+    ///
+    /// When it is not for as many experts.
+    #[must_use]
+    pub fn with_pictures(self, bias: Vec<f32>) -> Self {
+        assert_eq!(bias.len(), self.experts(), "a score per expert");
+        Self {
+            of_pictures: Some(Bias::new(bias)),
+            ..self
+        }
+    }
+
+    /// How many experts it scores.
+    fn experts(&self) -> usize {
+        self.bias.values.len()
+    }
+
+    /// The bias for a token that is a `picture`'s or not.
+    fn bias_of(&self, picture: bool) -> &Bias {
+        let own = self.of_pictures.as_ref().filter(|_| picture);
+        own.unwrap_or(&self.bias)
+    }
+
+    /// The bias on `gpu` for each of `tokens` tokens, `pictured` those of a picture.
+    fn biases_on(
+        &self,
+        gpu: &Gpu,
+        tokens: usize,
+        pictured: &Pictured,
+    ) -> Result<Vec<RoutedBy<'_>>, GpuError> {
+        let by = |(tokens, picture)| {
+            let bias = self.bias_of(picture).on(gpu)?;
+            Ok(RoutedBy { tokens, bias })
+        };
+        pictured.runs(tokens).map(by).collect()
+    }
+
+    /// The experts each token of `x` goes to, highest biased score first, `pictured` those of a picture.
     ///
     /// # Panics
     ///
     /// When `x` is not whole tokens.
     #[must_use]
-    pub fn route(&self, x: &[f32]) -> Vec<Vec<Choice>> {
-        let mut logits = vec![0.0; x.len() / self.project.cols() * self.bias.len()];
+    pub fn route(&self, x: &[f32], pictured: &Pictured) -> Vec<Vec<Choice>> {
+        let mut logits = vec![0.0; x.len() / self.project.cols() * self.experts()];
         self.project.apply(x, &mut logits);
-        self.routes(&logits)
+        self.routes(&logits, pictured)
     }
 
     /// [`Router::routes`] on the GPU of `kernels`, which holds the `logits`: queued, for the
@@ -319,15 +380,16 @@ impl<'a> Router<'a> {
         &self,
         kernels: &RowKernels<'g>,
         logits: &Slice<f32>,
+        pictured: &Pictured,
     ) -> Result<Routes<'g>, GpuError> {
-        let bias = self.bias_on(kernels.gpu)?;
+        let by = self.biases_on(kernels.gpu, logits.len() / self.experts(), pictured)?;
         let Picking {
             score,
             used,
             scale,
             normalize,
         } = self.picking;
-        let chosen = kernels.route_to_host(logits, bias, used, normalize, scale, score)?;
+        let chosen = kernels.route_to_host(logits, &by, used, normalize, scale, score)?;
         Ok(Routes { chosen, used })
     }
 
@@ -337,6 +399,7 @@ impl<'a> Router<'a> {
         &self,
         kernels: &RowKernels<'g>,
         x: GpuTokens,
+        pictured: &Pictured,
     ) -> Result<Option<Routes<'g>>, GpuError> {
         let gpu = kernels.gpu;
         let Picking {
@@ -373,8 +436,8 @@ impl<'a> Router<'a> {
             x: floats,
             logits: &logits,
         };
-        let bias = self.bias_on(gpu)?;
-        let chosen = kernels.route_near_to_host(near, bias, used, normalize, scale, score)?;
+        let by = self.biases_on(gpu, tokens, pictured)?;
+        let chosen = kernels.route_near_to_host(near, &by, used, normalize, scale, score)?;
         Ok(Some(Routes { chosen, used }))
     }
 
@@ -413,9 +476,9 @@ impl<'a> Router<'a> {
         }
     }
 
-    /// The bias on `gpu`, which routes the tokens.
+    /// The bias on `gpu`, which routes the tokens of text.
     pub(crate) fn bias_on(&self, gpu: &Gpu) -> Result<&Buffer<f32>, GpuError> {
-        (self.bias_on_gpu).get(gpu.ordinal(), || gpu.upload(&self.bias))
+        self.bias.on(gpu)
     }
 
     /// The matrix that scores the experts, when it is on `gpu`.
@@ -484,25 +547,25 @@ impl<'a> Router<'a> {
         kernels.route(scores, bias, used, normalize, scale, score)
     }
 
-    /// The experts each token goes to, from its row of the router's `logits`.
-    fn routes(&self, logits: &[f32]) -> Vec<Vec<Choice>> {
-        logits
-            .chunks_exact(self.bias.len())
-            .map(|logits| {
-                let scores = scores(self.picking.score, logits);
-                self.choose(&scores, &self.biased(logits, &scores))
-            })
-            .collect()
+    /// The experts each token goes to, from its row of the router's `logits`, `pictured` those of a picture.
+    fn routes(&self, logits: &[f32], pictured: &Pictured) -> Vec<Vec<Choice>> {
+        let rows = logits.chunks_exact(self.experts()).enumerate();
+        rows.map(|(token, logits)| {
+            let scores = scores(self.picking.score, logits);
+            let bias = self.bias_of(pictured.holds(token));
+            self.choose(&scores, &self.biased(bias, logits, &scores))
+        })
+        .collect()
     }
 
-    /// What ranks a token's experts: their `logits` or `scores`, whichever the bias is added to, with
+    /// What ranks a token's experts: their `logits` or `scores`, whichever `bias` is added to, with
     /// it added.
-    fn biased(&self, logits: &[f32], scores: &[f32]) -> Vec<f32> {
+    fn biased(&self, bias: &Bias, logits: &[f32], scores: &[f32]) -> Vec<f32> {
         let by = match self.picking.score {
             Score::Sigmoid(Biased::Logit) => logits,
             Score::SqrtSoftplus | Score::Softmax | Score::Sigmoid(Biased::Score) => scores,
         };
-        by.iter().zip(&self.bias).map(|(r, b)| r + b).collect()
+        by.iter().zip(&bias.values).map(|(r, b)| r + b).collect()
     }
 
     /// Picks the `used` experts highest in `biased`, weighed by their `scores`.
@@ -515,16 +578,17 @@ impl<'a> Router<'a> {
         self.weighed(scores, &order)
     }
 
-    /// A token's choices under `bonus`: its [`KEPT_PICKS`] highest picks as routed, then the
+    /// A token's choices by `bias` under `bonus`: its [`KEPT_PICKS`] highest picks as routed, then the
     /// experts highest once the bonus's share of the biased range lifts those `on` the GPU.
     fn steered(
         &self,
         logits: &[f32],
+        bias: &Bias,
         bonus: ExpertBonus,
         on: impl Fn(ExpertId) -> bool,
     ) -> Vec<Choice> {
         let scores = scores(self.picking.score, logits);
-        let biased = self.biased(logits, &scores);
+        let biased = self.biased(bias, logits, &scores);
         let ends = |(low, high): (f32, f32), b: &f32| (low.min(*b), high.max(*b));
         let (low, high) = (biased.iter()).fold((f32::INFINITY, f32::NEG_INFINITY), ends);
         let lift = bonus.0 * (high - low);
@@ -1113,7 +1177,8 @@ impl Routes<'_> {
 /// A pass's routes on their way from the GPU, or a step's logits to steer on the host.
 enum Routing<'g> {
     Picked(Routes<'g>),
-    Steered(Download<'g, f32>, ExpertBonus),
+    /// With the tokens of a picture among the step's.
+    Steered(Download<'g, f32>, ExpertBonus, Pictured),
 }
 
 /// The work of a layer's experts queued ahead of its routes, and what comes back of it.
@@ -1350,7 +1415,7 @@ impl<'a> Moe<'a> {
     /// differ in width.
     #[must_use]
     pub fn new(router: Router<'a>, experts: &[Expert<'a>], shared: Option<Expert<'a>>) -> Self {
-        assert_eq!(experts.len(), router.bias.len(), "an expert per score");
+        assert_eq!(experts.len(), router.experts(), "an expert per score");
         let mut widths = experts.iter().chain(&shared).map(Expert::width);
         let width = widths.next();
         assert!(widths.all(|other| Some(other) == width), "one width");
@@ -1396,18 +1461,22 @@ impl<'a> Moe<'a> {
 
     /// Queues the routes of the `tokens` tokens of `logits` on the GPU of `kernels`; a step under a
     /// bonus is picked on the host, which knows the experts on the GPUs, unless this one runs the
-    /// `whole` layer.
+    /// `whole` layer. Those of `pictured` are a picture's.
     fn routing<'g>(
         &self,
         kernels: &RowKernels<'g>,
         logits: &Slice<f32>,
         tokens: usize,
         whole: bool,
+        pictured: &Pictured,
     ) -> Result<Routing<'g>, GpuError> {
         Ok(
             match self.bonus.filter(|_| tokens <= STEP_TOKENS && !whole) {
-                Some(bonus) => Routing::Steered(kernels.gpu.queue_download(logits)?, bonus),
-                None => Routing::Picked(self.router.routes_on_gpu(kernels, logits)?),
+                Some(bonus) => {
+                    let logits = kernels.gpu.queue_download(logits)?;
+                    Routing::Steered(logits, bonus, pictured.clone())
+                }
+                None => Routing::Picked(self.router.routes_on_gpu(kernels, logits, pictured)?),
             },
         )
     }
@@ -1422,10 +1491,13 @@ impl<'a> Moe<'a> {
     ) -> Result<List<Pick>, GpuError> {
         match routing {
             Routing::Picked(routes) => Ok(self.counted(routes.picks()?, tokens)),
-            Routing::Steered(logits, bonus) => {
+            Routing::Steered(logits, bonus, pictured) => {
                 let on = |id| spread.here(id).is_some() || spread.other(id).is_some();
                 let rows = logits.read()?.chunks_exact(self.routed.count());
-                let steered = rows.map(|row| self.router.steered(row, bonus, on));
+                let steered = rows.enumerate().map(|(token, row)| {
+                    let bias = self.router.bias_of(pictured.holds(token));
+                    self.router.steered(row, bias, bonus, on)
+                });
                 let steered: Vec<Vec<Choice>> = steered.collect();
                 Ok(self.counted(each_pick(&steered), tokens))
             }
@@ -1444,8 +1516,8 @@ impl<'a> Moe<'a> {
     }
 
     /// Writes into `out` the experts' weighted outputs for each token of `x`, plus any shared one, all
-    /// run on the host, the tokens routed by their rows `by`; `spread` brings those on disk into
-    /// memory.
+    /// run on the host, the tokens routed by their rows `by`, those of `pictured` as a picture's; `spread`
+    /// brings those on disk into memory.
     ///
     /// # Errors
     ///
@@ -1459,6 +1531,7 @@ impl<'a> Moe<'a> {
         by: &[f32],
         x: &[f32],
         out: &mut [f32],
+        pictured: &Pictured,
         mut spread: Spread<'_, 'a>,
     ) -> Result<(), GpuError> {
         let dim = self.width();
@@ -1467,7 +1540,7 @@ impl<'a> Moe<'a> {
             "whole tokens"
         );
         // TODO: have the router give flat picks, as here a read without a GPU makes a list a token.
-        let routes = self.router.route(by);
+        let routes = self.router.route(by, pictured);
         let picks = self.counted(each_pick(&routes), TokenCount::of(routes.len()));
         out.fill(0.0);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
@@ -1490,7 +1563,8 @@ impl<'a> Moe<'a> {
 
     /// The work of [`Moe::apply`] for the tokens of `x` on the GPU of `kernels` that waits for no
     /// routes: the router's and the routes' way back, a few tokens' shared expert, and their rows on
-    /// their way to the host unless the GPU runs the `whole` layer. The router reads the rows `by`.
+    /// their way to the host unless the GPU runs the `whole` layer. The router reads the rows `by`, those of
+    /// `pictured` as a picture's.
     ///
     /// # Errors
     ///
@@ -1505,6 +1579,7 @@ impl<'a> Moe<'a> {
         by: GpuTokens,
         x: GpuTokens,
         whole: bool,
+        pictured: &Pictured,
     ) -> Result<Early<'g>, GpuError> {
         let gpu = kernels.gpu;
         let dim = self.width();
@@ -1514,12 +1589,12 @@ impl<'a> Moe<'a> {
         if tokens > EARLY_TOKENS {
             let routing = self.router.by_quicker_logits(kernels, tokens, |way| {
                 let near = match way {
-                    Way::FromF16 => self.router.near_routes_on_gpu(kernels, by)?,
+                    Way::FromF16 => self.router.near_routes_on_gpu(kernels, by, pictured)?,
                     _ => None,
                 };
                 match near {
                     Some(routes) => Ok(Routing::Picked(routes)),
-                    None => self.routing(kernels, &*logits()?, tokens, whole),
+                    None => self.routing(kernels, &*logits()?, tokens, whole, pictured),
                 }
             })?;
             return Ok(Early {
@@ -1535,7 +1610,7 @@ impl<'a> Moe<'a> {
             .then(|| gpu.fork(|| gpu.queue_download(floats)))
             .transpose()?;
         let logits = logits()?;
-        let routing = gpu.fork(|| self.routing(kernels, &logits, tokens, whole))?;
+        let routing = gpu.fork(|| self.routing(kernels, &logits, tokens, whole, pictured))?;
         let shared = (self.shared.as_ref())
             .map(|shared| shared.alone_on_gpu(kernels, x))
             .transpose()?;

@@ -28,6 +28,7 @@ use crate::experts::costs::{
 use crate::experts::heat::{self, Heat, Heats, ReadHeats, Steps, Weight};
 use crate::experts::limits::{AT_ONCE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS};
 use crate::experts::matrices::Matrices;
+use crate::experts::pictured::Pictured;
 use crate::experts::placement::{
     Buffers, Room, Seat, beside_copies, locked_per_table_byte, longest_pass, making_way,
     seats_within, tell_less,
@@ -806,6 +807,7 @@ impl<'a> Places<'a> {
             state,
             rows,
             tokens,
+            pictured: Pictured::NONE,
             settled,
             way,
             trades,
@@ -2211,6 +2213,8 @@ pub struct Held<'p, 'a> {
     /// The rows of the layers it runs, and its tokens.
     rows: Range<usize>,
     tokens: usize,
+    /// Those of a picture.
+    pictured: Pictured,
     /// Whether its card runs every expert there is, so that none moves.
     settled: bool,
     way: Way,
@@ -2251,6 +2255,19 @@ impl<'a> Held<'_, 'a> {
     fn keeps_table(&self, moe: &Moe) -> bool {
         let moves = (self.state.planned.as_ref()).map_or(0, |planned| planned.moves_of(moe.row));
         self.state.cards[self.here].copies(moe.row).count() > moves
+    }
+
+    /// Has the tokens `pictured` of the pass routed as a picture's.
+    pub fn show(&mut self, pictured: Pictured) {
+        self.pictured = pictured;
+    }
+
+    /// Those of a picture among the last `tokens` tokens of the pass.
+    fn pictured_last(&self, tokens: usize) -> Pictured {
+        if self.pictured.is_empty() {
+            return Pictured::NONE;
+        }
+        self.pictured.since(self.tokens - tokens)
     }
 
     /// The lane for rows to copy beside the experts: while copies fill a memory, the work's, instead
@@ -2444,7 +2461,8 @@ impl<'a> Held<'_, 'a> {
         out: &mut [f32],
     ) -> Result<(), GpuError> {
         let Some(gpu) = self.state.cards.get(self.here).map(|card| card.gpu) else {
-            return moe.apply(by, x, out, self.state.spread(self.here, moe.row));
+            let pictured = self.pictured_last(x.len() / moe.width());
+            return moe.apply(by, x, out, &pictured, self.state.spread(self.here, moe.row));
         };
         let (by, x) = (gpu.upload(by)?, gpu.upload(x)?);
         let early = self.start(moe, (&by).into(), (&x).into())?;
@@ -2460,7 +2478,9 @@ impl<'a> Held<'_, 'a> {
     ///
     /// [`GpuError::Driver`] when a GPU cannot do the work.
     pub fn start(&self, moe: &Moe, by: Tokens, x: Tokens) -> Result<Early<'a>, GpuError> {
-        moe.start_on_gpu(&self.state.cards[self.here].kernels, by, x, self.whole(moe))
+        let pictured = self.pictured_last(x.len() / moe.width());
+        let kernels = &self.state.cards[self.here].kernels;
+        moe.start_on_gpu(kernels, by, x, self.whole(moe), &pictured)
     }
 
     /// The rest of the layer of `moe` after the work `early`, for the tokens of `x`: once the routes

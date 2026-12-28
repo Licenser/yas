@@ -17,6 +17,8 @@ use crate::logits::Logits;
 use crate::lookup::given::{Entering, Given};
 use crate::lora::Loras;
 use crate::lora::fixture::adapted;
+use crate::model_files::ModelFiles;
+use crate::model_files::fixture::{model, parts};
 use crate::pass::length::SLACK;
 use crate::pass::reach::reaches;
 use crate::sequence::window_slots;
@@ -155,6 +157,66 @@ fn given_rows_are_read_at_their_positions_in_any_chunks() {
     assert_eq!(unchanged, Vec::from_iter(0..from));
     for chunks in [&[TOKENS][..], &[8, 12], &[6, 7, 7], &[3, 7, 1, 9]] {
         assert_close(&read(chunks), &alone, 4e-6, &format!("{chunks:?}"));
+    }
+}
+
+/// The tiny model's file, each router's bias turned back to front where `turned`, and with the bias that
+/// gives as the one for pictures where `both`.
+fn with_biases(tiny: &Reference, turned: bool, both: bool) -> ModelFiles {
+    let (settings, mut tensors) = parts(tiny.gguf());
+    let mut of_pictures = Vec::new();
+    for bias in &mut tensors {
+        let Some(layer) = bias.name.strip_suffix(".exp_probs_b.bias") else {
+            continue;
+        };
+        let (values, _) = bias.data.as_chunks::<4>();
+        let back: Vec<u8> = values.iter().rev().flatten().copied().collect();
+        if both {
+            let mut own = bias.clone();
+            own.name = format!("{layer}.exp_probs_b_vl.bias");
+            own.data.clone_from(&back);
+            of_pictures.push(own);
+        }
+        if turned {
+            bias.data = back;
+        }
+    }
+    assert_eq!(!of_pictures.is_empty(), both, "a bias to go by");
+    tensors.extend(of_pictures);
+    model(&settings, &tensors)
+}
+
+/// A picture's tokens pick their experts by the bias the file has for them and those of text by the
+/// other, alike in chunks that start and end anywhere among them.
+#[test]
+fn a_pictures_tokens_pick_by_a_bias_of_their_own_in_any_chunks() {
+    const PICTURE: TokenId = TokenId(299);
+    let tiny = Reference::open("tiny.gguf");
+    let config = Config {
+        picture: Some(PICTURE),
+        ..tiny.config()
+    };
+    let [text, picture, both] = [(false, false), (true, false), (false, true)]
+        .map(|(turned, both)| with_biases(&tiny, turned, both));
+    let load = |files| Model::load(files, config.clone(), &[], WHOLE, None).unwrap();
+    let [text, picture, both] = [&text, &picture, &both].map(load);
+    let mut tokens = tokens(&Reference::open("model.gguf"));
+    let shown = [PICTURE; TOKENS];
+    let alone = [1; TOKENS];
+    let of_picture = each(&both, &shown, &alone);
+    assert_eq!(bits(&of_picture), bits(&each(&picture, &shown, &alone)));
+    assert_ne!(bits(&of_picture), bits(&each(&text, &shown, &alone)));
+    assert_eq!(
+        bits(&each(&both, &tokens, &alone)),
+        bits(&each(&text, &tokens, &alone))
+    );
+    tokens[5..12].fill(PICTURE);
+    let want = each(&both, &tokens, &alone);
+    for chunks in [&[TOKENS][..], &[8, 12], &[5, 7, 8], &[3, 7, 1, 9]] {
+        let what = format!("{chunks:?}");
+        assert_close(&each(&both, &tokens, chunks), &want, 4e-6, &what);
+        let last = logits(&both, &tokens, chunks);
+        assert_close(&last, &ends(&want, chunks), 4e-6, &what);
     }
 }
 

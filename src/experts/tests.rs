@@ -13,6 +13,7 @@ use super::{
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::experts::limits::{DECODED, SPARE, STEP_TOKENS};
+use crate::experts::pictured::Pictured;
 use crate::experts::placement::Seat;
 use crate::gpu::{Each, Formed, Forms, Gpu, GpuError, Slice, Tokens, architecture};
 use crate::matrix::{Matrix, Resident, Tasks};
@@ -23,9 +24,10 @@ use crate::quant::WeightType;
 use crate::quant::stq::Rate;
 use crate::rows::{Biased, RowKernels, Score};
 use crate::threads::crew;
-use crate::tokens::TokenCount;
+use crate::tokens::{TokenCount, TokenId};
 use crate::weights::Weights;
 use proptest::collection::{btree_set, vec};
+use proptest::option;
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
 use rand::rngs::StdRng;
@@ -150,10 +152,10 @@ fn the_loader_limits_routed_and_shared_experts_apart() {
 fn routes_match_the_reference() {
     let reference = Reference::open("moe.gguf");
     for i in 0..TINY.config().layers.len() {
-        let routes = tiny_on(i, [], |_| MEMORY)
-            .moe
-            .router
-            .route(&reference.floats(&format!("moe.{i}.input")));
+        let routes = tiny_on(i, [], |_| MEMORY).moe.router.route(
+            &reference.floats(&format!("moe.{i}.input")),
+            &Pictured::NONE,
+        );
         let experts: Vec<ExpertId> = routes.iter().flatten().map(|c| c.expert).collect();
         let want: Vec<ExpertId> = reference
             .ints(&format!("moe.{i}.experts"))
@@ -309,8 +311,8 @@ fn softmax_routes_are_the_gpus() {
         let logits: Vec<f32> = (0..3 * experts)
             .map(|_| rng.random_range(-12.0..12.0))
             .collect();
-        let want = router.routes(&logits);
-        let got = (router.routes_on_gpu(kernels, &gpu.upload(&logits).unwrap()))
+        let want = router.routes(&logits, &Pictured::NONE);
+        let got = (router.routes_on_gpu(kernels, &gpu.upload(&logits).unwrap(), &Pictured::NONE))
             .and_then(|routes| choices(&routes))
             .unwrap();
         for ((got, want), logits) in got.iter().zip(&want).zip(logits.chunks_exact(experts)) {
@@ -664,8 +666,14 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
     }
 }
 
+/// Which of some tokens are a picture's, by `is`.
+fn pictured(is: impl Iterator<Item = bool>) -> Pictured {
+    let tokens: Vec<TokenId> = is.map(|is| TokenId(u32::from(is))).collect();
+    Pictured::among(&tokens, Some(TokenId(1)))
+}
+
 /// The GPU picks the host's experts, however many there are and a token uses, weighed to within the
-/// rounding of `exp`.
+/// rounding of `exp`, a picture's tokens by a bias of their own.
 #[test]
 fn routes_on_the_gpu_are_the_hosts() {
     let mut rng = StdRng::seed_from_u64(18);
@@ -678,16 +686,18 @@ fn routes_on_the_gpu_are_the_hosts() {
         (512, 10, true, on_score),
         (512, 10, true, on_logit),
     ] {
-        let bias = evenly(experts, &mut rng);
+        let (bias, of_pictures) = (evenly(experts, &mut rng), evenly(experts, &mut rng));
         let logits: Vec<f32> = (0..37 * experts)
             .map(|_| rng.random_range(-10.0..10.0))
             .collect();
+        let pictured = pictured((0..37).map(|token| (4..30).contains(&token) || token == 36));
         for kernels in KERNELS.each() {
             // A router keeps its bias on the GPU it routes on.
             let router = scoring(score, bias.clone(), used, normalize);
-            let want = router.routes(&logits);
+            let router = router.with_pictures(of_pictures.clone());
+            let want = router.routes(&logits, &pictured);
             let logits = kernels.gpu.upload(&logits).unwrap();
-            let got = (router.routes_on_gpu(kernels, &logits))
+            let got = (router.routes_on_gpu(kernels, &logits, &pictured))
                 .and_then(|routes| choices(&routes))
                 .unwrap();
             for (token, (got, want)) in got.iter().zip(&want).enumerate() {
@@ -705,7 +715,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(6))]
 
     /// Many tokens' routes from logits in f16 are those from their logits in f32 to the bit, with tokens
-    /// that f16 holds roughly, well and not at all, experts that tie, and tokens given in f16 too.
+    /// that f16 holds roughly, well and not at all, experts that tie, tokens given in f16 too, and a picture's
+    /// among them.
     #[test]
     fn many_tokens_route_from_f16_logits_as_from_f32_ones(
         kind in prop_oneof![5 => Just(NumberFormat::BF16), 1 => Just(NumberFormat::F32)],
@@ -719,6 +730,7 @@ proptest! {
             Score::Sigmoid(Biased::Logit),
         ]),
         biased in any::<bool>(),
+        shown in option::of((0_usize..1030, 1_usize..1030)),
         seed in any::<u64>(),
     ) {
         const TOKENS: usize = 1030;
@@ -738,6 +750,9 @@ proptest! {
         }
         let share = if biased { 0.1 } else { 0.0 };
         let bias: Vec<f32> = evenly(experts, &mut rng).iter().map(|bias| bias * share).collect();
+        let of_pictures = evenly(experts, &mut rng);
+        let picture = shown.map_or(0..0, |(start, long)| start..start + long);
+        let pictured = pictured((0..TOKENS).map(|token| picture.contains(&token)));
         let picking = Picking { score, used, scale: 1.5, normalize };
         for kernels in KERNELS.each() {
             let gpu = kernels.gpu;
@@ -746,12 +761,13 @@ proptest! {
                 && router.takes_halves(gpu, TOKENS)
                 && router.takes_tiles(gpu, TOKENS);
             let router = Router::new(Weights::Gpu(gpu, router), bias.clone(), picking);
+            let router = router.with_pictures(of_pictures.clone());
             let x = gpu.upload(&x).unwrap();
             let both = Formed::of(gpu, &x, cols, Forms::FLOATS | Forms::HALVES);
             let logits = router.scores_on_gpu(gpu, (&x).into()).unwrap();
-            let want = router.routes_on_gpu(kernels, &logits).and_then(|routes| choices(&routes)).unwrap();
+            let want = router.routes_on_gpu(kernels, &logits, &pictured).and_then(|routes| choices(&routes)).unwrap();
             for tokens in [Tokens::Floats(&x), both.tokens()] {
-                let got = router.near_routes_on_gpu(kernels, tokens).unwrap();
+                let got = router.near_routes_on_gpu(kernels, tokens, &pictured).unwrap();
                 prop_assert_eq!(got.is_some(), near, "a route from f16 logits");
                 let Some(got) = got else { continue };
                 for (token, (got, want)) in choices(&got).unwrap().iter().zip(&want).enumerate() {
@@ -773,7 +789,7 @@ fn a_bias_steers_what_it_is_added_to() {
     let (logits, bias) = ([3.0, 1.0, -4.0], vec![0.0, 0.0, 6.0]);
     for (biased, want) in [(Biased::Logit, [0, 2]), (Biased::Score, [2, 0])] {
         let router = scoring(Score::Sigmoid(biased), bias.clone(), 2, false);
-        let choices = router.routes(&logits).remove(0);
+        let choices = router.routes(&logits, &Pictured::NONE).remove(0);
         assert_eq!(ids(&choices), want, "{biased:?}");
         let weights: Vec<f32> = choices.iter().map(|c| c.weight).collect();
         assert_close(
@@ -1035,7 +1051,7 @@ proptest! {
         let bytes = vec![0; experts * 4];
         let project = Matrix::new(NumberFormat::F32, &[1, experts as u64], &bytes).unwrap();
         let router = Router::new(Weights::Host(Resident::copy(project)), bias, picking);
-        let choices = router.choose(&scores, &router.biased(&[], &scores));
+        let choices = router.choose(&scores, &router.biased(&router.bias, &[], &scores));
         let picked: Vec<f32> = choices.iter().map(|c| biased[c.expert.0]).collect();
         prop_assert_eq!(&picked, &ranked[..used]);
         let total: f32 = choices.iter().map(|c| scores[c.expert.0]).sum();
@@ -1043,6 +1059,29 @@ proptest! {
             let share = if normalize && used > 1 { scores[c.expert.0] / total } else { scores[c.expert.0] };
             prop_assert!((c.weight - 1.5 * share).abs() <= 1e-6 * c.weight.abs().max(1.0));
         }
+    }
+}
+
+proptest! {
+    /// Each token goes where a router with but the bias for its kind sends it, whatever tokens stand around it.
+    #[test]
+    fn a_pictures_tokens_are_ranked_by_a_bias_of_their_own(
+        (logits, text, picture) in (2_usize..40).prop_flat_map(|n| {
+            (vec(-8.0_f32..8.0, 12 * n), vec(-1.0_f32..1.0, n), vec(-1.0_f32..1.0, n))
+        }),
+        is in vec(any::<bool>(), 12),
+    ) {
+        let by = |bias: &[f32]| router(bias.to_vec(), 2, true);
+        let [of_text, of_pictures] =
+            [&text, &picture].map(|bias| by(bias).routes(&logits, &Pictured::NONE));
+        let both = by(&text).with_pictures(picture.clone());
+        let got = both.routes(&logits, &pictured(is.iter().copied()));
+        for (token, &is) in is.iter().enumerate() {
+            let want = if is { &of_pictures } else { &of_text };
+            prop_assert_eq!(&got[token], &want[token], "token {}", token);
+        }
+        // Without a bias of their own they go by the one for text.
+        prop_assert_eq!(by(&text).routes(&logits, &pictured(is.into_iter())), of_text);
     }
 }
 
@@ -1094,9 +1133,12 @@ fn a_bonus_swaps_the_lowest_picks_for_experts_on_the_gpu() {
     let on = |id: ExpertId| [4, 6].contains(&id.0);
     let steered = |share: f32| {
         let bonus = ExpertBonus::try_from(share).unwrap();
-        router.steered(&logits, bonus, on)
+        router.steered(&logits, &router.bias, bonus, on)
     };
-    assert_eq!(ids(&router.routes(&logits)[0]), [0, 1, 2, 3]);
+    assert_eq!(
+        ids(&router.routes(&logits, &Pictured::NONE)[0]),
+        [0, 1, 2, 3]
+    );
     assert_eq!(ids(&steered(0.0)), [0, 1, 2, 3]);
     assert_eq!(ids(&steered(0.2)), [0, 1, 2, 4]);
     assert_eq!(ids(&steered(1.0)), [0, 1, 4, 6]);
@@ -1116,8 +1158,11 @@ fn scores_a_bonus_rounds_together_are_picked_by_the_scores() {
     assert_eq!(10.0 + next + 8.5, 18.5_f32, "scores rounded together");
     for bias in [[2.0, 1.0, next, 0.0, -6.5], [2.0, 1.0, 0.0, next, -6.5]] {
         let router = router(bias.to_vec(), 3, true);
-        let plain = router.routes(&logits).swap_remove(0);
-        assert_eq!(router.steered(&logits, whole, |_| true), plain);
+        let plain = router.routes(&logits, &Pictured::NONE).swap_remove(0);
+        assert_eq!(
+            router.steered(&logits, &router.bias, whole, |_| true),
+            plain
+        );
     }
 }
 
@@ -1139,8 +1184,8 @@ proptest! {
         prop_assume!(ranked.windows(2).all(|w| w[0] > w[1]));
         let router = router(bias, used, normalize);
         let bonus = ExpertBonus::try_from(share).unwrap();
-        let plain = router.routes(&logits).swap_remove(0);
-        let steered = router.steered(&logits, bonus, |id| held[id.0]);
+        let plain = router.routes(&logits, &Pictured::NONE).swap_remove(0);
+        let steered = router.steered(&logits, &router.bias, bonus, |id| held[id.0]);
         let (plain_ids, steered_ids) = (ids(&plain), ids(&steered));
         let kept = KEPT_PICKS.min(used);
         prop_assert_eq!(&steered_ids[..kept], &plain_ids[..kept]);
@@ -1155,9 +1200,9 @@ proptest! {
             prop_assert!(steered_ids.contains(e) || !held[*e], "expert {} on the GPU went out", e);
         }
         let none = ExpertBonus::try_from(0.0).unwrap();
-        prop_assert_eq!(&router.steered(&logits, none, |id| held[id.0]), &plain);
-        prop_assert_eq!(&router.steered(&logits, bonus, |_| true), &plain);
-        prop_assert_eq!(&router.steered(&logits, bonus, |_| false), &plain);
+        prop_assert_eq!(&router.steered(&logits, &router.bias, none, |id| held[id.0]), &plain);
+        prop_assert_eq!(&router.steered(&logits, &router.bias, bonus, |_| true), &plain);
+        prop_assert_eq!(&router.steered(&logits, &router.bias, bonus, |_| false), &plain);
     }
 }
 
@@ -1175,7 +1220,7 @@ fn a_steered_layer_runs_the_picks_steered_to_its_card() {
     read_dense(&mut four, None);
     let router = four.router;
     // The experts the first token picks after its highest are off the card, every other on it.
-    let off = ids(&router.route(&x[..dim])[0])[KEPT_PICKS..].to_vec();
+    let off = ids(&router.route(&x[..dim], &Pictured::NONE)[0])[KEPT_PICKS..].to_vec();
     let here = |id: ExpertId| !off.contains(&id.0);
     let counted = |routes: &[Vec<Choice>]| {
         let mut counts = vec![0; EXPERTS];
@@ -1210,9 +1255,13 @@ fn a_steered_layer_runs_the_picks_steered_to_its_card() {
             let mut logits = vec![0.0; tokens * EXPERTS];
             router.project.apply(x, &mut logits);
             let steered: Vec<Vec<Choice>> = (logits.as_chunks::<EXPERTS>().0.iter())
-                .map(|row| router.steered(row, bonus, here))
+                .map(|row| router.steered(row, &router.bias, bonus, here))
                 .collect();
-            assert_ne!(steered, router.routes(&logits), "picks to steer");
+            assert_ne!(
+                steered,
+                router.routes(&logits, &Pictured::NONE),
+                "picks to steer"
+            );
             let mut want = vec![0.0; x.len()];
             shared_of(&host).apply(x, &vec![1.0; tokens], &mut want);
             let rows = x.chunks_exact(dim).zip(want.chunks_exact_mut(dim));
@@ -1239,12 +1288,16 @@ fn a_steered_layer_runs_the_picks_steered_to_its_card() {
             let (_, picks) = run(&whole, x, DECODED.0);
             assert_eq!(
                 picks,
-                counted(&router.routes(&logits)),
+                counted(&router.routes(&logits, &Pictured::NONE)),
                 "{tokens} tokens, whole"
             );
         }
         let (_, picks) = run(&parted, &x, 1);
-        assert_eq!(picks, counted(&router.route(&x)), "a chunk's picks");
+        assert_eq!(
+            picks,
+            counted(&router.route(&x, &Pictured::NONE)),
+            "a chunk's picks"
+        );
     }
 }
 
@@ -1432,7 +1485,7 @@ proptest! {
             let pass = PickedIn::of(x.len() / 64);
             let each = if pass == PickedIn::Steps { DECODED.0 } else { 1 };
             let mut twice = vec![Picks(0); experts];
-            for choice in layer.moe.router.route(x).iter().flatten() {
+            for choice in layer.moe.router.route(x, &Pictured::NONE).iter().flatten() {
                 twice[choice.expert.0].0 += 2 * each;
                 apart[pass as usize][choice.expert.0] += 2;
             }

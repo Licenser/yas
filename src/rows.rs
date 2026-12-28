@@ -18,6 +18,7 @@ use crate::quant::{Rounding, WeightType};
 use crate::threads::crew;
 use crate::tokens::TokenId;
 use half::f16;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Threads of a block of the kernels that walk a token's floats.
@@ -135,6 +136,13 @@ pub struct Norm<'w> {
     pub squares: Squares,
 }
 
+/// Some of the tokens that are routed at once, next to each other, and what is added to their experts' scores.
+#[derive(Clone, Debug)]
+pub struct RoutedBy<'b> {
+    pub tokens: Range<usize>,
+    pub bias: &'b Slice<f32>,
+}
+
 /// What picks experts from logits of f16 products as from those of f32 ones.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NearLogits<'r> {
@@ -145,6 +153,13 @@ pub(crate) struct NearLogits<'r> {
     pub(crate) x: &'r Slice<f32>,
     /// Their products with the router in f16.
     pub(crate) logits: &'r Slice<f32>,
+}
+
+/// Where the ids and the weights of the picks from the one at `first` on go, of `all` picks whose ids and then
+/// weights go to `at`.
+const fn picks_at(at: u64, all: usize, first: usize) -> [u64; 2] {
+    let ids = at + (first * size_of::<u32>()) as u64;
+    [ids, ids + (all * size_of::<u32>()) as u64]
 }
 
 impl<'w> Norm<'w> {
@@ -891,13 +906,13 @@ impl<'g> RowKernels<'g> {
         let (ids_at, ids_written) = ids.device_ptr_mut(&queue);
         let (weights_at, weights_written) = weights.device_ptr_mut(&queue);
         let to = [ids_at, weights_at];
-        self.queue_route(logits, bias, used, normalize, scale, score, to)?;
+        self.queue_route(&logits.slice(..), bias, used, normalize, scale, score, to)?;
         drop((ids_written, weights_written));
         Ok((ids, weights))
     }
 
-    /// [`RowKernels::route`] into host memory: every token's experts, then the bits of their
-    /// weights.
+    /// [`RowKernels::route`] into host memory, `by` telling the bias of all tokens in their order: every
+    /// token's experts, then the bits of their weights.
     ///
     /// # Errors
     ///
@@ -905,20 +920,25 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// As [`RowKernels::route`] does.
+    /// As [`RowKernels::route`] does, and when `by` is empty.
     pub fn route_to_host(
         &self,
         logits: &Slice<f32>,
-        bias: &Slice<f32>,
+        by: &[RoutedBy],
         used: usize,
         normalize: bool,
         scale: f32,
         score: Score,
     ) -> Result<Download<'g, u32>, GpuError> {
-        let all = logits.len() / bias.len() * used;
+        let experts = by[0].bias.len();
+        let all = logits.len() / experts * used;
         self.gpu.queue_written(2 * all, |at| {
-            let to = [at, at + (all * size_of::<u32>()) as u64];
-            self.queue_route(logits, bias, used, normalize, scale, score, to)
+            for RoutedBy { tokens, bias } in by {
+                let to = picks_at(at, all, tokens.start * used);
+                let logits = logits.slice(tokens.start * experts..tokens.end * experts);
+                self.queue_route(&logits, bias, used, normalize, scale, score, to)?;
+            }
+            Ok(())
         })
     }
 
@@ -927,7 +947,7 @@ impl<'g> RowKernels<'g> {
     #[expect(clippy::too_many_arguments, reason = "the kernel's arguments")]
     fn queue_route(
         &self,
-        logits: &Slice<f32>,
+        logits: &View<f32>,
         bias: &Slice<f32>,
         used: usize,
         normalize: bool,
@@ -1037,7 +1057,7 @@ impl<'g> RowKernels<'g> {
     pub(crate) fn route_near_to_host(
         &self,
         near: NearLogits,
-        bias: &Slice<f32>,
+        by: &[RoutedBy],
         used: usize,
         normalize: bool,
         scale: f32,
@@ -1053,42 +1073,52 @@ impl<'g> RowKernels<'g> {
         let tokens = x.len() / cols;
         let kernel = (self.near_route(router, tokens, score)).expect("a kernel for the router");
         assert_eq!(logits.len(), tokens * experts, "a logit an expert");
-        assert_eq!([norms.len(), bias.len()], [experts; 2], "one an expert");
+        assert_eq!(norms.len(), experts, "one an expert");
+        assert!(
+            by.iter().all(|by| by.bias.len() == experts),
+            "one an expert"
+        );
         assert!(used <= MOST_USED, "a lane for each expert a token uses");
         assert!(experts <= MOST_EXPERTS, "a thread for each expert");
         let threads = experts.max(cols / NEAR_CHAIN).next_multiple_of(32);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(tokens).expect("blocks fit in u32"), 1, 1),
-            block_dim: (int(threads).cast_unsigned(), 1, 1),
-            shared_mem_bytes: 0,
-        };
         let all = tokens * used;
-        let [experts, cols, used, normalize, score] =
+        let [of, wide, picks, normalize, score] =
             [experts, cols, used, usize::from(normalize), score.number()].map(int);
         let rows = router.bytes();
-        self.gpu.queue_written(2 * all, |ids| {
-            let weights = ids + (all * size_of::<u32>()) as u64;
-            let mut launch = self.gpu.launcher(kernel);
-            launch
-                .arg(logits)
-                .arg(x)
-                .arg(&rows)
-                .arg(norms)
-                .arg(bias)
-                .arg(&ids)
-                .arg(&weights)
-                .arg(&experts)
-                .arg(&cols)
-                .arg(&used)
-                .arg(&normalize)
-                .arg(&scale)
-                .arg(&score);
-            self.gpu.timed(c"route_near", 0, || {
-                // SAFETY: a block reads its token, its logits and the router's rows, norms and bias,
-                // and writes its token's ids and weights, for which there is room.
-                unsafe { launch.launch(config) }?;
-                Ok(())
-            })
+        self.gpu.queue_written(2 * all, |at| {
+            for RoutedBy { tokens, bias } in by {
+                let blocks = u32::try_from(tokens.len()).expect("blocks fit in u32");
+                let config = LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (int(threads).cast_unsigned(), 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let [ids, weights] = picks_at(at, all, tokens.start * used);
+                let logits = logits.slice(tokens.start * experts..tokens.end * experts);
+                let x = x.slice(tokens.start * cols..tokens.end * cols);
+                let mut launch = self.gpu.launcher(kernel);
+                launch
+                    .arg(&logits)
+                    .arg(&x)
+                    .arg(&rows)
+                    .arg(norms)
+                    .arg(*bias)
+                    .arg(&ids)
+                    .arg(&weights)
+                    .arg(&of)
+                    .arg(&wide)
+                    .arg(&picks)
+                    .arg(&normalize)
+                    .arg(&scale)
+                    .arg(&score);
+                self.gpu.timed(c"route_near", 0, || {
+                    // SAFETY: a block reads its token, its logits and the router's rows, norms and bias,
+                    // and writes its token's ids and weights, for which there is room.
+                    unsafe { launch.launch(config) }?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
         })
     }
 

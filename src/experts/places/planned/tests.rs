@@ -3,6 +3,7 @@ use crate::experts::card::Place;
 use crate::experts::fixture::{
     DISK, Laid, MEMORY, both, drawn_alike, on, step, step_ahead, step_from, wait_for_copies,
 };
+use crate::experts::pictured::Pictured;
 use crate::experts::places::basis::tests::{EXPERTS, LAYERS};
 use crate::experts::places::foretold::Scoring;
 use crate::experts::places::pool::Pool;
@@ -152,7 +153,7 @@ fn held_by_reads(state: &State) -> (f64, f64) {
 /// Every expert that a step of the token `x` picks.
 fn picked(layers: &[Moe<'static>], x: &[f32]) -> Vec<Owner> {
     let picks = layers.iter().enumerate().flat_map(|(row, moe)| {
-        let routes = moe.router().route(x);
+        let routes = moe.router().route(x, &Pictured::NONE);
         let picks = routes[0].iter().map(|choice| (row, choice.expert));
         picks.collect::<Vec<_>>()
     });

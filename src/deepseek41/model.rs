@@ -14,6 +14,7 @@ use crate::deepseek41::kernels::{
 };
 use crate::deepseek41::load::{LoadError, Loader, Sublayer, mixes_for_sublayers};
 use crate::experts::limits::{LENT_AHEAD, STEP_TOKENS};
+use crate::experts::pictured::Pictured;
 use crate::experts::placement::{Cut, place_routers, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
@@ -737,6 +738,7 @@ impl<'a> Model<'a> {
         let mut handoff = Handoff::new(tokens.len());
         let start = sequence.next();
         let mut held = (self.places).pass(None, self.rows(), tokens.len(), None)?;
+        held.show(Pictured::among(tokens, self.config.picture));
         for block in &self.blocks {
             if let Some(engram) = &block.engram {
                 probes::ngrams_start(block.layer, tokens.len());
@@ -789,7 +791,8 @@ impl<'a> Model<'a> {
             room: sequence.stays(tokens.len()),
             unused: &mut |beside| lengths.free_beside(gpu, sequence, beside),
         };
-        let held = (self.places).pass(Some(gpu), self.rows(), tokens.len(), Some(lending))?;
+        let mut held = (self.places).pass(Some(gpu), self.rows(), tokens.len(), Some(lending))?;
+        held.show(Pictured::among(tokens, self.config.picture));
         sequence.begin(Some(gpu), tokens, rows == Rows::Each)?;
         Ok(held)
     }
