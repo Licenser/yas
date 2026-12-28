@@ -8,7 +8,7 @@ use super::{Attention, Memory};
 use crate::attention::fours;
 use crate::attention::kept::KeepsRows;
 use crate::deepseek41::config::{AttentionSizes, Config};
-use crate::deepseek41::indexer::GpuLists;
+use crate::deepseek41::indexer::{GpuLists, GpuQueries, Indexer};
 use crate::deepseek41::kernels::{Columns, HeadRows, Heads, HeadsTo, Kernels, KeyRows, Ring};
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{
@@ -236,7 +236,7 @@ impl Attention<'_> {
             let picked = reach.and(picks).map(GpuLists::picked);
             kernels.key_lists(picked, start, tokens, ring)
         };
-        // TODO: for yas to time by whole passes in graphs: one launch for both, 0.2 ms less at two tokens (RTX 2080 Ti); this block's own time does not show it.
+        // TODO: for yas to time by whole passes in graphs: `kv` after `q_a`, 0.06 ms a token less at one (A40), 0.04 (RTX 2080 Ti), and one launch for both, 0.1 ms less at two (RTX 2080 Ti); this block's own time shows neither.
         let first = [&self.weights.q_a, &self.weights.kv];
         let halves = || (first.iter()).all(|weights| weights.takes_halves(gpu, tokens));
         // One launch for both is quicker where work runs in turn; in a graph each holds up only the work that reads it.
@@ -262,11 +262,14 @@ impl Attention<'_> {
             Ok((keys, lists))
         })?;
         let low_rank = low_rank.join()?;
-        // TODO: begin the index queries, which wait for no keys, here: 0.07 to 0.11 ms a pass less at 1 to 8 tokens (A40).
+        // The index queries wait for no keys, so they run beside those.
+        let index =
+            gpu.fork(|| self.index_queries_on_gpu(kernels, low_rank.floats(), x, rotations))?;
         let queries = gpu.fork(|| self.weights.q_b.apply_on_gpu(gpu, low_rank.tokens()))?;
         let (keys, lists_ahead) = keys.join()?;
-        let (low, candidates) = (low_rank.floats(), handoff.candidates.as_ref());
-        let picked = self.pick_on_gpu(kernels, low, x, (rotations, start), memory, candidates)?;
+        let (index, candidates) = (index.join()?, handoff.candidates.as_ref());
+        let index = index.as_ref();
+        let picked = self.pick_on_gpu(kernels, index, (start, tokens), memory, candidates)?;
         if let Some((picks, kept)) = picked {
             handoff.picks = Some(picks);
             if kept.is_some() {
@@ -310,31 +313,46 @@ impl Attention<'_> {
         Ok(out)
     }
 
-    /// What the layer's indexer, where it has one, picks of `memory` for the tokens of `x`, their
-    /// `low_rank` queries rotated from a position on, out of `candidates`; and the candidates it
-    /// keeps, as [`Indexer::pick_on_gpu`] gives both.
-    fn pick_on_gpu(
+    /// What the layer's indexer, where it has one, scores index keys by for the tokens of `x`, from their
+    /// `low_rank` queries and `rotations`.
+    fn index_queries_on_gpu(
         &self,
         kernels: &Kernels,
         low_rank: &Slice<f32>,
         x: Tokens,
-        (rotations, start): (&Slice<f32>, Position),
+        rotations: &Slice<f32>,
+    ) -> Result<Option<GpuQueries>, GpuError> {
+        let indexer = self.reach.as_ref().and_then(|reach| reach.indexer.as_ref());
+        let queries = |indexer: &Indexer<'_>| {
+            let x = x.floats().expect("the tokens in f32");
+            indexer.queries_on_gpu(kernels, low_rank, x, rotations)
+        };
+        indexer.map(queries).transpose()
+    }
+
+    /// What the layer's indexer picks of `memory` by the `queries` of a pass's `tokens` from `start` on, out
+    /// of `candidates`, and the candidates it keeps, as [`Indexer::pick_on_gpu`] gives both; none without
+    /// queries.
+    fn pick_on_gpu(
+        &self,
+        kernels: &Kernels,
+        queries: Option<&GpuQueries>,
+        (start, tokens): (Position, usize),
         memory: &Memory,
         candidates: Option<&GpuLists>,
     ) -> Result<Option<(GpuLists, Option<GpuLists>)>, GpuError> {
         let reach = self.reach.as_ref();
-        let Some((reach, indexer)) = reach.and_then(|r| Some((r, r.indexer.as_ref()?))) else {
+        let own = reach.and_then(|reach| Some((reach, reach.indexer.as_ref()?)));
+        let Some(((reach, indexer), queries)) = own.zip(queries) else {
             return Ok(None);
         };
         let source = memory.compressed[reach.source].as_ref();
         let source = source.expect("the source compresses first");
         let picks = indexer.pick_on_gpu(
             kernels,
-            low_rank,
-            x.floats().expect("the tokens in f32"),
-            rotations,
+            queries,
             source.index_keys.on_gpu(),
-            (start.0 as usize + x.len() / self.weights.q_a.cols()) / reach.ratio,
+            (start.0 as usize + tokens) / reach.ratio,
             start,
             candidates,
         )?;

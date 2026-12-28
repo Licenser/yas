@@ -53,6 +53,13 @@ pub struct Indexer<'a> {
     norm_on_gpu: PerGpu<Buffer<f32>>,
 }
 
+/// What a chunk's tokens score index keys by, on a GPU: each head's query and the heads' weights.
+#[derive(Debug)]
+pub struct GpuQueries {
+    heads: Buffer<f32>,
+    weights: Buffer<f32>,
+}
+
 /// Rows each token of a chunk holds on a GPU, `per_token` slots a token, and how many of them.
 #[derive(Clone, Debug)]
 pub struct GpuLists {
@@ -261,9 +268,34 @@ impl<'a> Indexer<'a> {
         )
     }
 
-    /// [`Indexer::pick`] for the tokens of `x` on the GPU of `kernels`, the first at `start`,
-    /// their attention's low-rank queries `low_rank` and their rotations `rotations`, among the
-    /// first `count` rows of the index `keys`. A candidate source also gives the blocks it keeps;
+    /// What the tokens of `x` score index keys by, on the GPU of `kernels`, from their attention's
+    /// low-rank queries `low_rank` and their rotations `rotations`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn queries_on_gpu(
+        &self,
+        kernels: &Kernels,
+        low_rank: &Slice<f32>,
+        x: &Slice<f32>,
+        rotations: &Slice<f32>,
+    ) -> Result<GpuQueries, GpuError> {
+        let gpu = kernels.gpu;
+        let heads = || {
+            let mut heads = self.weights.q_b.apply_on_gpu(gpu, low_rank)?;
+            let (dim, rope) = (self.head_dim, self.rope_dim);
+            kernels.rope_rows(&mut heads, rotations, dim, rope, Turn::Forward)?;
+            kernels.fp4_rows(&mut heads)?;
+            Ok(heads)
+        };
+        let project = || self.weights.proj.apply_on_gpu(gpu, x);
+        let (weights, heads) = gpu.beside(project, heads)?;
+        Ok(GpuQueries { heads, weights })
+    }
+
+    /// [`Indexer::pick`] on the GPU of `kernels` for the tokens of `queries`, the first at `start`, among
+    /// the first `count` rows of the index `keys`. A candidate source also gives the blocks it keeps;
     /// a candidate user picks from the `candidates` the source kept.
     ///
     /// # Errors
@@ -273,33 +305,18 @@ impl<'a> Indexer<'a> {
     /// # Panics
     ///
     /// When a candidate user is given no candidates.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the queries' inputs and the keys"
-    )]
     pub fn pick_on_gpu(
         &self,
         kernels: &Kernels,
-        low_rank: &Slice<f32>,
-        x: &Slice<f32>,
-        rotations: &Slice<f32>,
+        queries: &GpuQueries,
         keys: &Slice<f32>,
         count: usize,
         start: Position,
         candidates: Option<&GpuLists>,
     ) -> Result<(GpuLists, Option<GpuLists>), GpuError> {
         let gpu = kernels.gpu;
-        let tokens = x.len() / self.weights.proj.cols();
-        let mut heads = self.weights.q_b.apply_on_gpu(gpu, low_rank)?;
-        kernels.rope_rows(
-            &mut heads,
-            rotations,
-            self.head_dim,
-            self.rope_dim,
-            Turn::Forward,
-        )?;
-        kernels.fp4_rows(&mut heads)?;
-        let weights = self.weights.proj.apply_on_gpu(gpu, x)?;
+        let GpuQueries { heads, weights } = queries;
+        let tokens = weights.len() / self.weights.proj.rows();
         let source = match (self.role, self.candidates) {
             (config::Indexer::CandidateSource, Some(c)) => Some(c),
             _ => None,
@@ -368,7 +385,7 @@ impl<'a> Indexer<'a> {
             let blocks = Some(blocks);
             kernels.index_pick(scores, seen, blocks, self.top_k, &mut rows, &mut counts)
         };
-        (kernels.index).scores_in_runs(&heads, &weights, keys, shape, seen, pick)?;
+        (kernels.index).scores_in_runs(heads, weights, keys, shape, seen, pick)?;
         Ok((picks, kept))
     }
 
