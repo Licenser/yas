@@ -2849,7 +2849,7 @@ struct OneRow {
 
 // Which of the `count` picks name the matrix that pick `pick` does, in order, into `same`, and how many do, at most
 // `FEW_TOKENS`; none where one before `pick` does.
-// TODO: find them by two votes: with one table of addresses, 0.14 to 0.2 ms a pass less at 2 to 4 tokens (Mistral 5 Nano, A40).
+// TODO: find them by two votes: 0.09 ms a pass less for 2 tokens of the mixed kernel on an A40.
 __device__ __forceinline__ int same_picks(const unsigned* picks, int count, int pick, int (&same)[FEW_TOKENS]) {
     const unsigned named = picks[pick];
     int found = 0;

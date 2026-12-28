@@ -1009,6 +1009,7 @@ __device__ __forceinline__ void add_turn(int n, float (&kept)[HALVINGS][TOKENS],
 
 // As `few_product` for the first `count` of `tokens`, with `lanes` threads to a row, at least 2: each takes the steps
 // of 32 / lanes of a warp's lanes in turn and adds their sums in the order of the warp's shuffles, to the same bits.
+// TODO: walk only the turns a row fills: 0.005 ms a pass less for one token on an A40, 0.014 with one for each shape.
 template <typename Levels, int TOKENS>
 __device__ __forceinline__ void packed_product(const typename Levels::Block* w, const uint8_t* const (&tokens)[TOKENS],
                                                int rows, int cols, int block, int count, int lanes, int& row,

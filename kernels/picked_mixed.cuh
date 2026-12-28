@@ -3,6 +3,7 @@
 #pragma once
 
 #include "matrix.cuh"
+#include "spread.cuh"
 
 // Each place's matrix, its address with its type's place in the crate's `MIXED` in the low two bits, 0 for other types;
 // and the tokens' int8 rows, rotated and plain.
@@ -10,6 +11,20 @@ struct MixedPicks {
     const uint64_t* table;
     const uint8_t* rotated;
     const uint8_t* plain;
+};
+
+// The entries of S2_E8P's grid from the block's shared memory, where `fill` puts them.
+struct SharedNibbles {
+    // Bytes they take, the crate's `NIBBLES`.
+    static constexpr uint32_t BYTES = sizeof(e8p_nibbles);
+    __device__ static uint32_t at(uint32_t entry) { return shared_at<uint32_t>(sizeof(uint32_t) * entry); }
+    __device__ static void fill() {
+#pragma unroll 1
+        for (uint32_t entry = threadIdx.x; entry < BYTES / sizeof(uint32_t); entry += blockDim.x) {
+            shared_at<uint32_t>(sizeof(uint32_t) * entry) = e8p_nibbles[entry];
+        }
+        __syncthreads();
+    }
 };
 
 // As the packed picked kernels, with the decoder of the type of the block's matrix; `ONE` for a single token.
@@ -36,7 +51,8 @@ __device__ __forceinline__ void mixed_products(const MixedPicks& from, const uns
     };
     const int type = matrix & 3;
     if (type == 0) {
-        multiply.template operator()<S2E8PLevels>(from.rotated);
+        SharedNibbles::fill();
+        multiply.template operator()<S2E8PLevelsBy<SharedNibbles>>(from.rotated);
     } else if (type == 1) {
         multiply.template operator()<S3KLevels>(from.rotated);
     } else {

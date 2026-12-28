@@ -1294,6 +1294,11 @@ impl MixedTable {
         (MIXED.into_iter().zip(self.bytes)).filter_map(|(kind, bytes)| Some((kind, bytes?)))
     }
 
+    /// Whether matrices of `kind` are among them.
+    fn has(&self, kind: WeightType) -> bool {
+        self.types().any(|(of, _)| of == kind)
+    }
+
     /// The bytes of its matrix at each place, 0 where that is of another type and a gap counted as one.
     fn at_places(&self) -> impl Iterator<Item = usize> {
         (self.matrices.iter())
@@ -1450,6 +1455,9 @@ const MIXED: [WeightType; 3] = [WeightType::S2_E8P, WeightType::S3_K, WeightType
 
 /// Threads in a block of the mixed picked kernels.
 const MIXED_THREADS: u32 = 128;
+
+/// Bytes of shared memory a block of theirs copies `S2_E8P`'s grid into, the kernels' `SharedNibbles::BYTES`.
+const NIBBLES: u32 = 256 * 4;
 
 /// The kernels' `MixedPicks`: addresses of a [`MixedTable`]'s matrices and of the int8 rows, 0 for none.
 #[repr(C)]
@@ -3152,7 +3160,11 @@ impl Gpu {
         let config = LaunchConfig {
             grid_dim: (blocks, matrices, 1),
             block_dim: (MIXED_THREADS, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: if mixed.has(WeightType::S2_E8P) {
+                NIBBLES
+            } else {
+                0
+            },
         };
         // TODO: multiply a layer's downs in the launch of its gates: 0.10 ms a pass less for one token on an A40.
         let mut launch = self.launcher(function);
