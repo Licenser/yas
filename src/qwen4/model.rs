@@ -1451,15 +1451,11 @@ impl<'a> Model<'a> {
         let Read { x, injections, .. } = self.read_on(streams, &layer.before_mix, forms, None)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), state, start)?;
         let (gpu, k, copies) = (self.gpu, &self.kernels, self.config.hyper.copies);
-        // A few tokens' write goes with their products, unless the experts' read adds it.
+        // The write goes with the products, unless the experts' read adds it.
         let write = Some(gpu::Written::Summed);
         streams.begun = self.begin_read(&layer.before_moe, count, write, router)?;
-        let added = (streams.begun.as_ref()).is_some_and(|begun| match begun.way {
-            Way::Apart => false,
-            // TODO: write a single token's with its products too.
-            Way::Routed => count == 1,
-            _ => true,
-        });
+        let added = (streams.begun.as_ref())
+            .is_some_and(|begun| !matches!(begun.way, Way::Apart | Way::Routed));
         let Injections { rows, from } = &injections;
         match out.matrix_on(gpu).filter(|_| !added) {
             Some(matrix) if count == 1 && k.writes_out(matrix, copies) => {
