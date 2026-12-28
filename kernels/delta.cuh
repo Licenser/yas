@@ -832,6 +832,147 @@ constexpr int STAGE_BYTES = IMAGE_ROWS<U> * (KEY_ROW<D> + MAT_ROW<U>) + 16 * STE
 template <Architecture Arch>
 constexpr int CHUNK_STAGES = Arch::STAGES - 1;
 
+// Brings the inputs of a value head's chunks from `delta_prep` to the stages in `room`, a thread of THREADS its pieces:
+// by copies, or through registers while the one stage is in use; the images only with HOLDS_KEYS, else once it is free.
+template <Architecture Arch, int D, int U, int THREADS, bool HOLDS_KEYS>
+struct ChunkInputs {
+    static constexpr int L = STEPS<U>, ROWS = IMAGE_ROWS<U>, KEY_PIECES = D / 8, MAT_PIECES = L / 8;
+    static constexpr int KEY_ROWS = THREADS / KEY_PIECES, KEYS_EACH = (ROWS * KEY_PIECES + THREADS - 1) / THREADS;
+    static constexpr int MATS_EACH = (ROWS * MAT_PIECES + THREADS - 1) / THREADS;
+    static constexpr int IMAGES = ROWS * KEY_ROW<D>, MATS = ROWS * MAT_ROW<U>;
+    static_assert(THREADS % KEY_PIECES == 0 && L < THREADS, "whole rows of the images at once, and a thread a scalar");
+    const __half *keys, *mats;
+    const float4* scalars;
+    const float2* ends;
+    int key_heads, value_heads, head, thread;
+    unsigned char* room;
+    uint4 held[CHUNK_STAGES<Arch> == 1 ? KEYS_EACH + MATS_EACH + 1 : 1];
+    float2 held_ends;
+
+    // Calls `move` with each of the thread's pieces of chunk `c`: its number, where it goes, where it lies and whether
+    // it is one; and `move_ends` with the places of the chunk's own scalars.
+    __device__ __forceinline__ void each(int c, const auto& move, const auto& move_ends) const {
+        unsigned char* const at = room + c % CHUNK_STAGES<Arch> * STAGE_BYTES<D, U>;
+        const __half* const image = keys + (static_cast<size_t>(c) * key_heads + head % key_heads) * ROWS * D;
+#pragma unroll
+        for (int i = 0; i < KEYS_EACH; ++i) {
+            const int r = i * KEY_ROWS + thread / KEY_PIECES, piece = thread % KEY_PIECES;
+            move(i, at + r * KEY_ROW<D> + piece * 16, image + r * D + piece * 8, r < ROWS);
+        }
+        const size_t own = static_cast<size_t>(c) * value_heads + head;
+        const __half* const mat = mats + own * ROWS * L;
+#pragma unroll
+        for (int i = 0; i < MATS_EACH; ++i) {
+            const int p = i * THREADS + thread;
+            move(KEYS_EACH + i, at + IMAGES + p / MAT_PIECES * MAT_ROW<U> + p % MAT_PIECES * 16, mat + p * 8,
+                 p < ROWS * MAT_PIECES);
+        }
+        move(KEYS_EACH + MATS_EACH, at + IMAGES + MATS + 16 * thread, scalars + own * L + thread, thread < L);
+        if (thread == L) {
+            move_ends(at + IMAGES + MATS + 16 * L, ends + own);
+        }
+    }
+    // Starts to copy chunk `c`'s to its stage.
+    // TODO: time a loop over the rows: Qwen4-35B's 7,168 tokens in 1,499 us for 1,519 on an A40, 3,261 for 3,019 on an RTX 2080 Ti.
+    __device__ __forceinline__ void copy(int c) const {
+        each(
+            c,
+            [](int, unsigned char* to, const void* from, bool on) {
+                if (on) {
+                    Arch::copy_16(to, from, 16);
+                }
+            },
+            [](unsigned char* to, const float2* from) { Arch::copy_8(to, from); });
+    }
+    // `copy` by loops over the pieces: it leaves the walk after a first chunk more registers, and takes 4 to 7% off
+    // `delta_chunks` for every chunk on an A40.
+    __device__ __forceinline__ void copy_in_loops(int c) const {
+        unsigned char* const at = room + c % CHUNK_STAGES<Arch> * STAGE_BYTES<D, U>;
+        const __half* const image = keys + (static_cast<size_t>(c) * key_heads + head % key_heads) * ROWS * D;
+        for (int p = thread; p < ROWS * KEY_PIECES; p += THREADS) {
+            Arch::copy_16(at + p / KEY_PIECES * KEY_ROW<D> + p % KEY_PIECES * 16, image + p * 8, 16);
+        }
+        const size_t own = static_cast<size_t>(c) * value_heads + head;
+        for (int p = thread; p < ROWS * MAT_PIECES; p += THREADS) {
+            Arch::copy_16(at + IMAGES + p / MAT_PIECES * MAT_ROW<U> + p % MAT_PIECES * 16,
+                          mats + own * ROWS * L + p * 8, 16);
+        }
+        if (thread < L) {
+            Arch::copy_16(at + IMAGES + MATS + 16 * thread, scalars + own * L + thread, 16);
+        } else if (thread == L) {
+            Arch::copy_8(at + IMAGES + MATS + 16 * L, ends + own);
+        }
+    }
+    // Whether the `i`-th piece waits in a register.
+    __device__ __forceinline__ static bool holds(int i) { return HOLDS_KEYS || i >= KEYS_EACH; }
+    // Starts to load those of chunk `c` that wait in registers.
+    __device__ __forceinline__ void hold(int c) {
+        each(
+            c,
+            [&](int i, unsigned char*, const void* from, bool on) {
+                if (holds(i)) {
+                    held[i] = on ? *static_cast<const uint4*>(from) : make_uint4(0, 0, 0, 0);
+                }
+            },
+            [&](unsigned char*, const float2* from) { held_ends = *from; });
+    }
+    // Puts chunk `c`'s in its stage, those from registers and the rest.
+    __device__ __forceinline__ void place(int c) const {
+        each(
+            c,
+            [&](int i, unsigned char* to, const void* from, bool on) {
+                if (on && holds(i)) {
+                    *reinterpret_cast<uint4*>(to) = held[i];
+                } else if (on) {
+                    Arch::copy_16(to, from, 16);
+                }
+            },
+            [&](unsigned char* to, const float2*) { *reinterpret_cast<float2*>(to) = held_ends; });
+    }
+};
+
+// Brings a warp's raw value rows of a value head's chunks to `room`, a row a step, by copies or through registers: of
+// each PIECES times 4 floats, 16 / PIECES apart from column `first` on.
+template <Architecture Arch, int V, int U, int PIECES>
+struct ChunkValues {
+    static constexpr int EACH = PIECES * STEPS<U> / 32;
+    const float* values;
+    size_t width;
+    int value_heads, head, tokens, first, lane;
+    float* room;
+    uint4 held[CHUNK_STAGES<Arch> == 1 ? EACH : 1];
+
+    // The lane's `i`-th piece of chunk `c`, or none past the last token.
+    __device__ __forceinline__ const float* piece(int c, int i) const {
+        const int p = 32 * i + lane, step = p / PIECES, t = c * CHUNK<U> + step / U;
+        const float* const row = values + t * width + (step % U * value_heads + head) * V + first;
+        return t < tokens ? row + 16 / PIECES * (p % PIECES) : nullptr;
+    }
+    // Starts to copy chunk `c`'s to `room`.
+    __device__ __forceinline__ void copy(int c) const {
+#pragma unroll
+        for (int i = 0; i < EACH; ++i) {
+            const float* const from = piece(c, i);
+            Arch::copy_16(room + 4 * (32 * i + lane), from ? from : values, from ? 16 : 0);
+        }
+    }
+    // Starts to load chunk `c`'s into registers.
+    __device__ __forceinline__ void hold(int c) {
+#pragma unroll
+        for (int i = 0; i < EACH; ++i) {
+            const float* const from = piece(c, i);
+            held[i] = from ? *reinterpret_cast<const uint4*>(from) : make_uint4(0, 0, 0, 0);
+        }
+    }
+    // Puts those from registers in `room`.
+    __device__ __forceinline__ void place() const {
+#pragma unroll
+        for (int i = 0; i < EACH; ++i) {
+            *reinterpret_cast<uint4*>(room + 4 * (32 * i + lane)) = held[i];
+        }
+    }
+};
+
 // Shared memory of a `delta_chunks` block: its stages, the warps' value channels, and output squares by token and warp.
 template <Architecture Arch, int D, int V, int U>
 constexpr int CHUNKS_BYTES =
@@ -871,33 +1012,8 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
     float* const values = reinterpret_cast<float*>(room + STAGES * STAGE) + warp * L * 16;
     float* const partials = reinterpret_cast<float*>(room + STAGES * STAGE + V * L * 4);
 
-    // Stages chunk `c`'s inputs from `delta_prep`, and this warp's raw value rows of it, a row a step.
-    const auto stage = [&](int c) {
-        unsigned char* const at = room + c % STAGES * STAGE;
-        const __half* const image = keys + (static_cast<size_t>(c) * key_heads + key) * IMAGE_ROWS<U> * D;
-        for (int p = tid; p < IMAGE_ROWS<U> * D / 8; p += THREADS) {
-            Arch::copy_16(at + p / (D / 8) * KEY_ROW<D> + p % (D / 8) * 16, image + p * 8, 16);
-        }
-        const size_t own = static_cast<size_t>(c) * value_heads + head;
-        for (int p = tid; p < IMAGE_ROWS<U> * L / 8; p += THREADS) {
-            Arch::copy_16(at + KEYS + p / (L / 8) * MAT_ROW<U> + p % (L / 8) * 16,
-                          mats + own * IMAGE_ROWS<U> * L + p * 8, 16);
-        }
-        if (tid < L) {
-            Arch::copy_16(at + KEYS + MATS + 16 * tid, scalars + own * L + tid, 16);
-        } else if (tid == L) {
-            Arch::copy_8(at + KEYS + MATS + 16 * L, ends + own);
-        }
-    };
-    const auto stage_values = [&](int c) {
-        for (int p = lane; p < 4 * L; p += 32) {
-            const int step = p / 4, t = c * C + step / U;
-            const bool on = t < tokens;
-            const float* const from =
-                values_in + (on ? t : 0) * value_width + (step % U * value_heads + head) * V + 16 * warp;
-            Arch::copy_16(values + 4 * p, from + 4 * (p % 4), on ? 16 : 0);
-        }
-    };
+    ChunkInputs<Arch, D, U, THREADS, false> inputs{keys, mats, scalars, ends, key_heads, value_heads, head, tid, room};
+    ChunkValues<Arch, V, U, 4> rows{values_in, value_width, value_heads, head, tokens, 16 * warp, lane, values};
 
     float m[TILES][4];
     {
@@ -927,8 +1043,8 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
     }
     const float* const norms = norm + (GATE == Gate::FIRST ? head * V : 0);
     const float scale[2] = {norms[columns[0]], norms[columns[1]]};
-    stage(0);
-    stage_values(0);
+    inputs.copy_in_loops(0);
+    rows.copy(0);
     Arch::copies_grouped();
 
     for (int c = 0; c < chunks; ++c) {
@@ -938,8 +1054,16 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
         Arch::copies_landed();
         __syncthreads();
         const float2 own = *reinterpret_cast<const float2*>(at + KEYS + MATS + 16 * L);
-        if (STAGES > 1 && c + 1 < chunks) {
-            stage(c + 1);
+        // Where there is one stage, the next chunk's rows are loaded into registers while it is read.
+        // TODO: written out in the walk, the same steps take Flash-Next's 7,168 tokens in 2,398 us for 2,478 (RTX 2080 Ti).
+        const bool next = c + 1 < chunks;
+        if (next) {
+            if constexpr (STAGES > 1) {
+                inputs.copy_in_loops(c + 1);
+            } else {
+                inputs.hold(c + 1);
+                rows.hold(c + 1);
+            }
         }
         // The output gates of the lane's outputs, read at the chunk's end.
         float z[C / 8][4];
@@ -995,8 +1119,12 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
             }
         }
         __syncwarp();
-        if (c + 1 < chunks) {
-            stage_values(c + 1);
+        if (next) {
+            if constexpr (STAGES > 1) {
+                rows.copy(c + 1);
+            } else {
+                rows.place();
+            }
         }
         Arch::copies_grouped();
 
@@ -1200,9 +1328,9 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
                 }
             }
         }
-        if (STAGES == 1 && c + 1 < chunks) {
+        if (STAGES == 1 && next) {
             __syncthreads();
-            stage(c + 1);
+            inputs.place(c + 1);
         }
     }
 
@@ -1568,26 +1696,6 @@ __device__ __forceinline__ uint32_t last_posted(Posted* sums, int head, int valu
     return static_cast<int32_t>(even - odd) > 0 ? even : odd;
 }
 
-// Stages the `ROWS` rows of `WIDTH` f16 at `from` to rows `APART` bytes apart at `to`, a thread of the `THREADS`
-// 16 bytes of every row that many threads stage at once.
-// TODO: time a loop over the rows: Qwen4-35B's 7,168 tokens in 1,499 us for 1,519 on an A40, 3,261 for 3,019 on an RTX 2080 Ti.
-template <Architecture Arch, int ROWS, int WIDTH, int APART, int THREADS>
-__device__ __forceinline__ void stage_rows(unsigned char* to, const __half* from) {
-    constexpr int PIECES = WIDTH / 8, AT_ONCE = THREADS / PIECES;
-    const int row = threadIdx.x / PIECES, piece = threadIdx.x % PIECES;
-    if (row >= AT_ONCE) {
-        return;
-    }
-    to += row * APART + piece * 16;
-    from += row * WIDTH + piece * 8;
-#pragma unroll
-    for (int r = 0; r < ROWS; r += AT_ONCE) {
-        if (r + row < ROWS) {
-            Arch::copy_16(to + r * APART, from + r * WIDTH, 16);
-        }
-    }
-}
-
 // A sequence's tokens in chunks as `delta_chunks` takes them, to its bits, for a net that gates last: a block takes
 // COLUMNS of a value head's columns, a warp 8, and each chunk the head's blocks norm its outputs by the sums they post.
 template <Architecture Arch, int D, int V, int U, int K, int COLUMNS>
@@ -1617,28 +1725,8 @@ __device__ __forceinline__ void delta_walk(const float* __restrict__ queries, co
     float2* const halves_of = reinterpret_cast<float2*>(room + STAGES * STAGE + COLUMNS * L * 4) + warp / 2 * C * 2;
     float* const mosts = reinterpret_cast<float*>(room + STAGES * STAGE + COLUMNS * L * 4 + COLUMNS / 16 * C * 16);
 
-    // Stages chunk `c`'s inputs from `delta_prep`, and this warp's raw value rows of it, a row a step.
-    const auto stage = [&](int c) {
-        unsigned char* const at = room + c % STAGES * STAGE;
-        const __half* const image = keys + (static_cast<size_t>(c) * key_heads + key) * IMAGE_ROWS<U> * D;
-        stage_rows<Arch, IMAGE_ROWS<U>, D, KEY_ROW<D>, THREADS>(at, image);
-        const size_t own = static_cast<size_t>(c) * value_heads + head;
-        stage_rows<Arch, IMAGE_ROWS<U>, L, MAT_ROW<U>, THREADS>(at + IMAGES, mats + own * IMAGE_ROWS<U> * L);
-        if (tid < L) {
-            Arch::copy_16(at + IMAGES + MATS + 16 * tid, scalars + own * L + tid, 16);
-        } else if (tid == L) {
-            Arch::copy_8(at + IMAGES + MATS + 16 * L, ends + own);
-        }
-    };
-    const auto stage_values = [&](int c) {
-        for (int p = lane; p < 2 * L; p += 32) {
-            const int step = p / 2, t = c * C + step / U;
-            const bool on = t < tokens;
-            const float* const from =
-                values_in + (on ? t : 0) * value_width + (step % U * value_heads + head) * V + column0;
-            Arch::copy_16(values + 4 * p, from + 8 * (p % 2), on ? 16 : 0);
-        }
-    };
+    ChunkInputs<Arch, D, U, THREADS, true> inputs{keys, mats, scalars, ends, key_heads, value_heads, head, tid, room};
+    ChunkValues<Arch, V, U, 2> rows{values_in, value_width, value_heads, head, tokens, column0, lane, values};
     // Shows the warp's magnitude `most` of kind `kind` to its pair, whose larger one `larger` gives a barrier later.
     const auto show = [&](int kind, float most) {
         if (lane == 0) {
@@ -1671,8 +1759,8 @@ __device__ __forceinline__ void delta_walk(const float* __restrict__ queries, co
     }
     const float scale[2] = {norm[two], norm[two + 1]};
     const uint32_t before = last_posted<V, U>(sums, head, value_heads, first);
-    stage(0);
-    stage_values(0);
+    inputs.copy_in_loops(0);
+    rows.copy(0);
     Arch::copies_grouped();
 
     for (int c = 0; c < chunks; ++c) {
@@ -1684,8 +1772,15 @@ __device__ __forceinline__ void delta_walk(const float* __restrict__ queries, co
         Arch::copies_landed();
         __syncthreads();
         const int es = scale_for(larger(0, m_most));
-        if (STAGES > 1 && c + 1 < chunks) {
-            stage(c + 1);
+        // Where there is one stage, the next chunk's rows are loaded into registers while it is read.
+        // TODO: find what 24 tokens pay for it: 22.9 us for 21.9 without, 48 tokens 36.8 for 36.3 (Qwen4-35B, RTX 2080 Ti).
+        const bool next = c + 1 < chunks;
+        if (next) {
+            if constexpr (STAGES > 1) {
+                inputs.copy(c + 1);
+            } else {
+                rows.hold(c + 1);
+            }
         }
 
         // The values convolved in place, then read in the layout of the products.
@@ -1733,8 +1828,12 @@ __device__ __forceinline__ void delta_walk(const float* __restrict__ queries, co
             }
         }
         __syncwarp();
-        if (c + 1 < chunks) {
-            stage_values(c + 1);
+        if (next) {
+            if constexpr (STAGES > 1) {
+                rows.copy(c + 1);
+            } else {
+                rows.place();
+            }
         }
         Arch::copies_grouped();
 
@@ -1750,6 +1849,9 @@ __device__ __forceinline__ void delta_walk(const float* __restrict__ queries, co
         }
         float qs[C / 16][4], d[L / 16][4];
         const float d_most = chunk_reads<Arch, D, U>(m, at, es, v, joint, qs, d);
+        if (STAGES == 1 && next) {
+            inputs.hold(c + 1);
+        }
 
         // Each token's squares summed over the pair's 16 columns: those 8 apart, then 4, 2 and 1 apart.
         float squares[C / 16][4];
@@ -1802,10 +1904,9 @@ __device__ __forceinline__ void delta_walk(const float* __restrict__ queries, co
                 }
             }
         }
-        // TODO: load it into registers meanwhile, here and in `delta_chunks`: 1,024 tokens in 535 us for 578 (Qwen4-35B, 2080 Ti).
-        if (STAGES == 1 && c + 1 < chunks) {
+        if (STAGES == 1 && next) {
             __syncthreads();
-            stage(c + 1);
+            inputs.place(c + 1);
         }
     }
 
@@ -1847,65 +1948,15 @@ __device__ __forceinline__ void delta_helped(
 
     if (threadIdx.x / 32 >= WARPS) {
         const int helper = threadIdx.x - THREADS;
-        // The thread's pieces of a chunk's inputs from `delta_prep`: `fetch` starts the copy of chunk `c`'s to its
-        // stage, or where there is one stage holds them in registers until `place` puts them there.
-        constexpr int KEY_PIECES = D / 8, MAT_PIECES = L / 8, KEY_ROWS = THREADS / KEY_PIECES;
-        constexpr int KEYS_EACH = (IMAGE_ROWS<U> * KEY_PIECES + THREADS - 1) / THREADS;
-        constexpr int MATS_EACH = (IMAGE_ROWS<U> * MAT_PIECES + THREADS - 1) / THREADS;
-        static_assert(THREADS % KEY_PIECES == 0, "whole rows of the images at once");
-        uint4 fetched[STAGES == 1 ? KEYS_EACH + MATS_EACH + 1 : 1];
-        float2 fetched_ends = {};
-        const auto pieces = [&](int c, const auto& move, const auto& move_ends) {
-            unsigned char* const at = room + c % STAGES * STAGE;
-            const __half* const image = keys + (static_cast<size_t>(c) * key_heads + key) * IMAGE_ROWS<U> * D;
-#pragma unroll
-            for (int i = 0; i < KEYS_EACH; ++i) {
-                const int r = i * KEY_ROWS + helper / KEY_PIECES, piece = helper % KEY_PIECES;
-                move(i, at + r * KEY_ROW<D> + piece * 16, image + r * D + piece * 8, r < IMAGE_ROWS<U>);
-            }
-            const size_t own = static_cast<size_t>(c) * value_heads + head;
-            const __half* const mat = mats + own * IMAGE_ROWS<U> * L;
-#pragma unroll
-            for (int i = 0; i < MATS_EACH; ++i) {
-                const int p = i * THREADS + helper;
-                move(KEYS_EACH + i, at + IMAGES + p / MAT_PIECES * MAT_ROW<U> + p % MAT_PIECES * 16, mat + p * 8,
-                     p < IMAGE_ROWS<U> * MAT_PIECES);
-            }
-            move(KEYS_EACH + MATS_EACH, at + IMAGES + MATS + 16 * helper, scalars + own * L + helper, helper < L);
-            if (helper == L) {
-                move_ends(at + IMAGES + MATS + 16 * L, ends + own);
-            }
-        };
+        // Where there is one stage, a chunk's inputs wait in registers for it.
+        ChunkInputs<Arch, D, U, THREADS, true> inputs{keys,        mats, scalars, ends, key_heads,
+                                                      value_heads, head, helper,  room};
         const auto fetch = [&](int c) {
             if constexpr (STAGES > 1) {
-                pieces(
-                    c,
-                    [&](int, unsigned char* to, const void* from, bool on) {
-                        if (on) {
-                            Arch::copy_16(to, from, 16);
-                        }
-                    },
-                    [&](unsigned char* to, const float2* from) { Arch::copy_8(to, from); });
+                inputs.copy(c);
                 Arch::copies_grouped();
             } else {
-                pieces(
-                    c,
-                    [&](int i, unsigned char*, const void* from, bool on) {
-                        fetched[i] = on ? *static_cast<const uint4*>(from) : make_uint4(0, 0, 0, 0);
-                    },
-                    [&](unsigned char*, const float2* from) { fetched_ends = *from; });
-            }
-        };
-        const auto place = [&](int c) {
-            if constexpr (STAGES == 1) {
-                pieces(
-                    c,
-                    [&](int i, unsigned char* to, const void*, bool on) {
-                        if (on) {
-                            *reinterpret_cast<uint4*>(to) = fetched[i];
-                        }
-                    },
-                    [&](unsigned char* to, const float2*) { *reinterpret_cast<float2*>(to) = fetched_ends; });
+                inputs.hold(c);
             }
         };
 
@@ -2028,7 +2079,7 @@ __device__ __forceinline__ void delta_helped(
         convolve();
         put_values();
         if (STAGES == 1) {
-            place(0);
+            inputs.place(0);
         }
         for (int c = 0; c <= chunks; ++c) {
             Arch::copies_landed();
@@ -2056,7 +2107,7 @@ __device__ __forceinline__ void delta_helped(
             }
             if (STAGES == 1 && next) {
                 __syncthreads();
-                place(c + 1);
+                inputs.place(c + 1);
             }
         }
         return;

@@ -3973,6 +3973,7 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
                 }
             }
         }
+        // TODO: stage a block's weights once for both its halves: 4 to 25% less for DeepSeek's experts (RTX 2080 Ti).
         if (RING == 1 && step + 1 < steps) {
             __syncthreads();
             stage(step + 1);

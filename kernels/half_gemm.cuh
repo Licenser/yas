@@ -94,6 +94,7 @@ __device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x,
         fragments(0, 0, 0);
     }
     for (int step = 0, slot = 0; step < steps; ++step) {
+        // TODO: hold the next step's tiles in registers where copies wait: the tokens' alone 4% less to 5% more, both 8% less to 23% more, by shape (RTX 2080 Ti).
         if (step + GEMM_STAGES - 1 < steps) {
             stage(step + GEMM_STAGES - 1);
         }

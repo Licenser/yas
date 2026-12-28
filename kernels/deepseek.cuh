@@ -1244,6 +1244,7 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
         // Each pass: tile j, its scores, their softmax, then its values.
 #pragma unroll 1
         for (int j = 0; j * A::T < n; j++) {
+            // TODO: hold the next 4-bit rows in registers: 256 tokens 2% less over 640 keys, 3% more over 200 (RTX 2080 Ti).
             const int here = n - j * A::T;
             __syncthreads();
             a.store_fours(tile(j), a.load_keys(tile(j), keys, compressed, own, ahead, here));
