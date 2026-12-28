@@ -8,7 +8,7 @@ use super::ampere::{ATTEND_SHARED, DECODED_SHARED};
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads,
+    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -141,6 +141,10 @@ impl Backend for Ada {
 
     fn qwen4(&self) -> Qwen4 {
         Ampere.qwen4()
+    }
+
+    fn vision(&self) -> Vision {
+        Ampere.vision()
     }
 
     fn fp8(&self) -> Option<Fp8> {

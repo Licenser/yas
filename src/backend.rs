@@ -129,6 +129,9 @@ pub(crate) trait Backend: Sync {
     /// The kernels only `Qwen4` runs.
     fn qwen4(&self) -> Qwen4;
 
+    /// The kernels of an image encoder.
+    fn vision(&self) -> Vision;
+
     /// The products of matrices and tokens rounded to FP8, in place of those in f16, where the architecture has them.
     fn fp8(&self) -> Option<Fp8>;
 
@@ -577,6 +580,18 @@ group! {
         add_gated,
         ple_conv,
         ple_history,
+    }
+}
+
+group! {
+    /// The kernels of `kernels/vision.cuh`.
+    Vision in vision {
+        finish_rows,
+        add_places,
+        turn_heads,
+        attend_patches_64,
+        attend_patches_80,
+        attend_patches_128,
     }
 }
 

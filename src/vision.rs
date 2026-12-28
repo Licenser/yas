@@ -5,8 +5,10 @@ pub mod config;
 mod cpu;
 #[cfg(test)]
 pub(crate) mod fixture;
+pub mod gpu;
 pub mod patches;
 pub mod picture;
+mod places;
 mod resize;
 #[cfg(test)]
 mod tests;

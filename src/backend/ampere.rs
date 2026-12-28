@@ -4,9 +4,9 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped,
     IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, ScoreBlock, Stq, TileForm, Warps,
-    WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order,
-    kib, levels, reads, rotated, row_and_tiles, squared, wider, write_reads,
+    Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, ScoreBlock, Stq, TileForm, Vision,
+    Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows,
+    in_order, kib, levels, reads, rotated, row_and_tiles, squared, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -478,6 +478,10 @@ macro_rules! forms {
 
             fn qwen4(&self) -> Qwen4 {
                 Qwen4::$group
+            }
+
+            fn vision(&self) -> Vision {
+                Vision::$group
             }
 
             fn fp8(&self) -> Option<Fp8> {

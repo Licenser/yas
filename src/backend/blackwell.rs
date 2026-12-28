@@ -8,7 +8,7 @@ use super::ampere::OnBlackwell as Forms;
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Warps, WriteReads,
+    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -129,6 +129,11 @@ impl Backend for Blackwell {
 
     fn qwen4(&self) -> Qwen4 {
         Forms.qwen4()
+    }
+
+    fn vision(&self) -> Vision {
+        // TODO: time Ampere's tiles of patches on a Blackwell card.
+        Forms.vision()
     }
 
     fn fp8(&self) -> Option<Fp8> {
