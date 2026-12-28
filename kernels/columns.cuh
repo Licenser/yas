@@ -528,6 +528,7 @@ struct ColumnRead {
     }
 };
 
+// TODO: kernels for two tokens alone, for yas to time: 1.6 to 6.6% less at 2048 columns on both cards, 1.2% less to 1.5% more at 2560 on an A40.
 // Up to PERSIST_TOKENS tokens' hyper reads after the `write` that waits, by columns, with the bits, the arguments and the
 // outputs of hyper_read_persistent; `room` is what ColumnRoom shares out.
 template <typename Arch, typename Down, typename Up, int COPIES, int DIM, int RANK, bool APART,

@@ -19,10 +19,16 @@ HYPER_READ_PERSISTENT(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, 1, _apart)
 
-// Those of Qwen3.8-Flash-Next's streams, of one token and of a few, that add a write first, of 10 experts a token.
+// Those of two tokens.
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, 2, _two)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, 2, _apart_two)
+
+// Those of Qwen3.8-Flash-Next's streams, of one token, of two and of a few, that add a write first, of 10 experts a token.
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, 1, 10, )
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, 2, 10, _two)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, 10, _few)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, 1, 10, _apart)
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, 2, 10, _apart_two)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, 10, _apart_few)
 
 // Reads of a few tokens of both models' streams by columns, and those of Flash-Next's that add a write first.

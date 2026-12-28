@@ -299,6 +299,7 @@ macro_rules! opencl_backend {
                 const {
                     &[
                         // TODO: port the reads by columns of `kernels/columns.cuh`, which multiply on Xe2's matrix engine.
+                        // TODO: kernels for two tokens alone, as CUDA's: a read of 2 in 11.14 us for 11.44 on an A40 (Qwen4-35B).
                         reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one few routed),
                         reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one few routed),
                         reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one few routed),

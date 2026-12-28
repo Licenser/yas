@@ -65,20 +65,23 @@ impl Kernels<'_> {
         let Reading {
             shape, up, write, ..
         } = reading;
-        let (one, few, columns) = if let Some(write) = write {
+        let (one, two, few, columns) = if let Some(write) = write {
             let reads = self.write_reads_through(up, shape)?;
             if matches!(write, Written::Parts(picks) if picks != reads.picks) {
                 return None;
             }
-            (Some(&reads.one), &reads.few, reads.columns.as_ref())
+            let columns = reads.columns.as_ref();
+            (Some(&reads.one), reads.two.as_ref(), &reads.few, columns)
         } else {
             let reads = self.reads_through(up, shape)?;
-            (reads.one.as_ref(), &reads.few, reads.columns.as_ref())
+            let columns = reads.columns.as_ref();
+            (reads.one.as_ref(), reads.two.as_ref(), &reads.few, columns)
         };
         let function = match (sharing, tokens) {
             (Sharing::Rows, 1) => one?,
             (Sharing::Rows, 2..=PERSIST_TOKENS) => few,
-            (Sharing::RowsInTwos, 2..=PERSIST_TOKENS) if !shape.floats() => few,
+            (Sharing::RowsInTwos, 2) if !shape.floats() => two.unwrap_or(few),
+            (Sharing::RowsInTwos, 3..=PERSIST_TOKENS) if !shape.floats() => few,
             (Sharing::Columns, 1..=PERSIST_TOKENS) => &columns?.kernel,
             _ => return None,
         };

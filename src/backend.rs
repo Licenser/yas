@@ -727,6 +727,8 @@ group! {
 pub(crate) struct Reads<K = Entry> {
     /// A single token, where there is a kernel for one.
     pub(crate) one: Option<K>,
+    /// Two tokens, where there is a kernel for two alone.
+    pub(crate) two: Option<K>,
     /// Up to 8 tokens.
     pub(crate) few: K,
     /// The fewest tokens that they read before launches of a step each do until yas has timed both.
@@ -749,6 +751,7 @@ impl Reads {
     ) -> Result<Reads<L>, E> {
         Ok(Reads {
             one: self.one.map(&one).transpose()?,
+            two: self.two.map(&few).transpose()?,
             few: few(self.few)?,
             begins: self.begins,
             columns: self.columns.map(|columns| columns.load(&few)).transpose()?,
@@ -786,6 +789,8 @@ impl ByColumns {
 pub(crate) struct WriteReads<K = Entry> {
     /// A single token.
     pub(crate) one: K,
+    /// Two tokens, where there is a kernel for two alone.
+    pub(crate) two: Option<K>,
     /// Up to 8 tokens.
     pub(crate) few: K,
     /// The same by columns.
@@ -807,6 +812,7 @@ impl WriteReads {
     ) -> Result<WriteReads<L>, E> {
         Ok(WriteReads {
             one: load(self.one)?,
+            two: self.two.map(&load).transpose()?,
             few: load(self.few)?,
             columns: self
                 .columns
@@ -933,9 +939,18 @@ macro_rules! by_columns {
 
 /// A row of [`Backend::write_reads`]: the types of the down and the up projection, the shape, the
 /// picked experts a token, the fewest tokens of a summed output and of one in parts that the launch is
-/// for, and those that its kernel by columns takes, where there is one.
+/// for, `two` where a kernel takes two tokens alone, and those that its kernel by columns takes, where
+/// there is one.
 macro_rules! write_reads {
-    ($qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $picks:literal, $summed:expr, $parts:expr $(; columns from $from:literal)?) => {
+    (@ $qwen4:ident $name:ident two) => {
+        pastey::paste! {
+            Some($qwen4::[<$name _TWO>])
+        }
+    };
+    (@ $qwen4:ident $name:ident) => {
+        None
+    };
+    ($qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, $picks:literal, $summed:expr, $parts:expr $(, $two:ident)? $(; columns from $from:literal)?) => {
         pastey::paste! {
             (
                 crate::backend::ReadShape {
@@ -948,6 +963,7 @@ macro_rules! write_reads {
                 crate::quant::WeightType::$up,
                 crate::backend::WriteReads {
                     one: $qwen4::[<HYPER_WRITE_READ_ $down _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)?>],
+                    two: crate::backend::write_reads!(@ $qwen4 [<HYPER_WRITE_READ_ $down _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)?>] $($two)?),
                     few: $qwen4::[<HYPER_WRITE_READ_ $down _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)? _FEW>],
                     columns: crate::backend::by_columns!($qwen4 HYPER_WRITE_READ_COLUMNS, $down $up, $copies $dim $rank $($apart)?; $($from)?),
                     picks: $picks,
@@ -1008,6 +1024,7 @@ macro_rules! reads {
         pastey::paste! {
             crate::backend::Reads {
                 one: None,
+                two: None,
                 begins: crate::tokens::TokenCount(2),
                 few: $qwen4::[<HYPER_READ_PERSISTENT_ $down _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)? _FEW>],
                 columns: None,
@@ -1016,16 +1033,7 @@ macro_rules! reads {
             }
         }
     };
-    (@ $qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, one few) => {
-        pastey::paste! {
-            crate::backend::Reads {
-                one: Some($qwen4::[<HYPER_READ_PERSISTENT_ $down _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)?>]),
-                begins: crate::tokens::TokenCount(1),
-                ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank $($apart)?, few)
-            }
-        }
-    };
-    (@ $qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal, one few routed $(, $few:expr)?) => {
+    (@ $qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal, few routed $(, $few:expr)?) => {
         pastey::paste! {
             crate::backend::Reads {
                 routed: Some(crate::backend::RoutedReads {
@@ -1033,7 +1041,24 @@ macro_rules! reads {
                     bf16: $qwen4::[<HYPER_READ_ROUTED_ $down _ $up _ $copies _ $dim _ $rank _256_8_BF16>],
                     few: crate::backend::reads!(@ few $($few)?),
                 }),
-                ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank, one few)
+                ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank, few)
+            }
+        }
+    };
+    (@ $qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, two $($form:ident)+ $(, $few:expr)?) => {
+        pastey::paste! {
+            crate::backend::Reads {
+                two: Some($qwen4::[<HYPER_READ_PERSISTENT_ $down _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)? _TWO>]),
+                ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank $($apart)?, $($form)+ $(, $few)?)
+            }
+        }
+    };
+    (@ $qwen4:ident, $down:ident $up:ident, $copies:literal $dim:literal $rank:literal $($apart:ident)?, one $($form:ident)+ $(, $few:expr)?) => {
+        pastey::paste! {
+            crate::backend::Reads {
+                one: Some($qwen4::[<HYPER_READ_PERSISTENT_ $down _ $up _ $copies _ $dim _ $rank $(_ $apart:upper)?>]),
+                begins: crate::tokens::TokenCount(1),
+                ..crate::backend::reads!(@ $qwen4, $down $up, $copies $dim $rank $($apart)?, $($form)+ $(, $few)?)
             }
         }
     };

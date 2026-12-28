@@ -42,6 +42,7 @@ struct StreamShared {
 // `projected`, and from the first rows' clusters the streams' norm factors. A block norms and rounds its share of the
 // streams, each thread multiplies 64 columns of a row, and the blocks share out the rows whose dots they add up.
 // TODO: norms' sums and dots of streams through bf16 matrices, whose lanes add a stream after another.
+// TODO: kernels for two tokens alone, for yas to time, as Ampere's: a read by rows in 11.14 us for 11.44 there (A40, Qwen4-35B).
 // TODO: route the tokens in `hyper_mix_few` too, as Ampere's routed read does: 6.68 ms a token for 6.74 there (A40).
 template <Architecture Arch, typename Down, int COPIES, int DIM, int PICKS>
 __device__ __forceinline__ void hyper_down_in_cluster(const float* __restrict__ weight,

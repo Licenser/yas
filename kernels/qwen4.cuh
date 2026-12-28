@@ -365,11 +365,12 @@ struct Handing {
 constexpr int PROJECTED_COPIES = 8, ROW_COPIES = 2;
 
 // The handing of a read of streams of `dim` for at most `most` tokens through `Up`, `joined` to the write before it, by
-// an A40's timings and a 2080 Ti's for a few tokens of 2048. A few tokens' rows of 2560 leave no registers for copies.
+// an A40's timings and a 2080 Ti's for two tokens and a few of 2048. The rows of more tokens than two leave no registers
+// for copies at 2560.
 template <typename Up>
 __host__ __device__ constexpr Handing handing(int dim, bool apart, bool joined, int most) {
     const bool bytes = std::is_same_v<Up, Q8_0Levels>;
-    if (most > 1 && (dim > 2048 || (joined && bytes))) {
+    if (most > 2 && (dim > 2048 || (joined && bytes))) {
         return {1, 1, false};
     }
     return {PROJECTED_COPIES, ROW_COPIES, most > 1 || !bytes || (dim > 2048 && !apart)};
@@ -653,6 +654,7 @@ constexpr int PERSIST_ROUND = 4;
 // a round's int8 rows, the steps of the sums of `Down`'s rows, and what the mix reads.
 template <typename Down, int COPIES, int DIM, int RANK, int MOST>
 struct FewShared {
+    static constexpr int TOKENS = MOST;
     // The pieces of 16 bytes of a token's levels and scales, and those of its sums where `Down` has minimums.
     static constexpr int LEVELS = COPIES * DIM / 16, HELD = LEVELS + COPIES * DIM / 128;
     static constexpr int SUMS = read_chunks<Down>(COPIES * DIM) - HELD, WARPS = persist_warps(COPIES, RANK);
@@ -697,7 +699,7 @@ __device__ __forceinline__ void persist_down_few(const typename Down::Block* __r
     float d[64 / Down::SCALE], m[64 / Down::SCALE];
     // Unrolled, so that no state of a loop takes registers from the decoded row, which all rounds use.
 #pragma unroll
-    for (int first = 0; first < PERSIST_TOKENS && first < tokens; first += ROUND) {
+    for (int first = 0; first < Shared::TOKENS && first < tokens; first += ROUND) {
         const int count = min(ROUND, tokens - first), chunks = count * CHUNKS;
         // Each block starts at its own chunk of the rows, spreading the blocks' first reads over the L2.
         const int start = count * (37 * b % CHUNKS);
@@ -1002,7 +1004,8 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
     constexpr int RUNS = DIM / (32 * NORM_WARPS);
     static_assert(!Write::ADDS || MOST <= WARPS - RUNS, "warps for the tokens beside those for a write's runs");
     unsigned sense = threadIdx.x == WAITER ? barrier_sense(arrived) : 0u;
-    tokens = MOST == 1 ? 1 : tokens;
+    tokens = MOST <= 2 ? MOST : tokens;
+    round = MOST == 2 ? 2 : round;
     // Warp `copy + COPIES turn` holds a column of stream `copy` of every TURNS-th token from `turn` on; before a write,
     // whose column of the output all streams take, warp t holds one of each of token t's streams.
     constexpr int TURNS = WARPS / COPIES < MOST ? WARPS / COPIES : MOST, EACH = (MOST + TURNS - 1) / TURNS;
@@ -1171,31 +1174,42 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* streams,
             WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});                               \
     }
 
-// TODO: kernels for at most 2 tokens, for yas to time: a read of 2 in 13.81 us for 14.27 on an A40 (Qwen4-35B).
-// Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a few tokens.
+// Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for two tokens and for a few.
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, 2, _two)
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, 2, _two)
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 2, _two)
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q4_k, Q4KLevels, q4_k, Q4KLevels, 4, 2048, 256, false, 2, _two)
 HYPER_READ_PERSISTENT(q4_k, Q4KLevels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, false, 2, _two)
 HYPER_READ_PERSISTENT(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 2, _two)
 HYPER_READ_PERSISTENT(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, _few)
 
 // Qwen3.8-Flash-Next's: 4 copies of 2560, through a bottleneck of 320, their injections in `down` or apart.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, PERSIST_TOKENS, _apart_few)
 
-// The reads of one token and of a few that add a write first: Qwen4-35B-A3B's, 8 experts a token.
+// The reads of one token, of two and of a few that add a write first: Qwen4-35B-A3B's, 8 experts a token.
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, 2, 8, _two)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 2, 8, _two)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, 2, 8, _two)
 HYPER_WRITE_READ(q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 HYPER_WRITE_READ(q4_k, Q4KLevels, q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q4_k, Q4KLevels, q4_k, Q4KLevels, 4, 2048, 256, false, 2, 8, _two)
 HYPER_WRITE_READ(q4_k, Q4KLevels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, false, 2, 8, _two)
 HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q4_k, Q4KLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 1, 8, )
+HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 2, 8, _two)
 HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 
 // The most shared memory a block of a token's read through bf16 matrices takes, in bytes, and what one of a few tokens'
@@ -1506,6 +1520,7 @@ __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ stre
     }
 }
 
+// TODO: kernels for two tokens alone: a read of 2048 columns in 27.96 us for 29.08 on an RTX 2080 Ti, 20.94 for 21.15 on an A40.
 // A read of up to PERSIST_TOKENS tokens through bf16 `down` and `up`, each with hyper_read_floats' bits. The blocks norm
 // their columns into `x`, from which each stages all of them; a thread multiplies 2 neighbours of every 32 columns of a
 // token with ROWS rows of `down`, and a token's bottleneck with FEW_ROWS of `up`.

@@ -525,12 +525,12 @@ impl Backend for Turing {
     fn write_reads(&self) -> &'static [(ReadShape, WeightType, WriteReads)] {
         const {
             &[
-                write_reads!(qwen4, Q8_0 Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 3),
-                write_reads!(qwen4, Q8_0 Q6_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 3),
-                write_reads!(qwen4, Q8_0 Q8_0, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 2),
-                write_reads!(qwen4, Q4_K Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 3),
-                write_reads!(qwen4, Q6_K Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 4),
-                write_reads!(qwen4, Q6_K Q6_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)); columns from 4),
+                write_reads!(qwen4, Q8_0 Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)), two; columns from 3),
+                write_reads!(qwen4, Q8_0 Q6_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)), two; columns from 3),
+                write_reads!(qwen4, Q8_0 Q8_0, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)), two; columns from 2),
+                write_reads!(qwen4, Q4_K Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)), two; columns from 3),
+                write_reads!(qwen4, Q6_K Q4_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)), two; columns from 4),
+                write_reads!(qwen4, Q6_K Q6_K, 4 2048 256, 8, Some(TokenCount(2)), Some(TokenCount(2)), two; columns from 4),
             ]
         }
     }
@@ -552,12 +552,12 @@ impl Backend for Turing {
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
         const {
             &[
-                reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one few; from 2; columns from 3),
-                reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one few; from 2; columns from 2),
-                reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one few; from 2; columns from 2),
-                reads!(qwen4, Q4_K Q4_K, 4 2048 256, one few; from 2; columns from 3),
-                reads!(qwen4, Q6_K Q4_K, 4 2048 256, one few; from 2; columns from 4),
-                reads!(qwen4, Q6_K Q6_K, 4 2048 256, one few; from 2; columns from 4),
+                reads!(qwen4, Q8_0 Q4_K, 4 2048 256, one two few; from 2; columns from 3),
+                reads!(qwen4, Q8_0 Q6_K, 4 2048 256, one two few; from 2; columns from 2),
+                reads!(qwen4, Q8_0 Q8_0, 4 2048 256, one two few; from 2; columns from 2),
+                reads!(qwen4, Q4_K Q4_K, 4 2048 256, one two few; from 2; columns from 3),
+                reads!(qwen4, Q6_K Q4_K, 4 2048 256, one two few; from 2; columns from 4),
+                reads!(qwen4, Q6_K Q6_K, 4 2048 256, one two few; from 2; columns from 4),
                 // TODO: take Q5_K projections, ups finer than their downs, and K-quants of 2560 columns too.
                 reads!(qwen4, Q8_0 Q8_0, 4 2560 320, few),
                 reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, few),
