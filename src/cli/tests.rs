@@ -35,6 +35,17 @@ fn only_this_machine_is_served_unless_asked() {
     assert!(ip(&["--host", "0.0.0.0"]).is_unspecified());
 }
 
+/// The user has to know nothing of the GPUs to have all of them used.
+#[test]
+fn every_gpu_is_used_unless_some_are_named() {
+    let cards = |args: &[&str]| {
+        let args = ["yas", "run"].iter().chain(args);
+        options(Cli::try_parse_from(args).unwrap()).asked().cards
+    };
+    assert_eq!(cards(&[]), [Named::All]);
+    assert_eq!(cards(&["--gpu", "1"]), [Named::One(Ordinal(1))]);
+}
+
 #[test]
 fn an_expert_bonus_is_a_share() {
     let high = ["yas", "run", "--expert-bonus", "1.5"];

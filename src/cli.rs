@@ -391,10 +391,14 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_EXPERT_BONUS")]
     expert_bonus: Option<ExpertBonus>,
 
-    /// The ordinals of the GPUs to use, the first holding the weights every token needs; the
-    /// roomiest GPU alone when none is given. `all` stands for every GPU not named beside it, the
-    /// roomiest first.
-    #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
+    /// The ordinals of the GPUs to use, the first holding the weights every token needs. `all` stands for every GPU not
+    /// named beside it, the roomiest first, without those that other programs filled.
+    #[arg(
+        long = "gpu",
+        env = "YAS_GPUS",
+        value_delimiter = ',',
+        default_value = "all"
+    )]
     gpus: Vec<Named>,
 
     /// Drafts with the experts of the drafter, or of the model's own next-token layer, as its file

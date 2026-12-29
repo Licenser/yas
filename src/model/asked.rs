@@ -116,8 +116,7 @@ pub struct Asked {
     pub tables: Vec<PathBuf>,
     /// The LoRAs the model takes on, all for every request.
     pub loras: Vec<lora::Source>,
-    /// The cards to use, the first running the blocks and holding the hottest experts; the roomiest
-    /// alone when none is named.
+    /// The cards to use, the first running the blocks and holding the hottest experts.
     pub cards: Vec<Named>,
     /// A profile to place the experts by.
     pub expert_profile: Option<PathBuf>,

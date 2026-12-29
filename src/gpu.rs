@@ -4116,32 +4116,25 @@ impl Gpu {
         Ok(listed()?.len())
     }
 
-    /// The ordinal of the GPU with the most memory.
+    /// The ordinals of the GPUs that yas has kernels for, or of all where it has them for none, whose opening tells why; the
+    /// one with the most memory first.
     ///
     /// # Errors
     ///
     /// [`GpuError::NoDevice`] or [`GpuError::LeftOut`] without a GPU, [`GpuError::Driver`] or
     /// [`GpuError::OpenCl`] when an API cannot list them.
-    pub fn roomiest() -> Result<Ordinal, GpuError> {
-        let all = listed()?.into_iter();
-        let all = all.map(|(ordinal, memory, _)| (ordinal, Bytes(memory)));
-        roomiest_first(all).next().ok_or_else(pci::no_device)
-    }
-
-    /// The ordinals of the GPUs that yas has kernels for, the one with the most memory first.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Gpu::roomiest`].
+    // TODO: the fastest first, as the first runs the blocks and holds the hottest experts.
     pub fn usable() -> Result<Vec<Ordinal>, GpuError> {
-        let all = listed()?.into_iter();
-        let usable = all.filter(|(.., architecture)| architecture.is_some());
-        let usable = usable.map(|(ordinal, memory, _)| (ordinal, Bytes(memory)));
-        let usable: Vec<Ordinal> = roomiest_first(usable).collect();
-        if usable.is_empty() {
+        let (usable, others): (Vec<_>, Vec<_>) =
+            (listed()?.into_iter()).partition(|(.., architecture)| architecture.is_some());
+        let gpus = if usable.is_empty() { others } else { usable };
+        if gpus.is_empty() {
             return Err(pci::no_device());
         }
-        Ok(usable)
+        let gpus = gpus
+            .into_iter()
+            .map(|(ordinal, memory, _)| (ordinal, Bytes(memory)));
+        Ok(roomiest_first(gpus).collect())
     }
 
     /// The ordinal of the roomiest GPU of each architecture the machine has, for the tests to run

@@ -709,15 +709,7 @@ impl Opened {
             loras.fit(&files)?;
         }
         let (learned, profile) = profiles(path, &asked, &architecture.routed(drafter.as_ref())?)?;
-        let cards = if asked.cards.is_empty() {
-            let (roomiest, all) = (Gpu::roomiest()?, Gpu::count()?);
-            if all > 1 {
-                tracing::info!("using GPU {roomiest}, the roomiest of {all}; --gpu names others");
-            }
-            vec![roomiest]
-        } else {
-            asked::ordinals(&asked.cards, Gpu::usable)?
-        };
+        let cards = asked::ordinals(&asked.cards, Gpu::usable)?;
         let opened = Self {
             files,
             loras,
