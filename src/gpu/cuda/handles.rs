@@ -508,18 +508,21 @@ pub(crate) struct Function(pub(super) CudaFunction);
 pub(crate) enum Launch<'a> {
     /// Behind all the work queued before it.
     Plain(LaunchArgs<'a>),
-    /// Free to start while the kernels queued before it run.
-    Dependent(Dependent<'a>),
+    /// As its attribute says.
+    Attributed(Attributed<'a>),
 }
 
-/// A launch as a dependent of the kernels queued before it, which its kernel waits for itself.
+/// A launch as a dependent of the kernels queued before it, which its kernel waits for itself, or in clusters of blocks.
 ///
-/// The launch's attribute derives from Aether's `pdl.hpp`, which is Basalt's file, under the MIT
-/// licences in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
-pub(crate) struct Dependent<'a> {
+/// The attributes derive from Aether's `pdl.hpp` and `sampler.cu`, which are Basalt's files, under the MIT licences in
+/// `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
+pub(crate) struct Attributed<'a> {
     queue: &'a Queue,
     function: &'a Function,
     arguments: Vec<Argument>,
+    attribute: sys::CUlaunchAttribute,
+    /// Where it orders its memory's uses, the events that record behind the launch that they ended.
+    uses: Option<Vec<(&'a CudaEvent, &'a CudaStream)>>,
 }
 
 /// An argument of a kernel: where the caller holds its value, or the address of memory on the GPU.
@@ -540,11 +543,40 @@ impl<'a> Launch<'a> {
     /// A launch of `function` on `queue` as a dependent of the kernels queued before it, while the
     /// queue's uses of memory are in the caller's order alone.
     pub(crate) fn dependent_on(queue: &'a Queue, function: &'a Function) -> Self {
-        let arguments = Vec::with_capacity(ARGUMENTS);
-        Self::Dependent(Dependent {
+        // SAFETY: zeros are an attribute.
+        let mut attribute: sys::CUlaunchAttribute = unsafe { mem::zeroed() };
+        attribute.id =
+            sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+        attribute.value.programmaticStreamSerializationAllowed = 1;
+        Self::attributed(queue, function, attribute, None)
+    }
+
+    /// A launch of `function` on `queue` behind all the work queued before it, in clusters of `blocks` blocks along x.
+    pub(crate) fn clustered_on(queue: &'a Queue, function: &'a Function, blocks: u32) -> Self {
+        // SAFETY: zeros are an attribute.
+        let mut attribute: sys::CUlaunchAttribute = unsafe { mem::zeroed() };
+        attribute.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+        attribute.value.clusterDim = sys::CUlaunchAttributeValue_union__bindgen_ty_1 {
+            x: blocks,
+            y: 1,
+            z: 1,
+        };
+        let uses = Vec::with_capacity(ARGUMENTS);
+        Self::attributed(queue, function, attribute, Some(uses))
+    }
+
+    fn attributed(
+        queue: &'a Queue,
+        function: &'a Function,
+        attribute: sys::CUlaunchAttribute,
+        uses: Option<Vec<(&'a CudaEvent, &'a CudaStream)>>,
+    ) -> Self {
+        Self::Attributed(Attributed {
             queue,
             function,
-            arguments,
+            arguments: Vec::with_capacity(ARGUMENTS),
+            attribute,
+            uses,
         })
     }
 
@@ -553,7 +585,7 @@ impl<'a> Launch<'a> {
             Self::Plain(launch) => {
                 launch.arg(OnCuda::of(value));
             }
-            Self::Dependent(launch) => {
+            Self::Attributed(launch) => {
                 let at = ptr::from_ref(value).cast_mut().cast();
                 launch.arguments.push(Argument::Value(at));
             }
@@ -565,7 +597,7 @@ impl<'a> Launch<'a> {
             Self::Plain(launch) => {
                 launch.arg(&slice.0);
             }
-            Self::Dependent(launch) => launch.memory(slice.device_ptr(launch.queue).0),
+            Self::Attributed(launch) => launch.memory(slice.device_ptr(launch.queue)),
         }
     }
 
@@ -574,7 +606,7 @@ impl<'a> Launch<'a> {
             Self::Plain(launch) => {
                 launch.arg(&mut slice.0);
             }
-            Self::Dependent(launch) => launch.memory(slice.device_ptr_mut(launch.queue).0),
+            Self::Attributed(launch) => launch.memory(slice.device_ptr_mut(launch.queue)),
         }
     }
 
@@ -583,7 +615,7 @@ impl<'a> Launch<'a> {
             Self::Plain(launch) => {
                 launch.arg(&view.0);
             }
-            Self::Dependent(launch) => launch.memory(view.device_ptr(launch.queue).0),
+            Self::Attributed(launch) => launch.memory(view.device_ptr(launch.queue)),
         }
     }
 
@@ -592,7 +624,7 @@ impl<'a> Launch<'a> {
             Self::Plain(launch) => {
                 launch.arg(&mut view.0);
             }
-            Self::Dependent(launch) => launch.memory(view.device_ptr_mut(launch.queue).0),
+            Self::Attributed(launch) => launch.memory(view.device_ptr_mut(launch.queue)),
         }
     }
 
@@ -625,7 +657,7 @@ impl<'a> Launch<'a> {
                 // SAFETY: as the caller ensures.
                 unsafe { launch.launch(config.into()) }?;
             }
-            Self::Dependent(launch) => {
+            Self::Attributed(launch) => {
                 // SAFETY: as the caller ensures.
                 unsafe { launch.launch(config) }?;
             }
@@ -634,10 +666,13 @@ impl<'a> Launch<'a> {
     }
 }
 
-impl Dependent<'_> {
-    /// Adds the memory at `address` on the GPU.
-    fn memory(&mut self, address: u64) {
+impl<'a> Attributed<'a> {
+    /// Adds the memory at `address` on the GPU, whose use `used` ends.
+    fn memory(&mut self, (address, mut used): (u64, Access<'a>)) {
         self.arguments.push(Argument::Memory(address));
+        if let (Some(uses), Access::Record(end)) = (&mut self.uses, &mut used) {
+            uses.extend(end.take());
+        }
     }
 
     /// Where each argument's value is, as the driver takes them.
@@ -649,20 +684,16 @@ impl Dependent<'_> {
         values.collect()
     }
 
-    /// Queues the kernel on `config`'s grid, to start once every block of the kernel queued before
-    /// it has let its dependents start or ended.
+    /// Queues the kernel on `config`'s grid as its attribute says: a dependent starts once every block of the kernel
+    /// queued before it has let its dependents start or ended.
     ///
     /// # Safety
     ///
     /// As [`Launch::launch`].
     unsafe fn launch(&mut self, config: LaunchConfig) -> Result<(), DriverError> {
         self.queue.bind()?;
+        let mut attribute = self.attribute;
         let mut values = self.values();
-        // SAFETY: zeros are an attribute.
-        let mut attribute: sys::CUlaunchAttribute = unsafe { mem::zeroed() };
-        attribute.id =
-            sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
-        attribute.value.programmaticStreamSerializationAllowed = 1;
         let (grid, block) = (config.grid_dim, config.block_dim);
         let launch = sys::CUlaunchConfig {
             gridDimX: grid.0,
@@ -686,7 +717,11 @@ impl Dependent<'_> {
                 ptr::null_mut(),
             )
         };
-        queued.result()
+        queued.result()?;
+        for end in self.uses.iter_mut().flat_map(|uses| uses.drain(..)) {
+            drop(Access::Record(Some(end)));
+        }
+        Ok(())
     }
 }
 

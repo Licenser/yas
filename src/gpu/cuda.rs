@@ -170,7 +170,8 @@ fn open(
 ) -> Result<Opened, GpuError> {
     let context = CudaContext::new(ordinal.0)?;
     keep_freed_memory(&context)?;
-    let architecture = of(Capability::of(context.cu_device())?)?;
+    let capability = Capability::of(context.cu_device())?;
+    let architecture = of(capability)?;
     let stream = first_stream(&context)?;
     let more = || context.new_stream();
     let streams = [stream, more()?, more()?, more()?];
@@ -189,6 +190,7 @@ fn open(
         kernels: kernels::Loader::Cuda(Loader::new(Arc::clone(&context))),
         shared: shared.unsigned_abs(),
         multiprocessors: multiprocessors.unsigned_abs(),
+        clusters: capability.major >= 9,
         api: Api::Cuda(Device {
             lasting: Pool::new(ordinal)?,
             streams,

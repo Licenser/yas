@@ -6,10 +6,10 @@ mod tests;
 
 use super::ampere::{ATTEND_SHARED, DECODED_SHARED};
 use super::{
-    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock, Stq, Vision, Warps,
-    WriteReads,
+    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Clustered, Common,
+    DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes,
+    PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock, Stq,
+    Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -169,6 +169,10 @@ impl Backend for Ada {
 
     fn stq_many_in_half(&self) -> Option<Entry> {
         Ampere.stq_many_in_half()
+    }
+
+    fn clustered(&self) -> Option<Clustered> {
+        None
     }
 
     fn starts_dependents(&self) -> bool {

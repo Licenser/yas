@@ -10,8 +10,8 @@ pub use ngram::{Match, Ngrams};
 use crate::backend::{ManyRoutes, Rows};
 use crate::experts::activation::Activation;
 use crate::gpu::{
-    Buffer, Bytes, Choice, DeviceRepr, Download, EachRounding, Formed, Forms, Function, Gpu,
-    GpuError, GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats, View, ViewMut, Way,
+    Buffer, Bytes, CLUSTER, Choice, DeviceRepr, Download, EachRounding, Formed, Forms, Function,
+    Gpu, GpuError, GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats, View, ViewMut, Way,
     int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
@@ -220,6 +220,9 @@ pub struct Likeliest {
 /// Most logits of its row a block of `likeliest` takes.
 const LIKELIEST_SPAN: usize = 2048;
 
+/// The threads of a block of `likeliest_in_cluster`.
+const CLUSTER_THREADS: u32 = 1024;
+
 /// Logits a part of a row's softmax sums at least, and the most parts of a row: the same on every
 /// GPU, so that each gives a token the same chance.
 const SHARE_SPAN: usize = 4096;
@@ -299,6 +302,7 @@ fn likeliest_of(keys: &[u64], most: usize) -> Logits {
 pub struct RowKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Rows<Function>,
+    likeliest_in_cluster: Option<Function>,
     many_routes: ManyRoutes<Function>,
     /// A one for each token of the longest pass so far.
     ones: Mutex<Arc<Buffer<f32>>>,
@@ -335,10 +339,15 @@ impl<'g> RowKernels<'g> {
             .backend()
             .many_routes()
             .load(|entry| gpu.function(entry))?;
+        let clustered = gpu.backend().clustered();
+        let likeliest_in_cluster = clustered
+            .map(|kernels| gpu.function(kernels.likeliest))
+            .transpose()?;
         let ones = Mutex::new(Arc::new(gpu.upload(&[1.0])?));
         Ok(Self {
             gpu,
             functions,
+            likeliest_in_cluster,
             many_routes,
             ones,
         })
@@ -1382,7 +1391,7 @@ impl<'g> RowKernels<'g> {
         rows: usize,
         bias: Option<&Slice<f32>>,
     ) -> Result<Vec<TokenId>, GpuError> {
-        let keys = self.likeliest_keys(logits, rows, bias)?;
+        let (keys, _) = self.keys_and_shares(logits, rows, bias, None)?;
         Ok(self.gpu.download(&keys)?.into_iter().map(token).collect())
     }
 
@@ -1402,19 +1411,9 @@ impl<'g> RowKernels<'g> {
         rows: usize,
         bias: Option<&Slice<f32>>,
     ) -> Result<Vec<Likeliest>, GpuError> {
-        let keys = self.likeliest_keys(logits, rows, bias)?;
-        let n = logits.len() / rows;
-        let parts = n.div_ceil(SHARE_SPAN).min(MOST_SHARES);
-        // SAFETY: each block writes its part's share.
-        let mut shares = unsafe { self.gpu.unwritten::<f32>(rows * parts) }?;
-        let n = int(n);
-        let mut launch = self.gpu.launcher(&self.functions.likeliest_shares);
-        launch.arg(logits).arg(&n).arg(&keys).arg(&mut shares);
-        self.gpu.timed(c"likeliest_shares", 0, || {
-            // SAFETY: a block reads its part of its row and its row's key, and writes its share.
-            unsafe { launch.launch(parts_of_rows(parts, rows)) }?;
-            Ok(())
-        })?;
+        let parts = (logits.len() / rows).div_ceil(SHARE_SPAN).min(MOST_SHARES);
+        let (keys, shares) = self.keys_and_shares(logits, rows, bias, Some(parts))?;
+        let shares = shares.expect("shares of each part");
         let (keys, shares) = (self.gpu.download(&keys)?, self.gpu.download(&shares)?);
         let likeliest = |(key, shares): (u64, &[f32])| {
             let sum: f32 = shares.iter().sum();
@@ -1559,6 +1558,106 @@ impl<'g> RowKernels<'g> {
         })?;
         let queued = Queued::Likeliest { keys, most };
         Ok(QueuedLogits { queued, rows })
+    }
+
+    /// The key `likeliest` gives each of the `rows` rows of `logits`, `bias` added where given, and what
+    /// `likeliest_shares` gives for each of its `parts` where given, by the kernels that are the sooner ones.
+    fn keys_and_shares(
+        &self,
+        logits: &mut ViewMut<f32>,
+        rows: usize,
+        bias: Option<&Slice<f32>>,
+        parts: Option<usize>,
+    ) -> Result<(Buffer<u64>, Option<Buffer<f32>>), GpuError> {
+        assert!(rows > 0 && logits.len().is_multiple_of(rows), "whole rows");
+        let choice = Choice::LikeliestToken {
+            logits: int(logits.len() / rows).cast_unsigned(),
+            chance: parts.is_some(),
+        };
+        let clustered = self.likeliest_in_cluster.as_ref();
+        let begun = if clustered.is_some() {
+            Way::InCluster
+        } else {
+            Way::Spread
+        };
+        let runs = |way| way == Way::Spread || (way == Way::InCluster && clustered.is_some());
+        (self.gpu).choose(choice, rows, begun, runs, |way| match clustered {
+            Some(function) if way == Way::InCluster => {
+                self.in_cluster(function, (logits, rows), bias, parts)
+            }
+            _ => {
+                let keys = self.likeliest_keys(logits, rows, bias)?;
+                let shares = parts.map(|parts| self.likeliest_shares(logits, &keys, parts));
+                Ok((keys, shares.transpose()?))
+            }
+        })
+    }
+
+    /// [`RowKernels::keys_and_shares`] in one launch of `function`, a cluster of blocks to each row.
+    fn in_cluster(
+        &self,
+        function: &Function,
+        (logits, rows): (&mut ViewMut<f32>, usize),
+        bias: Option<&Slice<f32>>,
+        parts: Option<usize>,
+    ) -> Result<(Buffer<u64>, Option<Buffer<f32>>), GpuError> {
+        let n = int(logits.len() / rows);
+        // SAFETY: a cluster writes its row's key and the share of each part.
+        let (mut keys, mut shares) = unsafe {
+            let shares = parts.map(|parts| self.gpu.unwritten::<f32>(rows * parts));
+            (self.gpu.unwritten::<u64>(rows)?, shares.transpose()?)
+        };
+        let (null, count) = (0_u64, int(parts.unwrap_or(0)));
+        let blocks = self.gpu.cluster(CLUSTER);
+        let mut launch = self.gpu.clustered_launcher(function, blocks);
+        launch.arg(logits);
+        match bias {
+            Some(bias) => {
+                assert_eq!(int(bias.len()), n, "a bias for each logit of a row");
+                launch.arg(bias)
+            }
+            None => launch.arg(&null),
+        };
+        launch.arg(&n).arg(&mut keys);
+        match &mut shares {
+            Some(shares) => launch.arg(shares),
+            None => launch.arg(&null),
+        };
+        launch.arg(&count);
+        let config = LaunchConfig {
+            grid_dim: (blocks, int(rows).cast_unsigned(), 1),
+            block_dim: (CLUSTER_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        self.gpu.timed(c"likeliest_in_cluster", 0, || {
+            // SAFETY: one thread reads and writes each logit, all read those of their row once the cluster has
+            // written them, and its first block writes the row's key and each group of threads its part's share.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok((keys, shares))
+    }
+
+    /// What `likeliest_shares` gives for each of the `parts` of each row of `logits`, by the rows' `keys`.
+    fn likeliest_shares(
+        &self,
+        logits: &ViewMut<f32>,
+        keys: &Buffer<u64>,
+        parts: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let rows = keys.len();
+        // SAFETY: each block writes its part's share.
+        let mut shares = unsafe { self.gpu.unwritten::<f32>(rows * parts) }?;
+        let n = int(logits.len() / rows);
+        let mut launch = self.gpu.launcher(&self.functions.likeliest_shares);
+        let row = logits.as_view();
+        launch.arg(&row).arg(&n).arg(keys).arg(&mut shares);
+        self.gpu.timed(c"likeliest_shares", 0, || {
+            // SAFETY: a block reads its part of its row and its row's key, and writes its share.
+            unsafe { launch.launch(parts_of_rows(parts, rows)) }?;
+            Ok(())
+        })?;
+        Ok(shares)
     }
 
     /// The key `likeliest` gives each of the `rows` rows of `logits`, `bias` added where given.

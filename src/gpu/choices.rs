@@ -167,6 +167,8 @@ pub enum Choice {
         columns: u32,
         floats_alone: bool,
     },
+    /// The likeliest token of rows of `logits` logits, a token each, and its chance or not.
+    LikeliestToken { logits: u32, chance: bool },
     /// Many tokens' routes by a router.
     ManyRoutes {
         #[serde(rename = "type")]
@@ -193,6 +195,8 @@ pub enum Way {
     WarpARow,
     /// Spread over the GPU.
     Spread,
+    /// By a cluster of blocks, which see each other's shared memory.
+    InCluster,
     /// Blocks of up to so many warps.
     #[serde(rename = "up_to_24_warps")]
     UpTo24Warps,
@@ -448,6 +452,7 @@ impl Choice {
                 Way::Tokens4096,
             ],
             Self::SummedStreams { .. } => &[Way::StepsAhead, Way::StepByStep],
+            Self::LikeliestToken { .. } => &[Way::Spread, Way::InCluster],
             Self::ManyRoutes { .. } => &[Way::FromF16, Way::FromF32],
         }
     }

@@ -1,12 +1,12 @@
 //! Compute capability 7.5: int8 tiles of 16 × 16 × 16 on the tensor cores.
 
 use super::{
-    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped, Index,
-    IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens, Product, Qwen4, ReadShape,
-    Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Vision, Warps, WriteReads, by_16_bytes,
-    by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads,
-    rotated, row_and_tiles, squared, wider, write_reads,
+    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Clustered, Common, DeepSeek,
+    Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped,
+    Index, IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens, Product, Qwen4,
+    ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Vision, Warps, WriteReads,
+    by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order, kib,
+    levels, reads, rotated, row_and_tiles, squared, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -501,6 +501,10 @@ impl Backend for Turing {
 
     fn stq_many_in_half(&self) -> Option<Entry> {
         Some(stq::STQ_MANY_IN_HALF)
+    }
+
+    fn clustered(&self) -> Option<Clustered> {
+        None
     }
 
     fn starts_dependents(&self) -> bool {

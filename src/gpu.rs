@@ -61,8 +61,9 @@ pub use worked::{Streams, Worked};
 #[cfg(test)]
 pub(crate) use fixture::{
     Each, Own, architecture, cuda_in_turn, each_architecture, gpu_of, in_turn, opened,
-    opened_for_models, own_ada, own_of_each_architecture, own_of_each_cuda_architecture,
-    own_with_stand_ins, several_of_each_architecture, spreading, spreads_all,
+    opened_for_models, own_ada, own_blackwell, own_of_each_architecture,
+    own_of_each_cuda_architecture, own_with_stand_ins, several_of_each_architecture, spreading,
+    spreads_all,
 };
 
 #[cfg(feature = "cuda")]
@@ -270,6 +271,9 @@ const HALF_GEMM_THREADS: u32 = 128;
 
 /// Threads in a block of the kernels converting tokens and matrices to f16.
 const HALF_THREADS: u32 = 256;
+
+/// The blocks of a cluster: the most that every GPU with clusters runs.
+pub(crate) const CLUSTER: u32 = 8;
 
 /// The runs of matrices of one type in `matrices`.
 fn runs<'m, 'a>(matrices: &'m [&'a GpuMatrix]) -> impl Iterator<Item = &'m [&'a GpuMatrix]> {
@@ -533,6 +537,8 @@ pub struct Gpu {
     resident_blocks: u32,
     /// The GPU's multiprocessors.
     multiprocessors: u32,
+    /// Whether it runs blocks in clusters.
+    clusters: bool,
     /// What is known of the launches that several kernels can do.
     choices: Mutex<Choices>,
     /// What is known of the forms of its kernels' tiles.
@@ -575,6 +581,8 @@ struct Opened {
     /// Bytes of shared memory a block may take.
     shared: u32,
     multiprocessors: u32,
+    /// Whether it runs blocks in clusters.
+    clusters: bool,
 }
 
 /// The memory of a GPU, and its architecture where yas has kernels for it.
@@ -1958,6 +1966,7 @@ impl Gpu {
             architecture,
             shared,
             multiprocessors,
+            clusters,
         } = opened;
         let backend = architecture.backend(own);
         let products = (WeightType::ALL.iter())
@@ -2003,6 +2012,7 @@ impl Gpu {
             spread_shared: shared as usize,
             resident_blocks: multiprocessors * BLOCKS_PER_MULTIPROCESSOR,
             multiprocessors,
+            clusters,
             choices: Mutex::default(),
             tiles: Mutex::default(),
             f16_products: false,
@@ -5130,6 +5140,30 @@ impl Gpu {
     /// A launch of `function` on the GPU's stream, its arguments still to be added.
     pub(crate) fn launcher<'a>(&'a self, function: &'a Function) -> Launch<'a> {
         Launch::on(&self.stream, function)
+    }
+
+    /// The blocks of a cluster for work that `blocks` would share, [`CLUSTER`] at most: one on a GPU without clusters, such
+    /// as a card of the tests that stands in for another.
+    pub(crate) fn cluster(&self, blocks: u32) -> u32 {
+        if self.clusters {
+            blocks.min(CLUSTER)
+        } else {
+            1
+        }
+    }
+
+    /// As [`Gpu::launcher`], in clusters of `blocks` along x, as many as [`Gpu::cluster`] gives.
+    // TODO: start kernels in clusters as dependents of those before them too, as Aether's do.
+    pub(crate) fn clustered_launcher<'a>(
+        &'a self,
+        function: &'a Function,
+        blocks: u32,
+    ) -> Launch<'a> {
+        if blocks == 1 {
+            self.launcher(function)
+        } else {
+            Launch::clustered_on(&self.stream, function, blocks)
+        }
     }
 
     /// Whether a kernel that waits itself for those queued before it starts while they run: where

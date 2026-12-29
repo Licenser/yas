@@ -136,6 +136,7 @@ fn open(device: &Device, architecture: Architecture) -> Result<Opened, GpuError>
         kernels: kernels::Loader::OpenCl(Loader::new(Arc::clone(&context), options)),
         shared: u32::try_from(device.local_memory).unwrap_or(u32::MAX),
         multiprocessors: device.compute_units,
+        clusters: false,
         api: Api::OpenCl(Card { context, tracking }),
     })
 }

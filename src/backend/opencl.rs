@@ -3,8 +3,8 @@
 //! products run on its matrix engine.
 
 use super::{
-    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Index, IndexWide, Many, ManyReads,
+    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Clustered, Common, DeepSeek,
+    Delta, DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Index, IndexWide, Many, ManyReads,
     ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq,
     Vision, Warps, WriteReads, floats, kib, levels, reads, rotated, write_reads,
 };
@@ -251,6 +251,10 @@ macro_rules! opencl_backend {
 
             fn stq_many_in_half(&self) -> Option<Entry> {
                 // TODO: sum STQ in f16, for yas to time where it is allowed, once the kernels multiply in f16.
+                None
+            }
+
+            fn clustered(&self) -> Option<Clustered> {
                 None
             }
 

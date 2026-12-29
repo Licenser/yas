@@ -1,8 +1,8 @@
 //! Compute capability 8 on: asynchronous copies, and int8 tiles of 16 × 8 × 32 on the tensor cores.
 
 use super::{
-    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped,
+    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Clustered, Common, DeepSeek,
+    Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped,
     IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens,
     Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, ScoreBlock, Stq, TileForm, Vision,
     Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows,
@@ -495,6 +495,10 @@ macro_rules! forms {
 
             fn stq_many_in_half(&self) -> Option<Entry> {
                 Some(crate::kernels::$kernels::stq::STQ_MANY_IN_HALF)
+            }
+
+            fn clustered(&self) -> Option<Clustered> {
+                None
             }
 
             fn starts_dependents(&self) -> bool {

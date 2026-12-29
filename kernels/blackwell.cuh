@@ -1,8 +1,8 @@
 // The primitives in the instructions of compute capability 12: Ampere's, the conversions of 8-bit floats, products of
-// them that scale, a kernel's start while the kernels queued before it still run, and requests to the L2.
+// them that scale, a kernel's start while the kernels queued before it still run, requests to the L2, and clusters.
 //
-// The last three derive from Aether's `moe_mxfp8.cu`, `pdl.hpp` and `exl3_kernels.cu`, which are Basalt's files, under
-// the MIT licences in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
+// The last four derive from Aether's `moe_mxfp8.cu`, `pdl.hpp`, `exl3_kernels.cu` and `sampler_greedy.cuh`, which are
+// Basalt's files, under the MIT licences in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
 
 #pragma once
 
@@ -102,6 +102,36 @@ struct Blackwell : Ampere {
     // Asks the L2 for the 128 bytes around `from`.
     __device__ __forceinline__ static void prefetch(const void* from) {
         asm volatile("prefetch.global.L2 [%0];" ::"l"(from));
+    }
+
+    // Tells the blocks of this one's cluster, all that a launch has along x, that its threads have come here, with what
+    // they wrote. All threads of a block call it, then cluster_wait before the next.
+    __device__ __forceinline__ static void cluster_arrive() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+#endif
+    }
+
+    // Waits until all threads of the cluster have come to their cluster_arrive or ended, and what they wrote can be read.
+    // Before 9.0 a cluster is one block.
+    __device__ __forceinline__ static void cluster_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+#else
+        __syncthreads();
+#endif
+    }
+
+    // Where the cluster's block `block` has what this one has at `at` in shared memory.
+    template <typename T>
+    __device__ __forceinline__ static T* of_block(T* at, int block) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        uint64_t there;
+        asm("mapa.u64 %0, %1, %2;" : "=l"(there) : "l"(reinterpret_cast<uint64_t>(at)), "r"(block));
+        return reinterpret_cast<T*>(there);
+#else
+        return at;
+#endif
     }
 };
 

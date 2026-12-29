@@ -141,6 +141,9 @@ pub(crate) trait Backend: Sync {
     /// [`Stq::stq_many`] with its sums in f16, where the architecture has it: they differ slightly from those in f32.
     fn stq_many_in_half(&self) -> Option<Entry>;
 
+    /// The kernels that run in clusters of blocks, where the architecture has them.
+    fn clustered(&self) -> Option<Clustered>;
+
     /// Whether its kernels that wait for the kernels queued before them start while those run,
     /// launched as their dependents.
     fn starts_dependents(&self) -> bool;
@@ -1668,6 +1671,14 @@ impl Scaled {
             Self::ByColumns => cols.div_ceil(4 * 32),
         }
     }
+}
+
+/// The kernels whose blocks see each other's shared memory, in clusters of [`crate::gpu::Gpu::cluster`] along x: each does
+/// what others do in other blocks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clustered {
+    /// [`Rows::likeliest`] and [`Rows::likeliest_shares`] in one launch.
+    pub(crate) likeliest: Entry,
 }
 
 /// The kernels that round rows to FP8 and multiply them so.

@@ -741,6 +741,14 @@ impl<'a> Launch<'a> {
         )
     }
 
+    /// A launch of `function` on `queue` in clusters of `blocks` blocks along x, which see each other's shared memory.
+    pub(super) fn clustered_on(queue: &'a Queue, function: &'a Function, blocks: u32) -> Self {
+        on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
+            Cuda(queue, function) { cuda::Launch::clustered_on(queue, function, blocks).into() }
+            OpenCl(_queue, _function) { unreachable!("a cluster of {blocks} blocks on OpenCL") }
+        )
+    }
+
     /// Adds `arg` as the kernel's next argument.
     pub(crate) fn arg(&mut self, arg: impl Arg<'a>) -> &mut Self {
         arg.push(self);

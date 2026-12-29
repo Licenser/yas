@@ -1,7 +1,7 @@
 use super::{
-    Activated, Biased, CANDIDATES, LIKELIEST_PART, LayerNorm, MOST_STREAMS, Match, Ngrams, Norm,
-    READ_AT_ONCE, RoutedBy, RowKernels, Score, Squares, StreamRead, StreamWrite, THREADS,
-    candidates, fewest_parts, token,
+    Activated, Biased, CANDIDATES, LIKELIEST_PART, LayerNorm, MOST_SHARES, MOST_STREAMS, Match,
+    Ngrams, Norm, READ_AT_ONCE, RoutedBy, RowKernels, SHARE_SPAN, Score, Squares, StreamRead,
+    StreamWrite, THREADS, candidates, fewest_parts, token,
 };
 #[cfg(feature = "cuda")]
 use super::{joined_parts, touched};
@@ -11,7 +11,7 @@ use crate::experts::activation::Activation;
 use crate::fixture::{assert_close, layer_norm, needed, norm, values};
 use crate::gpu::{
     Architecture, Bytes, Formed, Forms, Gpu, Roundings, architecture, each_architecture, in_turn,
-    int8_row_bytes,
+    int8_row_bytes, own_blackwell,
 };
 use crate::logits::{Logits, Needs};
 use crate::matrix::Matrix;
@@ -54,6 +54,58 @@ fn kernels_of(architecture: Architecture) -> &'static RowKernels<'static> {
 
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
+}
+
+/// A cluster of blocks gives rows the keys, the logits after their bias and the shares of each part that spread blocks give,
+/// bit for bit: rows with ties, without a finite logit, and shorter than a block.
+#[test]
+fn a_cluster_picks_as_spread_blocks_do() {
+    let Some(gpu) = own_blackwell() else { return };
+    let kernels = RowKernels::new(gpu).unwrap();
+    let function = kernels
+        .likeliest_in_cluster
+        .as_ref()
+        .expect("a kernel in clusters");
+    let rng = &mut StdRng::seed_from_u64(9);
+    let (starved, rows) = (f32::NEG_INFINITY, 3);
+    for (n, biased) in [1_usize, 255, 4099, 20_000, 100_000]
+        .into_iter()
+        .zip([false, true].into_iter().cycle())
+    {
+        let few = [starved, -30.0, -1.5, -0.0, 0.0, 0.25, 2.0, f32::NAN];
+        let mut logits: Vec<f32> = (0..2 * n)
+            .map(|_| few[rng.random_range(0..few.len())])
+            .collect();
+        logits[..n]
+            .iter_mut()
+            .for_each(|logit| *logit += rng.random_range(0.0..1.0));
+        logits.extend((0..n).map(|at| if at % 2 == 0 { starved } else { f32::NAN }));
+        let bias: Vec<f32> = (0..n).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let bias = biased.then(|| gpu.upload(&bias).unwrap());
+        let parts = n.div_ceil(SHARE_SPAN).min(MOST_SHARES);
+        let after = |in_cluster: bool| {
+            let mut on_gpu = gpu.upload(&logits).unwrap();
+            let mut view = on_gpu.slice_mut(..);
+            let (keys, shares) = if in_cluster {
+                let of = (&mut view, rows);
+                let (keys, shares) = kernels
+                    .in_cluster(function, of, bias.as_deref(), Some(parts))
+                    .unwrap();
+                (keys, shares.unwrap())
+            } else {
+                let keys = kernels
+                    .likeliest_keys(&mut view, rows, bias.as_deref())
+                    .unwrap();
+                let shares = kernels.likeliest_shares(&view, &keys, parts).unwrap();
+                (keys, shares)
+            };
+            let floats = [&*on_gpu, &*shares].map(|floats| bits(&gpu.download(floats).unwrap()));
+            (gpu.download(&keys).unwrap(), floats)
+        };
+        let (want, got) = (after(false), after(true));
+        assert_eq!(got.0, want.0, "the keys of rows of {n}");
+        assert!(got.1 == want.1, "the logits and shares of rows of {n}");
+    }
 }
 
 /// A token's `streams` of `n` floats, each times its float of `by`, added to `from` fused as the kernels do.

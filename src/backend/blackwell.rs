@@ -3,14 +3,14 @@
 
 use super::ampere::{DECODED_SHARED, OnBlackwell};
 use super::{
-    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, ExpertsFew, Fp8, Fp8Experts, Fp8Tiles, Index, IndexWide, ManyReads,
-    ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock,
-    Stq, Vision, Warps, WriteReads,
+    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Clustered, Common,
+    DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Fp8Experts, Fp8Tiles, Index, IndexWide,
+    ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled,
+    ScoreBlock, Stq, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
-use crate::kernels::blackwell::fp8;
+use crate::kernels::blackwell::{fp8, rows};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
@@ -75,7 +75,6 @@ impl Backend for Blackwell {
     }
 
     fn rows(&self) -> Rows {
-        // TODO: find the likeliest token in a cluster of blocks, as Aether's `sampler.cu` does.
         self.forms().rows()
     }
 
@@ -178,6 +177,12 @@ impl Backend for Blackwell {
 
     fn stq_many_in_half(&self) -> Option<Entry> {
         self.forms().stq_many_in_half()
+    }
+
+    fn clustered(&self) -> Option<Clustered> {
+        self.own.then_some(Clustered {
+            likeliest: rows::LIKELIEST_IN_CLUSTER,
+        })
     }
 
     fn starts_dependents(&self) -> bool {
