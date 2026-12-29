@@ -6,7 +6,7 @@ mod operations;
 #[cfg(test)]
 mod tests;
 
-pub use operations::{Net, Operation};
+pub use operations::Operation;
 
 use crate::backend::TileForm;
 use crate::gpu::basics::Holds;

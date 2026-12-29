@@ -138,6 +138,13 @@ macro_rules! of_each {
 
 impl Kernels {
     /// Those for cards of `architecture`.
+    #[cfg_attr(
+        not(feature = "arc"),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "builds with OpenCL's cards have some without"
+        )
+    )]
     fn of(architecture: Architecture) -> Result<Self, GpuError> {
         Ok(match architecture {
             Architecture::Turing => of_each!(turing, 4, 2),

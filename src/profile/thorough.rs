@@ -33,7 +33,7 @@ pub enum ThoroughError {
     #[error(transparent)]
     Gpu(#[from] GpuError),
     #[error(transparent)]
-    Profile(#[from] ProfileError),
+    Profile(Box<ProfileError>),
     #[error("the folder is of another version of yas, whose settings this one does not have: {0}")]
     Setting(#[from] HeldError),
     #[error(
@@ -46,6 +46,12 @@ pub enum ThoroughError {
     OtherCard { of: Ordinal, asked: Ordinal },
     #[error("the profile has no part {}", .0.display())]
     NoPart(PathBuf),
+}
+
+impl From<ProfileError> for ThoroughError {
+    fn from(error: ProfileError) -> Self {
+        Self::Profile(Box::new(error))
+    }
 }
 
 /// What to measure.
@@ -145,12 +151,10 @@ impl Measuring {
         let part = part.ok_or_else(|| ThoroughError::NoPart(name.to_owned()))?;
         let model = part.work.model();
         let done = self.measure(part, &folder, card.ordinal());
-        let unloaded = matches!(
-            done,
-            Err(ThoroughError::Profile(
-                ProfileError::Opening(_) | ProfileError::Model(_) | ProfileError::Metadata(_)
-            ))
-        );
+        let unloaded = matches!(&done, Err(ThoroughError::Profile(error)) if matches!(
+            **error,
+            ProfileError::Opening(_) | ProfileError::Model(_) | ProfileError::Metadata(_)
+        ));
         if let Some(model) = model.filter(|_| unloaded) {
             folder.note_unloaded(model)?;
         }

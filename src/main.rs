@@ -147,7 +147,7 @@ enum StartError {
     Profile(#[from] Box<ProfileError>),
     #[cfg(feature = "cuda")]
     #[error(transparent)]
-    Thorough(#[from] Box<ThoroughError>),
+    Thorough(#[from] ThoroughError),
     #[cfg(not(feature = "cuda"))]
     #[error("--thorough needs an NVIDIA card, and this yas was built without kernels for them")]
     NoNvidia,
@@ -274,7 +274,7 @@ fn profile_thoroughly(profiling: &Profiling) -> Result<(), StartError> {
         Some(part) => measuring.part(part),
         None => measuring.all(|line| println!("{line}")),
     };
-    Ok(done.map_err(Box::new)?)
+    Ok(done?)
 }
 
 /// Tells that this build has no kernels to measure.

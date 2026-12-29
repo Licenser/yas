@@ -200,7 +200,7 @@ impl Operation {
     /// # Panics
     ///
     /// When no tile in STQ takes 32 words.
-    #[must_use]
+    #[cfg(test)]
     pub fn small() -> Vec<Self> {
         let stq = NumberFormat::STQ(Rate::new(32).expect("a rate"));
         let kinds = [

@@ -592,7 +592,7 @@ fn operations_told(operations: &[Timed]) -> String {
     if operations.is_empty() {
         return String::new();
     }
-    let all = yas::alone::Operation::all().len();
+    let all = crate::alone::Operation::all().len();
     let mut text = format!(
         "## The kernels by themselves\n\n{} of {all} operations were timed on random weights, each at one shape and \
          count of tokens, by all builds of the kernels that the card has in turn, 6 times. Every operation's times are \

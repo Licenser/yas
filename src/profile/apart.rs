@@ -73,6 +73,7 @@ pub struct Speeds {
 
 /// What the time went to until the speeds were known.
 #[derive(Debug, Serialize)]
+#[allow(clippy::struct_field_names, reason = "each is written with its unit")]
 struct Took {
     /// Opening the files and the cards, and the ways of work that needs no pass of the model.
     opening_milliseconds: Milliseconds,
