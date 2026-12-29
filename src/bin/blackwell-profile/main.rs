@@ -95,7 +95,13 @@ enum Step {
     /// Profiles a model.
     Model(Profiling),
     /// Times a model's answer and reads alone.
-    Speeds(Profiling),
+    Speeds {
+        #[command(flatten)]
+        of: Box<Profiling>,
+        /// The file of the ways of work that were timed before.
+        #[arg(long)]
+        ways: PathBuf,
+    },
 }
 
 /// The most memory that the basic speeds are measured with.
@@ -132,10 +138,10 @@ impl Step {
                 let profile = Profile::take(&chosen.path, asked, template)?;
                 Ok(parts::write_whole(of.output(), &text_of(&profile)?)?)
             }
-            Self::Speeds(of) => {
+            Self::Speeds { of, ways } => {
                 let chosen = of.chosen(cli::installed().as_ref())?;
                 let (asked, template) = (chosen.options.asked(), chosen.options.chat_template());
-                let speeds = Speeds::take(&chosen.path, asked, template)?;
+                let speeds = Speeds::take(&chosen.path, asked, template, ways)?;
                 Ok(parts::write_whole(of.output(), &text_of(&speeds)?)?)
             }
         }

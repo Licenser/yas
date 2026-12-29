@@ -4,14 +4,15 @@ use super::decoding::{Decoding, Question};
 use super::machine::Machine;
 use super::reading::{self, Reads};
 use super::{Card, Options, Prepared, ProfileError, text};
-use crate::gpu::{At, Connected, Gpu, GpuError, Held, Ordinal, Watch};
+use crate::config::Kept;
+use crate::gpu::{At, Choice, Connected, Gpu, GpuError, Held, Ordinal, Setting, Watch};
 use crate::model::asked::Asked;
 use crate::payoff::Chooser;
 use crate::replay::ready::Opening;
 use crate::stats::Milliseconds;
 use serde::Serialize;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// A card and the machine it is in.
@@ -82,9 +83,75 @@ struct Took {
     speeds_milliseconds: Milliseconds,
 }
 
+/// Whether `setting`, held at another value, may change how long the ways of `choice` take or which one it begins with.
+fn may_change(setting: Setting, choice: &Choice) -> bool {
+    let in_tiles = matches!(
+        choice,
+        Choice::LongProducts { .. }
+            | Choice::StqProducts { .. }
+            | Choice::TileGroups { .. }
+            | Choice::PartsOrder { .. }
+    );
+    let of_index_keys = matches!(choice, Choice::PickedKeys { .. } | Choice::IndexKeys { .. });
+    let of_a_delta_net = matches!(choice, Choice::DeltaSteps { .. });
+    let of_many_tokens = matches!(
+        choice,
+        Choice::FloatRows { .. }
+            | Choice::PromptExperts { .. }
+            | Choice::PromptExpertsInFp8 { .. }
+            | Choice::PromptBlocks { .. }
+            | Choice::ReadOfMany { .. }
+            | Choice::TokensOfARead { .. }
+            | Choice::HalfNorms { .. }
+            | Choice::ManyRoutes { .. }
+    );
+    match setting {
+        _ if in_tiles_go_by(setting) => in_tiles || of_many_tokens,
+        Setting::LeastWarpsOfSpreadRows | Setting::BlocksOfPicksBesideLongerWork => {
+            !(in_tiles || of_index_keys || of_a_delta_net)
+        }
+        Setting::IndexScoresATokenAtATime
+        | Setting::PickIndexKeysFromF16Scores
+        | Setting::ScoreWideIndexKeysInTiles => of_index_keys,
+        Setting::DeltaNetInChunks | Setting::TakeADeltaNetBackInTheNextScan => of_a_delta_net,
+        Setting::AttendOverSharedRows
+        | Setting::AttendWithQueriesInRegisters
+        | Setting::AttendWithEightHeadsAKey
+        | Setting::AttendInWideTiles => false,
+        // The others change which launches run beside each other, in all of a pass.
+        _ => true,
+    }
+}
+
+/// Whether products in tiles go by `setting`.
+const fn in_tiles_go_by(setting: Setting) -> bool {
+    matches!(
+        setting,
+        Setting::DecodeAMatrixToF16Once
+            | Setting::MultiplyFloatsInTiles
+            | Setting::TilesOfFloatsAMultiprocessor
+            | Setting::DecodeStqMatricesOnce
+            | Setting::SplitAMatrixByColumns
+    )
+}
+
+/// Has `cards` know what `kept` holds of them, but for what may take another time with the settings `held`.
+fn know(cards: &[Gpu], kept: &Kept, held: &[Held]) -> Result<(), GpuError> {
+    let stays = |choice: &Choice| !held.iter().any(|held| may_change(held.setting, choice));
+    for gpu in cards {
+        let card = gpu.identity()?;
+        if !held.iter().any(|held| in_tiles_go_by(held.setting)) {
+            gpu.know_tiles(kept.tiles_of(&card));
+        }
+        gpu.know_choices(kept.choices_of(&card).filter(|(choice, _)| stays(choice)));
+    }
+    Ok(())
+}
+
 impl Speeds {
     /// Those of the model at `path` with everything `asked` of it, whose prompts the chat template at `template`
-    /// writes, or else its own.
+    /// writes, or else its own. The cards go by the ways of work that the file `ways` holds and time the others, which it
+    /// then holds as well where no setting is held.
     ///
     /// # Errors
     ///
@@ -93,13 +160,22 @@ impl Speeds {
     /// # Panics
     ///
     /// When a GPU cannot run a pass of the answer.
-    pub fn take(path: &Path, asked: Asked, template: Option<&Path>) -> Result<Self, ProfileError> {
+    pub fn take(
+        path: &Path,
+        asked: Asked,
+        template: Option<&Path>,
+        ways: PathBuf,
+    ) -> Result<Self, ProfileError> {
         let began = Instant::now();
-        let opening = Opening::open(path, asked.clone(), template)?;
+        let mut opening = Opening::open(path, asked.clone(), template)?;
         let options = Options::of(&asked, opening.drafts());
         let prompt = Question::Prose.prompt(opening.prompter())?;
         let text = reading::text(opening.tokenizer())?;
-        let Prepared { cards, .. } = Prepared::new(path, asked)?;
+        let (kept, held) = (Kept::open(ways), asked.held.clone());
+        let Prepared { cards, .. } = Prepared::new(path, asked, |cards| know(cards, &kept, &held))?;
+        if held.is_empty() {
+            opening = opening.keeping(kept);
+        }
         let watch = Watch::on(&cards.0);
         let opened = Instant::now();
         let measured = opening.on(&cards, Chooser::default(), |ready| {

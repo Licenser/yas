@@ -35,7 +35,9 @@ fn parts_are_steps_of_this_program() {
     for part in &parts {
         if let Work::Once(step) = &part.work {
             let program = ["blackwell-profile".into()].into_iter();
-            let parsed = Cli::try_parse_from(program.chain(step.arguments(part.file.clone())));
+            let parsed = Cli::try_parse_from(
+                program.chain(step.arguments(part.file.clone(), Path::new("ways"))),
+            );
             assert!(parsed.unwrap().step.is_some(), "{}", part.about);
         }
     }

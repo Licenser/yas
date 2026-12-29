@@ -58,19 +58,23 @@ pub struct Step {
     model: Option<PathBuf>,
     /// The arguments beside the model and the file.
     options: Vec<OsString>,
+    /// Whether it goes by the ways of work that a step before it timed.
+    knows_ways: bool,
     quiet: Duration,
 }
 
 impl Step {
-    /// Its arguments, where it writes to `file`.
-    fn arguments(&self, file: PathBuf) -> Vec<OsString> {
+    /// Its arguments, where it writes to `file` and the ways of work that were timed are in the file `ways`.
+    fn arguments(&self, file: PathBuf, ways: &Path) -> Vec<OsString> {
         let model = self.model.iter().map(OsString::from);
+        let ways = self.knows_ways.then(|| ["--ways".into(), ways.into()]);
         let options = self.options.iter().cloned();
         let name = OsString::from(self.name);
         [name]
             .into_iter()
             .chain(model)
             .chain(["--output".into(), file.into()])
+            .chain(ways.into_iter().flatten())
             .chain(options)
             .collect()
     }
@@ -95,6 +99,7 @@ pub fn all(asked: &Measuring, card: &Card) -> Vec<Part> {
             name,
             model: Some(model.to_owned()),
             options: all,
+            knows_ways: name == "speeds",
             quiet: QUIET_WITH_A_MODEL,
         })
     };
@@ -118,6 +123,7 @@ pub fn all(asked: &Measuring, card: &Card) -> Vec<Part> {
             name: "basics",
             model: None,
             options: vec![gpu.to_string().into()],
+            knows_ways: false,
             quiet: QUIET,
         }),
     });
@@ -173,6 +179,8 @@ pub struct Folder {
     path: PathBuf,
     /// Where the parts print to, beside the folder.
     log: PathBuf,
+    /// The ways of work that a run by yas's own settings timed, beside the folder too, as it names the models' files.
+    ways: PathBuf,
 }
 
 impl Folder {
@@ -181,7 +189,8 @@ impl Folder {
         fs::create_dir_all(path)?;
         let path = path.canonicalize()?;
         let log = path.with_added_extension("log");
-        Ok(Self { path, log })
+        let ways = path.with_added_extension("ways.toml");
+        Ok(Self { path, log, ways })
     }
 
     /// The file called `name` in it.
@@ -211,6 +220,7 @@ impl Folder {
                 name: "card",
                 model: None,
                 options: gpu.into_iter().flatten().collect(),
+                knows_ways: false,
                 quiet: QUIET,
             };
             self.do_step(&step, Path::new("card.json"))??;
@@ -266,7 +276,7 @@ impl Folder {
     /// Has this program do `step`, which writes the file called `name`, and tells why it failed if it did.
     fn do_step(&self, step: &Step, name: &Path) -> io::Result<Result<(), String>> {
         let mut command = Command::new(env::current_exe()?);
-        command.args(step.arguments(self.path(name)));
+        command.args(step.arguments(self.path(name), &self.ways));
         self.watch(&mut command, None, name, step.quiet)
     }
 
@@ -288,6 +298,7 @@ impl Folder {
                 name: "operations",
                 model: None,
                 options: vec![gpu.to_string().into(), from.to_string().into()],
+                knows_ways: false,
                 quiet: QUIET,
             };
             let Err(why) = self.do_step(&step, name)? else {
