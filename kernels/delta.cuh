@@ -43,6 +43,12 @@ __device__ __forceinline__ float sum_of(const float* at) {
 
 __device__ __forceinline__ float sigmoid_of(float x) { return __fdividef(1.0f, 1.0f + __expf(-x)); }
 
+// A token's decay at a head from its product `in`, the head's bias in it, by the head's `rate`.
+__device__ __forceinline__ float decay_of(float in, float rate, float least_decay) {
+    const float softplus = in > 20.0f ? in : log1pf(expf(in));
+    return expf(fmaxf(softplus * rate, least_decay));
+}
+
 // Where a token's output is gated: by a sigmoid once it is normed, or by a SiLU before; a net that gates first norms
 // each head by weights of its own.
 enum class Gate { LAST, FIRST };
@@ -64,6 +70,73 @@ struct Channel {
     size_t width;
     int step;
     float x, w[K], window[K - 1];
+
+    // The SiLU of the taps' sum over the inputs so far and this token's, which joins them.
+    __device__ __forceinline__ float convolve() {
+        float sum = w[K - 1] * x;
+#pragma unroll
+        for (int i = 0; i < K - 1; ++i) {
+            sum = fmaf(w[i], window[i], sum);
+        }
+#pragma unroll
+        for (int i = 0; i + 1 < K - 1; ++i) {
+            window[i] = window[i + 1];
+        }
+        window[K - 2] = x;
+        return __fdividef(sum, 1.0f + __expf(-sum));
+    }
+
+    // Moves its inputs so far, `apart` floats from one to the next, past the first `kept` tokens of the call before,
+    // whose inputs lie from `inputs` on, `to_next` floats from a token's to the next's.
+    __device__ __forceinline__ void take_back(int apart, const float* inputs, size_t to_next, int kept) {
+        float after[K - 1];
+#pragma unroll
+        for (int i = 0; i < K - 1; ++i) {
+            const int from = kept + i;
+            after[i] = from < K - 1 ? held[from * apart] : inputs[(from - (K - 1)) * to_next];
+        }
+#pragma unroll
+        for (int i = 0; i < K - 1; ++i) {
+            window[i] = after[i];
+        }
+    }
+
+    // Stores its inputs so far at `to`, `apart` floats from one to the next.
+    __device__ __forceinline__ void store(float* to, int apart) const {
+#pragma unroll
+        for (int i = 0; i < K - 1; ++i) {
+            to[i * apart] = window[i];
+        }
+    }
+};
+
+// What the channels of a layer's heads are convolved from: their rows, the floats from a token's to the next's, the
+// taps and the inputs so far.
+struct Convolved {
+    const float *queries, *keys, *values, *conv;
+    float* history;
+    int key_heads, value_heads, query_width, key_width, value_width;
+
+    // Channel `c` of value head `head` with its first token's input: the query's, then the keys', then the values'.
+    template <int D, int V, int U, int K>
+    __device__ __forceinline__ void load(Channel<K>& one, int c, int head) const {
+        constexpr int KEYED = (1 + U) * D, ALL = CHANNELS<D, V, U>;
+        const bool keyed = c < KEYED;
+        const int kind = keyed ? c / D : (c - KEYED) / V, at = keyed ? c % D : (c - KEYED) % V;
+        const int own = keyed ? (kind * key_heads + head % key_heads) * D + at : (kind * value_heads + head) * V + at;
+        const size_t channel = keyed ? own : static_cast<size_t>(KEYED) * key_heads + own;
+        one.in = !keyed ? values + own : kind == 0 ? queries + own : keys + (own - key_heads * D);
+        one.width = !keyed ? value_width : kind == 0 ? query_width : key_width;
+        one.held = history + static_cast<size_t>(head) * (K - 1) * ALL + c;
+        one.x = *one.in;
+        static_assert(K == 4, "a channel's taps in one load");
+        const float4 taps = reinterpret_cast<const float4*>(conv)[channel];
+        one.w[0] = taps.x, one.w[1] = taps.y, one.w[2] = taps.z, one.w[3] = taps.w;
+#pragma unroll
+        for (int i = 0; i < K - 1; ++i) {
+            one.window[i] = one.held[i * ALL];
+        }
+    }
 };
 
 // Floats from a matrix's row to the next of its row group, and from the first to that of `row` and `column`: by rows,
@@ -80,6 +153,56 @@ __device__ __forceinline__ size_t matrix_at(int row, int column) {
     return static_cast<size_t>(row) * V + column;
 }
 
+// Takes a thread's rows `m` of a column of a head's matrix through a token, and gives the column's output before its
+// gate, in each lane of the warp that holds the column. The token's q and ks lie by row group in `keys`, a group's
+// STRIDE floats past the one before's, and the parts of their squares in `squares`; `gated` holds its betas and the
+// decay, `value(u)` gives the column's u-th value, `gains(u, delta)` takes what the column gains along the u-th key.
+template <int U, int COLUMNS, int ROWS, int STRIDE, int FLOATS, int PARTS>
+__device__ __forceinline__ float delta_token(float (&m)[ROWS], const float (&keys)[1 + U][FLOATS],
+                                             const float (&squares)[1 + U][PARTS], const float (&gated)[U + 1],
+                                             int group, float query_scale, float key_eps, const auto& value,
+                                             const auto& gains) {
+    const float by_q = query_scale * rsqrtf(sum_of<PARTS>(squares[0]) + key_eps);
+    const float4* const q = reinterpret_cast<const float4*>(&keys[0][group * STRIDE]);
+    const float decay = gated[U];
+    float os[4] = {};
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const float by_k = rsqrtf(sum_of<PARTS>(squares[1 + u]) + key_eps), beta = gated[u];
+        const float4* const k = reinterpret_cast<const float4*>(&keys[1 + u][group * STRIDE]);
+        float reads[4] = {};
+#pragma unroll
+        for (int c = 0; c < ROWS / 4; ++c) {
+            const float4 k4 = k[c];
+            reads[0] = fmaf(m[4 * c], k4.x, reads[0]);
+            reads[1] = fmaf(m[4 * c + 1], k4.y, reads[1]);
+            reads[2] = fmaf(m[4 * c + 2], k4.z, reads[2]);
+            reads[3] = fmaf(m[4 * c + 3], k4.w, reads[3]);
+        }
+        const float undecayed = lanes_sum<16, COLUMNS>((reads[0] + reads[1]) + (reads[2] + reads[3])) * by_k;
+        const float read = u == 0 ? undecayed * decay : undecayed;
+        const float delta = (value(u) - read) * beta * by_k;
+        gains(u, delta);
+#pragma unroll
+        for (int c = 0; c < ROWS / 4; ++c) {
+            const float4 k4 = k[c];
+            const float by[4] = {k4.x, k4.y, k4.z, k4.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                m[4 * c + i] = fmaf(by[i], delta, u == 0 ? m[4 * c + i] * decay : m[4 * c + i]);
+            }
+            if (u == U - 1) {
+                const float4 q4 = q[c];
+                os[0] = fmaf(m[4 * c], q4.x, os[0]);
+                os[1] = fmaf(m[4 * c + 1], q4.y, os[1]);
+                os[2] = fmaf(m[4 * c + 2], q4.z, os[2]);
+                os[3] = fmaf(m[4 * c + 3], q4.w, os[3]);
+            }
+        }
+    }
+    return lanes_sum<16, COLUMNS>((os[0] + os[1]) + (os[2] + os[3])) * by_q;
+}
+
 // Most tokens of the call before that a scan has room to take a head's state through again before its own.
 constexpr int SCANNED_BACK = 7;
 
@@ -90,11 +213,11 @@ struct Replay {
     static constexpr int ROWS = D / GROUPS, STRIDE = ROWS + 4, KEY = GROUPS * STRIDE, GAINS = U * KEY;
     static constexpr int FLOATS = GAINS + U * V + 1, UPDATE = U * (D + V) + 1;
 
-    // Has the block's threads stage the changes of `tokens` tokens, `change` the head's of the first of them and
-    // `to_next` the floats to the next's; a barrier goes before `run`.
+    // Has the block's `threads` threads stage the changes of `tokens` tokens, `change` the head's of the first of them
+    // and `to_next` the floats to the next's; a barrier goes before `run`.
     static __device__ __forceinline__ void stage(float (*updates)[FLOATS], const float* __restrict__ change,
-                                                 size_t to_next, int tokens) {
-        for (int i = threadIdx.x; i < tokens * UPDATE; i += GROUPS * V) {
+                                                 size_t to_next, int tokens, int threads) {
+        for (int i = threadIdx.x; i < tokens * UPDATE; i += threads) {
             const int t = i / UPDATE, at = i % UPDATE, r = at % D;
             const int to = at < U * D ? at / D * KEY + r / ROWS * STRIDE + r % ROWS : GAINS + at - U * D;
             updates[t][to] = change[t * to_next + CHANNELS<D, V, U> + at];
@@ -154,10 +277,11 @@ __device__ __forceinline__ void delta_scan(
     __shared__ float written[2][V];
     using Back = Replay<D, V, U, GROUPS>;
     __shared__ __align__(16) float updates[SCANNED_BACK][Back::FLOATS];
-    const int head = blockIdx.x, key = head % key_heads, tid = threadIdx.x;
+    const int head = blockIdx.x, tid = threadIdx.x;
     const int lane = tid % 32, warp = tid / 32, column = warp * COLUMNS + lane % COLUMNS, group = lane / COLUMNS;
 
-    // The thread's channels: of the query, then of the keys, then of the values.
+    const Convolved from = {queries,   keys_in,     values_in,   conv,      history,
+                            key_heads, value_heads, query_width, key_width, value_width};
     Channel<K> mine[PASSES] = {};
 #pragma unroll
     for (int n = 0; n < PASSES; ++n) {
@@ -165,22 +289,9 @@ __device__ __forceinline__ void delta_scan(
         if (c < ALL) {
             const bool keyed = c < KEYED;
             const int kind = keyed ? c / D : (c - KEYED) / V, at = keyed ? c % D : (c - KEYED) % V;
-            const int own = keyed ? (kind * key_heads + key) * D + at : (kind * value_heads + head) * V + at;
-            const size_t channel = keyed ? own : static_cast<size_t>(KEYED) * key_heads + own;
-            Channel<K>& one = mine[n];
-            one.in = !keyed ? values_in + own : kind == 0 ? queries + own : keys_in + (own - key_heads * D);
-            one.width = !keyed ? value_width : kind == 0 ? query_width : key_width;
-            one.kept = keyed ? &keys[0][kind][at / ROWS * STRIDE + at % ROWS] : &values[0][kind][at];
-            one.step = keyed ? (1 + U) * GROUPS * STRIDE : U * V;
-            one.held = history + static_cast<size_t>(head) * (K - 1) * ALL + c;
-            one.x = *one.in;
-            static_assert(K == 4, "a channel's taps in one load");
-            const float4 taps = reinterpret_cast<const float4*>(conv)[channel];
-            one.w[0] = taps.x, one.w[1] = taps.y, one.w[2] = taps.z, one.w[3] = taps.w;
-#pragma unroll
-            for (int i = 0; i < K - 1; ++i) {
-                one.window[i] = one.held[i * ALL];
-            }
+            from.template load<D, V, U, K>(mine[n], c, head);
+            mine[n].kept = keyed ? &keys[0][kind][at / ROWS * STRIDE + at % ROWS] : &values[0][kind][at];
+            mine[n].step = keyed ? (1 + U) * GROUPS * STRIDE : U * V;
         }
     }
     // The threads after the last channel's each work out a beta, the first of them the decay too.
@@ -198,24 +309,14 @@ __device__ __forceinline__ void delta_scan(
     if (kept > 0) {
         const float* const change = changes + static_cast<size_t>(head) * CHANGE<D, V, U>;
         const size_t to_next = static_cast<size_t>(value_heads) * CHANGE<D, V, U>;
-        Back::stage(updates, change, to_next, kept);
+        Back::stage(updates, change, to_next, kept, THREADS);
 #pragma unroll
         for (int n = 0; n < PASSES; ++n) {
             const int c = tid + n * THREADS;
             if (c < ALL) {
-                Channel<K>& one = mine[n];
-                float after[K - 1];
-#pragma unroll
-                for (int i = 0; i < K - 1; ++i) {
-                    const int from = kept + i;
-                    after[i] = from < K - 1 ? one.held[from * ALL] : change[(from - (K - 1)) * to_next + c];
-                }
-#pragma unroll
-                for (int i = 0; i < K - 1; ++i) {
-                    one.window[i] = after[i];
-                    if (tokens > 1) {
-                        one.held[i * ALL] = after[i];
-                    }
+                mine[n].take_back(ALL, change + c, to_next, kept);
+                if (tokens > 1) {
+                    mine[n].store(mine[n].held, ALL);
                 }
             }
         }
@@ -276,17 +377,7 @@ __device__ __forceinline__ void delta_scan(
             const int c = tid + n * THREADS;
             if (c < ALL) {
                 Channel<K>& one = mine[n];
-                float sum = one.w[K - 1] * one.x;
-#pragma unroll
-                for (int i = 0; i < K - 1; ++i) {
-                    sum = fmaf(one.w[i], one.window[i], sum);
-                }
-#pragma unroll
-                for (int i = 0; i + 1 < K - 1; ++i) {
-                    one.window[i] = one.window[i + 1];
-                }
-                one.window[K - 2] = one.x;
-                const float h = __fdividef(sum, 1.0f + __expf(-sum));
+                const float h = one.convolve();
                 one.kept[p * one.step] = h;
                 if (keeps) {
                     change[c] = one.x;
@@ -307,9 +398,7 @@ __device__ __forceinline__ void delta_scan(
             gated[p][update] = sigmoid_of(b);
         }
         if (decays) {
-            const float in = decay_in + bias;
-            const float softplus = in > 20.0f ? in : log1pf(expf(in));
-            const float decay = expf(fmaxf(softplus * rate, least_decay));
+            const float decay = decay_of(decay_in + bias, rate, least_decay);
             gated[p][U] = decay;
             if (keeps) {
                 change[CHANGE<D, V, U> - 1] = decay;
@@ -323,47 +412,13 @@ __device__ __forceinline__ void delta_scan(
         if (rows != nullptr && t > 1) {
             round_outputs(t - 2);
         }
-        const float by_q = query_scale * rsqrtf(sum_of<PARTS>(squares[p][0]) + key_eps);
-        const float4* const q = reinterpret_cast<const float4*>(&keys[p][0][group * STRIDE]);
-        const float decay = gated[p][U];
-        float os[4] = {};
-#pragma unroll
-        for (int u = 0; u < U; ++u) {
-            const float by_k = rsqrtf(sum_of<PARTS>(squares[p][1 + u]) + key_eps), beta = gated[p][u];
-            const float4* const k = reinterpret_cast<const float4*>(&keys[p][1 + u][group * STRIDE]);
-            float reads[4] = {};
-#pragma unroll
-            for (int c = 0; c < ROWS / 4; ++c) {
-                const float4 k4 = k[c];
-                reads[0] = fmaf(m[4 * c], k4.x, reads[0]);
-                reads[1] = fmaf(m[4 * c + 1], k4.y, reads[1]);
-                reads[2] = fmaf(m[4 * c + 2], k4.z, reads[2]);
-                reads[3] = fmaf(m[4 * c + 3], k4.w, reads[3]);
-            }
-            const float undecayed = lanes_sum<16, COLUMNS>((reads[0] + reads[1]) + (reads[2] + reads[3])) * by_k;
-            const float read = u == 0 ? undecayed * decay : undecayed;
-            const float delta = (values[p][u][column] - read) * beta * by_k;
-            if (keeps && writes) {
-                change[ALL + U * D + u * V + column] = delta;
-            }
-#pragma unroll
-            for (int c = 0; c < ROWS / 4; ++c) {
-                const float4 k4 = k[c];
-                const float by[4] = {k4.x, k4.y, k4.z, k4.w};
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    m[4 * c + i] = fmaf(by[i], delta, u == 0 ? m[4 * c + i] * decay : m[4 * c + i]);
+        const float ungated = delta_token<U, COLUMNS, ROWS, STRIDE>(
+            m, keys[p], squares[p], gated[p], group, query_scale, key_eps, [&](int u) { return values[p][u][column]; },
+            [&](int u, float delta) {
+                if (keeps && writes) {
+                    change[ALL + U * D + u * V + column] = delta;
                 }
-                if (u == U - 1) {
-                    const float4 q4 = q[c];
-                    os[0] = fmaf(m[4 * c], q4.x, os[0]);
-                    os[1] = fmaf(m[4 * c + 1], q4.y, os[1]);
-                    os[2] = fmaf(m[4 * c + 2], q4.z, os[2]);
-                    os[3] = fmaf(m[4 * c + 3], q4.w, os[3]);
-                }
-            }
-        }
-        const float ungated = lanes_sum<16, COLUMNS>((os[0] + os[1]) + (os[2] + os[3])) * by_q;
+            });
         const float o = GATE == Gate::FIRST ? ungated * __fdividef(z, 1.0f + __expf(-z)) : ungated;
         const float o_squares = lanes_sum<COLUMNS / 2, 1>(o * o);
         if (lane == 0) {
@@ -384,11 +439,7 @@ __device__ __forceinline__ void delta_scan(
 #pragma unroll
     for (int n = 0; n < PASSES; ++n) {
         if (tid + n * THREADS < ALL) {
-            float* const held_after = changes != nullptr ? next_history + (mine[n].held - history) : mine[n].held;
-#pragma unroll
-            for (int i = 0; i < K - 1; ++i) {
-                held_after[i * ALL] = mine[n].window[i];
-            }
+            mine[n].store(changes != nullptr ? next_history + (mine[n].held - history) : mine[n].held, ALL);
         }
     }
     __syncthreads();
@@ -404,8 +455,9 @@ __device__ __forceinline__ void delta_scan(
     }
 }
 
-#define DELTA_SCAN(NAME, D, V, U, K, GROUPS, GATE)                                                                   \
-    extern "C" __global__ void __launch_bounds__(GROUPS * V) delta_scan_##NAME(                                      \
+// The kernel NAME in blocks of up to THREADS threads: the scan by the form of `delta_scan` that follows them.
+#define DELTA_SCAN(NAME, THREADS, ...)                                                                               \
+    extern "C" __global__ void __launch_bounds__(THREADS) NAME(                                                      \
         const float* __restrict__ queries, const float* __restrict__ keys, const float* __restrict__ values,         \
         const float* __restrict__ output_gates, const float* __restrict__ gates, const float* __restrict__ conv,     \
         const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ norm,                   \
@@ -413,15 +465,14 @@ __device__ __forceinline__ void delta_scan(
         int value_heads, int tokens, int query_width, int key_width, int value_width, int gate_width, float key_eps, \
         float eps, float least_decay, float* __restrict__ next_history, float* __restrict__ next_state,              \
         float* __restrict__ changes, uint8_t* __restrict__ rows, int kept) {                                         \
-        delta_scan<D, V, U, K, GROUPS, GATE>(queries, keys, values, output_gates, gates, conv, dt, a, norm, history, \
-                                             state, y, key_heads, value_heads, tokens, query_width, key_width,       \
-                                             value_width, gate_width, key_eps, eps, least_decay, next_history,       \
-                                             next_state, changes, rows, kept);                                       \
+        __VA_ARGS__(queries, keys, values, output_gates, gates, conv, dt, a, norm, history, state, y, key_heads,     \
+                    value_heads, tokens, query_width, key_width, value_width, gate_width, key_eps, eps, least_decay, \
+                    next_history, next_state, changes, rows, kept);                                                  \
     }
 
-DELTA_SCAN(16, 16, 16, 1, 4, 4, Gate::LAST)
-DELTA_SCAN(128, 128, 128, 1, 4, 4, Gate::LAST)
-DELTA_SCAN(128_64_3, 128, 64, 3, 4, 8, Gate::FIRST)
+DELTA_SCAN(delta_scan_16, 4 * 16, delta_scan<16, 16, 1, 4, 4, Gate::LAST>)
+DELTA_SCAN(delta_scan_128, 4 * 128, delta_scan<128, 128, 1, 4, 4, Gate::LAST>)
+DELTA_SCAN(delta_scan_128_64_3, 8 * 64, delta_scan<128, 64, 3, 4, 8, Gate::FIRST>)
 
 // Most tokens whose changes `delta_replay` takes.
 constexpr int REPLAYED = 15;
@@ -441,7 +492,7 @@ __device__ __forceinline__ void delta_replay(const float* __restrict__ history, 
     // The head's part of a token's changes, and the floats from it to the next token's.
     const float* const change = changes + static_cast<size_t>(head) * CHANGE<D, V, U>;
     const size_t to_next = static_cast<size_t>(value_heads) * CHANGE<D, V, U>;
-    Back::stage(updates, change, to_next, tokens);
+    Back::stage(updates, change, to_next, tokens, THREADS);
 #pragma unroll
     for (int n = 0; n < PASSES; ++n) {
         const int c = tid + n * THREADS;
