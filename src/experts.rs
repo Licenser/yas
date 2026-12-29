@@ -956,12 +956,19 @@ fn activated_rows(
             capacity,
         )
         .map(TokenRows::Int8),
-        Form::Half => {
+        Form::Half | Form::Fp8 => {
             // SAFETY: the activation writes the row of each weight; only those are read.
             let mut halves = unsafe { gpu.unwritten::<f16>(capacity * hidden) }?;
             let to = Activated::Half(&mut halves.slice_mut(..));
             activate_steps(kernels, hiddens, hidden, weights, activation, to)?;
-            Ok(TokenRows::Half(halves))
+            if form == Form::Half {
+                return Ok(TokenRows::Half(halves));
+            }
+            // TODO: round to FP8 in the activation's launch, as Aether's `swiglu_clamped_mxfp8_kernel` does.
+            let activated = halves.slice(..weights.len() * hidden);
+            Ok(TokenRows::Fp8(
+                gpu.rows_in_fp8(&activated, hidden, capacity)?,
+            ))
         }
         Form::Floats => {
             let to = Activated::InPlace;
@@ -2158,22 +2165,16 @@ impl<'a> Moe<'a> {
         let steps = steps_in(&matrices);
         let inner = steps.concat();
         let roundings = Roundings::taken_by(inner.iter().copied());
-        // The form each inner step takes the tokens' rows in, which each pick reads through `rows`,
-        // and whether the few-token kernels outrun the others, as most experts then read one token.
-        let form = |step: &Vec<&GpuMatrix>| {
-            let few = step.iter().all(|m| gpu.takes_few(m, tokens));
-            match gpu.form(step) {
-                _ if few => (Form::Int8(roundings), true),
-                Form::Int8(_) => (Form::Int8(roundings), false),
-                form => (form, false),
-            }
-        };
+        let form = |step: &Vec<&GpuMatrix>| form_of_step(gpu, step, tokens, roundings);
         let forms: Vec<(Form, bool)> = steps.iter().map(form).collect();
         let any = |form| forms.iter().any(|&(taken, _)| taken == form);
-        let converted = (any(Form::Half) && x.halves().is_none())
+        let converted = ((any(Form::Half) || any(Form::Fp8)) && x.halves().is_none())
             .then(|| gpu.halved(&floats.slice(..), floats.len()))
             .transpose()?;
         let half = x.halves().or(converted.as_deref());
+        let in_fp8 = (half.filter(|_| any(Form::Fp8)))
+            .map(|half| gpu.rows_in_fp8(&half.slice(..), dim, tokens))
+            .transpose()?;
         let rounded = (any(Form::Int8(roundings)))
             .then(|| roundings.each(|rounding| x.int8_rows(gpu, dim, rounding)))
             .transpose()?;
@@ -2198,7 +2199,7 @@ impl<'a> Moe<'a> {
         // let go once read.
         // SAFETY: the products write the first `count` rows of each step; only those are read.
         let mut hiddens = unsafe { gpu.unwritten::<f32>(steps.len() * capacity * hidden) }?;
-        let form = gpu.form(&downs);
+        let form = gpu.form(&downs, tokens);
         let by_pick = roundings_by_pick(form, &downs, spans);
         let mut squared = match forms[..] {
             [(Form::Int8(_), false)] => {
@@ -2211,6 +2212,10 @@ impl<'a> Moe<'a> {
         for ((matrices, spans), &(form, few)) in each.zip(&forms) {
             let (listed, out) = (Some(&inner_rows[..]), &mut hiddens);
             match (form, half, &rounded) {
+                (Form::Fp8, ..) => {
+                    let x = in_fp8.as_ref().expect("the tokens in FP8");
+                    gpu.grouped_fp8_products(matrices, spans, x, listed, out)?;
+                }
                 (Form::Half, Some(x), _) => {
                     gpu.grouped_half_products(matrices, spans, x, listed, out)?;
                 }
@@ -2224,7 +2229,7 @@ impl<'a> Moe<'a> {
                 _ => gpu.each_product(matrices, spans, floats, listed, out)?,
             }
         }
-        drop((converted, rounded));
+        drop((converted, rounded, in_fp8));
         // The GPU runs the products above while the host lists what is read after them.
         let (order, per_token) = picks.by_token(TokenCount::of(tokens));
         let order = order.iter().copied();
@@ -2546,6 +2551,22 @@ fn together_on<'e>(
     let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m.down).collect();
     let mut steps = steps_in(&matrices).into_iter().chain([downs]);
     experts.iter().all(alike) && steps.all(|step| gpu.multiplies_singles(&step))
+}
+
+/// The form in which the matrices of an inner `step` take the rows of `tokens` tokens, int8 in all of `roundings`, and
+/// whether the few-token kernels outrun the others, as most experts then read one token.
+fn form_of_step(
+    gpu: &Gpu,
+    step: &[&GpuMatrix],
+    tokens: usize,
+    roundings: Roundings,
+) -> (Form, bool) {
+    let few = step.iter().all(|m| gpu.takes_few(m, tokens));
+    match gpu.form(step, tokens) {
+        _ if few => (Form::Int8(roundings), true),
+        Form::Int8(_) => (Form::Int8(roundings), false),
+        form => (form, false),
+    }
 }
 
 /// The inner matrices of `matrices`, an expert's each, by what they do: the gates, then the ups.

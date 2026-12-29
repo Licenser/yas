@@ -1,11 +1,12 @@
 use super::Fp8Rows;
 use crate::backend::Scaled;
 use crate::gpu::fixture::own_in_fp8;
-use crate::gpu::{Gpu, GpuMatrix, Stacked, multiplies_in_fp8};
+use crate::gpu::{Choice, Gpu, GpuMatrix, Kind, Ranked, Stacked, Way, multiplies_in_fp8};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use crate::quant::fixture::drawn;
+use crate::tokens::TokenCount;
 use half::f16;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -120,16 +121,56 @@ fn check_rows(
     Ok(())
 }
 
-/// The powers of two and the values of E4M3 that a block of MXFP8 holds, 32 values a scale, for each row of `cols`.
-fn held(bytes: &[u8]) -> Vec<(f64, f64)> {
+/// The powers of two and the values that the blocks of `bytes` hold, 32 values a scale: of E4M3 in MXFP8, and in MXFP4 of
+/// E2M1.
+fn held(kind: NumberFormat, bytes: &[u8]) -> Vec<(f64, f64)> {
+    let power = |scale: u8| 2_f64.powi(i32::from(scale) - 127);
+    if kind == NumberFormat::MXFP4 {
+        let of_block = |block: &[u8]| -> Vec<(f64, f64)> {
+            let (low, high) = (
+                block[1..].iter().map(|b| b & 15),
+                block[1..].iter().map(|b| b >> 4),
+            );
+            low.chain(high)
+                .map(|code| (power(block[0]), of_four_bits(code)))
+                .collect()
+        };
+        let (blocks, _) = bytes.as_chunks::<17>();
+        return blocks.iter().flat_map(|block| of_block(block)).collect();
+    }
     let of_block = |block: &[u8]| -> Vec<(f64, f64)> {
         let (scales, codes) = block.split_at(4);
-        let of =
-            |(at, &code): (usize, &u8)| (2_f64.powi(i32::from(scales[at / 32]) - 127), value(code));
+        let of = |(at, &code): (usize, &u8)| (power(scales[at / 32]), value(code));
         codes.iter().enumerate().map(of).collect()
     };
     let (blocks, _) = bytes.as_chunks::<132>();
     blocks.iter().flat_map(|block| of_block(block)).collect()
+}
+
+/// The value of E2M1 that `code` stands for: a sign, two bits of exponent and one of mantissa.
+fn of_four_bits(code: u8) -> f64 {
+    let magnitude = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][usize::from(code & 7)];
+    if code & 8 == 0 { magnitude } else { -magnitude }
+}
+
+/// The part of `bytes`, those of `rows` rows, that holds row `r`.
+fn row_of(bytes: &[u8], rows: usize, r: usize) -> &[u8] {
+    let width = bytes.len() / rows;
+    &bytes[r * width..][..width]
+}
+
+/// Checks that `got` is the product of a row's `weights` with a token's `values`, both in FP8, but for rounding its sum.
+fn check_product(weights: &[(f64, f64)], values: &[(f64, f64)], got: f32, of: &str) {
+    let roundings = f64::from(u32::try_from(values.len() + 4).unwrap()) * f64::from(f32::EPSILON);
+    let (mut want, mut within) = (0.0, 0.0);
+    for ((its, w), (scale, v)) in weights.iter().zip(values) {
+        let (term, below) = (w * v * its * scale, w.abs() < NORMAL || v.abs() < NORMAL);
+        want += term;
+        // The tensor cores may take a value below the least of full precision as 0.
+        within += term.abs() * if below { 1.0 } else { roundings };
+    }
+    let got = f64::from(got);
+    assert!((got - want).abs() <= within, "{of}: {got} against {want}");
 }
 
 /// Checks products of `matrix` with `x`, of every 16th token and the last tile's, against those of the rows and tokens in
@@ -143,14 +184,12 @@ fn check_products(scaled: Scaled, matrix: &Matrix, x: &[f32], got: &[f32]) {
     let inputs: Vec<_> = (sampled.map(|t| (t, &x[t * cols..][..cols])))
         .map(|(t, token)| (t, in_fp8(token.iter().map(half).collect())))
         .collect();
-    let roundings = f64::from(u32::try_from(cols + 4).unwrap()) * f64::from(f32::EPSILON);
     let mut row = vec![0.0; cols];
     for r in 0..rows {
         matrix.row(r, &mut row);
         let weights = match (matrix.kind(), scaled) {
             (NumberFormat::MXFP8, Scaled::ByColumns) => {
-                let bytes = matrix.bytes();
-                held(&bytes[r * bytes.len() / rows..][..bytes.len() / rows])
+                held(matrix.kind(), row_of(matrix.bytes(), rows, r))
             }
             (NumberFormat::MXFP8, Scaled::ByRow) => {
                 in_fp8(row.iter().copied().map(f64::from).collect())
@@ -158,19 +197,8 @@ fn check_products(scaled: Scaled, matrix: &Matrix, x: &[f32], got: &[f32]) {
             _ => in_fp8(row.iter().map(half).collect()),
         };
         for (t, values) in &inputs {
-            let (mut want, mut within) = (0.0, 0.0);
-            for ((its, w), (scale, v)) in weights.iter().zip(values) {
-                let (term, below) = (w * v * its * scale, w.abs() < NORMAL || v.abs() < NORMAL);
-                want += term;
-                // The tensor cores may take a value below the least of full precision as 0.
-                within += term.abs() * if below { 1.0 } else { roundings };
-            }
-            let got = f64::from(got[t * rows + r]);
-            assert!(
-                (got - want).abs() <= within,
-                "{:?} {t}, {r}: {got} against {want}",
-                matrix.kind()
-            );
+            let of = format!("{:?}, token {t}, row {r}", matrix.kind());
+            check_product(&weights, values, got[t * rows + r], &of);
         }
     }
 }
@@ -240,7 +268,7 @@ proptest! {
             let got = Fp8Rows::of_matrices(gpu, kernels, &[&on_gpu], 1).unwrap();
             let got = stored(gpu, &got, kernels.scaled, cols);
             if kernels.scaled == Scaled::ByColumns {
-                prop_assert_eq!(&got, &held(&bytes));
+                prop_assert_eq!(&got, &held(kind, &bytes));
                 continue;
             }
             check_rows(&got, &wide, cols, cols)?;
@@ -337,5 +365,94 @@ fn beside_each_other(gpu: &Gpu) {
             );
         }
         above += rows;
+    }
+}
+
+/// Experts multiply pieces of 16 and 32 of their tokens to the bits of whole spans, which end within a piece, a narrow
+/// tile and a wide one.
+#[test]
+fn experts_give_the_bits_of_whole_spans_in_pieces() {
+    let (rows, cols) = (130, 256);
+    let mut rng = StdRng::seed_from_u64(23);
+    let kinds = [WeightType::MXFP8, WeightType::MXFP4];
+    for (gpu, kind) in own_in_fp8().flat_map(|gpu| kinds.map(|kind| (gpu, kind))) {
+        let bytes = drawn(kind.format(), rows, cols, &mut rng);
+        let on = matrix_of(kind.format(), rows, cols, &bytes);
+        let on = gpu.matrix(&on).unwrap();
+        for tokens in [17_usize, 33, 97, 200] {
+            if !gpu.groups_in_fp8(kind, cols, tokens) {
+                continue;
+            }
+            let x = some_tokens(tokens, cols, &mut rng);
+            let halves: Vec<f16> = x.into_iter().map(f16::from_f32).collect();
+            let halves = gpu.upload(&halves).unwrap();
+            let x = gpu.rows_in_fp8(&halves.slice(..), cols, tokens).unwrap();
+            let choice = Choice::PromptExpertsInFp8 {
+                kind: Kind::Rows(kind),
+                rows: on.rows.unsigned_abs(),
+                columns: on.cols.unsigned_abs(),
+            };
+            let ways = [Way::Tiles, Way::PiecesOf16Tokens, Way::PiecesOf32Tokens];
+            let [whole, of_16, of_32] = ways.map(|way| {
+                let ranked = Ranked {
+                    tokens: TokenCount(1 << tokens.ilog2()),
+                    ways: vec![way],
+                    begun: Way::Tiles,
+                };
+                gpu.know_choices([(choice, vec![ranked])]);
+                let mut out = gpu.zeros(tokens * rows).unwrap();
+                gpu.grouped_fp8_products(&[&on], &[(0, tokens)], &x, None, &mut out)
+                    .unwrap();
+                let out = gpu.download(&out).unwrap();
+                out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            });
+            assert!(whole == of_16, "{kind:?}, {tokens} tokens in 16s");
+            assert!(whole == of_32, "{kind:?}, {tokens} tokens in 32s");
+        }
+    }
+}
+
+/// Experts in MXFP8 and MXFP4 multiplied together give the products of their weights as they are with the tokens in FP8
+/// that each one's list names: for one token, part of a tile, some tiles and none, of matrices whose rows start at any 4
+/// bytes and do not fill the last tile.
+#[test]
+fn experts_multiply_their_tokens_in_fp8() {
+    let (rows, cols, tokens) = (131, 384, 40);
+    let (one, two) = (NumberFormat::MXFP8, NumberFormat::MXFP4);
+    let kinds = [one, two, two, one, two, one];
+    let spans = [(0, 1), (1, 17), (18, 130), (148, 300), (448, 97), (545, 0)];
+    let mut rng = StdRng::seed_from_u64(22);
+    let bytes = kinds.map(|kind| drawn(kind, rows, cols, &mut rng));
+    let x = some_tokens(tokens, cols, &mut rng);
+    let listed: Vec<u32> = (0..545).map(|at| at * 37 % 40).collect();
+    let halves: Vec<f16> = x.iter().copied().map(f16::from_f32).collect();
+    let wide: Vec<f64> = halves.iter().map(|v| v.to_f64()).collect();
+    let values: Vec<_> = wide.chunks(cols).map(|token| in_fp8(token, 32)).collect();
+    let weights: Vec<Vec<_>> = (kinds.iter().zip(&bytes))
+        .map(|(&kind, bytes)| {
+            (0..rows)
+                .map(|r| held(kind, row_of(bytes, rows, r)))
+                .collect()
+        })
+        .collect();
+    for gpu in own_in_fp8().filter(|gpu| gpu.groups_in_fp8(WeightType::MXFP8, cols, tokens)) {
+        let matrices: Vec<_> = (kinds.iter().zip(&bytes))
+            .map(|(&kind, bytes)| gpu.matrix(&matrix_of(kind, rows, cols, bytes)).unwrap())
+            .collect();
+        let on: Vec<_> = matrices.iter().collect();
+        let halves = gpu.upload(&halves).unwrap();
+        let on_gpu = gpu.rows_in_fp8(&halves.slice(..), cols, tokens).unwrap();
+        let mut out = gpu.zeros(listed.len() * rows).unwrap();
+        (gpu.grouped_fp8_products(&on, &spans, &on_gpu, Some(&listed), &mut out)).unwrap();
+        let got = gpu.download(&out).unwrap();
+        for ((kind, weights), (first, count)) in kinds.iter().zip(&weights).zip(spans) {
+            for at in first..first + count {
+                let token = listed[at] as usize;
+                for (r, weights) in weights.iter().enumerate() {
+                    let of = format!("{kind:?}, token {at}, row {r}");
+                    check_product(weights, &values[token], got[at * rows + r], &of);
+                }
+            }
+        }
     }
 }

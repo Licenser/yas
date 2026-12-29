@@ -4,9 +4,9 @@
 use super::ampere::{DECODED_SHARED, OnBlackwell};
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
-    DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock, Stq, Vision, Warps,
-    WriteReads,
+    DeltaMany, DeltaNet, ExpertsFew, Fp8, Fp8Experts, Fp8Tiles, Index, IndexWide, ManyReads,
+    ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock,
+    Stq, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -154,6 +154,20 @@ impl Backend for Blackwell {
             multiply: fp8::FP8_GEMM,
             shared: DECODED_SHARED,
             stq_many: fp8::STQ_MANY_IN_FP8,
+            experts: Some(Fp8Experts {
+                mxfp8: Fp8Tiles {
+                    kernel: fp8::FP8_GROUPED_MXFP8,
+                    tokens: 128,
+                    shared: 2 * 128 * (128 + 144),
+                    narrow: Some((fp8::FP8_GROUPED_MXFP8_NARROW, 2 * 128 * (32 + 144))),
+                },
+                mxfp4: Fp8Tiles {
+                    kernel: fp8::FP8_GROUPED_MXFP4,
+                    tokens: 96,
+                    shared: 2 * 128 * (96 + 80),
+                    narrow: Some((fp8::FP8_GROUPED_MXFP4_NARROW, 2 * 128 * (32 + 80))),
+                },
+            }),
         })
     }
 

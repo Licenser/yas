@@ -112,7 +112,7 @@ struct Mxfp8Columns {
 
     __device__ __forceinline__ void add(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, int slice,
                                         int mt, int nt) const {
-        Arch::mma_mxfp8(c, a, b0, b1, tokens[mt / 2], rows[nt / 4], slice, mt % 2, nt % 4);
+        Arch::mma_mxfp8(c, a, b0, b1, tokens[mt / 2], slice, mt % 2, rows[nt / 4], slice, nt % 4);
     }
 };
 

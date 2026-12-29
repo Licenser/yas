@@ -15,26 +15,65 @@ struct Blackwell : Ampere {
     using E4m3 = E4m3InHardware;
 
     // C += A B in 8-bit floats, the fragments those of `mma_fp8_in_halves`, each row of A and column of B times a power
-    // of two, which byte `at` of its word codes 127 above the exponent. Of each four lanes g, the first two or the last,
-    // by `pair`, hold in `a_scales` the words of rows g and g + 8, and lane `one` in `b_scales` that of column g.
+    // of two, which byte `a_at` or `b_at` of its word codes 127 above the exponent. Of each four lanes g, the first two
+    // or the last, by `pair`, hold in `a_scales` the words of rows g and g + 8, and lane `one` in `b_scales` that of
+    // column g.
     __device__ __forceinline__ static void mma_mxfp8(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
-                                                     uint32_t a_scales, uint32_t b_scales, int at, int pair, int one) {
+                                                     uint32_t a_scales, int a_at, int pair, uint32_t b_scales, int b_at,
+                                                     int one) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-        const auto byte = static_cast<unsigned short>(at);
         asm volatile(
             "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%11,%12}, %13, {%14,%15};"
             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(a_scales), "h"(byte),
-              "h"(static_cast<unsigned short>(pair)), "r"(b_scales), "h"(byte), "h"(static_cast<unsigned short>(one)));
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(a_scales), "h"(half_word(a_at)),
+              "h"(half_word(pair)), "r"(b_scales), "h"(half_word(b_at)), "h"(half_word(one)));
 #else
-        // Before 12.0, for the tests: the sums without the scales, then times those that the lanes hold.
+        scaled_in_halves(c, a, b0, b1, a_scales >> (8 * a_at), pair, b_scales >> (8 * b_at), one);
+#endif
+    }
+
+    // As mma_mxfp8 with B in E2M1, a code in the middle four bits of each byte.
+    __device__ __forceinline__ static void mma_mxfp4(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
+                                                     uint32_t a_scales, int a_at, int pair, uint32_t b_scales, int b_at,
+                                                     int one) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e2m1.f32.ue8m0 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%11,%12}, %13, {%14,%15};"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(a_scales), "h"(half_word(a_at)),
+              "h"(half_word(pair)), "r"(b_scales), "h"(half_word(b_at)), "h"(half_word(one)));
+#else
+        const uint32_t a_word = a_scales >> (8 * a_at), b_word = b_scales >> (8 * b_at);
+        scaled_in_halves(c, a, e4m3_of_e2m1(b0), e4m3_of_e2m1(b1), a_word, pair, b_word, one);
+#endif
+    }
+
+    __device__ __forceinline__ static unsigned short half_word(int n) { return static_cast<unsigned short>(n); }
+
+    // The codes in E4M3 of four of E2M1.
+    __device__ __forceinline__ static uint32_t e4m3_of_e2m1(uint32_t codes) {
+        uint32_t of = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t code = codes >> (8 * i + 2) & 15, magnitude = code & 7;
+            // An exponent of 1 is E4M3's 7; the one value below, 1, is a half.
+            const uint32_t normal = 0x30 + 4 * magnitude, below = magnitude * 0x30;
+            of |= ((code & 8) << 4 | (magnitude < 2 ? below : normal)) << (8 * i);
+        }
+        return of;
+    }
+
+    // mma_mxfp8 before 12.0, for the tests: the sums without the scales, then times those in the low bytes of the words
+    // that the lanes hold.
+    __device__ __forceinline__ static void scaled_in_halves(float (&c)[4], const uint32_t (&a)[4], uint32_t b0,
+                                                            uint32_t b1, uint32_t a_scales, int pair, uint32_t b_scales,
+                                                            int one) {
+        const auto power = [](uint32_t word) { return __uint_as_float(max((word & 0xff) << 23, 0x00400000u)); };
+        const int lane = threadIdx.x % 32, row_lane = lane / 4 * 4 + 2 * pair, column = lane % 4 * 2;
         float sums[4] = {};
         mma_fp8_in_halves(sums, a, b0, b1);
-        const auto power = [at](uint32_t word) {
-            return __uint_as_float(max((word >> (8 * at) & 0xff) << 23, 0x00400000u));
-        };
-        const int lane = threadIdx.x % 32, row_lane = lane / 4 * 4 + 2 * pair, column = lane % 4 * 2;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const float row = power(__shfl_sync(~0u, a_scales, row_lane + h));
@@ -43,7 +82,6 @@ struct Blackwell : Ampere {
                 c[2 * h + i] += sums[2 * h + i] * row * power(__shfl_sync(~0u, b_scales, 4 * (column + i) + one));
             }
         }
-#endif
     }
 
     // Lets the kernels launched as dependents of this one start once each of its blocks has asked for it or ended.

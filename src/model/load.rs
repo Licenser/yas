@@ -19,7 +19,7 @@ use crate::engine::{Counted, Encoding, Holding, Learned, name};
 use crate::experts::limits::SPARE;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
-use crate::gpu::{Bytes, Gpu, GpuError, Ordinal, multiplies_in_fp8};
+use crate::gpu::{Bytes, Gpu, GpuError, Ordinal, multiplies_experts_in_fp8, multiplies_in_fp8};
 use crate::host;
 use crate::lookup::remembered::Remembered;
 use crate::lora::{LoraError, Loras};
@@ -501,20 +501,25 @@ fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     }
 }
 
-/// What a model of `files` can do of [`Asked::fp8_products`]: its matrices in STQ, and those that an Ada or Blackwell
-/// card multiplies long passes with in f16, multiply so, but the routers, whose picks f16 decides to the bit, and the
-/// experts in other types, which take int8 tiles.
+/// What a model of `files` can do of [`Asked::fp8_products`]: its matrices in STQ, those that an Ada or Blackwell card
+/// multiplies long passes with in f16, and the experts in types that a Blackwell card multiplies together in FP8, multiply
+/// so, but the routers, whose picks f16 decides to the bit, and the experts in other types, which take int8 tiles.
 fn fp8_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     let multiplies = |(name, tensor): (&str, TensorRef)| {
         let in_stq = matches!(tensor.kind, NumberFormat::STQ(_));
-        let decoded = || WeightType::of(tensor.kind).is_some_and(multiplies_in_fp8);
-        multiplies_passes(name, tensor) && (in_stq || decoded() && !of_experts(name))
+        let kind = WeightType::of(tensor.kind);
+        let multiplies = if of_experts(name) {
+            multiplies_experts_in_fp8
+        } else {
+            multiplies_in_fp8
+        };
+        multiplies_passes(name, tensor) && (in_stq || kind.is_some_and(multiplies))
     };
     if files.any(|file| file.tensors().any(multiplies)) {
         Answer::Acts
     } else {
         Answer::Cannot(
-            "the model has no matrices in STQ, and none but its routers that an Ada or Blackwell card multiplies in f16",
+            "the model has no matrices in STQ, no experts in MXFP8 or MXFP4, and none but its routers that an Ada or Blackwell card multiplies in f16",
         )
     }
 }

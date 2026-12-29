@@ -5,15 +5,15 @@
 pub(super) mod tests;
 
 use super::{
-    Buffer, Gpu, GpuError, GpuMatrix, HALF_GEMM_TILE, HALF_THREADS, Kernel, LaunchConfig, Launched,
-    Slice, ViewMut, Way,
+    Buffer, FEW_TOKENS, Gpu, GpuError, GpuMatrix, GroupedKernels, HALF_GEMM_TILE, HALF_THREADS,
+    Kernel, LaunchConfig, Launched, ProductsTo, Slice, View, ViewMut, Way,
 };
 use crate::backend::{Fp8, Scaled};
 use crate::quant::WeightType;
 use half::f16;
 
 /// Rows in FP8, one after another.
-pub(super) struct Fp8Rows {
+pub(crate) struct Fp8Rows {
     /// Each value's code.
     pub(super) codes: Buffer<u8>,
     /// What the values are times, each row's words as [`Scaled`] has them.
@@ -79,13 +79,21 @@ impl Fp8Rows {
         halves: &Slice<f16>,
         cols: usize,
     ) -> Result<Self, GpuError> {
-        // SAFETY: the kernel writes every row.
-        let mut rows =
-            unsafe { Self::unwritten(gpu, kernels.scaled, [halves.len() / cols, cols]) }?;
-        let (codes, scales) = (
-            &mut rows.codes.slice_mut(..),
-            &mut rows.scales.slice_mut(..),
-        );
+        Self::of_first(gpu, kernels, (&halves.slice(..), cols), halves.len() / cols)
+    }
+
+    /// As [`Fp8Rows::of_halves`], in buffers for `capacity` rows that those of `halves` start.
+    fn of_first(
+        gpu: &Gpu,
+        kernels: &Fp8<Kernel>,
+        (halves, cols): (&View<f16>, usize),
+        capacity: usize,
+    ) -> Result<Self, GpuError> {
+        let (first, words) = (halves.len() / cols, kernels.scaled.words(cols));
+        // SAFETY: the kernel writes the first rows; only those are read.
+        let mut rows = unsafe { Self::unwritten(gpu, kernels.scaled, [capacity, cols]) }?;
+        let codes = &mut rows.codes.slice_mut(..first * cols);
+        let scales = &mut rows.scales.slice_mut(..first * words);
         round_halves(gpu, kernels, (halves, cols), codes, scales)?;
         Ok(rows)
     }
@@ -124,7 +132,7 @@ impl Fp8Rows {
                 })?;
             } else {
                 let halves = GpuMatrix::decoded(gpu, &[matrix], 1)?;
-                round_halves(gpu, kernels, (&halves, cols), codes, scales)?;
+                round_halves(gpu, kernels, (&halves.slice(..), cols), codes, scales)?;
             }
             done = to;
         }
@@ -146,7 +154,7 @@ fn a_block_a_row(rows: usize, cols: usize) -> Result<LaunchConfig, GpuError> {
 fn round_halves(
     gpu: &Gpu,
     kernels: &Fp8<Kernel>,
-    (halves, cols): (&Slice<f16>, usize),
+    (halves, cols): (&View<f16>, usize),
     codes: &mut ViewMut<u8>,
     scales: &mut ViewMut<u32>,
 ) -> Result<(), GpuError> {
@@ -192,6 +200,77 @@ impl Gpu {
         };
         let kernels = self.backend().fp8().map(load).transpose()?;
         Ok(self.fp8.get_or_init(|| kernels).as_ref())
+    }
+
+    /// Whether [`Gpu::grouped_fp8_products`] takes experts' matrices of `kind` with `cols` columns in passes of `tokens`
+    /// tokens: more than the int8 kernels multiply in rows.
+    // TODO: have yas time the int8 tiles of MXFP4 against these, and rows in int8 for the experts of few tokens.
+    pub(super) fn groups_in_fp8(&self, kind: WeightType, cols: usize, tokens: usize) -> bool {
+        let experts = || self.backend().fp8().and_then(|fp8| fp8.experts);
+        self.fp8_products
+            && tokens > FEW_TOKENS
+            && cols.is_multiple_of(128)
+            && experts().is_some_and(|experts| experts.of(kind).is_some())
+    }
+
+    /// The rows of `halves`, each `cols` values, in FP8, in buffers for `capacity` rows that they start.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the GPU has no kernels of FP8 or may not take them.
+    pub(crate) fn rows_in_fp8(
+        &self,
+        halves: &View<f16>,
+        cols: usize,
+        capacity: usize,
+    ) -> Result<Fp8Rows, GpuError> {
+        let kernels = self.fp8()?.expect("kernels of FP8");
+        Fp8Rows::of_first(self, kernels, (halves, cols), capacity)
+    }
+
+    /// Multiplies each of `matrices`, all of one shape, with its span of the rows of `x`, or of the rows of it that
+    /// `listed` names, into the same rows of `out`, as [`Gpu::grouped_products`] does with int8 rows.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the GPU has no such kernel for a matrix.
+    pub(crate) fn grouped_fp8_products(
+        &self,
+        matrices: &[&GpuMatrix],
+        spans: &[(usize, usize)],
+        x: &Fp8Rows,
+        listed: Option<&[u32]>,
+        out: &mut Slice<f32>,
+    ) -> Result<(), GpuError> {
+        let experts = (self.fp8()?)
+            .and_then(|kernels| kernels.experts.as_ref())
+            .expect("kernels of experts in FP8");
+        // TODO: time long and short tiles in one launch of the wide kernel, as int8's whole blocks go, on a Blackwell card.
+        let kernels = |kind| {
+            let tiles = experts.of(kind).expect("a kernel of FP8 for each expert");
+            let narrow = tiles.narrow.as_ref();
+            let (narrow, less) =
+                narrow.map_or((&tiles.kernel, tiles.shared), |(k, shared)| (k, *shared));
+            GroupedKernels {
+                kernels: [&tiles.kernel, narrow],
+                wide: tiles.tokens,
+                rows: HALF_GEMM_TILE,
+                threads: HALF_THREADS,
+                shared: [tiles.shared, less],
+            }
+        };
+        self.in_fp8_tiles(matrices, spans, |matrices, spans| {
+            let to = ProductsTo::FloatsOfFp8(out, &x.scales);
+            self.grouped_with(matrices, spans, &|_| &*x.codes, listed, to, kernels)
+        })
     }
 
     /// Runs `launch`, the products of `tokens` tokens with the rows of `matrices`, all of one width and decoded once, by

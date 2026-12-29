@@ -42,7 +42,7 @@ struct StqBlockScales {
     __device__ __forceinline__ void add(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, int k,
                                         int e) const {
         // The weights are times 2^0.
-        Arch::mma_mxfp8(c, a, b0, b1, 0x7f7f7f7fu, now, k, 0, e);
+        Arch::mma_mxfp8(c, a, b0, b1, 0x7f7f7f7fu, k, 0, now, k, e);
     }
     __device__ __forceinline__ float of_token(int) const { return 1.0f; }
 };

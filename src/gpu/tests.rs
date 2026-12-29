@@ -1650,7 +1650,8 @@ fn matrices_multiply_together_whatever_their_types_and_width() {
         for gpu in each_architecture() {
             let on: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
             let on: Vec<&GpuMatrix> = on.iter().collect();
-            assert_eq!(gpu.form(&on), form, "{kinds:?}, {cols} wide, on {gpu:?}");
+            let chosen = gpu.form(&on, tokens);
+            assert_eq!(chosen, form, "{kinds:?}, {cols} wide, on {gpu:?}");
             let input = gpu.upload(&x).unwrap();
             let token_rows = gpu
                 .token_rows(&input.slice(..), cols, tokens, form)

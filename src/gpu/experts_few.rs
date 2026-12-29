@@ -245,6 +245,39 @@ impl Gpu {
         })
     }
 
+    /// Runs `launch`, the products of `matrices`, all of one shape, with their `spans` of tokens in FP8, of whole spans or
+    /// of even pieces of them, whichever is sooner.
+    pub(super) fn in_fp8_tiles<'m, T>(
+        &self,
+        matrices: &[&'m GpuMatrix],
+        spans: &[(usize, usize)],
+        launch: impl FnOnce(&[&'m GpuMatrix], &[(usize, usize)]) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let Some(largest) = matrices.iter().max_by_key(|matrix| matrix.at.len()) else {
+            return launch(matrices, spans);
+        };
+        let choice = Choice::PromptExpertsInFp8 {
+            kind: Kind::Rows(largest.row_type()),
+            rows: largest.rows.unsigned_abs(),
+            columns: largest.cols.unsigned_abs(),
+        };
+        let longest = spans.iter().map(|&(_, tokens)| tokens).max().unwrap_or(0);
+        let tokens = rows_of(spans);
+        // As in `Gpu::for_few_tokens`, pieces go by the times of about as many tokens.
+        let timed = self.times(choice, tokens);
+        let runs =
+            |way| piece_tokens(way).is_none_or(|most| timed && TokenCount::of(longest) > most);
+        self.choose(choice, tokens, Way::Tiles, runs, |way| {
+            match piece_tokens(way) {
+                Some(most) => {
+                    let (matrices, spans) = in_pieces(matrices, spans, most);
+                    launch(&matrices, &spans)
+                }
+                None => launch(matrices, spans),
+            }
+        })
+    }
+
     /// The kernels of a few tokens' blocks for matrices of the type of `matrix`, and those of its width.
     fn blocks_of_few(
         &self,

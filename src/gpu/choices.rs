@@ -124,6 +124,13 @@ pub enum Choice {
         columns: u32,
         halves: bool,
     },
+    /// The same products in FP8.
+    PromptExpertsInFp8 {
+        #[serde(rename = "type")]
+        kind: Kind,
+        rows: u32,
+        columns: u32,
+    },
     /// The blocks of those that take blocks of a few tokens.
     PromptBlocks {
         #[serde(rename = "type")]
@@ -417,6 +424,9 @@ impl Choice {
                 Way::PiecesOf16Tokens,
                 Way::PiecesOf32Tokens,
             ],
+            Self::PromptExpertsInFp8 { .. } => {
+                &[Way::Tiles, Way::PiecesOf16Tokens, Way::PiecesOf32Tokens]
+            }
             Self::PromptBlocks { .. } => &Way::BLOCKS,
             Self::StreamWrite { .. } => &[Way::Apart, Way::Together, Way::TogetherInParts],
             Self::ReadOfMany { .. } => &[Way::RoundedWithRows, Way::RoundedAfter],

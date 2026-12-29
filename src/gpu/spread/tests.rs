@@ -625,7 +625,7 @@ fn grouped(
             gpu.spread_few(sums, all, &rows, list, &mut out)
         }
         TokenRows::Half(half) => gpu.spread_few(sums, all, &|_| half, list, &mut out),
-        TokenRows::Floats(_) => panic!("rows for `sums`"),
+        TokenRows::Floats(_) | TokenRows::Fp8(_) => panic!("rows for `sums`"),
     }
     .unwrap();
     gpu.grouped(&on, &left, &x, list, &mut out).unwrap();

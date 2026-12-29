@@ -303,7 +303,7 @@ fn few_and_tiled(
             TokenRows::Half(x) => {
                 gpu.multiply_in_blocks(sums, ways, all, &|_| &**x, Some(&listed), &mut out)
             }
-            TokenRows::Floats(_) => unreachable!("rows for `sums`"),
+            TokenRows::Floats(_) | TokenRows::Fp8(_) => unreachable!("rows for `sums`"),
         }
         .unwrap();
         gpu.grouped(&others, &left, &x, Some(&listed), &mut out)

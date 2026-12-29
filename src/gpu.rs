@@ -40,7 +40,7 @@ pub use clocks::{Celsius, During, HeldBy, Limits, Megahertz, Reason, Share, Watc
 pub use cuda::Capability;
 pub use formed::Formed;
 pub(crate) use formed::Forms;
-use fp8::{LongRows, whole};
+use fp8::{Fp8Rows, LongRows, whole};
 pub(crate) use graph::Beside;
 pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
@@ -201,6 +201,22 @@ pub(crate) fn multiplies_in_fp8(kind: WeightType) -> bool {
             let decoded = matches!(backend.product(kind).many(), Many::Decoded { .. });
             decoded && backend.fp8().is_some()
         })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = kind;
+        false
+    }
+}
+
+/// Whether the kernels written for Ada or for Blackwell cards multiply experts' matrices of `kind` together in FP8, where
+/// they [may](Gpu::with_fp8_products).
+pub(crate) fn multiplies_experts_in_fp8(kind: WeightType) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        let own: [&dyn Backend; 2] = [&Ada { own: true }, &Blackwell { own: true }];
+        let experts = |backend: &&dyn Backend| backend.fp8()?.experts;
+        (own.iter().filter_map(experts)).any(|experts| experts.of(kind).is_some())
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -1545,6 +1561,8 @@ pub(crate) enum Form {
     Int8(Roundings),
     /// Rounded to f16, for launches over all matrices of a type.
     Half,
+    /// Rounded to FP8, for launches over all matrices of a type.
+    Fp8,
     /// As they are, for each matrix to multiply alone.
     Floats,
 }
@@ -1553,6 +1571,7 @@ pub(crate) enum Form {
 pub(crate) enum TokenRows<'a> {
     Int8(EachRounding<Int8Rows<'a>>),
     Half(Buffer<f16>),
+    Fp8(Fp8Rows),
     Floats(Buffer<f32>),
 }
 
@@ -1739,13 +1758,13 @@ impl<'a> Int8Tile<'a> {
 
 /// A type's grouped kernels as [`Gpu::grouped_with`] launches them: the wide one for spans of more
 /// than [`INT8_NARROW`] tokens, in tiles of `wide` tokens, the narrow one for the others, and what
-/// a block of either takes: rows of the matrix, threads and shared memory.
+/// a block of either takes: rows of the matrix, threads and, of each, shared memory.
 struct GroupedKernels<'a> {
     kernels: [&'a Kernel; 2],
     wide: usize,
     rows: u32,
     threads: u32,
-    shared: u32,
+    shared: [u32; 2],
 }
 
 impl<'a> GroupedKernels<'a> {
@@ -1756,7 +1775,7 @@ impl<'a> GroupedKernels<'a> {
             wide: INT8_WIDE as usize,
             rows: INT8_ROWS,
             threads: INT8_THREADS,
-            shared: 0,
+            shared: [0; 2],
         }
     }
 }
@@ -1797,6 +1816,8 @@ pub(crate) struct SquaredRows<'r> {
 enum ProductsTo<'o> {
     /// As they are, into the same rows of this.
     Floats(&'o mut Slice<f32>),
+    /// So too, of tokens in FP8 that are times these scales.
+    FloatsOfFp8(&'o mut Slice<f32>, &'o Slice<u32>),
     /// Activated, into the same rows of this, by kernels of [`crate::backend::Int8::grouped_squared`].
     Squared(SquaredRows<'o>),
 }
@@ -2428,7 +2449,7 @@ impl Gpu {
                         wide: WHOLE_TOKENS,
                         rows: INT8_ROWS,
                         threads: INT8_THREADS,
-                        shared: *shared,
+                        shared: [*shared; 2],
                     },
                     Grouped::Halves { .. } | Grouped::Tiles => {
                         let int8 = &levels.int8;
@@ -2558,7 +2579,7 @@ impl Gpu {
                 wide: FEW_TOKENS,
                 rows: single_block_rows(kernel, cols),
                 threads: kernel.threads,
-                shared: 0,
+                shared: [0; 2],
             }
         })
     }
@@ -3333,11 +3354,18 @@ impl Gpu {
         matches!(grouped, Some(Grouped::Halves { .. }))
     }
 
-    /// The form of the tokens that `matrices` multiply together in: f16 where that outruns int8
-    /// for all of them, int8 where all have grouped kernels, else floats, which every matrix takes.
-    pub(crate) fn form(&self, matrices: &[&GpuMatrix]) -> Form {
+    /// The form of the tokens that `matrices` multiply together in, in a pass of `tokens`: FP8 where the GPU may round to
+    /// it and has kernels for all of them, f16 where that outruns int8 for all of them, int8 where all have grouped
+    /// kernels, else floats, which every matrix takes.
+    pub(crate) fn form(&self, matrices: &[&GpuMatrix], tokens: usize) -> Form {
         let halves = |matrix: &&GpuMatrix| matrix.kind().is_some_and(|kind| self.halves(kind));
-        if matrices.iter().all(halves) {
+        let in_fp8 = |matrix: &&GpuMatrix| {
+            let takes = |kind| self.groups_in_fp8(kind, matrix.cols(), tokens);
+            matrix.kind().is_some_and(takes)
+        };
+        if matrices.iter().all(in_fp8) {
+            Form::Fp8
+        } else if matrices.iter().all(halves) {
             Form::Half
         } else if matrices.iter().all(|matrix| self.groups(matrix)) {
             Form::Int8(Roundings::taken_by(matrices.iter().copied()))
@@ -3349,7 +3377,8 @@ impl Gpu {
     /// The forms in which experts' matrices of `kind` with `cols` columns read their picks of
     /// `tokens` tokens, by the form [`Gpu::form`] gives several of them.
     pub(crate) fn grouped_reads(&self, kind: WeightType, cols: usize, tokens: usize) -> Forms {
-        if tokens > FEW_TOKENS && self.halves(kind) {
+        let from_halves = || self.halves(kind) || self.groups_in_fp8(kind, cols, tokens);
+        if tokens > FEW_TOKENS && from_halves() {
             Forms::HALVES
         } else if self.int8_for(kind, cols).is_some() {
             Forms::int8(kind.rounding())
@@ -3373,6 +3402,10 @@ impl Gpu {
     ) -> Result<TokenRows<'static>, GpuError> {
         Ok(match form {
             Form::Half => TokenRows::Half(self.halved(x, capacity * cols)?),
+            Form::Fp8 => {
+                let halves = self.halved(x, x.len())?;
+                TokenRows::Fp8(self.rows_in_fp8(&halves.slice(..), cols, capacity)?)
+            }
             Form::Int8(roundings) => TokenRows::Int8(roundings.each(|rounding| {
                 // SAFETY: the rounding writes the rows of `x`'s tokens; only those are read.
                 let mut rows = unsafe { self.unwritten::<u8>(capacity * int8_row_bytes(cols)) }?;
@@ -3412,6 +3445,7 @@ impl Gpu {
                 self.grouped_products(matrices, spans, rounded, listed, out)
             }
             TokenRows::Half(half) => self.grouped_half_products(matrices, spans, half, listed, out),
+            TokenRows::Fp8(rows) => self.grouped_fp8_products(matrices, spans, rows, listed, out),
             TokenRows::Floats(floats) => self.each_product(matrices, spans, floats, listed, out),
         }
     }
@@ -3792,7 +3826,7 @@ impl Gpu {
                 wide: wide_tokens,
                 rows: block_rows,
                 threads,
-                shared: shared_mem_bytes,
+                shared: [of_wide, of_narrow],
             } = kernels(kind);
             let mut pointers = Vec::new();
             let mut read = Reads::new(&self.stream);
@@ -3825,7 +3859,8 @@ impl Gpu {
                 wide_tiles.append(&mut tiles);
             }
             let pointers = self.upload(&pointers)?;
-            for (tiles, Kernel { name, function, .. }) in [(wide_tiles, wide), (tiles, narrow)] {
+            let launches = [(wide_tiles, wide, of_wide), (tiles, narrow, of_narrow)];
+            for (tiles, Kernel { name, function, .. }, shared_mem_bytes) in launches {
                 if tiles.is_empty() {
                     continue;
                 }
@@ -3848,6 +3883,9 @@ impl Gpu {
                 match &mut to {
                     ProductsTo::Floats(out) => {
                         launch.arg(&mut **out).arg(&rows).arg(&cols);
+                    }
+                    ProductsTo::FloatsOfFp8(out, scales) => {
+                        launch.arg(&mut **out).arg(&rows).arg(&cols).arg(*scales);
                     }
                     ProductsTo::Squared(squared) => {
                         launch.arg(&rows).arg(&cols);

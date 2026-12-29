@@ -1683,6 +1683,35 @@ pub(crate) struct Fp8<K = Entry> {
     pub(crate) shared: u32,
     /// [`Stq::stq_many`] for tokens rounded by `from_half`, its weights rounded too.
     pub(crate) stq_many: K,
+    pub(crate) experts: Option<Fp8Experts<K>>,
+}
+
+/// The kernels that multiply experts' matrices, their weights as they are, each with a span of tokens rounded to FP8.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fp8Experts<K = Entry> {
+    pub(crate) mxfp8: Fp8Tiles<K>,
+    pub(crate) mxfp4: Fp8Tiles<K>,
+}
+
+/// One of [`Fp8Experts`], with the tokens of its tiles and the bytes of shared memory that a block takes, and where there
+/// is one, the kernel for spans that fit tiles of `INT8_NARROW` tokens with the bytes of that.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fp8Tiles<K = Entry> {
+    pub(crate) kernel: K,
+    pub(crate) tokens: usize,
+    pub(crate) shared: u32,
+    pub(crate) narrow: Option<(K, u32)>,
+}
+
+impl<K> Fp8Experts<K> {
+    /// The kernel for matrices of `kind`, where there is one.
+    pub(crate) const fn of(&self, kind: WeightType) -> Option<&Fp8Tiles<K>> {
+        match kind {
+            WeightType::MXFP8 => Some(&self.mxfp8),
+            WeightType::MXFP4 => Some(&self.mxfp4),
+            _ => None,
+        }
+    }
 }
 
 impl Fp8 {
@@ -1692,7 +1721,25 @@ impl Fp8 {
         load: impl Fn(Entry) -> Result<L, E>,
         sharing: impl Fn(Entry, u32) -> Result<L, E>,
     ) -> Result<Fp8<L>, E> {
+        let tiles = |tiles: Fp8Tiles| {
+            let narrow = tiles
+                .narrow
+                .map(|(kernel, shared)| Ok((sharing(kernel, shared)?, shared)));
+            Ok(Fp8Tiles {
+                kernel: sharing(tiles.kernel, tiles.shared)?,
+                tokens: tiles.tokens,
+                shared: tiles.shared,
+                narrow: narrow.transpose()?,
+            })
+        };
+        let experts = |Fp8Experts { mxfp8, mxfp4 }| {
+            Ok(Fp8Experts {
+                mxfp8: tiles(mxfp8)?,
+                mxfp4: tiles(mxfp4)?,
+            })
+        };
         Ok(Fp8 {
+            experts: self.experts.map(experts).transpose()?,
             scaled: self.scaled,
             from_half: load(self.from_half)?,
             from_mxfp8: load(self.from_mxfp8)?,

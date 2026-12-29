@@ -23,6 +23,8 @@ experts::tests::picked_experts_together_add_the_floats_of_each_alone
 gpu::choices::tests::every_way_gives_the_same_bits
 gpu::choices::tests::work_chooses_the_blocks_of_its_launches
 gpu::experts_few::tests::pieces_give_the_bits_of_whole_spans
+gpu::fp8::tests::experts_give_the_bits_of_whole_spans_in_pieces
+gpu::fp8::tests::experts_multiply_their_tokens_in_fp8
 gpu::fp8::tests::many_tokens_multiply_the_matrix_rounded_to_fp8
 gpu::fp8::tests::matrices_beside_each_other_multiply_in_fp8
 gpu::fp8::tests::rows_of_f16_round_to_the_nearest_fp8
