@@ -14,7 +14,6 @@ use crate::nemochonk::fixture::{
     on_one,
 };
 use crate::pass::family::{Family, Runs};
-use crate::pass::length::SLACK;
 use crate::payoff::Plan;
 use crate::rows::Likeliest;
 use crate::sequence::fixture::parts;
@@ -307,7 +306,7 @@ fn a_prompt_is_read_in_passes_that_fit_the_room() {
     for gpu in own_of_each_architecture() {
         let mut model = among(gguf, slice::from_ref(&gpu), true, EVERY, 0);
         let want = model.forward(&tokens, &mut model.sequence()).unwrap();
-        let pass = model.lengths().pass_bytes(25).0 - SLACK.0;
+        let pass = model.lengths().pass_bytes(25).0;
         model.room = Bytes(pass + model.config.row_bytes(true).0 * 30);
         let first = model.lengths().longest(0, TOKENS);
         assert!((20..TOKENS).contains(&first), "{first} tokens");
@@ -354,7 +353,7 @@ fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
         for experts in [4, EXPERTS] {
             let mut part = among(&LEVELLED, one, false, experts, 6);
             // Without memory lent, where every expert would lie.
-            let pass = part.lengths().pass_bytes(1).0 - SLACK.0;
+            let pass = part.lengths().pass_bytes(1).0;
             part.room = Bytes(pass + part.config.row_bytes(false).0 * STEPS);
             let places = part.places();
             let mut sequence = part.sequence();

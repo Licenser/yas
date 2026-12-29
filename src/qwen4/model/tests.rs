@@ -16,7 +16,6 @@ use crate::lora::fixture::adapted;
 use crate::model::Model as Loaded;
 use crate::model::fixture::{QWEN4, Tiny, each_of, qwen4};
 use crate::model_files::ModelFiles;
-use crate::pass::length::SLACK;
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::quant::{Rounding, WeightType};
 use crate::qwen4::config::{ARCHITECTURE, Config};
@@ -137,7 +136,7 @@ fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
 
 /// Leaves `model` room for a pass of `tokens` tokens beside the rows of `held`.
 fn leave_room(model: &mut Model, tokens: usize, held: usize) {
-    let pass = model.lengths().pass_bytes(tokens).0 - SLACK.0;
+    let pass = model.lengths().pass_bytes(tokens).0;
     let row = model.config.row_bytes(model.next.is_some());
     model.room = Bytes(pass + row.0 * held);
 }

@@ -69,10 +69,9 @@ where
         self.room
     }
 
-    /// The lengths in the `free` bytes that loading the model left on the GPU; as much as the slack
-    /// covers may lack of the room asked for.
+    /// The lengths in the `free` bytes that loading the model left on the GPU.
     pub fn within(mut self, free: Bytes) -> Self {
-        self.room = self.room.clamp(free, Bytes(free.0 + SLACK.0));
+        self.room = free;
         self
     }
 

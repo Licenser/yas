@@ -923,7 +923,7 @@ fn among<'a>(tiny: &'a Reference, gpus: &'a [Own], pass: usize, settings: Settin
 fn leave_room(model: &mut Model, tokens: usize) {
     let held = model.sequence().room_to(Position::after(tokens));
     let unused = model.lengths().unwrap().unused(tokens, held);
-    model.on_gpu.as_mut().unwrap().room.0 -= unused.0 + SLACK.0;
+    model.on_gpu.as_mut().unwrap().room.0 -= unused.0;
 }
 
 /// The first card, as what yas does with sequences, picks and places is the same on any card.

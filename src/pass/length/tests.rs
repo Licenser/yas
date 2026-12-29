@@ -2,6 +2,7 @@ use super::{Lengths, SLACK};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::Bytes;
 use proptest::prelude::*;
+use proptest::sample::Index;
 
 /// The bytes a token of a pass takes and one a sequence holds, and what each pass takes beside.
 type Costs = (usize, usize, usize);
@@ -115,19 +116,22 @@ proptest! {
         prop_assert_eq!(lengths.context(LEAST), LEAST);
     }
 
-    /// Passes and sequences have what the load left free, and at most the slack more where that is less
-    /// than they asked for.
+    /// The longest sequence promised, and each pass on the way to it, fit in what the load left free,
+    /// however much was asked for; one more token would not.
     #[test]
-    fn passes_have_what_the_load_left(
+    fn what_is_promised_fits_in_what_the_load_left(
         costs in costs(),
         most in 1_usize..20_000,
-        free in 0_usize..1 << 31,
+        free in SLACK.0..1 << 31,
+        held in any::<Index>(),
     ) {
-        let lengths = lengths(most, costs);
-        let (asked, room) = (lengths.room().0, lengths.within(Bytes(free)).room().0);
-        prop_assert!(room >= free && room <= free + SLACK.0);
-        prop_assert!(room == free || room <= asked);
-        prop_assert!(room >= asked.min(free + SLACK.0));
+        let lengths = lengths(most, costs).within(Bytes(free));
+        let context = lengths.context(free);
+        prop_assert!(lengths.needs(1, context + 1).0 > free);
+        prop_assume!(context > 0);
+        let held = held.index(context);
+        let tokens = lengths.longest(held, context - held);
+        prop_assert!(tokens > 0 && lengths.needs(tokens, held + tokens).0 <= free);
     }
 
     /// Even passes cost no pass and leave no smaller rest: they read every token in as few passes
