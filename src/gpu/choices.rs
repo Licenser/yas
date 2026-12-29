@@ -172,6 +172,8 @@ pub enum Choice {
     /// Tokens' best index keys among up to `keys`, a power of two, a launch a pass, or among those of the blocks that an
     /// earlier indexer kept.
     PickedKeys { keys: u32, of_blocks: bool },
+    /// The index keys of compressed groups, a token each, by a matrix.
+    IndexKeys { rows: u32, columns: u32 },
     /// Many tokens' routes by a router.
     ManyRoutes {
         #[serde(rename = "type")]
@@ -460,7 +462,9 @@ impl Choice {
                 Way::Tokens4096,
             ],
             Self::SummedStreams { .. } => &[Way::StepsAhead, Way::StepByStep],
-            Self::LikeliestToken { .. } | Self::PickedKeys { .. } => &[Way::Spread, Way::InCluster],
+            Self::LikeliestToken { .. } | Self::PickedKeys { .. } | Self::IndexKeys { .. } => {
+                &[Way::Spread, Way::InCluster]
+            }
             Self::ManyRoutes { .. } => &[Way::FromF16, Way::FromF32],
         }
     }

@@ -10,11 +10,14 @@ use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::{Buffer, Gpu, Slice, each_architecture, own_ada, own_blackwell};
 use crate::index::Seen;
+use crate::matrix::Matrix;
+use crate::model_files::NumberFormat;
 use crate::ops::rms_norm;
 use crate::products::Written;
-use crate::rows::int;
+use crate::rows::{Norm, int};
 use crate::tokens::{Position, TokenCount};
-use half::f16;
+use crate::weights::Weights;
+use half::{bf16, f16};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -796,6 +799,33 @@ proptest! {
         let streams = gpu.upload(streams).unwrap();
         kernels.average_streams(&streams.slice(..), dim, &mut got, at).unwrap();
         prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
+    }
+
+    /// A cluster gives the index keys of a launch for each step, bit for bit.
+    #[test]
+    fn a_cluster_makes_the_index_keys_of_a_launch_a_step(
+        (n, cols, rope) in (select(vec![64_usize, 128, 256]), select(vec![256_usize, 512, 528]), 1_usize..=32),
+        groups in 1_usize..5,
+        seed in any::<u64>(),
+    ) {
+        let Some(kernels) = &*IN_CLUSTERS else { return Ok(()) };
+        let gpu = kernels.gpu;
+        let drawn = |nth: u64, len, scale| crate::fixture::values(seed.wrapping_add(nth), len, scale);
+        let bytes: Vec<u8> = drawn(0, n * cols, 0.1).iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect();
+        let dims = [cols as u64, n as u64];
+        let matrix = Matrix::new(NumberFormat::BF16, &dims, &bytes).unwrap();
+        let project = Weights::Gpu(gpu, gpu.matrix(&matrix).unwrap());
+        let up = |values: &[f32]| gpu.upload(values).unwrap();
+        let (latents, weight) = (up(&drawn(1, groups * cols, 2.0)), up(&drawn(2, n, 1.5)));
+        let rope = 2 * rope;
+        let angles = drawn(3, groups * rope / 2, 3.0);
+        let turns = up(&angles.iter().flat_map(|angle| [angle.cos(), angle.sin()]).collect::<Vec<_>>());
+        let norm = Norm::as_host(&weight, 1e-6);
+        let function = kernels.index_keys_in_cluster.as_ref().expect("a kernel in clusters");
+        let by = (function, project.matrix_on(gpu).unwrap());
+        let got = kernels.index_keys_in_cluster(by, &latents, &norm, (&turns, rope)).unwrap();
+        let want = kernels.index_keys_in_turn(&project, &latents, &norm, (&turns, rope)).unwrap();
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&gpu.download(&want).unwrap()));
     }
 
     /// A cluster picks among the rows of a token's candidate blocks the ones that a block picks.

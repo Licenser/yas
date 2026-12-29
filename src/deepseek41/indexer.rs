@@ -248,24 +248,17 @@ impl<'a> Indexer<'a> {
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let weights = self.weights.keys.as_ref().expect("a layer that compresses");
-        let mut keys = weights.project.apply_on_gpu(gpu, latents)?;
-        // TODO: norm, turn and round these in one launch, and the queries and compressor's: 0.02 ms a token less (A40, calculated).
         let norm = (self.norm_on_gpu).get(gpu.ordinal(), || gpu.upload(&weights.norm))?;
         let norm = Norm::as_host(norm, self.norm_eps);
-        kernels.rows.norm_rows(&mut keys, &norm)?;
-        let groups = keys.len() / self.head_dim;
-        let start = first * self.ratio as usize;
-        let start = Position::after(start);
+        let groups = latents.len() / weights.project.cols();
+        let start = Position::after(first * self.ratio as usize);
         let rotations = tables.spaced(gpu, &self.rope, start, self.ratio, groups)?;
-        kernels.rope_rows(
-            &mut keys,
-            &rotations,
-            self.head_dim,
-            self.rope_dim,
-            Turn::Forward,
-        )?;
-        kernels.fp4_rows(&mut keys)?;
-        Ok(keys)
+        kernels.index_keys(
+            &weights.project,
+            latents,
+            &norm,
+            (&rotations, self.rope_dim),
+        )
     }
 
     /// [`Indexer::pick`] for the tokens of `x` on the GPU of `kernels`, the first at `start`,

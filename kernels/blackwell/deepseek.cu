@@ -1,8 +1,13 @@
-// DeepSeek-V4.1's kernels for Blackwell: those of every architecture, and those on its tensor cores.
+// DeepSeek-V4.1's kernels for Blackwell: those of every architecture, those on its tensor cores, and those in clusters of
+// blocks.
+//
+// The index keys' derives from Aether's `attn_index_window.cuh`, under the MIT licence it states, that of the ggml
+// authors, and those in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
 
 #include "../blackwell.cuh"
 #include "../cluster_select.cuh"
 #include "../deepseek.cuh"
+#include "../levels.cuh"
 
 FP8_KERNELS(Blackwell)
 ATTEND_TILES(Blackwell)
@@ -21,4 +26,72 @@ extern "C" __global__ void __launch_bounds__(HIGHEST_THREADS)
     }
     highest_in_cluster<Blackwell>(scores + static_cast<size_t>(token) * stride, n, InBlocks{blocks, block},
                                   picks + static_cast<size_t>(token) * k, k);
+}
+
+// The warps of a block of index_keys_in_cluster, and the widest key whose squares it sums in the order of norm_rows.
+constexpr int KEY_WARPS = 16, MOST_INDEX_KEY = 256;
+
+// Cluster (group) of `gridDim.x` blocks: the group's index key of `n` floats into its row of `keys`. Its row of `latents`
+// multiplies the `n` rows of `project`, `cols` BF16 each, a warp a row; the first block norms the products by `weight` as
+// norm_rows does as the host, turns the last `rope` by the group's row of `rotations` as rope_rows does, and rounds as
+// fp4_rows does.
+extern "C" __global__ void __launch_bounds__(32 * KEY_WARPS)
+    index_keys_in_cluster(const uint16_t* __restrict__ project, const float* __restrict__ latents,
+                          const float* __restrict__ weight, const float* __restrict__ rotations,
+                          float* __restrict__ keys, int n, int cols, int rope, float eps) {
+    constexpr int AHEAD = 16;
+    __shared__ float products[MOST_INDEX_KEY];
+    Blackwell::cluster_arrive();
+    const int d = threadIdx.x, lane = d % 32, tail = n - rope;
+    const size_t group = blockIdx.y;
+    const float* x = latents + group * cols;
+    float by = 0.0f;
+    float2 rotation = {1.0f, 0.0f};
+    if (blockIdx.x == 0 && d < n) {
+        by = weight[d];
+        if (d >= tail) {
+            rotation = reinterpret_cast<const float2*>(rotations + group * rope)[(d - tail) / 2];
+        }
+    }
+    // The first block runs, so that it takes the products.
+    Blackwell::cluster_wait();
+    for (int row = blockIdx.x * KEY_WARPS + d / 32; row < n; row += gridDim.x * KEY_WARPS) {
+        const uint16_t* values = project + static_cast<size_t>(row) * cols;
+        float sum = 0.0f;
+        for (int col = lane; col < cols; col += 32 * AHEAD) {
+            float w[AHEAD], in[AHEAD];
+#pragma unroll
+            for (int k = 0; k < AHEAD; ++k) {
+                const bool inside = col + 32 * k < cols;
+                w[k] = inside ? from_bf16(values[col + 32 * k]) : 0.0f;
+                in[k] = inside ? x[col + 32 * k] : 0.0f;
+            }
+#pragma unroll
+            for (int k = 0; k < AHEAD; ++k) {
+                sum += w[k] * in[k];
+            }
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) {
+            *Blackwell::of_block(products + row, 0) = sum;
+        }
+    }
+    Blackwell::cluster_arrive();
+    if (blockIdx.x != 0) {
+        return;
+    }
+    Blackwell::cluster_wait();
+    const float factor = 1.0f / sqrtf(static_cast<float>(norm_squares<double>(products, n) / n) + eps);
+    float key = d < n ? __fmul_rn(by, __fmul_rn(products[d], factor)) : 0.0f;
+    // A rotated pair sits in neighbouring lanes, its first value in the even one.
+    const float partner = __shfl_xor_sync(0xffffffffu, key, 1);
+    if (d >= tail && d < n) {
+        const bool first = d % 2 == 0;
+        const float2 turned = turn(first ? key : partner, first ? partner : key, rotation.x, rotation.y, 1.0f);
+        key = first ? turned.x : turned.y;
+    }
+    key = fp4(key);
+    if (d < n) {
+        keys[group * n + d] = key;
+    }
 }

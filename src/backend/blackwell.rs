@@ -79,7 +79,6 @@ impl Backend for Blackwell {
     }
 
     fn index(&self) -> Index {
-        // TODO: split a key's rows over a cluster of blocks, as Aether's `attn_index.cu` does.
         self.forms().index()
     }
 
@@ -185,6 +184,7 @@ impl Backend for Blackwell {
             write_and_read_streams: rows::WRITE_AND_READ_IN_CLUSTER,
             index_pick: index::INDEX_PICK_IN_CLUSTER,
             candidate_pick: deepseek::CANDIDATE_PICK_IN_CLUSTER,
+            index_keys: deepseek::INDEX_KEYS_IN_CLUSTER,
         })
     }
 

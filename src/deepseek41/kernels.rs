@@ -7,14 +7,16 @@ use crate::attention::fours;
 use crate::backend::{AttendWide, DeepSeek};
 use crate::deepseek41::config::Config;
 use crate::gpu::{
-    self, Access, Buffer, DeviceRepr, Function, Gpu, GpuError, LaunchConfig, Queue, Slice, View,
-    ViewMut, int8_row_bytes,
+    self, Access, Buffer, Choice, DeviceRepr, Function, Gpu, GpuError, GpuMatrix, LaunchConfig,
+    Queue, Slice, View, ViewMut, Way, int8_row_bytes,
 };
 use crate::index::{IndexKernels, Seen, pick_keys};
 use crate::products::Written;
-use crate::rows::{RowKernels, THREADS, int, spread};
+use crate::quant::WeightType;
+use crate::rows::{Norm, RowKernels, THREADS, int, spread};
 use crate::sequence::window_slots;
 use crate::tokens::{Position, TokenCount};
+use crate::weights::Weights;
 use std::ops::Range;
 
 /// The copies of a token's residual stream the kernels are written for.
@@ -35,6 +37,10 @@ pub(crate) const PARTS_BYTES: usize = 64 << 20;
 
 /// The widest key `finish_keys` takes.
 const MOST_KEY: usize = 512;
+
+/// The widest key `index_keys_in_cluster` takes, and the warps of its blocks, a row of the matrix each.
+const MOST_INDEX_KEY: usize = 256;
+const KEY_WARPS: u32 = 16;
 
 /// The head width `attend_tiles` takes.
 const TILE_DIMS: usize = 512;
@@ -218,6 +224,7 @@ pub struct Kernels<'g> {
     /// How it attends with heads [`TILE_DIMS`] wide.
     attend_wide: AttendWide<Function>,
     candidate_pick_in_cluster: Option<Function>,
+    index_keys_in_cluster: Option<Function>,
 }
 
 /// The blocks of index keys each token may pick from, `keep` slots a token, of `block` keys each.
@@ -423,9 +430,13 @@ impl<'g> Kernels<'g> {
         let candidate_pick_in_cluster = clustered
             .map(|kernels| gpu.function(kernels.candidate_pick))
             .transpose()?;
+        let index_keys_in_cluster = clustered
+            .map(|kernels| gpu.function(kernels.index_keys))
+            .transpose()?;
         Ok(Self {
             gpu,
             candidate_pick_in_cluster,
+            index_keys_in_cluster,
             functions: backend.deepseek().load(|entry| gpu.function(entry))?,
             rows: RowKernels::new(gpu)?,
             index: IndexKernels::new(gpu)?,
@@ -519,6 +530,97 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch(per_token(tokens)) }?;
             Ok(())
         })
+    }
+
+    /// The index keys of the rows of `latents`: their products with `project`, normed by `norm`, their last `rope`
+    /// values turned by `rotations` and rounded as [`Kernels::fp4_rows`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn index_keys(
+        &self,
+        project: &Weights,
+        latents: &Slice<f32>,
+        norm: &Norm,
+        turns: (&Slice<f32>, usize),
+    ) -> Result<Buffer<f32>, GpuError> {
+        let (gpu, groups) = (self.gpu, latents.len() / project.cols());
+        let clustered = project.matrix_on(gpu).and_then(|matrix| {
+            let fits = matrix.kind() == Some(WeightType::BF16) && matrix.rows() <= MOST_INDEX_KEY;
+            // TODO: read `project` in the other types of floats too.
+            (self.index_keys_in_cluster.as_ref().filter(|_| fits)).map(|by| (by, matrix))
+        });
+        let choice = Choice::IndexKeys {
+            rows: int(project.rows()).cast_unsigned(),
+            columns: int(project.cols()).cast_unsigned(),
+        };
+        let begun = if clustered.is_some() && gpu.runs_clusters(groups) {
+            Way::InCluster
+        } else {
+            Way::Spread
+        };
+        let runs = |way| way == Way::Spread || (way == Way::InCluster && clustered.is_some());
+        gpu.choose(choice, groups, begun, runs, |way| match clustered {
+            Some(by) if way == Way::InCluster => {
+                self.index_keys_in_cluster(by, latents, norm, turns)
+            }
+            _ => self.index_keys_in_turn(project, latents, norm, turns),
+        })
+    }
+
+    /// [`Kernels::index_keys`] in a launch for each step.
+    fn index_keys_in_turn(
+        &self,
+        project: &Weights,
+        latents: &Slice<f32>,
+        norm: &Norm,
+        (rotations, rope): (&Slice<f32>, usize),
+    ) -> Result<Buffer<f32>, GpuError> {
+        let mut keys = project.apply_on_gpu(self.gpu, latents)?;
+        // TODO: norm, turn and round these in one launch, and the queries and compressor's: 0.02 ms a token less (A40, calculated).
+        self.rows.norm_rows(&mut keys, norm)?;
+        self.rope_rows(&mut keys, rotations, project.rows(), rope, Turn::Forward)?;
+        self.fp4_rows(&mut keys)?;
+        Ok(keys)
+    }
+
+    /// [`Kernels::index_keys`] in one launch of `function`, a cluster of blocks to each row of `latents`.
+    fn index_keys_in_cluster(
+        &self,
+        (function, project): (&Function, &GpuMatrix),
+        latents: &Slice<f32>,
+        norm: &Norm,
+        (rotations, rope): (&Slice<f32>, usize),
+    ) -> Result<Buffer<f32>, GpuError> {
+        let (gpu, n, cols) = (self.gpu, project.rows(), project.cols());
+        let groups = latents.len() / cols;
+        assert!(n.is_multiple_of(32) && n <= MOST_INDEX_KEY, "blocks of 32");
+        assert!(rope <= n && rope.is_multiple_of(2), "pairs within a key");
+        assert_eq!((norm.weight.len(), rotations.len()), (n, groups * rope));
+        // SAFETY: a cluster writes its group's key.
+        let mut keys = unsafe { gpu.unwritten(groups * n) }?;
+        let (weights, sizes) = (project.bytes(), [n, cols, rope].map(int));
+        let rows = int(n).cast_unsigned();
+        let blocks = gpu.cluster(rows.div_ceil(KEY_WARPS));
+        let mut launch = gpu.clustered_launcher(function, blocks);
+        launch.arg(&weights).arg(latents).arg(norm.weight);
+        launch.arg(rotations).arg(&mut keys);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        launch.arg(&norm.eps);
+        let config = LaunchConfig {
+            grid_dim: (blocks, int(groups).cast_unsigned(), 1),
+            block_dim: (32 * KEY_WARPS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        gpu.timed(c"index_keys_in_cluster", 0, || {
+            // SAFETY: a cluster reads its group's latents and rotations, the matrix and the norm, and writes its key.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(keys)
     }
 
     /// Rounds each block of 32 floats of `x` to e4m3, as `rounding::fp8` does.
