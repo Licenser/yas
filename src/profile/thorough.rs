@@ -6,6 +6,8 @@ mod kernel_tests;
 mod measured;
 mod parts;
 mod report;
+#[cfg(test)]
+mod tests;
 
 use super::apart::{Bare, Speeds, text_of};
 use super::{Profile, ProfileError};
@@ -13,12 +15,13 @@ use crate::alone::{Alone, Build, Operation};
 use crate::gpu::basics::Basics;
 use crate::gpu::{Gpu, GpuError, HeldError, Ordinal};
 use crate::model::asked::{Asked, Named};
-use parts::{CARD, Folder, Work};
+use parts::{CARD, Folder, Part, Work};
 use serde::Serialize;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Why there is no thorough profile.
 #[derive(Debug, thiserror::Error)]
@@ -84,10 +87,38 @@ impl Measuring {
         let card = folder.card(self.gpu)?;
         let parts = parts::all(self, &card);
         let count = parts.len();
+        // What the last run for a setting took, and of which model.
+        let mut last: Option<(usize, Duration)> = None;
+        for model in 0..self.models.len() {
+            folder.try_again(model)?;
+        }
         for (n, part) in parts.iter().enumerate() {
-            tell(&format!("part {} of {count}: {}", n + 1, part.about));
-            if let Some(why) = folder.run(part)? {
-                tell(&format!("  it failed, and the next one follows: {why}"));
+            let model = part.work.model();
+            if model.is_some_and(|model| folder.gave_up(model, &parts)) {
+                continue;
+            }
+            let of_settings = |part: &Part| matches!(part.work, Work::Speeds { .. });
+            let left = last.filter(|(of, _)| of_settings(part) && model == Some(*of));
+            let left = left.map_or_else(String::new, |(of, took)| {
+                let left = (parts[n..].iter()).filter(|part| {
+                    of_settings(part) && part.work.model() == Some(of) && !folder.is_done(part)
+                });
+                let left = told_left(took, left.count());
+                format!(", about {left} left for model {}", of + 1)
+            });
+            tell(&format!("part {} of {count}{left}: {}", n + 1, part.about));
+            let (was_done, began) = (folder.is_done(part), Instant::now());
+            let failed = folder.run(part)?;
+            if of_settings(part) && failed.is_none() && !was_done {
+                last = model.map(|model| (model, began.elapsed()));
+            }
+            if let Some(why) = failed {
+                let next = if model.is_some_and(|model| folder.gave_up(model, &parts)) {
+                    "it failed, and the model's other parts are left out, as it cannot be loaded"
+                } else {
+                    "it failed, and the next one follows"
+                };
+                tell(&format!("  {next}: {why}"));
             }
             parts::write_whole(&folder.path("report.md"), &report::of(&folder, &parts)?)?;
             parts::write_whole(&folder.path("operations.csv"), &report::csv(&folder)?)?;
@@ -104,18 +135,33 @@ impl Measuring {
     /// [`ThoroughError`] when it cannot be done, or there is none.
     pub fn part(&self, name: &Path) -> Result<(), ThoroughError> {
         let folder = Folder::at(&self.output, self.arguments.clone())?;
-        let output = folder.path(name);
         if name == Path::new(CARD) {
             let card = Bare::of(measured_card(self.gpu)?)?;
-            return Ok(parts::write_whole(&output, &text_of(&card)?)?);
+            return Ok(parts::write_whole(&folder.path(name), &text_of(&card)?)?);
         }
         let card = folder.told()?;
         let mut parts = parts::all(self, &card).into_iter();
         let part = parts.find(|part| part.file == name);
-        let none = || ThoroughError::NoPart(name.to_owned());
-        let gpu = card.ordinal();
-        match part.ok_or_else(none)?.work {
-            Work::Tests(_) => return Err(none()),
+        let part = part.ok_or_else(|| ThoroughError::NoPart(name.to_owned()))?;
+        let model = part.work.model();
+        let done = self.measure(part, &folder, card.ordinal());
+        let unloaded = matches!(
+            done,
+            Err(ThoroughError::Profile(
+                ProfileError::Opening(_) | ProfileError::Model(_) | ProfileError::Metadata(_)
+            ))
+        );
+        if let Some(model) = model.filter(|_| unloaded) {
+            folder.note_unloaded(model)?;
+        }
+        done
+    }
+
+    /// Measures `part` on the card `gpu`, and writes what comes of it into `folder`.
+    fn measure(&self, part: Part, folder: &Folder, gpu: Ordinal) -> Result<(), ThoroughError> {
+        let output = folder.path(&part.file);
+        match part.work {
+            Work::Tests(_) => return Err(ThoroughError::NoPart(part.file)),
             Work::Basics => {
                 let gpu = Gpu::new(gpu)?;
                 let free = gpu.free()?.0;
@@ -128,7 +174,7 @@ impl Measuring {
                 written?;
             }
             Work::Operations => {
-                let done = folder.read(name)?.unwrap_or_default().lines().count();
+                let done = folder.read(&part.file)?.unwrap_or_default().lines().count();
                 let builds = Build::of(&Gpu::new(gpu)?);
                 let alone = Alone::open(gpu, &builds)?;
                 for operation in Operation::all().into_iter().skip(done) {
@@ -163,6 +209,16 @@ impl Model {
             cards: vec![Named::One(gpu)],
             ..self.asked.clone()
         }
+    }
+}
+
+/// What `runs` that take `each` take together, as a person would say it.
+fn told_left(each: Duration, runs: usize) -> String {
+    let runs = u32::try_from(runs).unwrap_or(u32::MAX);
+    let minutes = each.saturating_mul(runs).as_secs().div_ceil(60);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
     }
 }
 

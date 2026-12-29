@@ -1,6 +1,6 @@
 use super::{above, against, csv, median, of, settings_told, short, wrong};
 use crate::profile::thorough::measured::{Build, Profiled, Timed};
-use crate::profile::thorough::parts::Folder;
+use crate::profile::thorough::parts::{Folder, Part, With, Work};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -149,6 +149,35 @@ fn a_card_without_kernels_of_its_own_is_told_alone() {
     for left_out in ["Blackwell", "--no-", "shared", "MXFP8"] {
         assert!(!text.contains(left_out), "{left_out}: {text}");
     }
+}
+
+/// A model that could not be loaded is told once with why, and not by each part that was left out, until a part of it
+/// is done.
+#[test]
+fn a_model_that_cannot_be_loaded_is_told_once() {
+    let place = tempfile::tempdir().unwrap();
+    let folder = Folder::at(&place.path().join("run"), Vec::new()).unwrap();
+    let parts = ["own", "own-again", "own-later"].map(|name| Part {
+        about: format!("a profile, `{name}`"),
+        file: format!("model-1/{name}.json").into(),
+        work: Work::Profile {
+            model: 0,
+            with: With::Own,
+        },
+    });
+    fs::create_dir(folder.path("model-1")).unwrap();
+    fs::write(folder.path("model-1/own.json.failed"), "no such file").unwrap();
+    folder.note_unloaded(0).unwrap();
+    let text = of(&folder, &parts).unwrap();
+    assert!(text.contains("- model 1: it could not be loaded"), "{text}");
+    assert!(text.contains("`own` failed: no such file"), "{text}");
+    assert!(!text.contains("not run yet"), "{text}");
+
+    let done = profile(10.0, 5.0, [1, 2, 3]).to_string();
+    fs::write(folder.path("model-1/own-again.json"), done).unwrap();
+    let text = of(&folder, &parts).unwrap();
+    assert!(!text.contains("could not be loaded"), "{text}");
+    assert!(text.contains("`own-later`: not run yet"), "{text}");
 }
 
 #[test]

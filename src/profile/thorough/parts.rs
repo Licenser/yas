@@ -86,6 +86,14 @@ impl With {
 }
 
 impl Work {
+    /// The model that it needs, if any.
+    pub const fn model(&self) -> Option<usize> {
+        match *self {
+            Self::Profile { model, .. } | Self::Speeds { model, .. } => Some(model),
+            Self::Tests(_) | Self::Basics | Self::Operations => None,
+        }
+    }
+
     /// How long it may tell nothing.
     const fn quiet(&self) -> Duration {
         match self {
@@ -261,13 +269,39 @@ impl Folder {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// Notes that `model` could not be loaded.
+    pub fn note_unloaded(&self, model: usize) -> io::Result<()> {
+        fs::write(self.path(unloaded(model)), "")
+    }
+
+    /// Has the parts of `model` run again, where it could not be loaded before.
+    pub fn try_again(&self, model: usize) -> io::Result<()> {
+        match fs::remove_file(self.path(unloaded(model))) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `model` could not be loaded and none of its `parts` is done.
+    pub fn gave_up(&self, model: usize, parts: &[Part]) -> bool {
+        let of_model = |part: &&Part| part.work.model() == Some(model);
+        let mut parts = parts.iter().filter(of_model);
+        self.path(unloaded(model)).exists() && !parts.any(|part| self.path(&part.file).exists())
+    }
+
+    /// Whether `part` needs no run any more, which the operations tell by their count.
+    pub fn is_done(&self, part: &Part) -> bool {
+        let (file, note) = (self.path(&part.file), self.path(failed(&part.file)));
+        part.work != Work::Operations && file.exists() && !note.exists()
+    }
+
     /// Does `part` unless it is done, and tells why it failed if it did.
     pub fn run(&self, part: &Part) -> io::Result<Option<String>> {
-        let (file, note) = (self.path(&part.file), self.path(failed(&part.file)));
-        let is_whole = part.work != Work::Operations;
-        if is_whole && file.exists() && !note.exists() {
+        if self.is_done(part) {
             return Ok(None);
         }
+        let (file, note) = (self.path(&part.file), self.path(failed(&part.file)));
+        let is_whole = part.work != Work::Operations;
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -384,6 +418,11 @@ impl Folder {
         let printed = String::from_utf8_lossy(&printed[from..]).into_owned();
         Ok(Err(format!("{how}\n{}", last_lines(&printed))))
     }
+}
+
+/// The file that is there once `model` could not be loaded.
+fn unloaded(model: usize) -> PathBuf {
+    format!("model-{}/unloaded", model + 1).into()
 }
 
 /// Where it is told why the part that goes to `file` failed.

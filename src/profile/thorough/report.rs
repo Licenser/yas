@@ -865,10 +865,23 @@ fn findings(
 /// What is not measured: parts that failed or are still to come, and what no run measures.
 fn open(folder: &Folder, card: &Card, parts: &[Part]) -> Told {
     let mut text = "## Not measured\n\n".to_owned();
+    let models: BTreeSet<usize> = parts.iter().filter_map(|part| part.work.model()).collect();
+    let gave_up = models.into_iter();
+    let gave_up: Vec<usize> = gave_up
+        .filter(|&model| folder.gave_up(model, parts))
+        .collect();
+    for model in &gave_up {
+        let n = model + 1;
+        let _ = writeln!(
+            text,
+            "- model {n}: it could not be loaded, so its other parts were left out"
+        );
+    }
     for part in parts {
+        let left_out = (part.work.model()).is_some_and(|model| gave_up.contains(&model));
         if let Some(why) = folder.failure(part)? {
             let _ = writeln!(text, "- {} failed: {}", part.about, why.replace('\n', " "));
-        } else if !folder.path(&part.file).exists() {
+        } else if !left_out && !folder.path(&part.file).exists() {
             let _ = writeln!(text, "- {}: not run yet", part.about);
         }
     }
