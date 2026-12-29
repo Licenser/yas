@@ -1,11 +1,11 @@
-//! The report: what the times say of yas's own kernels for Blackwell against those that the cards before share, and
-//! what yas would do better there.
+//! The report: what a card does, what the times say of yas's kernels for its architecture alone against those that it
+//! shares with the cards before, where it has some, and what yas would do better there.
 
 #[cfg(test)]
 mod tests;
 
 use crate::kernel_tests::{Outcome, Tested};
-use crate::measured::{Build, Card, Profiled, Speed, Timed, lines, one};
+use crate::measured::{Build, BuildTimes, Card, Profiled, Speed, Timed, lines, one};
 use crate::parts::{Folder, Part};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,16 +37,18 @@ const SIZES: [(u8, &str); 3] = [
     ),
 ];
 
-/// What no run of this program measures.
-const NEVER: [&str; 8] = [
+/// What no run of this program measures, on any card and on a Blackwell card.
+const NEVER: [&str; 6] = [
     "tiles of other than 128 rows, and spread rows with several blocks to a multiprocessor of other counts than yas's",
-    "MXFP8 experts with three tiles on their way: these need more shared memory than a block has",
     "DeepSeek's attention with other tiles, and its index with other batches",
     "the patches of pictures",
     "STQ at rates between those timed (24, 32, 40, 48, 56 and 64 words a tile)",
     "Qwen4's stream reads, routing and DeepSeek's own attention by themselves: only a model's profile times them",
-    "the kernels' builds for compute capability 9 to 11",
     "several cards together, and experts that lie in RAM, unless a model that was profiled needs them",
+];
+const NEVER_ON_BLACKWELL: [&str; 2] = [
+    "MXFP8 experts with three tiles on their way: these need more shared memory than a block has",
+    "the kernels' builds for compute capability 9 to 11",
 ];
 
 type Told = Result<String, Box<dyn Error>>;
@@ -60,8 +62,9 @@ pub fn of(folder: &Folder, parts: &[Part]) -> Told {
     while let Some(runs) = Runs::of(folder, models.len() + 1)? {
         models.push(runs);
     }
-    let mut text = String::from("# yas's own kernels for Blackwell\n\n");
-    text += &findings(&models, tests.as_deref(), &operations);
+    let name = card.gpu.get("name").and_then(Value::as_str);
+    let mut text = format!("# yas on {}\n\n", name.unwrap_or("a card"));
+    text += &findings(&card, &models, tests.as_deref(), &operations);
     text += &about_card(&card);
     for (n, runs) in (1..).zip(&models) {
         text += &runs.told(n);
@@ -72,8 +75,13 @@ pub fn of(folder: &Folder, parts: &[Part]) -> Told {
     text += &sizes_told(&operations);
     text += &ways_told(&operations);
     text += &basics_told(&lines(folder, "basics.jsonl")?);
-    text += &open(folder, parts)?;
+    text += &open(folder, &card, parts)?;
     Ok(text)
+}
+
+/// The architecture whose kernels `card` runs, empty where it is not told.
+fn architecture(card: &Card) -> &str {
+    (card.gpu.get("kernels").and_then(Value::as_str)).unwrap_or_default()
 }
 
 /// A table with these `heads`, the columns after the first `names` of which hold numbers.
@@ -134,9 +142,14 @@ fn change(value: Option<f64>, reference: Option<f64>) -> String {
     share.map_or_else(String::new, |share| format!("{:+.1}%", share * 100.0))
 }
 
+/// The options that turn off the kernels written for an architecture alone, each with the name of a run with it.
+const OPT_OUTS: [(&str, &str); 2] = [("--no-ada", "no-ada"), ("--no-blackwell", "no-blackwell")];
+
 /// The runs of a model, by their names in the folder.
 struct Runs {
+    /// The one by the kernels that the card shares with those before it, and the option that it ran with.
     shared: Option<Profiled>,
+    opt_out: &'static str,
     own: Option<Profiled>,
     in_fp8: Option<Profiled>,
     again: Option<Profiled>,
@@ -234,8 +247,15 @@ impl Runs {
     /// Those of model `n`, none where it has none yet.
     fn of(folder: &Folder, n: usize) -> Result<Option<Self>, Box<dyn Error>> {
         let run = |name: &str| one(folder, format!("model-{n}/{name}.json"));
+        let (mut shared, mut opt_out) = (None, "");
+        for (option, name) in OPT_OUTS {
+            if let Some(found) = run(name)? {
+                (shared, opt_out) = (Some(found), option);
+            }
+        }
         let runs = Self {
-            shared: run("no-blackwell")?,
+            shared,
+            opt_out,
             own: run("own")?,
             in_fp8: run("own-in-fp8")?,
             again: run("own-again")?,
@@ -305,9 +325,26 @@ impl Runs {
                 told.join(", ")
             );
         }
-        text += "Tokens a second, more is better. The shared kernels are those of `--no-blackwell`. The own kernels \
-                 ran twice, before and after `--fp8-products`; their least and most show how far runs of the same \
-                 stray.\n\n";
+        text += "Tokens a second, more is better. ";
+        if self.shared.is_some() {
+            let _ = write!(text, "The shared kernels are those of `{}`. ", self.opt_out);
+        }
+        text +=
+            "yas's own ran twice; their least and most show how far runs of the same stray.\n\n";
+        let (compared, in_fp8) = (self.shared.is_some(), self.in_fp8.is_some());
+        let columns = [
+            (true, ""),
+            (compared, "shared"),
+            (true, "own"),
+            (compared, "own against shared"),
+            (true, "own, least to most"),
+            (in_fp8, "own with `--fp8-products`"),
+            (compared && in_fp8, "that against shared"),
+        ];
+        let told = |cells: [String; 7]| {
+            let cells = columns.iter().zip(cells).filter(|((told, _), _)| *told);
+            cells.map(|(_, cell)| cell).collect::<Vec<_>>()
+        };
         let rows = self.speeds().into_iter().map(|(measure, shared, own)| {
             let in_fp8 = self
                 .in_fp8
@@ -318,7 +355,7 @@ impl Runs {
                 format!("{} to {}", short(least), short(most))
             });
             let in_fp8 = median(&in_fp8);
-            vec![
+            told([
                 measure.name,
                 or_none(reference),
                 or_none(own_median),
@@ -326,21 +363,11 @@ impl Runs {
                 range,
                 or_none(in_fp8),
                 change(in_fp8, reference),
-            ]
+            ])
         });
-        text += &table(
-            &[
-                "",
-                "shared",
-                "own",
-                "own against shared",
-                "own, least to most",
-                "own with `--fp8-products`",
-                "that against shared",
-            ],
-            1,
-            &rows.collect::<Vec<_>>(),
-        );
+        let heads = columns.iter().filter(|(told, _)| *told);
+        let heads: Vec<&str> = heads.map(|(_, head)| *head).collect();
+        text += &table(&heads, 1, &rows.collect::<Vec<_>>());
         for (question, tokens, apart) in self.answers() {
             let _ = match apart {
                 None => writeln!(
@@ -360,10 +387,12 @@ impl Runs {
 
     /// The kernels that take the most of a decoded token.
     fn kernels(&self) -> String {
-        let (Some(shared), Some(own)) = (&self.shared, &self.own) else {
+        let Some(own) = &self.own else {
             return String::new();
         };
-        let (shared, own) = (shared.kernels(), own.kernels());
+        let compared = self.shared.is_some();
+        let shared = (self.shared.as_ref()).map_or_else(BTreeMap::new, Profiled::kernels);
+        let own = own.kernels();
         let names: BTreeSet<&str> = shared.keys().chain(own.keys()).copied().collect();
         let mut rows: Vec<_> = names
             .into_iter()
@@ -377,16 +406,20 @@ impl Runs {
         };
         rows.sort_by(|a, b| most(b).total_cmp(&most(a)));
         let rows = rows.iter().take(MOST_ROWS / 2).map(|(name, shared, own)| {
-            vec![
-                format!("`{name}`"),
-                or_none(shared.copied()),
-                or_none(own.copied()),
-            ]
+            let shared = compared.then(|| or_none(shared.copied()));
+            let cells = [
+                Some(format!("`{name}`")),
+                shared,
+                Some(or_none(own.copied())),
+            ];
+            cells.into_iter().flatten().collect::<Vec<_>>()
         });
+        let heads = [Some("kernel"), compared.then_some("shared"), Some("own")];
+        let heads: Vec<&str> = heads.into_iter().flatten().collect();
         "Milliseconds of each kernel for a decoded token without drafts, less is better. Kernels are held up to be \
          timed, so they take longer together than a step does.\n\n"
             .to_owned()
-            + &table(&["kernel", "shared", "own"], 1, &rows.collect::<Vec<_>>())
+            + &table(&heads, 1, &rows.collect::<Vec<_>>())
     }
 }
 
@@ -567,14 +600,21 @@ fn operations_told(operations: &[Timed]) -> String {
     let all = yas::alone::Operation::all().len();
     let mut text = format!(
         "## The kernels by themselves\n\n{} of {all} operations were timed on random weights, each at one shape and \
-         count of tokens, by all builds in turn, 6 times. A case is *sooner* or *later* where all 6 times are below or \
-         above all of the reference's. Less time is better. Every operation's times are in `operations.csv`, and each \
-         single one with the ways it was run in in `operations.jsonl`.\n\n### Own kernels against the shared ones\n\n",
+         count of tokens, by all builds of the kernels that the card has in turn, 6 times. Every operation's times are \
+         in `operations.csv`, and each single one with the ways it was run in in `operations.jsonl`.\n\n",
         operations.len()
     );
-    text += &against_told(&against(operations, Build::Own, Build::Shared));
-    text += "### The same with `--fp8-products`, which rounds weights and tokens, against the shared kernels\n\n";
-    text += &against_told(&against(operations, Build::OwnInFp8, Build::Shared));
+    let own = against(operations, Build::Own, Build::Shared);
+    if !own.is_empty() {
+        text += "A case is *sooner* or *later* where all 6 times are below or above all of the reference's. Less time \
+                 is better.\n\n### Own kernels against the shared ones\n\n";
+        text += &against_told(&own);
+    }
+    let in_fp8 = against(operations, Build::OwnInFp8, Build::Shared);
+    if !in_fp8.is_empty() {
+        text += "### The same with `--fp8-products`, which rounds weights and tokens, against the shared kernels\n\n";
+        text += &against_told(&in_fp8);
+    }
     let wrong = wrong(operations);
     if !wrong.is_empty() {
         text += "### Operations that failed or gave other results\n\n";
@@ -627,7 +667,8 @@ fn wrong(operations: &[Timed]) -> Vec<Vec<String>> {
 }
 
 fn sizes_told(operations: &[Timed]) -> String {
-    if operations.is_empty() {
+    let resized = |of: &BuildTimes| matches!(of.build, Build::Resized(_));
+    if !(operations.iter()).any(|timed| timed.builds.iter().any(resized)) {
         return String::new();
     }
     let mut text = "## Kernels built with other sizes\n\nAgainst yas's own sizes with `--fp8-products`, as these \
@@ -737,7 +778,12 @@ fn about_card(card: &Card) -> String {
 }
 
 /// What the numbers say in short, each with what it was compared with.
-fn findings(models: &[Runs], tests: Option<&[Tested]>, operations: &[Timed]) -> String {
+fn findings(
+    card: &Card,
+    models: &[Runs],
+    tests: Option<&[Tested]>,
+    operations: &[Timed],
+) -> String {
     let mut all = Vec::new();
     for (n, runs) in (1..).zip(models) {
         for what in ["prefill", "decode"] {
@@ -808,6 +854,12 @@ fn findings(models: &[Runs], tests: Option<&[Tested]>, operations: &[Timed]) -> 
             "{wrong} operations failed or gave other results; their times count for nothing."
         ));
     }
+    let architecture = architecture(card);
+    if ["Turing", "Ampere"].contains(&architecture) {
+        all.push(format!(
+            "yas has no kernels for {architecture} cards alone, so there are none to compare."
+        ));
+    }
     if all.is_empty() {
         return "Nothing that compares kernels is measured yet.\n\n".to_owned();
     }
@@ -816,7 +868,7 @@ fn findings(models: &[Runs], tests: Option<&[Tested]>, operations: &[Timed]) -> 
 }
 
 /// What is not measured: parts that failed or are still to come, and what no run measures.
-fn open(folder: &Folder, parts: &[Part]) -> Told {
+fn open(folder: &Folder, card: &Card, parts: &[Part]) -> Told {
     let mut text = "## Not measured\n\n".to_owned();
     for part in parts {
         if let Some(why) = folder.failure(part)? {
@@ -832,7 +884,8 @@ fn open(folder: &Folder, parts: &[Part]) -> Told {
     if !given("model") {
         text += "- a whole model, and with it every setting of yas's code: none was given\n";
     }
-    text.extend(NEVER.map(|what| format!("- {what}\n")));
+    let on_blackwell = (NEVER_ON_BLACKWELL.iter()).filter(|_| architecture(card) == "Blackwell");
+    text.extend((NEVER.iter().chain(on_blackwell)).map(|what| format!("- {what}\n")));
     Ok(text)
 }
 

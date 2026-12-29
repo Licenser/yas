@@ -124,6 +124,33 @@ fn the_report_tells_all_that_is_there() {
     assert_eq!(csv(&folder).unwrap().lines().count(), 2);
 }
 
+/// The report on a card that has no kernels of its own compares none, and names no option that would turn them off.
+#[test]
+fn a_card_without_kernels_of_its_own_is_told_alone() {
+    let place = tempfile::tempdir().unwrap();
+    let folder = Folder::at(&place.path().join("run")).unwrap();
+    let card = json!({
+        "yas": "0", "machine": {}, "connected": {}, "trials": [],
+        "gpu": {"name": "A card", "kernels": "Ampere"},
+    });
+    fs::write(folder.path("card.json"), card.to_string()).unwrap();
+    fs::create_dir(folder.path("model-1")).unwrap();
+    let text = profile(10.0, 5.0, [1, 2, 3]).to_string();
+    fs::write(folder.path("model-1/own.json"), text).unwrap();
+    let text = of(&folder, &[]).unwrap();
+    for told in [
+        "# yas on A card",
+        "no kernels for Ampere cards alone",
+        "|  | own | own, least to most |",
+        "| kernel | own |",
+    ] {
+        assert!(text.contains(told), "{told}: {text}");
+    }
+    for left_out in ["Blackwell", "--no-", "shared", "MXFP8"] {
+        assert!(!text.contains(left_out), "{left_out}: {text}");
+    }
+}
+
 #[test]
 fn numbers_have_three_digits() {
     let numbers = [1234.5, 12.345, 1.2345, 0.12345];
