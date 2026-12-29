@@ -351,6 +351,8 @@ impl<'a> Indexer<'a> {
             ratio: self.ratio as usize,
             keys: count,
         };
+        // TODO: time `IndexKernels::best` where no candidate blocks come of it or into it: 466 tokens at 33,877 keys take 526 us
+        // so for 696 (A40), 768 for 965 (2080 Ti), but 1,182 at 14,183 take 602 for 463 and 849 for 760.
         let pick = |scores: &Slice<f32>, seen, run: Range<usize>| {
             if let (Some(c), Some(kept)) = (source, kept.as_mut()) {
                 let (list, counts) = (&mut kept.rows, &mut kept.counts);

@@ -30,7 +30,7 @@ const FEW_KEYS: u32 = 64;
 const INDEX_TILE_DIMS: usize = 128;
 
 /// Keys and tokens a block of `index_tiles` takes.
-const INDEX_TILE_KEYS: usize = 256;
+const INDEX_TILE_KEYS: usize = 128;
 const INDEX_TILE_TOKENS: usize = 32;
 
 /// Keys a block of `index_tiles_few` takes, and the most heads of a token.
@@ -296,6 +296,7 @@ impl<'g> IndexKernels<'g> {
         let (count, dim) = (int(heads.count), int(heads.dim));
         let head_bytes = heads.count * heads.dim * size_of::<f32>();
         if seen.tokens <= FEW_TOKENS && head_bytes <= FEW_BYTES {
+            // TODO: time tokens along x for OpenCL, which lacks `index_tiles_near`: 3 at 33,877 keys, 140 to 100 us in CUDA.
             let config = LaunchConfig {
                 grid_dim: (
                     u32::try_from(seen.keys.div_ceil(FEW_KEYS as usize))
@@ -396,8 +397,8 @@ impl<'g> IndexKernels<'g> {
         };
         let config = LaunchConfig {
             grid_dim: (
-                u32::try_from(seen.keys.div_ceil(keys_each)).expect("blocks fit in u32"),
                 u32::try_from(seen.tokens.div_ceil(tokens_each)).expect("blocks fit in u32"),
+                u32::try_from(seen.keys.div_ceil(keys_each)).expect("blocks fit in u32"),
                 1,
             ),
             block_dim: (threads, 1, 1),

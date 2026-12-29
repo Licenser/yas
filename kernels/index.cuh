@@ -196,26 +196,27 @@ extern "C" __global__ void __launch_bounds__(64)
     scores[static_cast<size_t>(token) * stride + key] = sum;
 }
 
-// index_scores on the tensor cores for heads 128 wide, f16 in, f32 sums, of queries and keys that f16 holds. Block (256 keys, 32 tokens) of 8 warps, a warp 32 keys held as mma operands, the heads in
-// turn through shared memory.
+// index_scores on the tensor cores for heads 128 wide, f16 in, f32 sums, of queries and keys that f16 holds. Block (32 tokens,
+// 128 keys) of 8 warps, a warp 16 keys held as mma operands, the heads in turn through shared memory; neighbouring blocks
+// read the same keys.
 template <Architecture Arch>
 __device__ __forceinline__ void index_tiles_block(float* scores, int stride, const float* queries,
                                                   const float* weights, const float* keys, int key_count, int tokens,
                                                   int heads, float scale, int start, int ratio) {
-    constexpr int D = 128, P = D + 8, TOKENS = 32, KEYS = 256;
+    constexpr int D = 128, P = D + 8, TOKENS = 32, KEYS = 128, KEYS_8 = KEYS / 64;
     __shared__ __align__(16) uint16_t qs[2][TOKENS * P];
-    const int first_token = blockIdx.y * TOKENS, first_key = blockIdx.x * KEYS;
+    const int first_token = blockIdx.x * TOKENS, first_key = blockIdx.y * KEYS;
     const int last_token = min(tokens, first_token + TOKENS) - 1;
     if (first_key >= seen(start + last_token, ratio, key_count)) {
         return;
     }
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
     const int r8 = (lane & 7) + 8 * ((lane >> 3) & 1), c8 = 8 * (lane >> 4);
-    // The warp's keys: 4 columns of 8 keys by 8 steps of 16 dims.
-    uint32_t kb[4][8][2];
+    // The warp's keys: columns of 8 keys by 8 steps of 16 dims.
+    uint32_t kb[KEYS_8][8][2];
 #pragma unroll
-    for (int nt = 0; nt < 4; nt++) {
-        const int key = first_key + 32 * warp + 8 * nt + g;
+    for (int nt = 0; nt < KEYS_8; nt++) {
+        const int key = first_key + 8 * (KEYS_8 * warp + nt) + g;
         const bool in = key < key_count;
         const float* row = keys + static_cast<size_t>(in ? key : 0) * D + 2 * tq;
 #pragma unroll
@@ -253,7 +254,7 @@ __device__ __forceinline__ void index_tiles_block(float* scores, int stride, con
     fetch(0);
     stage(qs[0]);
     __syncthreads();
-    float sums[2][4][4] = {};
+    float sums[2][KEYS_8][4] = {};
 #pragma unroll 1
     for (int h = 0; h < heads; h++) {
         const float w[4] = {wv[0], wv[1], wv[2], wv[3]};
@@ -261,7 +262,7 @@ __device__ __forceinline__ void index_tiles_block(float* scores, int stride, con
             fetch(h + 1);
         }
         const uint16_t* q = qs[h & 1];
-        float c[2][4][4] = {};
+        float c[2][KEYS_8][4] = {};
 #pragma unroll
         for (int s = 0; s < 8; s++) {
             uint32_t a[2][4];
@@ -272,7 +273,7 @@ __device__ __forceinline__ void index_tiles_block(float* scores, int stride, con
 #pragma unroll
             for (int mt = 0; mt < 2; mt++) {
 #pragma unroll
-                for (int nt = 0; nt < 4; nt++) {
+                for (int nt = 0; nt < KEYS_8; nt++) {
                     Arch::mma_f16(c[mt][nt], a[mt], kb[nt][s][0], kb[nt][s][1]);
                 }
             }
@@ -280,7 +281,7 @@ __device__ __forceinline__ void index_tiles_block(float* scores, int stride, con
 #pragma unroll
         for (int mt = 0; mt < 2; mt++) {
 #pragma unroll
-            for (int nt = 0; nt < 4; nt++) {
+            for (int nt = 0; nt < KEYS_8; nt++) {
 #pragma unroll
                 for (int e = 0; e < 4; e++) {
                     sums[mt][nt][e] += fmaxf(c[mt][nt][e], 0.0f) * w[2 * mt + (e >> 1)];
@@ -301,8 +302,8 @@ __device__ __forceinline__ void index_tiles_block(float* scores, int stride, con
                 continue;
             }
 #pragma unroll
-            for (int nt = 0; nt < 4; nt++) {
-                const int key = first_key + 32 * warp + 8 * nt + 2 * tq;
+            for (int nt = 0; nt < KEYS_8; nt++) {
+                const int key = first_key + 8 * (KEYS_8 * warp + nt) + 2 * tq;
                 float* out = scores + static_cast<size_t>(t) * stride + key;
                 if (key < key_count) {
                     out[0] = sums[mt][nt][2 * r];
@@ -315,7 +316,7 @@ __device__ __forceinline__ void index_tiles_block(float* scores, int stride, con
     }
 }
 
-// index_tiles_block for passes of few tokens, its scores bit for bit. Block (32 keys, `run` tokens) of 2 warps, a
+// index_tiles_block for passes of few tokens, its scores bit for bit. Block (`run` tokens, 32 keys) of 2 warps, a
 // warp 16 keys held as mma operands, the tokens in turn: a token's heads, at most 32, are the mma's columns.
 template <Architecture Arch>
 __device__ __forceinline__ void index_tiles_few_block(float* scores, int stride, const float* queries,
@@ -327,7 +328,7 @@ __device__ __forceinline__ void index_tiles_few_block(float* scores, int stride,
     constexpr int QUERY_LOADS = HEADS * D / 4 / THREADS, KEY_LOADS = D / 4 / 2;
     __shared__ __align__(16) uint16_t ks[KEYS][P], qs[2][HEADS][P];
     __shared__ float ws[2][HEADS], dots[KEYS][HEADS + 1];
-    const int first_token = blockIdx.y * run, end = min(tokens, first_token + run), first_key = blockIdx.x * KEYS;
+    const int first_token = blockIdx.x * run, end = min(tokens, first_token + run), first_key = blockIdx.y * KEYS;
     if (first_key >= seen(start + end - 1, ratio, key_count)) {
         return;
     }
