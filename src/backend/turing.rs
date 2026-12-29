@@ -182,6 +182,14 @@ impl Backend for Turing {
                 row_and_tiles!(matrix, MXFP4)
             )
             .in_order(in_order!(matrix, MXFP4)),
+            WeightType::NVFP4 => levels!(
+                matrix,
+                NVFP4,
+                None,
+                decoded!(NVFP4),
+                Grouped::Tiles,
+                row_and_tiles!(matrix, NVFP4)
+            ),
             WeightType::IQ3_XXS => {
                 few_bit!(matrix, IQ3_XXS, whole!(IQ3_XXS), TILES)
             }
@@ -290,7 +298,7 @@ impl Backend for Turing {
             }
             WeightType::Q4_0 | WeightType::Q4_1 => PickedTokens::of([1, 1], [8, 8, 4, 8, 2]),
             WeightType::IQ4_NL => PickedTokens::of([1, 1], [8, 8, 4, 2, 8]),
-            WeightType::MXFP4 => PickedTokens::of([1, 1], [4, 8, 4, 4, 4]),
+            WeightType::MXFP4 | WeightType::NVFP4 => PickedTokens::of([1, 1], [4, 8, 4, 4, 4]),
             WeightType::Q4_K => PickedTokens::of([1, 1], [2, 8, 4, 2, 8]),
             WeightType::IQ4_XS => PickedTokens::of([1, 1], [1, 8, 2, 2, 4]),
             WeightType::Q3_K => PickedTokens::of([1, 0], [8, 8, 0, 8, 0]),
@@ -320,7 +328,8 @@ impl Backend for Turing {
             WeightType::Q2_K | WeightType::Q5_K | WeightType::Q2_0 => {
                 Some(blocks(FEW_128, FEW_128))
             }
-            WeightType::Q6_K | WeightType::S8_K | WeightType::Q8_F32 => Some(blocks(four, four)),
+            // TODO: time NVFP4's blocks once a model has experts of it: these are Q6_K's, which has as many scales.
+            WeightType::Q6_K | WeightType::NVFP4 | WeightType::S8_K | WeightType::Q8_F32 => Some(blocks(four, four)),
             WeightType::Q8_0 => {
                 let four = FewBlocks {
                     warps: Warps(4),

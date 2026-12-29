@@ -3,10 +3,10 @@
 use super::super::avx2::Avx2;
 use super::super::{
     self as int8, E8M0_HALVES, FROM_0, FROM_LESS_8, FROM_LESS_16, Q8Token, SUB, Simd, alone, codes,
-    eight, iq4_xs_scales, less_minimums, less_trellis_minimums, plus_minimums, quarter_scales,
-    scales_and_minimums, scales_less_32, u16_at,
+    eight, iq4_xs_scales, less_minimums, less_trellis_minimums, nvfp4_scales, plus_minimums,
+    quarter_scales, scales_and_minimums, scales_less_32, u16_at,
 };
-use super::{Avx512, Levels, TWO, Two, both, each_two, products, scaled_blocks};
+use super::{Avx512, Levels, TWO, Two, blocks_of_halves, both, each_two, products, scaled_blocks};
 use crate::quant::grids::KVALUES_IQ4NL;
 use crate::quant::{MXFP4_LEVELS, trellis};
 use std::arch::x86_64::{
@@ -308,6 +308,17 @@ products_of_types! {
         let levels =
             |blocks: &[[u8; 17]; 8]| each_two(|at| Levels::of(block_levels(blocks, at, &MXFP4_LEVELS)));
         scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+    }
+
+    /// [`int8::nvfp4`].
+    nvfp4(row, tokens, out) {
+        let levels = |blocks: &[[u8; 76]; 2]| {
+            each_two(|at| {
+                let codes = load_half(part(&blocks[at / 2], 12 + SUB * (at % 2)));
+                Levels::of(nibble_levels(codes, &MXFP4_LEVELS))
+            })
+        };
+        blocks_of_halves::<VNNI, GROUP, true, _, _, _>(row, tokens, out, nvfp4_scales, levels);
     }
 
     /// [`int8::iq4_nl`].

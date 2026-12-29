@@ -26,7 +26,6 @@ impl Simd for AvxVnni {
         zero() -> __m256i;
         sum(total: __m256i) -> i32;
         no_fours() -> __m256i;
-        joined(fours: [__m256i; 2]) -> [i32; 8];
     }
 
     #[inline]
@@ -44,6 +43,13 @@ impl Simd for AvxVnni {
     #[target_feature(enable = "avx2,avxvnni")]
     unsafe fn pairs(magnitudes: __m256i, values: __m256i) -> __m256i {
         _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), magnitudes, values)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn joined<const H: usize>(fours: [__m256i; 2]) -> [[i32; 8]; H] {
+        // SAFETY: the CPU has AVX2.
+        unsafe { Avx2::joined(fours) }
     }
 
     #[inline]

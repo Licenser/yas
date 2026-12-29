@@ -607,6 +607,7 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
             (NumberFormat::IQ1_M, GATED),
             (NumberFormat::IQ1_M, SQUARED),
             (NumberFormat::S3_K, GATED),
+            (NumberFormat::NVFP4, GATED),
         ] {
             let file = drawn(22, 256, |_| [kind; 3]);
             let Copied { moe, copies } = Copied::activated(gpu, file, activation, |_| true);

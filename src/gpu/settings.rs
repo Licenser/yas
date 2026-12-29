@@ -298,7 +298,9 @@ fn of(backend: &dyn Backend) -> Vec<Fixed> {
 impl Setting {
     /// Whether `kind` takes its value over from another type, untimed.
     pub(crate) fn is_taken_over(self, kind: Option<WeightType>) -> bool {
-        use WeightType::{BF16, Q4_1, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0, Q8_F32, S8_K, T4_K, T5_K};
+        use WeightType::{
+            BF16, NVFP4, Q4_1, Q4_K, Q5_1, Q5_K, Q6_K, Q8_0, Q8_F32, S8_K, T4_K, T5_K,
+        };
         let Some(kind) = kind else {
             return false;
         };
@@ -311,7 +313,7 @@ impl Setting {
             Self::PickedRowsAWarpEach
             | Self::PickedRowsAWarpEachWithIdleLanes
             | Self::PackedPickedRowsOfTwiceTheThreads => {
-                matches!(kind, Q4_1 | Q5_1 | Q8_F32 | T4_K | T5_K)
+                matches!(kind, Q4_1 | Q5_1 | Q8_F32 | T4_K | T5_K | NVFP4)
             }
             _ => false,
         }

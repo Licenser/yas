@@ -120,6 +120,7 @@ number_formats! {
     BF16 1 2,
     MXFP4 32 17,
     MXFP8 128 132,
+    NVFP4 128 76,
     Q2_0 64 18,
     F8_E4M3 1 1,
     S8_K 256 262,

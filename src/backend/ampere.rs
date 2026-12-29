@@ -159,6 +159,14 @@ macro_rules! forms {
                         row_and_tiles!(matrix, MXFP4)
                     )
                     .in_order(in_order!(matrix, MXFP4)),
+                    WeightType::NVFP4 => levels!(
+                        matrix,
+                        NVFP4,
+                        None,
+                        decoded!(NVFP4),
+                        Grouped::Tiles,
+                        row_and_tiles!(matrix, NVFP4)
+                    ),
                     WeightType::IQ3_XXS => {
                         few_bit!(matrix, IQ3_XXS, halves!(IQ3_XXS, IQ3_XXS_HALVES), TILES)
                     }
@@ -275,6 +283,8 @@ macro_rules! forms {
                     | WeightType::Q3_K
                     | WeightType::Q5_K
                     | WeightType::Q6_K
+                    // TODO: time its blocks once a model has experts of it: these are Q6_K's, which has as many scales.
+                    | WeightType::NVFP4
                     | WeightType::S8_K => Some(blocks(FEW_128, FEW_128)),
                     WeightType::Q8_0 | WeightType::Q8_F32 => {
                         let four = FewBlocks {

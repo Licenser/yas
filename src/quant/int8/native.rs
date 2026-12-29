@@ -15,8 +15,9 @@ impl Simd for Native {
     type Scales = [i32; 2];
     type BlockScales = [[i32; 2]; 8];
     type Total = i32;
-    type Pairs = i32;
-    type Fours = [i32; 4];
+    /// The sums of the first 16 products and of the last.
+    type Pairs = [i32; 2];
+    type Fours = [[i32; 2]; 4];
 
     unsafe fn words(words: [u64; 4]) -> [i8; SUB] {
         let mut bytes = [0; SUB];
@@ -135,23 +136,37 @@ impl Simd for Native {
         })
     }
 
-    unsafe fn pairs(magnitudes: [i8; SUB], values: [i8; SUB]) -> i32 {
-        let pairs = magnitudes.iter().zip(&values);
-        pairs
-            .map(|(&m, &v)| i32::from(m.cast_unsigned()) * i32::from(v))
-            .sum()
+    unsafe fn pairs(magnitudes: [i8; SUB], values: [i8; SUB]) -> [i32; 2] {
+        let sum = |magnitudes: &[i8], values: &[i8]| {
+            let pairs = magnitudes.iter().zip(values);
+            pairs
+                .map(|(&m, &v)| i32::from(m.cast_unsigned()) * i32::from(v))
+                .sum()
+        };
+        let ((m, last_m), (v, last_v)) = (magnitudes.split_at(SUB / 2), values.split_at(SUB / 2));
+        [sum(m, v), sum(last_m, last_v)]
     }
 
-    unsafe fn fours<const LARGEST: u8>(sums: [i32; 4]) -> [i32; 4] {
+    unsafe fn fours<const LARGEST: u8>(sums: [[i32; 2]; 4]) -> [[i32; 2]; 4] {
         sums
     }
 
-    unsafe fn no_fours() -> [i32; 4] {
-        [0; 4]
+    unsafe fn no_fours() -> [[i32; 2]; 4] {
+        [[0; 2]; 4]
     }
 
-    unsafe fn joined([first, last]: [[i32; 4]; 2]) -> [i32; 8] {
-        std::array::from_fn(|ib| if ib < 4 { first[ib] } else { last[ib - 4] })
+    unsafe fn joined<const H: usize>(fours: [[[i32; 2]; 4]; 2]) -> [[i32; 8]; H] {
+        const { assert!(H == 1 || H == 2) }
+        std::array::from_fn(|half| {
+            std::array::from_fn(|ib| {
+                let sums = fours[ib / 4][ib % 4];
+                if H == 1 {
+                    sums[0] + sums[1]
+                } else {
+                    sums[half]
+                }
+            })
+        })
     }
 
     unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u16; 32] {

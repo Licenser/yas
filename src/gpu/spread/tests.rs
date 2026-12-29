@@ -203,7 +203,7 @@ const FEW_BIT: [NumberFormat; 7] = [
 ];
 
 /// The other types with kernels that spread.
-const DENSE: [NumberFormat; 21] = [
+const DENSE: [NumberFormat; 22] = [
     NumberFormat::Q2_K,
     NumberFormat::Q3_K,
     NumberFormat::Q4_K,
@@ -224,11 +224,12 @@ const DENSE: [NumberFormat; 21] = [
     NumberFormat::S3_K,
     NumberFormat::S2_E8P,
     NumberFormat::MXFP4,
+    NumberFormat::NVFP4,
     NumberFormat::IQ4_NL,
 ];
 
-/// The types whose blocks hold at most 64 values, so that a row may end within 256 columns.
-const SMALL_BLOCKS: [NumberFormat; 8] = [
+/// The types whose blocks hold at most 128 values, so that a row may end within 256 columns.
+const SMALL_BLOCKS: [NumberFormat; 9] = [
     NumberFormat::Q8_0,
     NumberFormat::Q4_0,
     NumberFormat::Q4_1,
@@ -236,11 +237,12 @@ const SMALL_BLOCKS: [NumberFormat; 8] = [
     NumberFormat::Q5_1,
     NumberFormat::Q2_0,
     NumberFormat::MXFP4,
+    NumberFormat::NVFP4,
     NumberFormat::IQ4_NL,
 ];
 
 /// The types with kernels that spread for the floats of the grouped ones.
-const GROUPED: [NumberFormat; 13] = [
+const GROUPED: [NumberFormat; 14] = [
     NumberFormat::IQ2_XXS,
     NumberFormat::IQ2_XS,
     NumberFormat::IQ1_M,
@@ -249,6 +251,7 @@ const GROUPED: [NumberFormat; 13] = [
     NumberFormat::IQ2_S,
     NumberFormat::IQ1_S,
     NumberFormat::MXFP4,
+    NumberFormat::NVFP4,
     NumberFormat::IQ4_NL,
     NumberFormat::S8_K,
     NumberFormat::S6_K,

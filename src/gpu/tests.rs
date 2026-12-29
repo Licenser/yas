@@ -1973,6 +1973,7 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
             NumberFormat::Q6_K,
             NumberFormat::Q8_0,
             NumberFormat::IQ4_XS,
+            NumberFormat::NVFP4,
             NumberFormat::Q4_0,
             NumberFormat::Q4_1,
             NumberFormat::Q5_0,
@@ -2606,7 +2607,7 @@ const OWN_SUMS: [NumberFormat; 3] = [
 ];
 
 /// The types of the matrices that are multiplied together, one of them twice.
-const TOGETHER: [NumberFormat; 29] = [
+const TOGETHER: [NumberFormat; 30] = [
     NumberFormat::IQ2_XXS,
     NumberFormat::IQ1_M,
     NumberFormat::IQ2_XXS,
@@ -2636,6 +2637,7 @@ const TOGETHER: [NumberFormat; 29] = [
     NumberFormat::Q8_F32,
     NumberFormat::T4_K,
     NumberFormat::T5_K,
+    NumberFormat::NVFP4,
 ];
 
 /// Matrices of several types multiplied together on `gpu` each give the products they give alone, or the
@@ -2679,9 +2681,10 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (654, 34),
         (688, 5),
         (693, 33),
+        (726, 40),
     ];
     assert_eq!(spans.len(), TOGETHER.len(), "a span a matrix");
-    let tokens = 726;
+    let tokens = 766;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();

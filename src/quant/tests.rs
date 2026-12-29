@@ -369,6 +369,29 @@ proptest! {
         prop_assert_eq!(decode(NumberFormat::Q8_F32, &block), values);
     }
 
+    /// Each 16 values of an `NVFP4` block are their E2M1 numbers times their UE4M3 scale and the block's f32 one.
+    #[test]
+    fn nvfp4_values_are_their_numbers_times_both_scales(
+        whole in -1.0_f32..1.0,
+        scales in vec(0..0x7F_u8, 8),
+        codes in vec(any::<u8>(), 64),
+    ) {
+        let numbers = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let block = [&whole.to_le_bytes()[..], &scales, &codes].concat();
+        for (at, value) in decode(NumberFormat::NVFP4, &block).into_iter().enumerate() {
+            let (of_32, place) = (at / 32, at % 32);
+            let code = codes[16 * of_32 + place % 16] >> (4 * (place / 16)) & 0xF;
+            let sign = if code < 8 { 1.0 } else { -1.0 };
+            let (exponent, mantissa) = (i32::from(scales[at / 16] >> 3), f32::from(scales[at / 16] & 7) / 8.0);
+            let scale = match exponent {
+                0 => mantissa * 2.0_f32.powi(-6),
+                _ => (1.0 + mantissa) * 2.0_f32.powi(exponent - 7),
+            };
+            let want = sign * numbers[usize::from(code % 8)] * scale * whole;
+            prop_assert!((value - want).abs() <= 2.0 * f32::EPSILON * want.abs(), "{at}: {value} for {want}");
+        }
+    }
+
     /// Each 32 values of an `MXFP8` block are its E4M3 codes times two to the power of their scale less 127.
     #[test]
     fn mxfp8_values_are_their_codes_times_the_scale_of_32(scales in vec(0_u8..255, 4), codes in vec(any::<u8>(), 128)) {

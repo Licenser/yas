@@ -1429,7 +1429,7 @@ use by_ldmatrix;
 macro_rules! squared {
     ($matrix:ident, $kind:expr) => {
         crate::backend::squared!(
-            $matrix, $kind, [Q2_K Q3_K Q6_K],
+            $matrix, $kind, [Q2_K Q3_K Q6_K NVFP4],
             [Q4_K Q5_K Q8_0 Q8_F32 MXFP4 IQ3_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P]
         )
     };
@@ -2100,7 +2100,7 @@ impl PickedTokens {
             }
             WeightType::Q5_0 | WeightType::Q5_1 => Self::of([1, 1], [8, 8, 2, 4, 8]),
             WeightType::Q6_K => Self::of([1, 1], [4, 8, 8, 2, 8]),
-            WeightType::MXFP4 | WeightType::Q4_0 | WeightType::Q4_1 => {
+            WeightType::MXFP4 | WeightType::NVFP4 | WeightType::Q4_0 | WeightType::Q4_1 => {
                 Self::of([1, 1], [2, 8, 2, 2, 8])
             }
             WeightType::Q4_K => Self::of([1, 1], [0, 8, 2, 2, 8]),

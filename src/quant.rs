@@ -65,7 +65,7 @@ weight_types! {
     F32 F16 BF16
     IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS
     Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32 MXFP8
-    T4_K T5_K
+    T4_K T5_K NVFP4
 }
 
 impl WeightType {
@@ -106,7 +106,8 @@ impl WeightType {
             | Self::Q8_F32
             | Self::MXFP8
             | Self::T4_K
-            | Self::T5_K => Rounding::Plain,
+            | Self::T5_K
+            | Self::NVFP4 => Rounding::Plain,
             Self::S8_K | Self::S6_K | Self::S3_K | Self::S2_E8P => Rounding::Rotated,
         }
     }
@@ -142,7 +143,8 @@ impl WeightType {
             | Self::S3_K
             | Self::S2_E8P
             | Self::Q8_F32
-            | Self::MXFP8 => Minimums::None,
+            | Self::MXFP8
+            | Self::NVFP4 => Minimums::None,
         }
     }
 }
@@ -202,6 +204,7 @@ pub fn decoder(kind: WeightType) -> Decode {
         WeightType::T5_K => {
             |bytes, out| each(bytes, out, |b: &[u8; 240], o| trellis::decode::<64>(b, o))
         }
+        WeightType::NVFP4 => |bytes, out| each(bytes, out, nvfp4),
         WeightType::S8_K => |bytes, out| rotated(bytes, out, s8_k),
         WeightType::S6_K => |bytes, out| rotated(bytes, out, s6_k),
         WeightType::S3_K => |bytes, out| rotated(bytes, out, s3_k),
@@ -548,6 +551,36 @@ fn mxfp4(block: &[u8; 17], out: &mut [f32; 32]) {
     for ((low, high), &q) in low.iter_mut().zip(high).zip(&block[1..]) {
         *low = f32::from(MXFP4_LEVELS[usize::from(q & 0xF)]) * d;
         *high = f32::from(MXFP4_LEVELS[usize::from(q >> 4)]) * d;
+    }
+}
+
+/// The scale of NVFP4's doubled levels, half of the UE4M3 number `x`, which is under 0x7F.
+fn ue4m3_half(x: u8) -> f32 {
+    if x < 8 {
+        f32::from(x) / 1024.0
+    } else {
+        f32::from_bits((u32::from(x) << 20) + (119 << 23))
+    }
+}
+
+/// `d: f32, scales: [u8; 8], qs: [u8; 64]`: per 16 values a UE4M3 scale in units of `d`, and per 32 the codes of an
+/// [`mxfp4`] block.
+fn nvfp4(block: &[u8; 76], out: &mut [f32; 128]) {
+    let (d, rest) = block.split_first_chunk::<4>().expect("a scale");
+    let d = f32::from_le_bytes(*d);
+    let (scales, codes) = rest.split_at(8);
+    let each = scales
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(codes.as_chunks::<16>().0);
+    for (values, (scales, codes)) in out.as_chunks_mut::<32>().0.iter_mut().zip(each) {
+        let [first, last] = scales.map(|scale| ue4m3_half(scale) * d);
+        let (low, high) = values.split_at_mut(16);
+        for ((low, high), &q) in low.iter_mut().zip(high).zip(codes) {
+            *low = f32::from(MXFP4_LEVELS[usize::from(q & 0xF)]) * first;
+            *high = f32::from(MXFP4_LEVELS[usize::from(q >> 4)]) * last;
+        }
     }
 }
 

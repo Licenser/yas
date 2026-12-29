@@ -175,7 +175,7 @@ fn staged_bytes(sums: Sums, kind: WeightType, cols: usize) -> usize {
 /// scale with a minimum for each of the kernels' `Levels::SCALE` columns.
 const fn warp_bytes(kind: WeightType, columns: usize) -> usize {
     let scaled = match kind {
-        WeightType::Q2_K | WeightType::Q3_K | WeightType::Q6_K => 16,
+        WeightType::Q2_K | WeightType::Q3_K | WeightType::Q6_K | WeightType::NVFP4 => 16,
         _ => 32,
     };
     WARP_ROWS as usize * (columns + columns / scaled * size_of::<[f32; 2]>())

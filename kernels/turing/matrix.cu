@@ -23,6 +23,7 @@ INT8_PRODUCTS(Turing, q8_f32, Q8F32Levels)
 INT8_PRODUCTS(Turing, t4_k, T4KLevels)
 INT8_PRODUCTS(Turing, t5_k, T5KLevels)
 INT8_PRODUCTS(Turing, mxfp4, Mxfp4Levels)
+INT8_PRODUCTS(Turing, nvfp4, Nvfp4Levels)
 INT8_PRODUCTS(Turing, iq3_xxs, Iq3XxsLevels)
 INT8_PRODUCTS(Turing, iq1_s, Iq1SLevels)
 INT8_PRODUCTS(Turing, iq3_s, Iq3SLevels)
@@ -56,6 +57,7 @@ DECODE_TO_HALF(q8_0, Q8_0Levels)
 DECODE_TO_HALF(q8_f32, Q8F32Levels)
 DECODE_TO_HALF(t4_k, T4KLevels)
 DECODE_TO_HALF(t5_k, T5KLevels)
+DECODE_TO_HALF(nvfp4, Nvfp4Levels)
 DECODE_TO_HALF(iq4_xs, Iq4XsLevels)
 DECODE_TO_HALF(q4_0, Q4_0Levels)
 DECODE_TO_HALF(q4_1, Q4_1Levels)
@@ -77,10 +79,10 @@ EXPERTS_FEW(Turing, 128, 8,
             FewOf<12, Mxfp4Levels>, FewOf<17, Iq4NlLevels>, FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>,
             FewOf<20, Q4_1Levels>, FewOf<21, Q5_0Levels>, FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>,
             FewOf<24, S8KLevels>, FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>,
-            FewOf<28, Q8F32Levels>)
+            FewOf<28, Q8F32Levels>, FewOf<32, Nvfp4Levels>)
 EXPERTS_FEW(Turing, 256, 8,
             FewOf<6, Q2KLevels>, FewOf<8, Q4KLevels>, FewOf<9, Q5KLevels>, FewOf<10, Q6KLevels>, FewOf<11, Q8_0Levels>,
             FewOf<12, Mxfp4Levels>, FewOf<17, Iq4NlLevels>, FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>,
             FewOf<20, Q4_1Levels>, FewOf<21, Q5_0Levels>, FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>,
             FewOf<24, S8KLevels>, FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>,
-            FewOf<28, Q8F32Levels>)
+            FewOf<28, Q8F32Levels>, FewOf<32, Nvfp4Levels>)

@@ -33,6 +33,7 @@ INT8_PRODUCTS(Blackwell, q8_f32, Q8F32Levels)
 INT8_PRODUCTS(Blackwell, t4_k, T4KAheadLevels)
 INT8_PRODUCTS(Blackwell, t5_k, T5KLevels)
 INT8_PRODUCTS(Blackwell, mxfp4, Mxfp4Levels)
+INT8_PRODUCTS(Blackwell, nvfp4, Nvfp4Levels)
 INT8_PRODUCTS(Blackwell, iq3_xxs, Iq3XxsLevels)
 INT8_PRODUCTS(Blackwell, iq1_s, Iq1SLevels)
 INT8_PRODUCTS(Blackwell, iq3_s, Iq3SLevels)
@@ -62,6 +63,7 @@ BULK_ROWS(Blackwell, q8_f32, Q8F32Levels)
 BULK_ROWS(Blackwell, t4_k, T4KLevels)
 BULK_ROWS(Blackwell, t5_k, T5KLevels)
 BULK_ROWS(Blackwell, mxfp4, Mxfp4Levels)
+BULK_ROWS(Blackwell, nvfp4, Nvfp4Levels)
 BULK_ROWS(Blackwell, iq3_xxs, Iq3XxsLevels)
 BULK_ROWS(Blackwell, iq1_s, Iq1SLevels)
 BULK_ROWS(Blackwell, iq3_s, Iq3SLevels)
@@ -108,6 +110,7 @@ DECODE_TO_HALF(q8_0, Q8_0Levels)
 DECODE_TO_HALF(q8_f32, Q8F32Levels)
 DECODE_TO_HALF(t4_k, T4KLevels)
 DECODE_TO_HALF(t5_k, T5KLevels)
+DECODE_TO_HALF(nvfp4, Nvfp4Levels)
 DECODE_TO_HALF(iq4_xs, Iq4XsLevels)
 DECODE_TO_HALF(q4_0, Q4_0Levels)
 DECODE_TO_HALF(q4_1, Q4_1Levels)
@@ -121,12 +124,14 @@ EXPERTS_FEW(Blackwell, 128, 32, FewOf<6, Q2KLevels>, FewOf<7, Q3KLevels>, FewOf<
             FewOf<10, Q6KLevels>, FewOf<11, Q8_0Levels>, FewOf<12, Mxfp4Levels>, FewTables<15, Iq3SSpread>,
             FewOf<17, Iq4NlLevels>, FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>, FewOf<20, Q4_1Levels>,
             FewOf<21, Q5_0Levels>, FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>, FewOf<24, S8KLevels>,
-            FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>, FewOf<28, Q8F32Levels>)
+            FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>, FewOf<28, Q8F32Levels>,
+            FewOf<32, Nvfp4Levels>)
 EXPERTS_FEW(Blackwell, 256, 16, FewOf<6, Q2KLevels>, FewOf<7, Q3KLevels>, FewOf<8, Q4KLevels>, FewOf<9, Q5KLevels>,
             FewOf<10, Q6KLevels>, FewOf<11, Q8_0Levels>, FewOf<12, Mxfp4Levels>, FewTables<15, Iq3SSpread>,
             FewOf<17, Iq4NlLevels>, FewOf<18, Iq4XsLevels>, FewOf<19, Q4_0Levels>, FewOf<20, Q4_1Levels>,
             FewOf<21, Q5_0Levels>, FewOf<22, Q5_1Levels>, FewOf<23, Q2_0Levels>, FewOf<24, S8KLevels>,
-            FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>, FewOf<28, Q8F32Levels>)
+            FewOf<25, S6KLevels>, FewOf<26, S3KLevels>, FewOf<27, S2E8PLevels>, FewOf<28, Q8F32Levels>,
+            FewOf<32, Nvfp4Levels>)
 
 HALF_EXPERTS_FEW(Blackwell, iq3_xxs, Iq3XxsHalves)
 HALF_EXPERTS_FEW(Blackwell, iq1_s, Iq1SHalves)

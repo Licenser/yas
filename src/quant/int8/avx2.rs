@@ -283,13 +283,21 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn joined([first, last]: [__m256i; 2]) -> [i32; 8] {
-        let sums = _mm256_add_epi32(
-            _mm256_permute2x128_si256::<0x20>(first, last),
-            _mm256_permute2x128_si256::<0x31>(first, last),
-        );
-        // SAFETY: an array of integers of the same size holds any bits.
-        unsafe { std::mem::transmute::<__m256i, [i32; 8]>(sums) }
+    unsafe fn joined<const H: usize>([first, last]: [__m256i; 2]) -> [[i32; 8]; H] {
+        const { assert!(H == 1 || H == 2) }
+        let firsts = _mm256_permute2x128_si256::<0x20>(first, last);
+        let lasts = _mm256_permute2x128_si256::<0x31>(first, last);
+        let of_halves = if H == 1 {
+            [_mm256_add_epi32(firsts, lasts); 2]
+        } else {
+            [firsts, lasts]
+        };
+        let mut sums = [[0; 8]; H];
+        for (sums, of_half) in sums.iter_mut().zip(of_halves) {
+            // SAFETY: an array of integers of the same size holds any bits.
+            *sums = unsafe { std::mem::transmute::<__m256i, [i32; 8]>(of_half) };
+        }
+        sums
     }
 
     #[inline]

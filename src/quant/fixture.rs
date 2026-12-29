@@ -54,6 +54,7 @@ fn scales(kind: NumberFormat) -> &'static [usize] {
         NumberFormat::IQ1_M
         | NumberFormat::MXFP4
         | NumberFormat::MXFP8
+        | NumberFormat::NVFP4
         | NumberFormat::Q8_F32
         | NumberFormat::T4_K
         | NumberFormat::T5_K
@@ -109,9 +110,15 @@ pub fn drawn_within(
                 block[at..at + 2].copy_from_slice(&word.to_le_bytes());
             }
         }
-        if kind == NumberFormat::Q8_F32 {
+        if let NumberFormat::Q8_F32 | NumberFormat::NVFP4 = kind {
             let scale: f32 = rng.random_range(-bound..bound);
             block[..4].copy_from_slice(&scale.to_le_bytes());
+        }
+        if kind == NumberFormat::NVFP4 {
+            for scale in &mut block[4..12] {
+                // The byte 64 stands for 2, whose half scales the doubled levels.
+                *scale %= 65;
+            }
         }
         if kind == NumberFormat::MXFP4 {
             // The block's scale is two to the power of its first byte less 128.

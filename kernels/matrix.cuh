@@ -983,6 +983,14 @@ struct BlockMXFP4 {
 };
 static_assert(sizeof(BlockMXFP4) == 17, "an MXFP4 block is 17 bytes");
 
+// 128 values: a scale, then per 16 values a UE4M3 one in its units, and per 32 their codes as in an MXFP4 block.
+struct BlockNVFP4 {
+    float d;
+    uint8_t scales[8];
+    uint8_t qs[64];
+};
+static_assert(sizeof(BlockNVFP4) == 76, "an NVFP4 block is 76 bytes");
+
 // The scale of MXFP4's levels, 2^(e - 128), from its E8M0 exponent `e`; subnormal below 2.
 __device__ __forceinline__ float e8m0_half(uint32_t e) {
     return __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
@@ -1967,6 +1975,46 @@ struct Mxfp4Levels {
     __device__ static void word_dots(const Block* blocks, int col, const int (&x)[16], int (&dots)[2], float (&d)[2]) {
         dots[0] = dots[1] = 0;
         each_word(blocks, col, d, [&](int k, int levels) { dots[k / 8] = __dp4a(levels, x[k], dots[k / 8]); });
+    }
+};
+
+// NVFP4's levels are MXFP4's, with a scale to each 16.
+struct Nvfp4Levels {
+    using Block = BlockNVFP4;
+    static constexpr int VALUES = 128;
+    static constexpr int SCALE = 16;
+    static constexpr bool MINIMUMS = false;
+    // A warp a block, as MXFP4.
+    static constexpr int ROWS = 1;
+    // The block's scale, those of four 16 values, and their codes.
+    using Words = uint32_t[10];
+    __device__ static void load(const Block* blocks, int col, Words& w) {
+        const Block& block = blocks[col / 128];
+        const int half = col % 128 / 64;
+        w[0] = __float_as_uint(block.d);
+        w[1] = reinterpret_cast<const uint32_t*>(block.scales)[half];
+        const uint32_t* codes = reinterpret_cast<const uint32_t*>(block.qs) + 8 * half;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w[2 + k] = codes[k];
+        }
+    }
+    __device__ static void unpack(const Words& w, int, int (&q)[16], float (&d)[4], float (&)[4]) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            // A UE4M3 number's bits atop a float's are 2^-119 of the half of it that scales doubled levels.
+            d[g] = __uint_as_float(((w[1] >> (8 * g)) & 0xFF) << 20) * 0x1p119f * __uint_as_float(w[0]);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int at = k / 4 * 8 + k % 4;
+            mxfp4_levels(w[2 + k], q[at], q[at + 4]);
+        }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&m)[4]) {
+        Words w;
+        load(blocks, col, w);
+        unpack(w, col, q, d, m);
     }
 };
 
@@ -3167,6 +3215,7 @@ FEW_PRODUCTS(q8_f32, Q8F32Levels)
 FEW_PRODUCTS(t4_k, T4KLevels)
 FEW_PRODUCTS(t5_k, T5KLevels)
 FEW_PRODUCTS(mxfp4, Mxfp4Levels)
+FEW_PRODUCTS(nvfp4, Nvfp4Levels)
 FEW_PRODUCTS(iq3_xxs, Iq3XxsLevels)
 FEW_PRODUCTS(iq1_s, Iq1SLevels)
 FEW_PRODUCTS(iq3_s, Iq3SLevels)
@@ -3196,6 +3245,7 @@ SINGLE_PRODUCTS(q8_f32, Q8F32Levels)
 SINGLE_PRODUCTS(t4_k, T4KRowLevels)
 SINGLE_PRODUCTS(t5_k, T5KRowLevels)
 SINGLE_PRODUCTS(mxfp4, Mxfp4Levels)
+SINGLE_PRODUCTS(nvfp4, Nvfp4Levels)
 SINGLE_PRODUCTS(iq3_xxs, Iq3XxsLevels)
 SINGLE_PRODUCTS(iq1_s, Iq1SLevels)
 SINGLE_PRODUCTS(iq3_s, Iq3SLevels)
@@ -3346,13 +3396,14 @@ struct ManyLevels {
     INT8_SQUARED_KERNEL(Arch, int8_grouped_##name##_128_squared, Levels, false) \
     INT8_SQUARED_KERNEL(Arch, int8_grouped_##name##_128_ldmatrix_squared, Levels, true)
 
-// The kernels above for every type that experts multiply in tiles on each architecture; Q2_K, Q3_K and Q6_K have a scale
-// for 16 levels, half of what a fragment by `ldmatrix` holds.
+// The kernels above for every type that experts multiply in tiles on each architecture; Q2_K, Q3_K, Q6_K and NVFP4 have
+// a scale for 16 levels, half of what a fragment by `ldmatrix` holds.
 // TODO: T4_K and T5_K, once a file has experts of them.
 #define INT8_SQUARED_TYPES(Arch)                                               \
     INT8_SQUARED_KERNEL(Arch, int8_grouped_q2_k_128_squared, Q2KLevels, false) \
     INT8_SQUARED_KERNEL(Arch, int8_grouped_q3_k_128_squared, Q3KLevels, false) \
     INT8_SQUARED_KERNEL(Arch, int8_grouped_q6_k_128_squared, Q6KLevels, false) \
+    INT8_SQUARED_KERNEL(Arch, int8_grouped_nvfp4_128_squared, Nvfp4Levels, false) \
     INT8_SQUARED_PRODUCTS(Arch, q4_k, Q4KLevels)                               \
     INT8_SQUARED_PRODUCTS(Arch, q5_k, Q5KLevels)                               \
     INT8_SQUARED_PRODUCTS(Arch, q8_0, Q8_0Levels)                              \

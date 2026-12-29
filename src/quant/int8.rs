@@ -1,12 +1,15 @@
 //! Products of quantized rows with activations quantized to 8 bits, summed in integers.
 
 use super::grids::{E8P_GRID, IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KVALUES_IQ4NL};
-use super::{MXFP4_LEVELS, Minimums, Rounding, WeightType, e8m0_half, rotate, trellis, u16_at};
+use super::{
+    MXFP4_LEVELS, Minimums, Rounding, WeightType, e8m0_half, rotate, trellis, u16_at, ue4m3_half,
+};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest;
 use crate::quickest::host::HostKernel;
+use std::array;
 use std::hint::black_box;
 use std::sync::OnceLock;
 
@@ -204,7 +207,7 @@ trait Simd: Sized {
     type BlockScales: Copy;
     /// Integer sums of products, kept over a block's sub-blocks.
     type Total: Copy;
-    /// The sums of a sub-block's products, each two neighbours'.
+    /// The sums of a sub-block's products, at most 16 neighbours' in each.
     type Pairs: Copy;
     /// The sums of the products of four sub-blocks.
     type Fours: Copy;
@@ -265,8 +268,9 @@ trait Simd: Sized {
     unsafe fn fours<const LARGEST: u8>(pairs: [Self::Pairs; 4]) -> Self::Fours;
     /// [`Simd::fours`] of nothing.
     unsafe fn no_fours() -> Self::Fours;
-    /// The sums of eight sub-blocks, from those of the first four and of the last.
-    unsafe fn joined(fours: [Self::Fours; 2]) -> [i32; 8];
+    /// The sums of eight sub-blocks, from those of the first four and of the last: with an `H` of 2 those of each one's
+    /// first 16 values, then those of its last.
+    unsafe fn joined<const H: usize>(fours: [Self::Fours; 2]) -> [[i32; 8]; H];
     /// Per 8 values of a block, the grid index: its byte of `low`, topped by 3 bits of its
     /// sub-block's 16-bit word of `words`, the sub-block's first 8 values taking bits 0 to 2.
     unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u16; 32];
@@ -324,28 +328,29 @@ trait Simd: Sized {
             unsafe { products_of_any(row, tokens, out, scale, unpack, decode) }
         );
     }
-    /// [`scaled_blocks`], four sub-blocks at a time unless the set sums them otherwise.
+    /// [`scaled_blocks`] with `H` scales for each sub-block, four sub-blocks at a time unless the set sums them
+    /// otherwise.
     #[expect(
         clippy::inline_always,
         reason = "takes on the vector units of its caller"
     )]
     #[inline(always)]
-    unsafe fn scaled_blocks<const B: usize, const N: usize, const LARGEST: u8>(
+    unsafe fn scaled_blocks<const B: usize, const N: usize, const H: usize, const LARGEST: u8>(
         row: &[u8],
         tokens: &[Q8Token],
         out: &mut [f32],
-        scales: impl Fn(&[[u8; B]; N]) -> [f32; 8] + Copy,
+        scales: impl Fn(&[[u8; B]; N]) -> [[f32; 8]; H] + Copy,
         levels: impl Fn(&[[u8; B]; N], usize) -> Self::Bytes + Copy,
     ) {
         by_count!(
             Self,
             // SAFETY: the CPU has the instruction set.
             |tokens, out| unsafe {
-                scaled_blocks_of::<Self, B, N, LARGEST, _>(row, tokens, scales, levels)
+                scaled_blocks_of::<Self, B, N, H, LARGEST, _>(row, tokens, scales, levels)
             },
             // SAFETY: the CPU has the instruction set.
             unsafe {
-                scaled_blocks_of_any::<Self, B, N, LARGEST>(row, tokens, out, scales, levels);
+                scaled_blocks_of_any::<Self, B, N, H, LARGEST>(row, tokens, out, scales, levels);
             }
         );
     }
@@ -700,19 +705,22 @@ unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
-/// A token block's part of a row of blocks of 32 values: its 8 blocks' integer totals `totals`,
-/// each times its scale of `d`, summed in one order for every kernel.
+/// A token block's part of a row of blocks of 32 values: its 8 blocks' integer totals `totals`, or `H` totals of each,
+/// times their scales of `d`, summed in one order for every kernel.
 #[expect(
     clippy::inline_always,
     reason = "takes on the vector units of its caller"
 )]
 #[inline(always)]
-fn scaled_total(totals: [i32; 8], d: &[f32; 8]) -> f32 {
-    let mut scaled = [0.0_f32; 8];
-    for ((scaled, &total), d) in scaled.iter_mut().zip(&totals).zip(d) {
-        #[expect(clippy::cast_precision_loss, reason = "a total is under 2^19, exact")]
-        let total = total as f32;
-        *scaled = total * d;
+fn scaled_total<const H: usize>(totals: &[[i32; 8]; H], d: &[[f32; 8]; H]) -> f32 {
+    // A sum with -0.0 is the other term, bit for bit.
+    let mut scaled = [-0.0_f32; 8];
+    for (totals, d) in totals.iter().zip(d) {
+        for ((scaled, &total), d) in scaled.iter_mut().zip(totals).zip(d) {
+            #[expect(clippy::cast_precision_loss, reason = "a total is under 2^19, exact")]
+            let total = total as f32;
+            *scaled += total * d;
+        }
     }
     let pairs: [f32; 4] = std::array::from_fn(|i| scaled[i] + scaled[i + 4]);
     (pairs[0] + pairs[2]) + (pairs[1] + pairs[3])
@@ -738,7 +746,10 @@ unsafe fn scaled_blocks<S: Simd, const B: usize, const N: usize, const LARGEST: 
     levels: impl Fn(&[[u8; B]; N], usize) -> S::Bytes + Copy,
 ) {
     // SAFETY: the CPU has `S`'s instruction set.
-    unsafe { S::scaled_blocks::<B, N, LARGEST>(row, tokens, out, scales, levels) }
+    unsafe {
+        let scales = move |blocks: &[[u8; B]; N]| [scales(blocks)];
+        S::scaled_blocks::<B, N, 1, LARGEST>(row, tokens, out, scales, levels);
+    }
 }
 
 /// The products of [`scaled_blocks`] of a group of any count of tokens.
@@ -751,11 +762,17 @@ unsafe fn scaled_blocks<S: Simd, const B: usize, const N: usize, const LARGEST: 
     reason = "takes on the vector units of its caller"
 )]
 #[inline(always)]
-unsafe fn scaled_blocks_of_any<S: Simd, const B: usize, const N: usize, const LARGEST: u8>(
+unsafe fn scaled_blocks_of_any<
+    S: Simd,
+    const B: usize,
+    const N: usize,
+    const H: usize,
+    const LARGEST: u8,
+>(
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
-    scales: impl Fn(&[[u8; B]; N]) -> [f32; 8],
+    scales: impl Fn(&[[u8; B]; N]) -> [[f32; 8]; H],
     levels: impl Fn(&[[u8; B]; N], usize) -> S::Bytes,
 ) {
     let (spans, _) = row.as_chunks::<B>().0.as_chunks::<N>();
@@ -779,7 +796,7 @@ unsafe fn scaled_blocks_of_any<S: Simd, const B: usize, const N: usize, const LA
                 ]
             };
             let totals = unsafe { S::joined(fours) };
-            *sum += token.scales[b] * scaled_total(totals, &d);
+            *sum += token.scales[b] * scaled_total(&totals, &d);
         }
     }
     out.copy_from_slice(&sums[..out.len()]);
@@ -866,12 +883,13 @@ unsafe fn scaled_blocks_of<
     S: Simd,
     const B: usize,
     const N: usize,
+    const H: usize,
     const LARGEST: u8,
     const T: usize,
 >(
     row: &[u8],
     tokens: &[Q8Token; T],
-    scales: impl Fn(&[[u8; B]; N]) -> [f32; 8],
+    scales: impl Fn(&[[u8; B]; N]) -> [[f32; 8]; H],
     levels: impl Fn(&[[u8; B]; N], usize) -> S::Bytes,
 ) -> [f32; T] {
     let (spans, _) = row.as_chunks::<B>().0.as_chunks::<N>();
@@ -923,7 +941,7 @@ unsafe fn scaled_blocks_of<
         };
         each_token!(|t| {
             let totals = unsafe { S::joined([firsts[t], four.products::<LARGEST>(half(t, 1))]) };
-            sums[t] += token_scales[t][b] * scaled_total(totals, &d);
+            sums[t] += token_scales[t][b] * scaled_total(&totals, &d);
         });
     }
     sums
@@ -1003,6 +1021,46 @@ unsafe fn mxfp4<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     let levels = |block: &[u8; 17]| unsafe { S::nibble_levels(codes(block), &MXFP4_LEVELS) };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { small_blocks::<S, 17, 12>(row, tokens, out, scale, levels) }
+}
+
+/// The scale of each sub-block's first 16 values, and of its last, from the `NVFP4` blocks of 256 values.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+fn nvfp4_scales(blocks: &[[u8; 76]; 2]) -> [[f32; 8]; 2] {
+    let [first, second] = blocks.each_ref().map(|block| {
+        let d = f32::from_le_bytes(alone(block, 0));
+        eight(block, 4).map(|scale| ue4m3_half(scale) * d)
+    });
+    let of = |half: usize| {
+        std::array::from_fn(|ib| match ib {
+            0..4 => first[2 * ib + half],
+            _ => second[2 * (ib - 4) + half],
+        })
+    };
+    [of(0), of(1)]
+}
+
+/// Products of `NVFP4` rows: [`mxfp4`]'s codes; per 16, a UE4M3 scale in units of the block's f32 one.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn nvfp4<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let levels = |blocks: &[[u8; 76]; 2], ib: usize| {
+        let codes = blocks[ib / 4][12 + 16 * (ib % 4)..].first_chunk();
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { S::nibble_levels(codes.expect("16 bytes of codes"), &MXFP4_LEVELS) }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { S::scaled_blocks::<76, 2, 2, 12>(row, tokens, out, nvfp4_scales, levels) }
 }
 
 /// Products of `IQ4_NL` rows: per 32 values, an f16 scale and 4-bit codes of signed levels.
@@ -1088,8 +1146,9 @@ fn plus_minimums<const B: usize>(
     for (b, blocks) in spans.iter().enumerate() {
         let minimums: [f32; 8] = std::array::from_fn(|ib| minimum(&blocks[ib]));
         for (out, token) in out.iter_mut().zip(tokens) {
-            let sums = token.sums.as_chunks::<{ BLOCK / SUB }>().0[b];
-            *out += token.scales[b] * scaled_total(sums.map(i32::from), &minimums);
+            let sums = token.sums.as_chunks::<{ BLOCK / SUB }>().0[b].map(i32::from);
+            *out +=
+                token.scales[b] * scaled_total(array::from_ref(&sums), array::from_ref(&minimums));
         }
     }
 }
@@ -1926,7 +1985,8 @@ fn less_trellis_minimums<const B: usize, const LEVELS: usize>(
         let minimums = trellis::minimums::<LEVELS>(block, &trellis::scales::<LEVELS>(block));
         for (out, token) in out.iter_mut().zip(tokens) {
             let sums = token.sums.as_chunks::<8>().0[b].map(i32::from);
-            *out -= token.scales[b] * scaled_total(sums, &minimums);
+            *out -=
+                token.scales[b] * scaled_total(array::from_ref(&sums), array::from_ref(&minimums));
         }
     }
 }
@@ -1991,7 +2051,7 @@ use integers;
 macro_rules! products_in {
     (#[$features:meta] $simd:ident) => {
         products_in!(#[$features] $simd: IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K IQ3_XXS IQ1_S IQ3_S
-            IQ2_S IQ4_XS Q8_0 MXFP4 IQ4_NL Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32
+            IQ2_S IQ4_XS Q8_0 MXFP4 NVFP4 IQ4_NL Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32
             T4_K T5_K);
     };
     (#[$features:meta] $simd:ident: $($kind:ident)*) => {

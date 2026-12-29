@@ -200,28 +200,37 @@ fn sums<const N: usize>(totals: [__m512i; N]) -> [i32; N] {
     sums
 }
 
-/// The sum of each of eight sub-blocks, whose products are summed in part in `quads`, two in each.
+/// The sums of eight sub-blocks as [`Simd::joined`] gives them, whose products are summed in part in `quads`, two
+/// sub-blocks' in each.
 #[inline]
 #[target_feature(enable = "avx512f")]
-fn block_sums(quads: [__m512i; 4]) -> [i32; 8] {
+fn block_sums<const H: usize>(quads: [__m512i; 4]) -> [[i32; 8]; H] {
+    const { assert!(H == 1 || H == 2) }
     let lanes = four_sums(quads);
     let (firsts, seconds) = (
         _mm512_castsi512_si256(lanes),
         _mm512_extracti64x4_epi64::<1>(lanes),
     );
-    // The first of each two sub-blocks, then the second of each.
-    let halves = _mm256_add_epi32(
+    // Each of the first of each two sub-blocks, then of the second of each: their first 16 values, and their last.
+    let halves = [
         _mm256_permute2x128_si256::<0x20>(firsts, seconds),
         _mm256_permute2x128_si256::<0x31>(firsts, seconds),
-    );
+    ];
+    let of_halves = if H == 1 {
+        [_mm256_add_epi32(halves[0], halves[1]); 2]
+    } else {
+        halves
+    };
     let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    let mut sums = [0; 8];
-    // SAFETY: the sums are as many as the vector holds.
-    unsafe {
-        _mm256_storeu_si256(
-            sums.as_mut_ptr().cast(),
-            _mm256_permutevar8x32_epi32(halves, order),
-        );
+    let mut sums = [[0; 8]; H];
+    for (sums, of_half) in sums.iter_mut().zip(of_halves) {
+        // SAFETY: the sums are as many as the vector holds.
+        unsafe {
+            _mm256_storeu_si256(
+                sums.as_mut_ptr().cast(),
+                _mm256_permutevar8x32_epi32(of_half, order),
+            );
+        }
     }
     sums
 }
@@ -241,7 +250,13 @@ impl<const VNNI: bool, const GROUP: usize> Simd for Avx512<VNNI, GROUP> {
         sum(total: __m256i) -> i32;
         pairs(magnitudes: __m256i, values: __m256i) -> __m256i;
         no_fours() -> __m256i;
-        joined(fours: [__m256i; 2]) -> [i32; 8];
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn joined<const H: usize>(fours: [__m256i; 2]) -> [[i32; 8]; H] {
+        // SAFETY: the CPU has AVX2.
+        unsafe { Avx2::joined(fours) }
     }
 
     #[inline]
@@ -276,17 +291,17 @@ impl<const VNNI: bool, const GROUP: usize> Simd for Avx512<VNNI, GROUP> {
         reason = "takes on the vector units of its caller"
     )]
     #[inline(always)]
-    unsafe fn scaled_blocks<const B: usize, const N: usize, const LARGEST: u8>(
+    unsafe fn scaled_blocks<const B: usize, const N: usize, const H: usize, const LARGEST: u8>(
         row: &[u8],
         tokens: &[Q8Token],
         out: &mut [f32],
-        scales: impl Fn(&[[u8; B]; N]) -> [f32; 8] + Copy,
+        scales: impl Fn(&[[u8; B]; N]) -> [[f32; 8]; H] + Copy,
         levels: impl Fn(&[[u8; B]; N], usize) -> __m256i + Copy,
     ) {
         // SAFETY: the CPU has AVX-512, with VNNI where that is set.
         unsafe {
             let levels = levels_two_by_two(levels);
-            scaled_blocks::<VNNI, GROUP, true, B, N>(row, tokens, out, scales, levels);
+            blocks_of_halves::<VNNI, GROUP, true, B, N, H>(row, tokens, out, scales, levels);
         }
     }
 }
@@ -421,6 +436,37 @@ unsafe fn scaled_blocks<
     scales: impl Fn(&[[u8; B]; N]) -> [f32; 8] + Copy,
     levels: impl Fn(&[[u8; B]; N]) -> [Levels; 4] + Copy,
 ) {
+    let scales = move |blocks: &[[u8; B]; N]| [scales(blocks)];
+    // SAFETY: the CPU has the instruction sets.
+    unsafe {
+        blocks_of_halves::<VNNI, GROUP, SIGNED, B, N, 1>(row, tokens, out, scales, levels);
+    }
+}
+
+/// [`scaled_blocks`] with `H` scales for each sub-block.
+///
+/// # Safety
+///
+/// The CPU has AVX-512, with VNNI where `VNNI` is set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn blocks_of_halves<
+    const VNNI: bool,
+    const GROUP: usize,
+    const SIGNED: bool,
+    const B: usize,
+    const N: usize,
+    const H: usize,
+>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+    scales: impl Fn(&[[u8; B]; N]) -> [[f32; 8]; H] + Copy,
+    levels: impl Fn(&[[u8; B]; N]) -> [Levels; 4] + Copy,
+) {
     let (spans, _) = row.as_chunks::<B>().0.as_chunks::<N>();
     for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
         out.fill(0.0);
@@ -442,7 +488,7 @@ unsafe fn scaled_blocks<
                 };
                 // SAFETY: the CPU has AVX-512.
                 let totals = unsafe { block_sums([quads(0), quads(1), quads(2), quads(3)]) };
-                *sum += token.scales[b] * scaled_total(totals, &d);
+                *sum += token.scales[b] * scaled_total(&totals, &d);
             }
         }
     }
@@ -504,8 +550,9 @@ macro_rules! all_products_in_512 {
             $set: $vnni,
             IQ2_XXS by iq2_xxs IQ2_XS by iq2_xs IQ1_M by iq1_m Q2_K by q2_k Q3_K by q3_k Q4_K by q4_k Q5_K by q5_k
             Q6_K by q6_k IQ3_XXS by iq3_xxs IQ1_S by iq1_s IQ3_S by iq3_s IQ2_S by iq2_s IQ4_XS by iq4_xs Q8_0 by q8_0
-            MXFP4 by mxfp4 IQ4_NL by iq4_nl Q4_0 by q4_0 Q4_1 by q4_1 Q5_0 by q5_0 Q5_1 by q5_1 Q2_0 by q2_0
-            S8_K by s8_k S6_K by s6_k S3_K by s3_k S2_E8P by s2_e8p Q8_F32 by q8_f32 T4_K by t4_k T5_K by t5_k,
+            MXFP4 by mxfp4 NVFP4 by nvfp4 IQ4_NL by iq4_nl Q4_0 by q4_0 Q4_1 by q4_1 Q5_0 by q5_0 Q5_1 by q5_1
+            Q2_0 by q2_0 S8_K by s8_k S6_K by s6_k S3_K by s3_k S2_E8P by s2_e8p Q8_F32 by q8_f32 T4_K by t4_k
+            T5_K by t5_k,
             none of WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8
         );
     };

@@ -29,6 +29,12 @@ typedef struct {
 } Block_mxfp4;
 
 typedef struct {
+    float d;
+    uchar scales[8];
+    uchar qs[64];
+} Block_nvfp4;
+
+typedef struct {
     ushort d;
     uchar qs[16];
 } Block_iq4_nl;
@@ -319,6 +325,30 @@ inline void decode_mxfp4(__global const Block_mxfp4* blocks, int col, int* q, fl
     }
 }
 
+// Half of the UE4M3 number `x`, which scales doubled levels.
+inline float ue4m3_half(uint x) { return x < 8 ? x * 0x1p-10f : as_float((x << 20) + (119u << 23)); }
+
+#define NVFP4_VALUES 128
+#define NVFP4_SCALE 16
+#define NVFP4_MINIMUMS 0
+#define NVFP4_ROWS 1
+#define NVFP4_DOTS 0
+inline void decode_nvfp4(__global const Block_nvfp4* blocks, int col, int* q, float* d, float* m) {
+    __global const Block_nvfp4* block = blocks + col / 128;
+    const int side = col % 128 / 64;
+    const uint scales = ((__global const uint*)block->scales)[side];
+    for (int g = 0; g < 4; ++g) {
+        d[g] = ue4m3_half((scales >> (8 * g)) & 0xFF) * block->d;
+    }
+    __global const uint* codes = (__global const uint*)block->qs + 8 * side;
+    // Unrolled, so that the levels stay in registers.
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        nibble_levels(codes[i], 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu, &q[i], &q[4 + i]);
+        nibble_levels(codes[4 + i], 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu, &q[8 + i], &q[12 + i]);
+    }
+}
+
 #define IQ4_NL_VALUES 32
 #define IQ4_NL_SCALE 32
 #define IQ4_NL_MINIMUMS 0
@@ -568,6 +598,7 @@ inline void dots_s2_e8p(__global const Block_s2_e8p* blocks, int col, const int*
 #define DOTS_S2_E8P dots_s2_e8p
 // TODO: time MXFP4 and S3_K with each word in the sums as it comes on an Intel card: CUDA's stay within 1.3% on an A40.
 #define DOTS_MXFP4 dots_by_decode_mxfp4
+#define DOTS_NVFP4 dots_by_decode_nvfp4
 #define DOTS_IQ4_NL dots_by_decode_iq4_nl
 #define DOTS_IQ4_XS dots_by_decode_iq4_xs
 
@@ -575,6 +606,7 @@ LEVEL_PRODUCTS(iq2_xxs, IQ2_XXS)
 LEVEL_PRODUCTS(iq2_xs, IQ2_XS)
 LEVEL_PRODUCTS(iq1_m, IQ1_M)
 LEVEL_PRODUCTS(mxfp4, MXFP4)
+LEVEL_PRODUCTS(nvfp4, NVFP4)
 LEVEL_PRODUCTS(s2_e8p, S2_E8P)
 LEVEL_PRODUCTS(iq3_xxs, IQ3_XXS)
 LEVEL_PRODUCTS(iq1_s, IQ1_S)

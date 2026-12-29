@@ -692,7 +692,8 @@ impl<'g> Kernels<'g> {
             | WeightType::Q8_F32
             | WeightType::MXFP8
             | WeightType::T4_K
-            | WeightType::T5_K => None,
+            | WeightType::T5_K
+            | WeightType::NVFP4 => None,
         }
     }
 
@@ -1629,7 +1630,8 @@ impl<'g> Kernels<'g> {
             | WeightType::Q8_F32
             | WeightType::MXFP8
             | WeightType::T4_K
-            | WeightType::T5_K => None,
+            | WeightType::T5_K
+            | WeightType::NVFP4 => None,
         }
     }
 

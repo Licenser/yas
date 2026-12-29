@@ -263,7 +263,7 @@ impl Backend for Blackwell {
         let rows = bulk_rows!(
             kind,
             IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS
-            Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32 T4_K T5_K
+            Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32 T4_K T5_K NVFP4
         );
         rows.filter(|_| self.own)
     }
