@@ -5,9 +5,10 @@
 mod tests;
 
 use super::{BulkBlock, Fp8, ScoreBlock};
+use serde::Serialize;
 
 /// One of the builds, by its number: `SIZES` in `kernels/sizes.cuh`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Sizes(pub(crate) u8);
 
 impl Sizes {

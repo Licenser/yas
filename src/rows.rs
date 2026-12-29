@@ -1612,7 +1612,7 @@ impl<'g> RowKernels<'g> {
 
     /// The key `likeliest` gives each of the `rows` rows of `logits`, `bias` added where given, and what
     /// `likeliest_shares` gives for each of its `parts` where given, by the kernels that are the sooner ones.
-    fn keys_and_shares(
+    pub(crate) fn keys_and_shares(
         &self,
         logits: &mut ViewMut<f32>,
         rows: usize,

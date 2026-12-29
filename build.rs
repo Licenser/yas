@@ -96,6 +96,9 @@ const RESIZED: [&[&str]; 3] = [
     &["fp8", "stq"],
 ];
 
+/// The sources of `kernels/blackwell/` that only `blackwell-profile` runs.
+const OF_THE_PROFILE: [&str; 1] = ["basics"];
+
 /// The variants of the OpenCL sources, and what the preprocessor defines for each.
 const VARIANTS: [(&str, &[&str]); 2] = [
     // The portable forms, with warps of 32 as Intel's subgroups and NVIDIA's PTX give them.
@@ -119,7 +122,7 @@ fn main() {
     let mut constants = String::new();
     if cuda {
         constants += &cuda_kernels(&out);
-        if env::var_os("CARGO_FEATURE_BLACKWELL_PROFILE").is_some() {
+        if profiles() {
             constants += &resized_kernels(&out);
         }
     }
@@ -127,6 +130,11 @@ fn main() {
         constants += &opencl_variants(&out);
     }
     fs::write(out.join("kernels.rs"), constants).expect("a file for the kernels' constants");
+}
+
+/// Whether `blackwell-profile` is built.
+fn profiles() -> bool {
+    env::var_os("CARGO_FEATURE_BLACKWELL_PROFILE").is_some()
 }
 
 /// Compiles the CUDA kernels into `out`: the Rust modules that list them, one an architecture.
@@ -324,12 +332,18 @@ fn opencl_kernels(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The kernel sources in `kernels/<architecture>/`, sorted.
+/// The kernel sources in `kernels/<architecture>/`, sorted; those [`OF_THE_PROFILE`] where it is built.
 fn sources(architecture: &str) -> BTreeSet<PathBuf> {
+    let left_out = |path: &Path| {
+        !profiles()
+            && OF_THE_PROFILE
+                .iter()
+                .any(|name| path.file_stem() == Some(name.as_ref()))
+    };
     fs::read_dir(Path::new("kernels").join(architecture))
         .expect("a directory of the architecture's kernels")
         .map(|entry| entry.expect("a kernel source").path())
-        .filter(|path| path.extension().is_some_and(|e| e == "cu"))
+        .filter(|path| path.extension().is_some_and(|e| e == "cu") && !left_out(path))
         .collect()
 }
 

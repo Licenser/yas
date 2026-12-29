@@ -1,6 +1,7 @@
 //! Matrices of every type for the tests, encoded from values or drawn at random.
 
 use super::stq::Rate;
+#[cfg(test)]
 use super::{WeightType, decoder, trellis};
 use crate::model_files::NumberFormat;
 use half::{bf16, f16};
@@ -158,6 +159,7 @@ pub fn head_of_trellis(kind: NumberFormat, block: &mut [u8], middle: f32, unit: 
     levels
 }
 
+#[cfg(test)]
 /// A matrix of `rows` rows of `runs` runs of `T4_K` or `T5_K` drawn from `rng`: its blocks, and the same runs with their
 /// words interleaved as Aether's files hold them.
 pub fn drawn_interleaved(
@@ -204,6 +206,7 @@ pub fn drawn_stq(
     [tiles, scales]
 }
 
+#[cfg(test)]
 /// A packed expert drawn from `rng`, of `hidden` activations for tokens of `dim` values, whose scales lie about 1.
 pub fn drawn_packed([hidden, dim]: [usize; 2], rng: &mut StdRng) -> Vec<u8> {
     let runs = dim / 256;
@@ -220,6 +223,7 @@ pub fn drawn_packed([hidden, dim]: [usize; 2], rng: &mut StdRng) -> Vec<u8> {
     expert
 }
 
+#[cfg(test)]
 /// `rows` rows of `cols` values of `kind` drawn from `rng`, of a size that gives products with
 /// values near 1 values near 1.
 pub fn drawn_to_size(kind: NumberFormat, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {

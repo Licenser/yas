@@ -9,7 +9,7 @@ use crate::gpu::{Buffer, Bytes, Choice, Formed, Forms, GpuError, Slice, Way};
 use crate::rows::{RowKernels, SharedToken, StreamRead, StreamWrite};
 
 /// A read of the streams: their weighted sum, normed.
-pub(super) struct Read {
+pub(crate) struct Read {
     /// A weight for each stream.
     pub weights: Buffer<f32>,
     pub norm: Buffer<f32>,
@@ -47,7 +47,7 @@ impl Read {
 }
 
 /// A write to the streams: for each, the weights of them all and then that of the update.
-pub(super) struct Write(pub Buffer<f32>);
+pub(crate) struct Write(pub Buffer<f32>);
 
 /// When a pass's writes to its streams are made: each at once, or the last by the reads after it.
 #[derive(Debug)]
@@ -106,7 +106,7 @@ fn joins(backend: &dyn Backend, floats: usize, reads: usize) -> bool {
 }
 
 /// The streams of a pass's tokens, their writes made when [`Writes`] says.
-pub(super) struct TokenStreams<'w> {
+pub(crate) struct TokenStreams<'w> {
     values: Buffer<f32>,
     /// Floats of a token's streams.
     width: usize,

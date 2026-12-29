@@ -5,6 +5,8 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "blackwell-profile")]
+pub mod basics;
 mod bulk;
 mod choices;
 mod clocks;
@@ -252,7 +254,7 @@ const IN_ORDER_TILES: [(usize, usize); 2] = [(16, 128), (32, 64)];
 const IN_ORDER_FROM: usize = 768;
 
 /// Most tokens the few-token int8 kernels multiply, the kernels' `FEW_TOKENS`.
-const FEW_TOKENS: usize = 8;
+pub(crate) const FEW_TOKENS: usize = 8;
 
 /// Tokens a block of the [`Grouped::Whole`] kernels multiplies, the kernels' `WHOLE_TOKENS`: two
 /// blocks to a multiprocessor hide each other's decoding.

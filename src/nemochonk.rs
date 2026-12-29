@@ -11,4 +11,4 @@ mod layers;
 mod memory;
 pub mod model;
 pub mod moe;
-mod streams;
+pub(crate) mod streams;
