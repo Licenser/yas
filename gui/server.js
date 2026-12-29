@@ -81,13 +81,13 @@ export class Server {
     return translated.html;
   }
 
-  // The answer to a chat's `messages` as it is written: its reasoning and texts, then how it ended
-  // and what it took. The model reasons with `effort`, as the server's menu names it, and for up to
+  // The answer to a chat's `messages`, their pictures as `data:` URLs, as it is written: its reasoning
+  // and texts, then how it ended and what it took. The model reasons with `effort`, as the server's menu names it, and for up to
   // `budget` tokens, or any number when that is 0.
   async *answer(messages, { effort, budget }, signal) {
     // The model's chat template decides what becomes of the reasoning of earlier answers.
-    const sent = messages.map(({ role, content, thought }) =>
-      ({ role, content, reasoning_content: thought || undefined }));
+    const sent = messages.map(({ role, content, pictures, thought }) =>
+      ({ role, content: parts(content, pictures), reasoning_content: thought || undefined }));
     const body = { messages: sent, stream: true, stream_options: { include_usage: true } };
     if (effort) body.reasoning_effort = effort;
     if (budget) body.reasoning_budget_tokens = budget;
@@ -103,6 +103,13 @@ export class Server {
       if (chunk.usage) yield { usage: chunk.usage, timings: chunk.timings };
     }
   }
+}
+
+// A message's `text` as the server reads it, after its `pictures` where it has some.
+function parts(text, pictures) {
+  if (!pictures?.length) return text;
+  const shown = pictures.map((url) => ({ type: "image_url", image_url: { url } }));
+  return text ? [...shown, { type: "text", text }] : shown;
 }
 
 // What the body of a refused request says went wrong.

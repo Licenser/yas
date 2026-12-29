@@ -53,6 +53,7 @@
         <button type="submit">Use</button>
       </form>
       <form class="composer" id="composer">
+        <div class="tray" id="tray" aria-label="Pictures to send" hidden></div>
         <label class="unseen" for="entry">Message</label>
         <textarea id="entry" rows="1" placeholder="Message" required autofocus></textarea>
         <div class="composer__tools">
@@ -61,6 +62,8 @@
           </fieldset>
           <label class="unseen" for="budget">Most tokens to think for</label>
           <select id="budget" title="Most tokens to think for" hidden></select>
+          <button type="button" class="quiet" id="attach" title="Show the model a picture. You can paste or drop one here, too." hidden>Picture</button>
+          <input type="file" id="files" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
           <button type="button" class="quiet composer__chats" popovertarget="chats">Chats</button>
           <span class="composer__hint">Shift + Enter for a new line</span>
           <button type="submit" id="send">Send</button>

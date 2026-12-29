@@ -1,11 +1,13 @@
 // The chat: sends the conversation and shows each answer as the server writes it.
 import { html } from "./charts.js";
-import { blank, chatList, keep, open, shown as lastShown } from "./chats.js";
+import { blank, chatList, keep, open, picturesOf, shown as lastShown } from "./chats.js";
 import { copyButton } from "./copy.js";
 import { offer, wanted } from "./effort.js";
 import { loaded, progress } from "./loading.js";
 import { fail, loading, onLoad, show as showModels, words } from "./models.js";
+import { forget, keepPictures, view, withFiles } from "./pictures.js";
 import { KEY, Refused, Server } from "./server.js";
+import { filled, offerPictures, onRefusal, putBack, takeAll } from "./tray.js";
 import { lines, parsed, typing } from "./typing.js";
 
 // The pause between two translations of an answer that is still being written, in milliseconds.
@@ -68,6 +70,7 @@ async function greet() {
     const models = await server.models();
     const answering = models.find((model) => model.loaded);
     if (answering) offer(answering.thinking);
+    offerPictures(Boolean(answering?.pictures));
     showModels(models);
     if (waited || failure) {
       say(failure ?? "");
@@ -215,12 +218,22 @@ function sign({ text, meta }, { content, usage, timings, finish }) {
   meta.replaceChildren(...figures(usage, timings, finish), whole);
 }
 
+// Shows what the user wrote in the parts of their message, under the pictures that go with it.
+async function drawAsked({ text }, { content, pictures = [] }) {
+  text.textContent = content;
+  text.hidden = !content;
+  if (!pictures.length) return;
+  const row = html("div", "message__pictures");
+  text.before(row);
+  row.append(...(await Promise.all(pictures.map(view))));
+}
+
 // Puts the kept `messages` on the screen.
 async function drawKept(messages) {
   const answers = messages.map(async (message) => {
     const parts = add(message.role);
     if (message.role === "user") {
-      parts.text.textContent = message.content;
+      await drawAsked(parts, message);
       return;
     }
     if (message.thought) {
@@ -252,7 +265,10 @@ function show(next) {
 
 // Keeps `kept` among the browser's chats, unless it was deleted.
 function store(kept) {
-  if (kept.deleted) return;
+  if (kept.deleted) {
+    forget(picturesOf(kept.messages));
+    return;
+  }
   if (!keep(kept)) say("The browser has no room to keep this chat.");
   drawList();
 }
@@ -271,16 +287,21 @@ function busy(on) {
 async function ask() {
   await drawn;
   const content = entry.value.trim();
-  if (!content || live) return;
+  if ((!content && !filled()) || live) return;
   const talk = chat;
-  talk.messages.push({ role: "user", content });
+  const pictures = takeAll();
+  const message = pictures.length ? { role: "user", content, pictures } : { role: "user", content };
+  talk.messages.push(message);
   const asked = add("user");
-  asked.text.textContent = content;
+  drawAsked(asked, message);
   const answered = add("assistant");
   answered.message.classList.add("message--live");
   entry.value = "";
   grow();
   say("");
+  keepPictures(pictures).then((kept) => {
+    if (!kept) say("The browser has no room to keep these pictures.");
+  });
 
   const answer = { thought: "", content: "", whole: false };
   const reply = { role: "assistant", content: "", thought: "", finish: "stopped" };
@@ -290,6 +311,7 @@ async function ask() {
     keep: () => {
       Object.assign(reply, { content: answer.content, thought: answer.thought });
       if (reply.content) store({ ...talk, messages: [...talk.messages, reply] });
+      else forget(pictures);
     },
   };
   live = mine;
@@ -300,7 +322,8 @@ async function ask() {
   const drawing = draw(answer, answered);
   try {
     const asking = wanted();
-    for await (const event of server.answer(talk.messages, asking, control.signal)) {
+    const messages = await withFiles(talk.messages);
+    for await (const event of server.answer(messages, asking, control.signal)) {
       if (event.thought) answer.thought += event.thought;
       if (event.text) answer.content += event.text;
       if (event.finish) reply.finish = event.finish;
@@ -329,6 +352,7 @@ async function ask() {
     asked.message.remove();
     answered.message.remove();
     if (!entry.value) entry.value = content;
+    putBack(pictures);
     grow();
   }
   entry.focus();
@@ -387,5 +411,6 @@ function renew() {
 addEventListener("hashchange", renew);
 setInterval(renew, RENEW);
 onLoad(change);
+onRefusal(say);
 show(lastShown());
 look();

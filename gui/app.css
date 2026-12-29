@@ -563,6 +563,29 @@ select {
   white-space: pre-wrap;
 }
 
+/* The pictures of a message, over what was written with them. */
+.message__pictures {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.picture {
+  display: block;
+  max-width: 100%;
+  max-height: 160px;
+  border: 1px solid var(--border);
+  object-fit: contain;
+}
+
+.picture--gone {
+  padding: 10px 14px;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+
 /* The reasoning before an answer, which folds away. */
 .thinking {
   margin-bottom: 14px;
@@ -662,6 +685,37 @@ select {
 .composer:focus-within {
   --edge: var(--accent);
   filter: drop-shadow(0 0 10px rgb(255 46 151 / 0.2));
+}
+
+/* The pictures to go with the next message, each with the button that leaves it out. */
+.tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-height: 30vh;
+  padding: 8px 12px 4px;
+  overflow: auto;
+}
+
+.tray__picture {
+  position: relative;
+  min-width: 26px;
+  min-height: 26px;
+}
+
+.tray .picture {
+  max-height: 72px;
+}
+
+.tray__remove {
+  --cut: 0px;
+  --fill: var(--plane);
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
 }
 
 .composer textarea {

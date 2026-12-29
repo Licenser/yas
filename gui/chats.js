@@ -1,5 +1,6 @@
 // The chats this browser keeps, and the list that opens and deletes them.
 import { html } from "./charts.js";
+import { forget, unique } from "./pictures.js";
 
 // Where the browser keeps the list of its chats, the messages of each, and the chat a tab shows.
 const LIST = "yas-chats";
@@ -16,8 +17,7 @@ const size = (id) => localStorage.getItem(CHAT + id)?.length ?? 0;
 
 // A chat without messages.
 export function blank() {
-  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  return { id, messages: [] };
+  return { id: unique(), messages: [] };
 }
 
 // Keeps `chat`, in the room of the oldest chats where the browser has none left, and tells whether
@@ -41,7 +41,11 @@ export function keep({ id, messages }) {
   }
 }
 
+// The names of the pictures in `messages`.
+export const picturesOf = (messages) => messages.flatMap(({ pictures = [] }) => pictures);
+
 function drop(id) {
+  forget(picturesOf(open(id).messages));
   localStorage.setItem(LIST, JSON.stringify(kept().filter((chat) => chat.id !== id)));
   localStorage.removeItem(CHAT + id);
 }

@@ -47,8 +47,10 @@ const BUILT_IN: &[(&str, &[u8])] = &[
     ("live.js", include_bytes!("../gui/live.js")),
     ("loading.js", include_bytes!("../gui/loading.js")),
     ("models.js", include_bytes!("../gui/models.js")),
+    ("pictures.js", include_bytes!("../gui/pictures.js")),
     ("server.js", include_bytes!("../gui/server.js")),
     ("stats.js", include_bytes!("../gui/stats.js")),
+    ("tray.js", include_bytes!("../gui/tray.js")),
     ("typing.js", include_bytes!("../gui/typing.js")),
 ];
 
