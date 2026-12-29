@@ -850,6 +850,7 @@ impl<'g> StqKernels<'g> {
         let (across, down, _) = config.grid_dim;
         let blocks = across as usize * down as usize;
         // TODO: time dependents on smaller grids on a Blackwell card.
+        let busy = self.gpu.counts().starts_from.unwrap_or(busy);
         blocks >= self.gpu.multiprocessors() as usize * busy && self.gpu.starts_dependents()
     }
 

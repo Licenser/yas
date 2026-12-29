@@ -830,12 +830,18 @@ impl Opened {
             fp8_products: in_fp8,
             ..
         } = self.asked;
+        let held = &self.asked.held;
         let open = |ordinal| {
-            let card = Gpu::running(ordinal, own_kernels)?
+            let card = Gpu::running(ordinal, own_kernels, held)?
                 .with_f16_products(allowed)
                 .with_fp8_products(in_fp8);
             if let Some(why) = card.without_fp8().filter(|_| in_fp8) {
                 tracing::warn!("--fp8-products does nothing on GPU {ordinal}: {why}");
+            }
+            for held in held.iter().filter(|held| !card.goes_by(held.setting)) {
+                tracing::warn!(
+                    "--hold-settings {held} does nothing on GPU {ordinal}: its kernels do not go by it"
+                );
             }
             if allowed && !card.backend().leaves_tiles() {
                 tracing::warn!(
@@ -852,6 +858,9 @@ impl Opened {
         }
         if in_fp8 && cards.is_empty() {
             tracing::warn!("--fp8-products does nothing without a GPU");
+        }
+        if !held.is_empty() && cards.is_empty() {
+            tracing::warn!("--hold-settings does nothing without a GPU");
         }
         let turned_off = [
             (own_kernels.ada, "--no-ada", "Ada"),

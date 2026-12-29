@@ -9,6 +9,7 @@ use crate::api::ApiKey;
 use crate::attention::kept::Precision;
 use crate::catalog::{Key, Place, Source};
 use crate::cli::{Cli, Parts};
+use crate::gpu::Held;
 use crate::model::asked::Named;
 use clap::{Arg, ArgAction, Args, Command, CommandFactory, FromArgMatches};
 pub use kept::{KeepError, Kept, New, TimedModel};
@@ -194,6 +195,7 @@ fn is_text(option: &Arg) -> bool {
         || taken == TypeId::of::<IpAddr>()
         || taken == TypeId::of::<ApiKey>()
         || taken == TypeId::of::<Precision>()
+        || taken == TypeId::of::<Held>()
 }
 
 /// `texts` once `option` is found to take them.

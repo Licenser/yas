@@ -7,6 +7,7 @@ mod ada;
 mod ampere;
 #[cfg(feature = "cuda")]
 mod blackwell;
+mod held;
 #[cfg(feature = "arc")]
 mod opencl;
 #[cfg(test)]
@@ -20,6 +21,7 @@ pub(crate) use ada::Ada;
 pub(crate) use ampere::Ampere;
 #[cfg(feature = "cuda")]
 pub(crate) use blackwell::Blackwell;
+pub(crate) use held::Holding;
 #[cfg(feature = "arc")]
 pub(crate) use opencl::{OpenCl, Xe2};
 #[cfg(feature = "cuda")]
@@ -152,6 +154,11 @@ pub(crate) trait Backend: Sync {
     /// launched as their dependents.
     fn starts_dependents(&self) -> bool;
 
+    /// Whether work captured anew updates the graph of as many pieces of work.
+    fn updates_graphs(&self) -> bool {
+        true
+    }
+
     /// The routes of many tokens by a router of floats.
     fn many_routes(&self) -> ManyRoutes;
 
@@ -212,6 +219,8 @@ pub(crate) struct Counts {
     /// The least tokens of a matrix in STQ that is decoded before its products where some are.
     // TODO: time other counts on a Blackwell card.
     pub(crate) stq_decoded_from: usize,
+    /// The blocks a multiprocessor from which a kernel starts beside those before it, else as many as fill it.
+    pub(crate) starts_from: Option<usize>,
 }
 
 impl Default for Counts {
@@ -225,6 +234,7 @@ impl Default for Counts {
             splits: 3,
             float_tiles: 1,
             stq_decoded_from: 64,
+            starts_from: None,
         }
     }
 }
@@ -1056,11 +1066,8 @@ pub(crate) struct DeltaWalk {
 /// How a GPU attends with heads 512 wide, in whole blocks of 32.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(all(feature = "cuda", feature = "arc")),
-    expect(
-        dead_code,
-        reason = "CUDA's architectures run one form and OpenCL the other"
-    )
+    not(feature = "cuda"),
+    expect(dead_code, reason = "OpenCL's architectures run one form")
 )]
 pub(crate) enum AttendWide<K = Entry> {
     /// In f16 on the tensor cores, in one launch of `all` or `few` or in two, `scores` then `sums`.
@@ -1079,11 +1086,8 @@ pub(crate) enum AttendWide<K = Entry> {
 /// How a GPU scores index keys 128 wide that f16 holds.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(all(feature = "cuda", feature = "arc")),
-    expect(
-        dead_code,
-        reason = "CUDA's architectures run one form and OpenCL the other"
-    )
+    not(feature = "cuda"),
+    expect(dead_code, reason = "OpenCL's architectures run one form")
 )]
 pub(crate) enum IndexWide<K = Entry> {
     /// On the tensor cores, the passes of a few tokens with `few`.
@@ -1131,6 +1135,14 @@ impl<K> Product<K> {
         match self {
             Product::Floats(floats) => &floats.many,
             Product::Levels(levels) => &levels.many,
+        }
+    }
+
+    /// [`Product::many`], to change.
+    fn many_mut(&mut self) -> &mut Many<K> {
+        match self {
+            Product::Floats(floats) => &mut floats.many,
+            Product::Levels(levels) => &mut levels.many,
         }
     }
 }

@@ -129,6 +129,7 @@ fn options_tell_no_paths() {
             ada: true,
             blackwell: false,
         },
+        held: vec!["split_a_matrix_by_columns=off".parse().unwrap()],
         fp8_products: true,
         rounded_connections: false,
         mmproj: Some(secret.into()),
@@ -144,6 +145,8 @@ fn options_tell_no_paths() {
     assert_eq!(told["expert_ram_bytes"], 1 << 30);
     assert_eq!(told["ada"], true);
     assert_eq!(told["blackwell"], false);
+    let held = json!([{"setting": "split_a_matrix_by_columns", "at": "off"}]);
+    assert_eq!(told["held_settings"], held);
     assert_eq!(told["fp8_products"], true);
     let drafts = json!({"from": "drafter", "full_precision": false, "gpu": 1});
     assert_eq!(told["drafts"], drafts);

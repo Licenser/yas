@@ -16,7 +16,7 @@ use crate::attention::kept::Precision;
 use crate::backend::TileForm;
 use crate::experts::ExpertBonus;
 use crate::gpu::{
-    Bytes, Fixed, Gpu, GpuError, Limits, Ordinal, OwnKernels, Tiled, TimedChoice, Watch,
+    Bytes, Fixed, Gpu, GpuError, Held, Limits, Ordinal, OwnKernels, Tiled, TimedChoice, Watch,
 };
 use crate::matrix::{self, HostProduct, Threads};
 use crate::model::asked::{Asked, DraftSource, Drafts};
@@ -234,6 +234,9 @@ struct Options {
     f16_products: bool,
     #[serde(flatten)]
     own_kernels: OwnKernels,
+    /// The settings that the GPUs went by at other values than yas's own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    held_settings: Vec<Held>,
     fp8_products: bool,
     rounded_connections: bool,
 }
@@ -283,6 +286,7 @@ impl Options {
             cache_precision,
             f16_products,
             own_kernels,
+            held,
             fp8_products,
             rounded_connections,
             mmproj,
@@ -321,6 +325,7 @@ impl Options {
             cache_precision: *cache_precision,
             f16_products: *f16_products,
             own_kernels: *own_kernels,
+            held_settings: held.clone(),
             fp8_products: *fp8_products,
             rounded_connections: *rounded_connections,
         }

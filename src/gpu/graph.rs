@@ -136,15 +136,15 @@ impl Graph {
         }
     }
 
-    /// Takes the work of `captured`: updates the executable graph of as many pieces of work where the driver can,
-    /// else makes it anew.
-    fn take(&mut self, captured: &Captured) -> Result<(), GpuError> {
+    /// Takes the work of `captured`: where it `updates`, the driver changes the executable graph of as many pieces of
+    /// work if it can, else makes it anew.
+    fn take(&mut self, captured: &Captured, updates: bool) -> Result<(), GpuError> {
         let nodes = captured.nodes()?;
         let alike = self.execs.iter().position(|&(held, _)| held == nodes);
         let alike = alike.map(|at| self.execs.remove(at).1);
         let exec = match alike {
             // TODO: on a Blackwell card, time graphs made anew: no update turns a plain launch into a dependent one.
-            Some(exec) if exec.update(captured)? => exec,
+            Some(exec) if updates && exec.update(captured)? => exec,
             _ => Exec::of(captured)?,
         };
         self.execs.push((nodes, exec));
@@ -278,7 +278,7 @@ impl Gpu {
         graph.freed = Some((Arc::clone(&self.spare), self.spare().kept.held()));
         graph.held = self.capturing().take().expect("held while capturing");
         let (value, captured) = captured?;
-        graph.take(&captured)?;
+        graph.take(&captured, self.backend().updates_graphs())?;
         Ok(value)
     }
 

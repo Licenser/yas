@@ -112,6 +112,10 @@ enum StartError {
     Download(#[from] DownloadError),
     #[error("there is no home folder to keep the installed models in")]
     NoHome,
+    #[error(
+        "`yas tune` keeps the times of the settings that yas goes by, so --hold-settings cannot go with it"
+    )]
+    Held,
     #[error(transparent)]
     Model(#[from] LoadError),
     #[error("it is no {family}, as the family's LoRA {lora} does not fit it: {source}")]
@@ -152,6 +156,9 @@ enum StartError {
 /// Times the kernels for the models of `tuning`, one after another; of all installed ones, passes over those that cannot
 /// be loaded.
 fn tune(tuning: &Tuning) -> Result<(), StartError> {
+    if tuning.holds_settings() {
+        return Err(StartError::Held);
+    }
     let models = tuning.chosen(cli::installed().as_ref())?;
     if models.is_empty() {
         println!("no model is installed; `yas tune <file>` tunes for a model's file");

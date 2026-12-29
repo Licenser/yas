@@ -53,7 +53,7 @@ pub(crate) fn own_in_fp8() -> impl Iterator<Item = &'static Gpu> {
 #[cfg(feature = "cuda")]
 fn in_fp8(architecture: Architecture) -> Option<Gpu> {
     let (ordinal, opened) = super::cuda::opened_as(architecture).unwrap()?;
-    let gpu = Gpu::of(ordinal, opened, OwnKernels::default()).unwrap();
+    let gpu = Gpu::of(ordinal, opened, OwnKernels::default(), &[]).unwrap();
     Some(gpu.with_fp8_products(true))
 }
 

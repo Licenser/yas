@@ -32,6 +32,7 @@ pub fn nothing() -> Asked {
         cache_precision: None,
         f16_products: false,
         own_kernels: OwnKernels::default(),
+        held: Vec::new(),
         fp8_products: false,
         rounded_connections: false,
         mmproj: None,

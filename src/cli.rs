@@ -10,7 +10,7 @@ use crate::config::{self, Kept};
 use crate::download::Hub;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, Ordinal, OwnKernels};
+use crate::gpu::{Bytes, Held, Ordinal, OwnKernels};
 use crate::installed::{Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named};
@@ -461,6 +461,17 @@ pub struct ModelOptions {
     #[command(flatten)]
     newer_cards: NewerCardsOptions,
 
+    /// Has the GPUs go by settings of yas's code at other values than its own, each named as in a profile, to time what
+    /// they are worth on a card. yas keeps no times of such a run.
+    #[arg(
+        long = "hold-settings",
+        env = "YAS_HOLD_SETTINGS",
+        value_delimiter = ',',
+        value_name = "SETTING=VALUE",
+        hide = true
+    )]
+    held: Vec<Held>,
+
     /// Runs the hyper-connections of an Aether file in the copies rounded to 8 bits that it holds, instead of its
     /// own BF16: that answers faster and changes the answers slightly.
     #[arg(
@@ -616,6 +627,7 @@ impl Parts {
             cache_precision: None,
             f16_products: false,
             own_kernels: OwnKernels::default(),
+            held: Vec::new(),
             fp8_products: false,
             rounded_connections: false,
             mmproj: self.mmproj.clone(),
@@ -782,6 +794,7 @@ impl ModelOptions {
             cache_precision: self.cache_precision,
             f16_products: self.f16_products,
             own_kernels: self.newer_cards.own_kernels(),
+            held: self.held.clone(),
             fp8_products: self.newer_cards.fp8_products,
             rounded_connections: self.rounded_connections,
             mmproj: self.parts.mmproj.clone(),
@@ -857,6 +870,12 @@ impl Tuning {
         config::kept(self.settings.config.as_ref())
     }
 
+    /// Whether the cards go by settings that this run holds, whose times are not kept.
+    #[must_use]
+    pub fn holds_settings(&self) -> bool {
+        !self.options.held.is_empty()
+    }
+
     /// Whether one model is named.
     #[must_use]
     pub fn is_for_one(&self) -> bool {
@@ -907,10 +926,11 @@ impl Profiling {
 }
 
 impl Serving {
-    /// What yas keeps of the cards in the settings.
+    /// What yas keeps of the cards in the settings, nothing where a run holds some that the cards go by.
     #[must_use]
     pub fn kept(&self) -> Option<Kept> {
-        config::kept(self.settings.config.as_ref())
+        let kept = config::kept(self.settings.config.as_ref());
+        kept.filter(|_| self.options.held.is_empty())
     }
 
     /// The key requests must carry, if one is set.

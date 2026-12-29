@@ -2,6 +2,7 @@
 //! blocks of launches and the picks between kernels, each with the cards that it was timed on. Those that yas times
 //! itself hold until it has.
 
+mod held;
 #[cfg(test)]
 mod tests;
 
@@ -10,12 +11,13 @@ use super::{
     Bytes, Gpu, IN_ORDER_FROM, IN_TURN_PARTS, IN_TURN_ROUNDS, INT8_TOKEN_GROUP, SPLIT_STEPS,
 };
 use crate::backend::{
-    Backend, DeltaMany, DeltaNet, ExpertsFew, Few, FewBlocks, IndexWide, Levels, Many, ManyRoutes,
-    Product, ROW_FORMS, ReadShape, RowForm, TWICE_COLS, WriteReads,
+    AttendWide, Backend, DeltaMany, DeltaNet, ExpertsFew, Few, FewBlocks, IndexWide, Levels, Many,
+    ManyRoutes, Product, ROW_FORMS, ReadShape, RowForm, TWICE_COLS, WriteReads,
 };
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
-use serde::Serialize;
+pub use held::{At, Held, HeldError, Trials};
+use serde::{Deserialize, Serialize};
 
 /// The most columns of a row that [`Backend::spread_warps`] is asked for, and the columns that rows are multiples of.
 const MOST_COLUMNS: usize = 1 << 15;
@@ -49,7 +51,7 @@ pub enum TimedOn {
 }
 
 /// What a setting decides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Setting {
     /// A matrix is decoded to f16 once for all tokens, in place of tiles that each read it.
@@ -62,6 +64,10 @@ pub enum Setting {
     MultiplyFloatTilesInFp8WhereAllowed,
     /// Float matrices are multiplied in tiles, in place of a warp to each row.
     MultiplyFloatsInTiles,
+    /// Tiles of floats that each multiprocessor may take, before tiles of more tokens go in their place.
+    TilesOfFloatsAMultiprocessor,
+    /// A matrix in STQ is decoded once for all its tokens, in place of as it multiplies.
+    DecodeStqMatricesOnce,
     /// Levels of a width that int8 kernels do not take are multiplied in tiles, in place of a warp to each row.
     MultiplyLevelsInF32Tiles,
     /// A warp takes several rows of floats.
@@ -138,6 +144,14 @@ pub enum Setting {
     DeltaNetInChunks,
     /// The next scan takes a delta net back past refused drafts, in place of a launch ahead of it.
     TakeADeltaNetBackInTheNextScan,
+    /// Heads 512 wide attend in tiles on the tensor cores, in place of parts as heads of any other width.
+    AttendInWideTiles,
+    /// Index keys 128 wide that f16 holds are scored in tiles on the tensor cores, in place of as any other keys.
+    ScoreWideIndexKeysInTiles,
+    /// Kernels that wait themselves for those queued before them start while these run.
+    StartKernelsBesideThoseBefore,
+    /// Work captured anew updates its last graph, in place of making one.
+    UpdateGraphsOfCapturedWork,
 }
 
 /// What a value is for, beside the types.
@@ -290,44 +304,9 @@ impl Setting {
         }
     }
 
-    /// Whether yas times its ways on each card, as a [`Choice`](super::Choice) of the launches it is for.
+    /// Whether yas times its ways on each card.
     const fn is_timed_by_yas(self) -> bool {
-        matches!(
-            self,
-            Self::MultiplyFloatTilesInF16WhereAllowed
-                | Self::MultiplyInFp8WhereAllowed
-                | Self::MultiplyFloatTilesInFp8WhereAllowed
-                | Self::MultiplyLevelsInF32Tiles
-                | Self::SeveralFloatRowsAWarp
-                | Self::FloatRowsWithATokenABlock
-                | Self::FloatRowsTokensABlock
-                | Self::PartsOfASplitMatrixInTurn
-                | Self::TokenTilesAGroup
-                | Self::MostWarpsOfSpreadRows
-                | Self::ReadARepeatedPickOnce
-                | Self::PickedRowsAWarpEach
-                | Self::PickedRowsAWarpEachWithIdleLanes
-                | Self::PackedPickedRowsOfTwiceTheThreads
-                | Self::LoadPackedPickedRowsFourWordsAtATime
-                | Self::PackedPickedRowsOfOneTokenAsOfSeveral
-                | Self::SpreadPickedRows
-                | Self::SpreadPickedRowsOfFourLanes
-                | Self::MixedPickedRowsOfFourLanes
-                | Self::ExpertsOfFewTokensInInt8
-                | Self::ExpertsOfFewTokensInF16
-                | Self::ExpertsOfFewTokensBeforeSpreadRows
-                | Self::WriteStreamsBeforeTheirOneRead
-                | Self::ShareATokensStreamsAmongBlocks
-                | Self::ReadStreamsInOneLaunch
-                | Self::ReadStreamsByColumns
-                | Self::ReadFourTokensStreamsAtATime
-                | Self::RouteAsStreamsAreRead
-                | Self::WriteASummedOutputAsStreamsAreRead
-                | Self::WriteOneTokensPartsAsStreamsAreRead
-                | Self::RoundManyTokensStreamsAsTheyAreRead
-                | Self::ReadAllTokensStreamsAtOnce
-                | Self::RouteManyTokensFromF16Logits
-        )
+        self.trials().is_none()
     }
 
     /// The cards that its value for `kind` in `case` was timed on.
@@ -350,11 +329,15 @@ impl Setting {
             | Self::MultiplyFloatTilesInFp8WhereAllowed
             | Self::ReadFourTokensStreamsAtATime
             | Self::ReadAllTokensStreamsAtOnce
-            | Self::IndexScoresATokenAtATime => Vec::new(),
+            | Self::IndexScoresATokenAtATime
+            | Self::StartKernelsBesideThoseBefore
+            | Self::DecodeStqMatricesOnce
+            | Self::UpdateGraphsOfCapturedWork => Vec::new(),
             Self::MultiplyLevelsInF32Tiles
             | Self::PackedPickedRowsOfOneTokenAsOfSeveral
             | Self::TokenTilesAGroup
             | Self::LeastWarpsOfSpreadRows
+            | Self::TilesOfFloatsAMultiprocessor
             | Self::SpreadPickedRows
             | Self::SpreadPickedRowsOfFourLanes
             | Self::MixedPickedRowsOfFourLanes => vec![A40, Rtx2080Ti],
@@ -408,8 +391,12 @@ fn matrices(backend: &dyn Backend) -> Vec<Values> {
         forms.map(value).collect()
     });
     let share = backend.row_share();
+    let counts = backend.counts();
+    let tiles = u32::try_from(counts.float_tiles).expect("tiles fit in u32");
+    let decodes_stq = backend.fp8().is_some_and(|fp8| fp8.experts.is_some());
+    let stq = Value::FromTokens(tokens(counts.stq_decoded_from));
     let parts = Value::Parts {
-        blocks: backend.counts().split_blocks,
+        blocks: counts.split_blocks,
         columns: SPLIT_STEPS * 128,
     };
     let in_turn = Value::InTurn {
@@ -426,9 +413,15 @@ fn matrices(backend: &dyn Backend) -> Vec<Values> {
         (Setting::MultiplyFloatTilesInFp8WhereAllowed, tiles_in_fp8),
         (
             Setting::MultiplyFloatsInTiles,
-            any(Value::FromProductsAMultiprocessor(
-                backend.counts().tiled_from,
-            )),
+            any(Value::FromProductsAMultiprocessor(counts.tiled_from)),
+        ),
+        (
+            Setting::TilesOfFloatsAMultiprocessor,
+            any(Value::UpToBlocksAMultiprocessor(tiles)),
+        ),
+        (
+            Setting::DecodeStqMatricesOnce,
+            if decodes_stq { any(stq) } else { Vec::new() },
         ),
         (Setting::MultiplyLevelsInF32Tiles, in_order),
         (Setting::SeveralFloatRowsAWarp, warp_rows),
@@ -628,8 +621,10 @@ fn routes(backend: &dyn Backend) -> Vec<Values> {
         ))),
         IndexWide::Scores => Vec::new(),
     };
+    let wide = matches!(backend.index_wide(), IndexWide::Tiles { .. });
     vec![
         (Setting::RouteManyTokensFromF16Logits, used(near)),
+        (Setting::ScoreWideIndexKeysInTiles, used(wide)),
         (
             Setting::IndexScoresABlock,
             any(Value::Block { keys, tokens }),
@@ -671,6 +666,18 @@ fn attention(backend: &dyn Backend) -> Vec<Values> {
         ),
         (Setting::DeltaNetInChunks, chunks),
         (Setting::TakeADeltaNetBackInTheNextScan, back),
+        (
+            Setting::AttendInWideTiles,
+            used(matches!(backend.attend_wide(), AttendWide::Tiles { .. })),
+        ),
+        (
+            Setting::StartKernelsBesideThoseBefore,
+            used(backend.starts_dependents()),
+        ),
+        (
+            Setting::UpdateGraphsOfCapturedWork,
+            used(backend.updates_graphs()),
+        ),
     ]
 }
 

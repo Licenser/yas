@@ -9,7 +9,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use serde_json::{Value as Json, json};
 
-const ARCHITECTURES: &[&dyn Backend] = &[
+pub(super) const ARCHITECTURES: &[&dyn Backend] = &[
     #[cfg(feature = "cuda")]
     &Turing,
     #[cfg(feature = "cuda")]

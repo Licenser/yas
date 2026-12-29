@@ -6,7 +6,7 @@ pub(crate) mod tests;
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, Ordinal, OwnKernels};
+use crate::gpu::{Bytes, Held, Ordinal, OwnKernels};
 use crate::lora;
 use crate::tokens::TokenCount;
 use std::fmt;
@@ -107,6 +107,8 @@ pub struct Asked {
     pub f16_products: bool,
     /// Which cards run the kernels written for their architecture alone.
     pub own_kernels: OwnKernels,
+    /// The settings that the cards go by at other values than yas's own.
+    pub held: Vec<Held>,
     /// Whether the cards may round matrices and tokens to FP8 where they would multiply in f16.
     pub fp8_products: bool,
     /// Whether the hyper-connections run in the copies rounded to 8 bits that the file holds.

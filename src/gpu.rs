@@ -51,7 +51,7 @@ pub use launches::Launched;
 use picked::{Packing, Picked, PickedBy, PickedReads};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
-pub use settings::{Case, Fixed, Setting, TimedOn, Value};
+pub use settings::{At, Case, Fixed, Held, HeldError, Setting, TimedOn, Trials, Value};
 pub use slots::Slot;
 pub(crate) use stacked::Stacked;
 pub(crate) use stq::{Picked as PickedInStq, stq_product_bytes};
@@ -70,8 +70,8 @@ pub(crate) use fixture::{
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
-    Backend, BulkRows, Common, Counts, Few, Floats, Fp8, Grouped, InOrder, Int8, Levels, Many,
-    Product, ROW_FORMS, RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS, TileForm,
+    Backend, BulkRows, Common, Counts, Few, Floats, Fp8, Grouped, Holding, InOrder, Int8, Levels,
+    Many, Product, ROW_FORMS, RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS, TileForm,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -1938,21 +1938,27 @@ impl Gpu {
     /// it, [`GpuError::NoDevice`] when the machine has no such GPU, [`GpuError::LeftOut`] when a
     /// feature the build leaves out may run it.
     pub fn new(ordinal: Ordinal) -> Result<Self, GpuError> {
-        Self::running(ordinal, OwnKernels::default())
+        Self::running(ordinal, OwnKernels::default(), &[])
     }
 
-    /// The GPU yas numbers `ordinal`, with the kernels written for its architecture alone where `own` leaves these on.
+    /// The GPU yas numbers `ordinal`, with the kernels written for its architecture alone where `own` leaves these on, and
+    /// the settings `held` at other values than its own.
     ///
     /// # Errors
     ///
     /// As [`Gpu::new`].
-    pub fn running(ordinal: Ordinal, own: OwnKernels) -> Result<Self, GpuError> {
+    pub fn running(ordinal: Ordinal, own: OwnKernels, held: &[Held]) -> Result<Self, GpuError> {
         let (finder, at) = finder_of(ordinal)?;
-        Self::of(ordinal, (finder.open)(at)?, own)
+        Self::of(ordinal, (finder.open)(at)?, own, held)
     }
 
-    /// The GPU `opened`, which yas numbers `ordinal`, with the kernels loaded that `own` leaves on.
-    fn of(ordinal: Ordinal, opened: Opened, own: OwnKernels) -> Result<Self, GpuError> {
+    /// The GPU `opened`, which yas numbers `ordinal`, with the kernels loaded that `own` leaves on and the settings `held`.
+    fn of(
+        ordinal: Ordinal,
+        opened: Opened,
+        own: OwnKernels,
+        held: &[Held],
+    ) -> Result<Self, GpuError> {
         let Opened {
             api,
             stream,
@@ -1964,7 +1970,11 @@ impl Gpu {
             multiprocessors,
             clusters,
         } = opened;
-        let backend = architecture.backend(own);
+        let mut backend = architecture.backend(own);
+        if !held.is_empty() {
+            // One for each time that a GPU is opened with some, which a program does once.
+            backend = Box::leak(Box::new(Holding::new(backend, held)));
+        }
         let products = (WeightType::ALL.iter())
             .map(|&kind| {
                 Ok(match backend.product(kind) {
