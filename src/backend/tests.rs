@@ -22,7 +22,9 @@ const ARCHITECTURES: &[(&dyn Backend, Option<usize>)] = &[
     #[cfg(feature = "cuda")]
     (&Ada { own: true }, Some(1024)),
     #[cfg(feature = "cuda")]
-    (&Blackwell, Some(1024)),
+    (&Blackwell { own: false }, Some(1024)),
+    #[cfg(feature = "cuda")]
+    (&Blackwell { own: true }, Some(1024)),
     #[cfg(feature = "arc")]
     (&OpenCl, None),
     #[cfg(feature = "arc")]
@@ -104,10 +106,10 @@ fn launches_leave_tiles_for_f16_only_where_allowed() {
     }
 }
 
-/// An Ada card runs the kernels of Ampere's modules, and DeepSeek's in its own module only where that is asked for.
+/// Ada and Blackwell cards run DeepSeek's kernels of their own modules, and with these turned off those of Ampere's.
 #[cfg(feature = "cuda")]
 #[test]
-fn adas_own_kernels_run_only_where_asked_for() {
+fn own_kernels_can_be_turned_off() {
     let builds = |backend: &dyn Backend| {
         let DeepSeek {
             fp8_rows,
@@ -120,12 +122,18 @@ fn adas_own_kernels_run_only_where_asked_for() {
         [fp8_rows, attend_merge, all, sums].map(|kernel| kernel.module.build())
     };
     let theirs = builds(&Ampere);
-    assert_eq!(builds(&Ada { own: false }), theirs);
-    let own = builds(&Ada { own: true });
-    assert!(own.iter().all(|build| !theirs.contains(build)), "{own:?}");
+    let cards: [[&dyn Backend; 2]; 2] = [
+        [&Ada { own: false }, &Ada { own: true }],
+        [&Blackwell { own: false }, &Blackwell { own: true }],
+    ];
+    for [shared, own] in cards {
+        assert_eq!(builds(shared), theirs);
+        let own = builds(own);
+        assert!(own.iter().all(|build| !theirs.contains(build)), "{own:?}");
+    }
 }
 
-/// Only an Ada card asked for its own kernels multiplies in FP8, in blocks of the shared memory that f16 takes.
+/// Only an Ada card with its own kernels multiplies in FP8, in blocks of the shared memory that f16 takes.
 #[cfg(feature = "cuda")]
 #[test]
 fn fp8_products_come_with_adas_own_kernels() {
@@ -134,7 +142,12 @@ fn fp8_products_come_with_adas_own_kernels() {
         panic!("products in f16");
     };
     assert_eq!(fp8.shared, shared);
-    let others: [&dyn Backend; 4] = [&Turing, &Ampere, &Ada { own: false }, &Blackwell];
+    let others: [&dyn Backend; 4] = [
+        &Turing,
+        &Ampere,
+        &Ada { own: false },
+        &Blackwell { own: true },
+    ];
     assert!(others.iter().all(|backend| backend.fp8().is_none()));
 }
 
@@ -142,7 +155,12 @@ fn fp8_products_come_with_adas_own_kernels() {
 #[cfg(feature = "cuda")]
 #[test]
 fn chosen_blocks_fill_their_tables() {
-    let backends: [&dyn Backend; 4] = [&Turing, &Ampere, &Ada { own: false }, &Blackwell];
+    let backends: [&dyn Backend; 4] = [
+        &Turing,
+        &Ampere,
+        &Ada { own: false },
+        &Blackwell { own: true },
+    ];
     for backend in backends {
         for &kind in WeightType::ALL {
             for few in [backend.experts_few(kind), backend.experts_few_halves(kind)] {

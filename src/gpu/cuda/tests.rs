@@ -1,8 +1,8 @@
 use super::{Capability, Device, Queue, passes_pool, pooled};
 use crate::gpu::tests::{WHOLE, copied_within, two_matrices};
 use crate::gpu::{
-    self, Api, Architecture, Bytes, CopyMemory, Gpu, GpuError, Moved, Ordinal, Slice, Timing,
-    cuda_in_turn, on_api, own_of_each_cuda_architecture, retrying,
+    self, Api, Architecture, Bytes, CopyMemory, Gpu, GpuError, Moved, Ordinal, OwnKernels, Slice,
+    Timing, cuda_in_turn, on_api, own_of_each_cuda_architecture, retrying,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -65,6 +65,25 @@ fn capabilities_get_kernels_that_run_on_them() {
     }
     for (major, minor) in [(6, 1), (7, 0), (8, 0)] {
         assert_eq!(of(major, minor), None, "{major}.{minor}");
+    }
+}
+
+/// Cards whose architecture has kernels of its own name the option that turns them off, and say with it why they never
+/// multiply in FP8; an option for another architecture changes nothing.
+#[test]
+fn kernels_turned_off_say_what_they_leave_undone() {
+    let on = OwnKernels::default();
+    let no_ada = OwnKernels { ada: false, ..on };
+    assert_eq!(Architecture::Ampere.opt_out(), None);
+    assert_eq!(Architecture::Ada.opt_out(), Some("--no-ada"));
+    assert_eq!(Architecture::Blackwell.opt_out(), Some("--no-blackwell"));
+    assert_eq!(Architecture::Ada.without_fp8(on), None);
+    let why = Architecture::Ada.without_fp8(no_ada).unwrap();
+    assert!(why.contains("turned off"), "{why}");
+    for architecture in [Architecture::Ampere, Architecture::Blackwell] {
+        let why = architecture.without_fp8(on);
+        assert!(why.is_some(), "{architecture:?}");
+        assert_eq!(architecture.without_fp8(no_ada), why, "{architecture:?}");
     }
 }
 

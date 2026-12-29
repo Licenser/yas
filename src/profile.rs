@@ -15,9 +15,11 @@ mod text;
 use crate::attention::kept::Precision;
 use crate::backend::TileForm;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, Fixed, Gpu, GpuError, Limits, Ordinal, Tiled, TimedChoice, Watch};
+use crate::gpu::{
+    Bytes, Fixed, Gpu, GpuError, Limits, Ordinal, OwnKernels, Tiled, TimedChoice, Watch,
+};
 use crate::matrix::{self, HostProduct, Threads};
-use crate::model::asked::{Asked, DraftSource, Drafts, OnAda};
+use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::model::load::{LoadError, Opened};
 use crate::model_files::{MetadataError, ModelFiles, NumberFormat};
 use crate::payoff::Chooser;
@@ -231,7 +233,8 @@ struct Options {
     cache_precision: Option<Precision>,
     f16_products: bool,
     #[serde(flatten)]
-    on_ada: OnAda,
+    own_kernels: OwnKernels,
+    fp8_products: bool,
     rounded_connections: bool,
 }
 
@@ -279,7 +282,8 @@ impl Options {
             cache_ram,
             cache_precision,
             f16_products,
-            on_ada,
+            own_kernels,
+            fp8_products,
             rounded_connections,
             mmproj,
             #[cfg(feature = "share-weights")]
@@ -316,7 +320,8 @@ impl Options {
             cache_ram_bytes: *cache_ram,
             cache_precision: *cache_precision,
             f16_products: *f16_products,
-            on_ada: *on_ada,
+            own_kernels: *own_kernels,
+            fp8_products: *fp8_products,
             rounded_connections: *rounded_connections,
         }
     }

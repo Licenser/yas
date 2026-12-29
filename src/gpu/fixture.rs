@@ -1,6 +1,8 @@
 //! The GPUs the tests run on: one of each architecture the machine has, as each runs kernels of its
 //! own.
 
+#[cfg(feature = "cuda")]
+use super::OwnKernels;
 use super::{Architecture, Bytes, Formed, Forms, Gpu, Ordinal, Slice};
 use crate::backend::Few;
 use crate::model_files::NumberFormat;
@@ -25,9 +27,9 @@ pub(crate) fn own_ada() -> Option<&'static Gpu> {
     #[cfg(feature = "cuda")]
     {
         static ADA: LazyLock<Option<Gpu>> = LazyLock::new(|| {
-            let (ordinal, opened) = super::cuda::as_ada().unwrap()?;
-            let gpu = Gpu::of(ordinal, opened).unwrap();
-            Some(gpu.with_ada(true).with_fp8_products(true))
+            let (ordinal, opened) = super::cuda::opened_as(Architecture::Ada).unwrap()?;
+            let gpu = Gpu::of(ordinal, opened, OwnKernels::default()).unwrap();
+            Some(gpu.with_fp8_products(true))
         });
         ADA.as_ref()
     }

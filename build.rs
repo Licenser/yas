@@ -45,7 +45,7 @@ impl Nvcc {
 
 /// Each architecture's directory of kernel sources, and the targets nvcc compiles them for, as its
 /// arguments.
-const ARCHITECTURES: [(&str, &[&str]); 3] = [
+const ARCHITECTURES: [(&str, &[&str]); 4] = [
     // Machine code for compute capabilities 8.6 to 8.9 and 12.x, and its PTX for other later GPUs.
     (
         "ampere",
@@ -66,21 +66,20 @@ const ARCHITECTURES: [(&str, &[&str]); 3] = [
             "--threads=0",
         ],
     ),
+    // Machine code for compute capability 12.x from PTX for 9.0, and for 8.6, on which the tests run the kernels.
+    (
+        "blackwell",
+        &[
+            // TODO: time PTX for compute capability 12.0 against this on a Blackwell card.
+            "-gencode=arch=compute_90,code=sm_120",
+            // TODO: leave this and Ada's code for 8.6 out of release builds, which run no tests.
+            "-gencode=arch=compute_86,code=sm_86",
+            "--threads=0",
+        ],
+    ),
     // Machine code for compute capability 7.5.
     ("turing", &["-gencode=arch=compute_75,code=sm_75"]),
 ];
-
-/// Blackwell's directory and targets, built with the feature `blackwell`: machine code for 12.x
-/// from PTX for 9.0, and for 8.6, on which the tests run the kernels.
-const BLACKWELL: (&str, &[&str]) = (
-    "blackwell",
-    &[
-        // TODO: time PTX for compute capability 12.0 against this on a Blackwell card.
-        "-gencode=arch=compute_90,code=sm_120",
-        "-gencode=arch=compute_86,code=sm_86",
-        "--threads=0",
-    ],
-);
 
 /// The variants of the OpenCL sources, and what the preprocessor defines for each.
 const VARIANTS: [(&str, &[&str]); 2] = [
@@ -96,19 +95,15 @@ fn main() {
     println!("cargo::rerun-if-env-changed=CUDA_PATH");
     println!("cargo::rerun-if-changed=kernels");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let [cuda, arc, blackwell] = [
-        "CARGO_FEATURE_CUDA",
-        "CARGO_FEATURE_ARC",
-        "CARGO_FEATURE_BLACKWELL",
-    ]
-    .map(|feature| env::var_os(feature).is_some());
+    let [cuda, arc] =
+        ["CARGO_FEATURE_CUDA", "CARGO_FEATURE_ARC"].map(|feature| env::var_os(feature).is_some());
     if !cuda && !arc {
         println!("cargo::error=yas runs on GPUs: build it with the feature `cuda`, `arc` or both");
         return;
     }
     let mut constants = String::new();
     if cuda {
-        constants += &cuda_kernels(&out, blackwell);
+        constants += &cuda_kernels(&out);
     }
     if arc {
         constants += &opencl_variants(&out);
@@ -116,18 +111,14 @@ fn main() {
     fs::write(out.join("kernels.rs"), constants).expect("a file for the kernels' constants");
 }
 
-/// Compiles the CUDA kernels into `out`, Blackwell's where `blackwell`: the Rust modules that list
-/// them, one an architecture.
-fn cuda_kernels(out: &Path, blackwell: bool) -> String {
+/// Compiles the CUDA kernels into `out`: the Rust modules that list them, one an architecture.
+fn cuda_kernels(out: &Path) -> String {
     let cuda = env::var_os("CUDA_PATH").map_or_else(|| "/usr/local/cuda".into(), PathBuf::from);
     let nvcc = env::var_os("NVCC").map_or_else(|| cuda.join("bin/nvcc"), PathBuf::from);
     let nvcc = Nvcc::at(nvcc);
     thread::scope(|scope| {
         // Every source compiles at once; their constants are listed in the order of their names.
-        let architectures = ARCHITECTURES
-            .into_iter()
-            .chain(blackwell.then_some(BLACKWELL));
-        let modules = architectures.map(|(architecture, targets)| {
+        let modules = ARCHITECTURES.map(|(architecture, targets)| {
             let binaries = out.join(architecture);
             fs::create_dir_all(&binaries).expect("a directory for the architecture's binaries");
             let compiled = sources(architecture).into_iter().map(|source| {
@@ -136,7 +127,6 @@ fn cuda_kernels(out: &Path, blackwell: bool) -> String {
             });
             (architecture, compiled.collect::<Vec<_>>())
         });
-        let modules: Vec<_> = modules.collect();
         let mut constants = String::new();
         for (architecture, compiled) in modules {
             let modules: String = compiled

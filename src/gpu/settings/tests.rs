@@ -19,7 +19,9 @@ const ARCHITECTURES: &[&dyn Backend] = &[
     #[cfg(feature = "cuda")]
     &Ada { own: true },
     #[cfg(feature = "cuda")]
-    &Blackwell,
+    &Blackwell { own: false },
+    #[cfg(feature = "cuda")]
+    &Blackwell { own: true },
     #[cfg(feature = "arc")]
     &OpenCl,
     #[cfg(feature = "arc")]

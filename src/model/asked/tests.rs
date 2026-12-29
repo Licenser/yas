@@ -1,10 +1,9 @@
 use super::{
-    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, OnAda,
-    ordinals,
+    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, ordinals,
 };
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
-use crate::gpu::Ordinal;
+use crate::gpu::{Ordinal, OwnKernels};
 use crate::tokens::TokenCount;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -32,7 +31,8 @@ pub fn nothing() -> Asked {
         cache_ram: None,
         cache_precision: None,
         f16_products: false,
-        on_ada: OnAda::default(),
+        own_kernels: OwnKernels::default(),
+        fp8_products: false,
         rounded_connections: false,
         mmproj: None,
         #[cfg(feature = "share-weights")]
@@ -82,26 +82,27 @@ proptest! {
             drafts: Some(Drafts { from, full_precision: full, card: Some(Ordinal(2)) }),
             cache_precision: Some(Precision::Bytes),
             f16_products: true,
-            on_ada: OnAda { kernels: true, fp8_products: true },
+            own_kernels: OwnKernels { ada: false, blackwell: false },
+            fp8_products: true,
             mmproj: Some("encoder".into()),
             ..nothing()
         };
         let given = acts.map(|acts| if acts { Answer::Acts } else { Answer::Cannot("why") });
-        let [drafter, draft_card, own_drafts, cache_precision, f16_products, ada, fp8_products, mmproj] = given;
+        let [drafter, draft_card, own_drafts, cache_precision, f16_products, no_ada, fp8_products, mmproj] = given;
         let answers = Answers {
             drafter,
             draft_card,
             own_drafts,
             cache_precision,
             f16_products,
-            ada,
+            no_ada,
             fp8_products,
             mmproj,
         };
         let (kept, notes) = asked.clone().within(answers, CONTEXT);
-        let [file, card, itself, precision, products, own_kernels, fp8, encoder] = acts;
-        // Products in FP8 are kernels of Ada's own.
-        let own_kernels = own_kernels || fp8;
+        let [file, card, itself, precision, products, no_ada, fp8, encoder] = acts;
+        // Ada cards multiply in FP8 by kernels of their own.
+        let no_ada = no_ada || fp8;
         let drafting = if own { itself } else { file };
         let drafts = asked.drafts.filter(|_| drafting).map(|drafts| Drafts {
             card: drafts.card.filter(|_| card),
@@ -111,14 +112,15 @@ proptest! {
         prop_assert_eq!(kept.cache_precision, precision.then_some(Precision::Bytes));
         prop_assert_eq!(kept.f16_products, products);
         prop_assert_eq!(kept.mmproj, encoder.then(|| "encoder".into()));
-        prop_assert_eq!(kept.on_ada, OnAda { kernels: own_kernels, fp8_products: fp8 });
+        prop_assert_eq!(kept.own_kernels, OwnKernels { ada: !no_ada, blackwell: false });
+        prop_assert_eq!(kept.fp8_products, fp8);
         let source = if own { "--full-drafter-precision" } else { "--drafter" };
         let options = [
             (drafting || (own && !full), source),
             (card || !drafting, "--draft-card"),
             (products, "--f16-products"),
             (fp8, "--fp8-products"),
-            (own_kernels, "--ada"),
+            (no_ada, "--no-ada"),
             (precision, "--cache-precision"),
             (encoder, "--mmproj"),
         ];
@@ -136,29 +138,10 @@ const ON_ALL: Answers = Answers {
     own_drafts: Answer::Acts,
     cache_precision: Answer::Acts,
     f16_products: Answer::Acts,
-    ada: Answer::Acts,
+    no_ada: Answer::Acts,
     fp8_products: Answer::Acts,
     mmproj: Answer::Acts,
 };
-
-/// Products in FP8 asked for without the kernels that make them do nothing, and the start names the option they need.
-#[test]
-fn fp8_products_need_adas_own_kernels() {
-    let asked = Asked {
-        on_ada: OnAda {
-            kernels: false,
-            fp8_products: true,
-        },
-        ..nothing()
-    };
-    let (kept, notes) = asked.within(ON_ALL, CONTEXT);
-    assert_eq!(kept.on_ada, OnAda::default());
-    let [note] = &notes[..] else {
-        panic!("one note: {notes:?}");
-    };
-    assert_eq!(note.option, "--fp8-products");
-    assert!(note.why.contains("--ada"), "{note}");
-}
 
 /// A cap on the context is kept where the model reads more tokens than that, and else told to do nothing.
 #[test]

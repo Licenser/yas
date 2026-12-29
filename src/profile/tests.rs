@@ -7,10 +7,10 @@ use super::{Options, Part, Weights, text};
 use crate::drafting::Pass;
 use crate::engine::Slots;
 use crate::experts::Lanes;
-use crate::gpu::{Bytes, Ordinal};
+use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::lora::Source;
 use crate::model::asked::tests::nothing;
-use crate::model::asked::{Asked, DraftSource, Drafts, OnAda};
+use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::model::load::Opened;
 use crate::model::load::tests::split;
 use crate::model_files;
@@ -125,10 +125,11 @@ fn options_tell_no_paths() {
         cache_ram: None,
         cache_precision: None,
         f16_products: true,
-        on_ada: OnAda {
-            kernels: true,
-            fp8_products: true,
+        own_kernels: OwnKernels {
+            ada: true,
+            blackwell: false,
         },
+        fp8_products: true,
         rounded_connections: false,
         mmproj: Some(secret.into()),
         #[cfg(feature = "share-weights")]
@@ -142,6 +143,7 @@ fn options_tell_no_paths() {
     assert_eq!(told["mmproj"], true);
     assert_eq!(told["expert_ram_bytes"], 1 << 30);
     assert_eq!(told["ada"], true);
+    assert_eq!(told["blackwell"], false);
     assert_eq!(told["fp8_products"], true);
     let drafts = json!({"from": "drafter", "full_precision": false, "gpu": 1});
     assert_eq!(told["drafts"], drafts);

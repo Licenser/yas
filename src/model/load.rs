@@ -9,7 +9,7 @@ pub(crate) mod tests;
 pub use lack::{Kind, Lack};
 
 use super::Model;
-use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Note, OnAda};
+use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Note};
 use crate::attention::kept::Precision;
 use crate::config::TimedModel;
 use crate::deepseek41;
@@ -292,7 +292,7 @@ impl Architecture {
     }
 
     /// What the model can do of what may be asked of it, with the drafter in `drafter`, if any, and its answer
-    /// on [`Asked::f16_products`] and [`OnAda::fp8_products`].
+    /// on [`Asked::f16_products`] and [`Asked::fp8_products`].
     fn answers(
         &self,
         drafter: Option<&ModelFiles>,
@@ -311,7 +311,7 @@ impl Architecture {
                     ),
                     cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
                     f16_products: halves,
-                    ada: Answer::Acts,
+                    no_ada: Answer::Acts,
                     fp8_products: fp8,
                     mmproj: shown(config.picture.is_some()),
                 }
@@ -501,7 +501,7 @@ fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     }
 }
 
-/// What a model of `files` can do of [`OnAda::fp8_products`]: its matrices in STQ, and those that an Ada card multiplies
+/// What a model of `files` can do of [`Asked::fp8_products`]: its matrices in STQ, and those that an Ada card multiplies
 /// long passes with in f16, multiply so, but the routers, whose picks f16 decides to the bit, and the experts in other
 /// types, which take int8 tiles.
 fn fp8_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
@@ -527,7 +527,7 @@ fn multiplies_passes(name: &str, tensor: TensorRef) -> bool {
 }
 
 /// What a model can do that drafts with its own next-token layer, where it `has` one, and keeps its cache
-/// in any precision, its answers on [`Asked::mmproj`], [`Asked::f16_products`] and [`OnAda::fp8_products`] as given.
+/// in any precision, its answers on [`Asked::mmproj`], [`Asked::f16_products`] and [`Asked::fp8_products`] as given.
 fn drafting_itself(has: bool, mmproj: Answer, [halves, fp8]: [Answer; 2]) -> Answers {
     let next = if has {
         Answer::Acts
@@ -540,7 +540,9 @@ fn drafting_itself(has: bool, mmproj: Answer, [halves, fp8]: [Answer; 2]) -> Ans
         own_drafts: next,
         cache_precision: Answer::Acts,
         f16_products: halves,
-        ada: Answer::Cannot("without --fp8-products only DeepSeek-V4.1 has kernels for Ada cards"),
+        no_ada: Answer::Cannot(
+            "without --fp8-products only DeepSeek-V4.1 runs kernels written for Ada cards alone",
+        ),
         fp8_products: fp8,
         mmproj,
     }
@@ -768,7 +770,7 @@ impl Opened {
             model: self.paths().next().map_or_default(name),
             context: self.context(),
             f16_products: self.asked.f16_products,
-            fp8_products: self.asked.on_ada.fp8_products,
+            fp8_products: self.asked.fp8_products,
         }
     }
 
@@ -819,21 +821,16 @@ impl Opened {
     pub fn cards(&self) -> Result<Cards, LoadError> {
         let Asked {
             f16_products: allowed,
-            on_ada:
-                OnAda {
-                    kernels: ada,
-                    fp8_products: in_fp8,
-                },
+            own_kernels,
+            fp8_products: in_fp8,
             ..
         } = self.asked;
-        let own = [(ada, "--ada"), (in_fp8, "--fp8-products")];
         let open = |ordinal| {
-            let card = Gpu::new(ordinal)?
+            let card = Gpu::running(ordinal, own_kernels)?
                 .with_f16_products(allowed)
-                .with_ada(ada)
                 .with_fp8_products(in_fp8);
-            for (_, option) in own.iter().filter(|(asked, _)| *asked && !card.has_ada()) {
-                tracing::warn!("{option} does nothing on GPU {ordinal}: it is no Ada card");
+            if let Some(why) = card.without_fp8().filter(|_| in_fp8) {
+                tracing::warn!("--fp8-products does nothing on GPU {ordinal}: {why}");
             }
             if allowed && !card.backend().leaves_tiles() {
                 tracing::warn!(
@@ -848,8 +845,17 @@ impl Opened {
                 "--f16-products does nothing without a GPU: the CPU multiplies f16 and BF16 matrices in f32"
             );
         }
-        for (_, option) in own.iter().filter(|(asked, _)| *asked && cards.is_empty()) {
-            tracing::warn!("{option} does nothing without a GPU");
+        if in_fp8 && cards.is_empty() {
+            tracing::warn!("--fp8-products does nothing without a GPU");
+        }
+        let turned_off = [
+            (own_kernels.ada, "--no-ada", "Ada"),
+            (own_kernels.blackwell, "--no-blackwell", "Blackwell"),
+        ];
+        for (runs, option, name) in turned_off {
+            if !runs && !cards.iter().any(|card| card.opt_out() == Some(option)) {
+                tracing::warn!("{option} does nothing: no GPU of the model is of NVIDIA's {name}");
+            }
         }
         Ok(Cards(cards))
     }

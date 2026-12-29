@@ -411,7 +411,7 @@ macro_rules! group {
             const AMPERE: Self = Self {
                 $($kernel: crate::kernels::ampere::$source::[<$kernel:upper>],)+
             };
-            #[cfg(feature = "blackwell")]
+            #[cfg(feature = "cuda")]
             const BLACKWELL: Self = Self {
                 $($kernel: crate::kernels::blackwell::$source::[<$kernel:upper>],)+
             };

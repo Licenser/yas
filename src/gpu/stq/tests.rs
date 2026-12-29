@@ -346,7 +346,7 @@ fn sums_in_fp8_are_those_of_the_nearest_weights_and_tokens() {
 }
 
 /// The kernels launched as dependents of the kernel before them.
-#[cfg(feature = "blackwell")]
+#[cfg(feature = "cuda")]
 mod dependents {
     use super::super::{BUSY, BUSY_MANY, CHUNK, FEW, ROWS, Spanned, by_piece};
     use super::decoded;

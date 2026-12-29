@@ -2,7 +2,7 @@ use super::{
     Chosen, ChosenError, Cli, Command, LoraArg, Manage, ModelOptions, Serving, data_folder,
 };
 use crate::attention::kept::Precision;
-use crate::gpu::{Bytes, Ordinal};
+use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::installed::{Entry, Installed};
 use crate::lora::Source;
 use crate::model::asked::{DraftSource, Drafts, Named};
@@ -407,17 +407,20 @@ fn f16_products_are_asked_for() {
     assert!(asked(&["yas", "run", "--f16-products"]));
 }
 
-/// Ada's own kernels run only where they are asked for, and multiply in FP8 only where that is asked for too.
+/// The kernels written for one architecture alone run unless they are turned off, and multiply in FP8 only where that is
+/// asked for.
 #[test]
-fn adas_kernels_are_asked_for() {
+fn own_kernels_run_unless_turned_off() {
     let asked = |args: &[&str]| {
+        let args = ["yas", "run"].iter().chain(args);
         let asked = options(Cli::try_parse_from(args).unwrap()).asked();
-        (asked.on_ada.kernels, asked.on_ada.fp8_products)
+        let OwnKernels { ada, blackwell } = asked.own_kernels;
+        [ada, blackwell, asked.fp8_products]
     };
-    assert_eq!(asked(&["yas", "run"]), (false, false));
-    assert_eq!(asked(&["yas", "run", "--ada"]), (true, false));
-    let both = ["yas", "run", "--ada", "--fp8-products"];
-    assert_eq!(asked(&both), (true, true));
+    assert_eq!(asked(&[]), [true, true, false]);
+    assert_eq!(asked(&["--no-ada"]), [false, true, false]);
+    assert_eq!(asked(&["--no-blackwell"]), [true, false, false]);
+    assert_eq!(asked(&["--fp8-products"]), [true, true, true]);
 }
 
 /// Keys and values are kept as the model does by default unless a precision is named.

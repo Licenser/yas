@@ -597,14 +597,11 @@ impl Ampere {
 forms!(Ampere, ampere, AMPERE, false);
 
 /// These forms over the kernels of `kernels/blackwell/`.
-#[cfg(feature = "blackwell")]
 pub(super) struct OnBlackwell;
 
-#[cfg(feature = "blackwell")]
 impl OnBlackwell {
     // TODO: route a few tokens in the read here and on Arc too, once their passes are timed.
     const ROUTED_FEW: Option<RoutedFew> = None;
 }
 
-#[cfg(feature = "blackwell")]
 forms!(OnBlackwell, blackwell, BLACKWELL, true);

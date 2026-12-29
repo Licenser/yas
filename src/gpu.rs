@@ -128,17 +128,23 @@ pub(crate) enum Architecture {
 }
 
 impl Architecture {
-    /// What its GPUs run for every operation.
-    fn backend(self) -> &'static dyn Backend {
+    /// What its GPUs run for every operation, with the kernels written for them alone where `own` leaves these on.
+    fn backend(self, own: OwnKernels) -> &'static dyn Backend {
+        #[cfg(not(feature = "cuda"))]
+        let _ = own;
         match self {
             #[cfg(feature = "cuda")]
             Self::Turing => &Turing,
             #[cfg(feature = "cuda")]
             Self::Ampere => &Ampere,
             #[cfg(feature = "cuda")]
+            Self::Ada if own.ada => &Ada { own: true },
+            #[cfg(feature = "cuda")]
             Self::Ada => &Ada { own: false },
             #[cfg(feature = "cuda")]
-            Self::Blackwell => &Blackwell,
+            Self::Blackwell if own.blackwell => &Blackwell { own: true },
+            #[cfg(feature = "cuda")]
+            Self::Blackwell => &Blackwell { own: false },
             #[cfg(feature = "arc")]
             Self::OpenCl => &OpenCl,
             #[cfg(feature = "arc")]
@@ -146,12 +152,41 @@ impl Architecture {
         }
     }
 
-    /// What its GPUs run where the kernels are asked for that no card has run yet, if there are some.
-    fn untried(self) -> Option<&'static dyn Backend> {
+    /// The option that turns off the kernels written for its GPUs alone, if there are some.
+    fn opt_out(self) -> Option<&'static str> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Ada => Some(&Ada { own: true }),
+            Self::Ada => Some("--no-ada"),
+            #[cfg(feature = "cuda")]
+            Self::Blackwell => Some("--no-blackwell"),
             _ => None,
+        }
+    }
+
+    /// Why its GPUs with the kernels that `own` leaves on never round products to FP8, if so.
+    fn without_fp8(self, own: OwnKernels) -> Option<&'static str> {
+        let rounds = |own| self.backend(own).fp8().is_some();
+        match (rounds(own), rounds(OwnKernels::default())) {
+            (true, _) => None,
+            (false, true) => Some("only the kernels that are turned off for it multiply in FP8"),
+            (false, false) => Some("yas has no products in FP8 for its architecture"),
+        }
+    }
+}
+
+/// Whether the cards of each architecture run the kernels written for it alone, or those that they share with the
+/// cards before them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct OwnKernels {
+    pub ada: bool,
+    pub blackwell: bool,
+}
+
+impl Default for OwnKernels {
+    fn default() -> Self {
+        Self {
+            ada: true,
+            blackwell: true,
         }
     }
 }
@@ -468,6 +503,8 @@ pub struct Gpu {
     common: Common<Function>,
     /// The architecture of the kernels loaded.
     architecture: Architecture,
+    /// Which kernels written for one architecture alone it may run.
+    own: OwnKernels,
     /// What it runs for every operation.
     backend: &'static dyn Backend,
     kernels: Loader,
@@ -539,7 +576,7 @@ struct Finder {
 const FINDERS: &[Finder] = &[
     #[cfg(feature = "cuda")]
     cuda::FINDER,
-    #[cfg(all(test, feature = "blackwell"))]
+    #[cfg(all(test, feature = "cuda"))]
     cuda::BLACKWELL_STAND_INS,
     #[cfg(feature = "arc")]
     cards::FINDER,
@@ -1873,12 +1910,21 @@ impl Gpu {
     /// it, [`GpuError::NoDevice`] when the machine has no such GPU, [`GpuError::LeftOut`] when a
     /// feature the build leaves out may run it.
     pub fn new(ordinal: Ordinal) -> Result<Self, GpuError> {
-        let (finder, at) = finder_of(ordinal)?;
-        Self::of(ordinal, (finder.open)(at)?)
+        Self::running(ordinal, OwnKernels::default())
     }
 
-    /// The GPU `opened`, which yas numbers `ordinal`, with its kernels loaded.
-    fn of(ordinal: Ordinal, opened: Opened) -> Result<Self, GpuError> {
+    /// The GPU yas numbers `ordinal`, with the kernels written for its architecture alone where `own` leaves these on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::new`].
+    pub fn running(ordinal: Ordinal, own: OwnKernels) -> Result<Self, GpuError> {
+        let (finder, at) = finder_of(ordinal)?;
+        Self::of(ordinal, (finder.open)(at)?, own)
+    }
+
+    /// The GPU `opened`, which yas numbers `ordinal`, with the kernels loaded that `own` leaves on.
+    fn of(ordinal: Ordinal, opened: Opened, own: OwnKernels) -> Result<Self, GpuError> {
         let Opened {
             api,
             stream,
@@ -1889,7 +1935,7 @@ impl Gpu {
             shared,
             multiprocessors,
         } = opened;
-        let backend = architecture.backend();
+        let backend = architecture.backend(own);
         let products = (WeightType::ALL.iter())
             .map(|&kind| {
                 Ok(match backend.product(kind) {
@@ -1927,6 +1973,7 @@ impl Gpu {
             stq_many_in_half: OnceLock::new(),
             common,
             architecture,
+            own,
             backend,
             kernels,
             spread_shared: shared as usize,
@@ -1951,25 +1998,23 @@ impl Gpu {
     }
 
     /// The GPU, whose passes may, if `allowed`, round matrices and tokens to FP8 where they would multiply in f16 and it
-    /// has the kernels, which are [those of Ada's own](Gpu::with_ada): the products then differ.
+    /// [has the kernels](Gpu::without_fp8): the products then differ.
     #[must_use]
     pub fn with_fp8_products(mut self, allowed: bool) -> Self {
         self.fp8_products = allowed;
         self
     }
 
-    /// The GPU, which if `asked` runs the kernels of Ada's own module where it is an Ada card.
+    /// Why it never rounds products to FP8, if so.
     #[must_use]
-    pub fn with_ada(mut self, asked: bool) -> Self {
-        let own = asked.then(|| self.architecture.untried()).flatten();
-        self.backend = own.unwrap_or_else(|| self.architecture.backend());
-        self
+    pub fn without_fp8(&self) -> Option<&'static str> {
+        self.architecture.without_fp8(self.own)
     }
 
-    /// Whether [`Gpu::with_ada`] changes what it runs.
+    /// The option that turns off the kernels written for its architecture alone, if there are some.
     #[must_use]
-    pub fn has_ada(&self) -> bool {
-        self.architecture.untried().is_some()
+    pub fn opt_out(&self) -> Option<&'static str> {
+        self.architecture.opt_out()
     }
 
     /// The tiled kernel for `tokens` tokens of a matrix of `kind` with `rows` rows of `cols`

@@ -1,5 +1,5 @@
-//! Compute capability 8.9: Ampere's machine code, with the token counts measured on Ampere, and where asked for the
-//! kernels of its own module.
+//! Compute capability 8.9: the kernels of its own module, and Ampere's machine code for all else or where these are
+//! turned off, with the token counts measured on Ampere.
 
 #[cfg(test)]
 mod tests;
@@ -20,7 +20,6 @@ use std::ops::Range;
 /// The backend of an Ada card.
 pub(crate) struct Ada {
     /// Whether it runs the kernels of its own module, where it has them.
-    // TODO: run them without being asked once their tests have passed on an Ada card.
     pub(crate) own: bool,
 }
 

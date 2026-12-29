@@ -10,10 +10,10 @@ use crate::config::{self, Kept};
 use crate::download::Hub;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, Ordinal};
+use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::installed::{Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
-use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named, OnAda};
+use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use std::convert::Infallible;
 use std::env;
@@ -311,16 +311,16 @@ fn args(loras: Vec<lora::Source>) -> Vec<LoraArg> {
     loras.into_iter().map(LoraArg::from).collect()
 }
 
-/// What NVIDIA's Ada cards alone do.
+/// What NVIDIA's cards from Ada on do by kernels written for them.
 #[derive(Clone, Copy, Debug, Args)]
-struct OnAdaOptions {
-    /// Runs the kernels that yas has for NVIDIA's Ada cards alone (compute capability 8.9), in place of those that they
-    /// share with the cards before them; on other cards nothing changes. No Ada card has run them yet, so the answers
-    /// may be wrong. DeepSeek-V4.1 has such kernels.
+struct NewerCardsOptions {
+    /// Turns off the kernels written for NVIDIA's Ada cards alone (the 40 series), which then run those that they
+    /// share with the 30 series. They are untested on such a card: should DeepSeek-V4.1, or any model with
+    /// --fp8-products, answer wrongly or fail to load on one, try this option and please report it.
     // TODO: drop the option once the tests and `yas profile` have run on an Ada card.
     #[arg(
         long,
-        env = "YAS_ADA",
+        env = "YAS_NO_ADA",
         action = ArgAction::Set,
         num_args = 0..=1,
         require_equals = true,
@@ -328,10 +328,26 @@ struct OnAdaOptions {
         default_missing_value = "true",
         value_name = "BOOL"
     )]
-    ada: bool,
+    no_ada: bool,
 
-    /// Rounds matrices and tokens to 8-bit floats (FP8) where yas would multiply them in f16, on an Ada card with
-    /// --ada: for passes of 1,024 tokens and more, and with --f16-products from 96 on. So do the experts of an Aether
+    /// Turns off the kernels written for NVIDIA's Blackwell cards alone (the 50 series), which then run those that they
+    /// share with the 30 series. They are untested on such a card: should a model answer wrongly or fail to load on one,
+    /// try this option and please report it.
+    // TODO: drop the option once the tests and `yas profile` have run on a Blackwell card.
+    #[arg(
+        long,
+        env = "YAS_NO_BLACKWELL",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
+    no_blackwell: bool,
+
+    /// Rounds matrices and tokens to 8-bit floats (FP8) where yas would multiply them in f16, on an Ada card: for
+    /// passes of 1,024 tokens and more, and with --f16-products from 96 on. So do the experts of an Aether
     /// file for prompts, where yas times that sooner. The products change by about 4% of their usual size, 3% where
     /// the file holds FP8 (MXFP8), against 0.03% in f16, which can change the answer.
     #[arg(
@@ -347,11 +363,12 @@ struct OnAdaOptions {
     fp8_products: bool,
 }
 
-impl From<OnAdaOptions> for OnAda {
-    fn from(OnAdaOptions { ada, fp8_products }: OnAdaOptions) -> Self {
-        Self {
-            kernels: ada,
-            fp8_products,
+impl NewerCardsOptions {
+    /// Which cards run the kernels written for them alone.
+    fn own_kernels(self) -> OwnKernels {
+        OwnKernels {
+            ada: !self.no_ada,
+            blackwell: !self.no_blackwell,
         }
     }
 }
@@ -441,7 +458,7 @@ pub struct ModelOptions {
     f16_products: bool,
 
     #[command(flatten)]
-    on_ada: OnAdaOptions,
+    newer_cards: NewerCardsOptions,
 
     /// Runs the hyper-connections of an Aether file in the copies rounded to 8 bits that it holds, instead of its
     /// own BF16: that answers faster and changes the answers slightly.
@@ -597,7 +614,8 @@ impl Parts {
             cache_ram: None,
             cache_precision: None,
             f16_products: false,
-            on_ada: OnAda::default(),
+            own_kernels: OwnKernels::default(),
+            fp8_products: false,
             rounded_connections: false,
             mmproj: self.mmproj.clone(),
             #[cfg(feature = "share-weights")]
@@ -762,7 +780,8 @@ impl ModelOptions {
             cache_ram: self.cache_ram.map(|ram| ram.0),
             cache_precision: self.cache_precision,
             f16_products: self.f16_products,
-            on_ada: self.on_ada.into(),
+            own_kernels: self.newer_cards.own_kernels(),
+            fp8_products: self.newer_cards.fp8_products,
             rounded_connections: self.rounded_connections,
             mmproj: self.parts.mmproj.clone(),
             #[cfg(feature = "share-weights")]

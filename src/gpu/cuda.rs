@@ -72,40 +72,53 @@ pub(super) const FINDER: Finder = Finder {
     stands_in: |_| Ok(false),
 };
 
-/// How the tests find the cards that stand in for Blackwell's, each of CUDA's GPUs once more.
-#[cfg(all(test, feature = "blackwell"))]
+/// The variable that has the tests run cards of compute capability 8.6 to 8.9 as Blackwell's too.
+#[cfg(test)]
+const BLACKWELL_ON_AMPERE: &str = "YAS_TEST_BLACKWELL_ON_AMPERE";
+
+/// How the tests find the cards that stand in for Blackwell's: each of CUDA's GPUs once more with
+/// [`BLACKWELL_ON_AMPERE`] set.
+#[cfg(test)]
 pub(super) const BLACKWELL_STAND_INS: Finder = Finder {
-    count: || Ok(count()?),
-    listed: || Ok(listed(blackwell_stand_in)?),
+    count: || match std::env::var_os(BLACKWELL_ON_AMPERE) {
+        Some(_) => Ok(count()?),
+        None => Ok(0),
+    },
+    listed: || match std::env::var_os(BLACKWELL_ON_AMPERE) {
+        Some(_) => Ok(listed(blackwell_stand_in)?),
+        None => Ok(Vec::new()),
+    },
     open: |at| open(Ordinal(at), |_| Ok(Architecture::Blackwell)),
     stands_in: |_| Ok(true),
 };
 
 /// Blackwell for a card that stands in for one: of compute capability 8.6 to 8.9, which runs
 /// Blackwell's kernels in their machine code for 8.6.
-#[cfg(all(test, feature = "blackwell"))]
+#[cfg(test)]
 fn blackwell_stand_in(capability: Capability) -> Option<Architecture> {
     (capability.major == 8 && capability.minor >= 6).then_some(Architecture::Blackwell)
 }
 
-/// A card opened as an Ada card: one where the machine has it, else one of compute capability 8.6 on, which runs the
-/// kernels of Ada's module in their machine code for 8.6; and its number, which is CUDA's.
+/// A card opened as one of `architecture`, Ada or Blackwell: one of these where the machine has it, else the newest of
+/// compute capability 8.6 to 8.9, which runs their kernels in machine code for 8.6; and its number, which is CUDA's.
 #[cfg(test)]
-pub(super) fn as_ada() -> Result<Option<(Ordinal, Opened)>, GpuError> {
+pub(super) fn opened_as(architecture: Architecture) -> Result<Option<(Ordinal, Opened)>, GpuError> {
     let mut nearest = None;
     for ordinal in 0..count()? {
         let device = result::device::get(i32::try_from(ordinal).unwrap_or(i32::MAX))?;
-        let Capability { major, minor } = Capability::of(device)?;
-        if major == 8 && minor >= 6 {
-            nearest = nearest.max(Some((minor, ordinal)));
+        let capability = Capability::of(device)?;
+        let itself = Architecture::of(capability).is_ok_and(|own| own == architecture);
+        let Capability { major, minor } = capability;
+        if itself || (major == 8 && minor >= 6) {
+            nearest = nearest.max(Some((itself, major, minor, ordinal)));
         }
     }
-    let Some((minor, ordinal)) = nearest else {
+    let Some((_, major, minor, ordinal)) = nearest else {
         return Ok(None);
     };
-    println!("Ada's kernels run on compute capability 8.{minor}");
+    println!("the kernels of {architecture:?} run on compute capability {major}.{minor}");
     let ordinal = Ordinal(ordinal);
-    Ok(Some((ordinal, open(ordinal, |_| Ok(Architecture::Ada))?)))
+    Ok(Some((ordinal, open(ordinal, |_| Ok(architecture))?)))
 }
 
 /// Whether `error` says that the GPU had no memory left for an allocation.
@@ -153,7 +166,7 @@ pub(super) fn driver() -> Result<String, DriverError> {
 /// compute capability.
 fn open(
     ordinal: Ordinal,
-    of: fn(Capability) -> Result<Architecture, GpuError>,
+    of: impl Fn(Capability) -> Result<Architecture, GpuError>,
 ) -> Result<Opened, GpuError> {
     let context = CudaContext::new(ordinal.0)?;
     keep_freed_memory(&context)?;

@@ -6,10 +6,9 @@ pub(crate) mod tests;
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, Ordinal};
+use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::lora;
 use crate::tokens::TokenCount;
-use serde::Serialize;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -106,7 +105,10 @@ pub struct Asked {
     pub cache_precision: Option<Precision>,
     /// Whether the cards may multiply f16 and BF16 matrices in f16 for fewer tokens than they do by default.
     pub f16_products: bool,
-    pub on_ada: OnAda,
+    /// Which cards run the kernels written for their architecture alone.
+    pub own_kernels: OwnKernels,
+    /// Whether the cards may round matrices and tokens to FP8 where they would multiply in f16.
+    pub fp8_products: bool,
     /// Whether the hyper-connections run in the copies rounded to 8 bits that the file holds.
     pub rounded_connections: bool,
     /// The file of the image encoder that the model is shown pictures by.
@@ -114,16 +116,6 @@ pub struct Asked {
     /// The memory of a running `share-weights` that keeps the weights.
     #[cfg(feature = "share-weights")]
     pub shared_weights: Option<PathBuf>,
-}
-
-/// What is asked of Ada cards alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct OnAda {
-    /// Whether they run the kernels of their own module.
-    #[serde(rename = "ada")]
-    pub kernels: bool,
-    /// Whether those kernels round matrices and tokens to FP8 where they would multiply in f16.
-    pub fp8_products: bool,
 }
 
 /// The drafts a model decodes with.
@@ -162,8 +154,8 @@ pub(super) struct Answers {
     pub own_drafts: Answer,
     pub cache_precision: Answer,
     pub f16_products: Answer,
-    /// Without [`OnAda::fp8_products`], which acts by kernels of Ada's own for every model it acts on.
-    pub ada: Answer,
+    /// On `--no-ada` without [`Asked::fp8_products`], which Ada cards act on by kernels of their own for every model.
+    pub no_ada: Answer,
     pub fp8_products: Answer,
     pub mmproj: Answer,
 }
@@ -221,15 +213,14 @@ impl Asked {
             self.f16_products.then_some(()),
             &mut notes,
         );
-        let in_fp8 = if self.on_ada.kernels {
-            answers.fp8_products
-        } else {
-            Answer::Cannot("only the kernels that --ada asks for multiply in FP8")
-        };
-        let fp8_products = self.on_ada.fp8_products.then_some(());
-        let fp8_products = in_fp8.keep("--fp8-products", fp8_products, &mut notes);
-        let own = fp8_products.map_or(answers.ada, |()| Answer::Acts);
-        let ada = own.keep("--ada", self.on_ada.kernels.then_some(()), &mut notes);
+        let fp8_products = (answers.fp8_products).keep(
+            "--fp8-products",
+            self.fp8_products.then_some(()),
+            &mut notes,
+        );
+        let turned_off = fp8_products.map_or(answers.no_ada, |()| Answer::Acts);
+        let no_ada = (!self.own_kernels.ada).then_some(());
+        let no_ada = turned_off.keep("--no-ada", no_ada, &mut notes);
         let max_context = self.max_context.and_then(|most| {
             let answer = if TokenCount::from(most) < context {
                 Answer::Acts
@@ -242,10 +233,11 @@ impl Asked {
             drafts,
             max_context,
             f16_products: products.is_some(),
-            on_ada: OnAda {
-                kernels: ada.is_some(),
-                fp8_products: fp8_products.is_some(),
+            own_kernels: OwnKernels {
+                ada: no_ada.is_none(),
+                ..self.own_kernels
             },
+            fp8_products: fp8_products.is_some(),
             cache_precision: precision.keep("--cache-precision", self.cache_precision, &mut notes),
             mmproj: answers.mmproj.keep("--mmproj", self.mmproj, &mut notes),
             ..self
