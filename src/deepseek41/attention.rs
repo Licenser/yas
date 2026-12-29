@@ -124,7 +124,7 @@ struct CompressedKeys {
     /// What attention reads, in 4 bits.
     keys: Part<u8>,
     /// What indexers read.
-    // TODO: hold them in f16, which is exact: 0.08 to 0.1 ms a token less after 35,540 tokens, and 73 MB (A40).
+    // TODO: hold them in the 4 bits `fp4_rows` rounds them to, 80 bytes a key for 512, which is exact: up to 0.17 ms a token less after 35,540 tokens, and 123 MB (calculated, A40).
     index_keys: Part<f32>,
 }
 

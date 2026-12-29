@@ -2633,6 +2633,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     static_assert(ROWS == 128, "the warps' tiles cover 128 rows");
     static_assert(!BY_LDMATRIX || SCALE == 32, "the fragments by `ldmatrix` hold 32 levels");
     // Bytes between rows of 128 levels in shared memory: the padding spreads a warp's reads over the banks.
+    // TODO: time rows of 128 bytes whose 16-byte chunks trade places by row, as `swizzled` does: 11% less shared memory.
     constexpr int TILE_STRIDE = 144;
     constexpr bool MINIMUMS = Levels::MINIMUMS;
     // The tiles of the tokens' and the matrix's levels, and their scales.

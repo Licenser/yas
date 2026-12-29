@@ -866,6 +866,7 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, co
 }
 
 // Bytes of a row of keys and of a matrix by step in shared memory, 16 past the row: ldmatrix rows take other banks.
+// TODO: time rows of their own bytes whose 16-byte chunks trade places by row, as `swizzled` in matrix.cuh does.
 template <int D>
 constexpr int KEY_ROW = 2 * D + 16;
 template <int U>

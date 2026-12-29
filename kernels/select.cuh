@@ -200,6 +200,7 @@ __device__ __forceinline__ void find_bucket(const int (&count)[SOURCES][256], in
 // first equals of the k-th highest before later ones; a block of 256 threads finds the k-th a byte at a time from the
 // highest, until every value left in its bucket is taken. A thread loads AHEAD values at once, at most 64.
 // TODO: for few blocks, find it 12 bits at a time: 4 us less for 6,656 values on an A40, but 1 us more for 1,793.
+// TODO: past 16,384 values, have a block pick the highest of each chunk and one pick among those: a layer of Mistral 5 Nano takes 50.2 us at 10,001 keys and 69.9 at 20,001, scores included (A40).
 template <int AHEAD, typename Place>
 __device__ void highest(const float* __restrict__ values, int n, Place place, unsigned* __restrict__ out, int k) {
     __shared__ int count[HIGHEST_WARPS][256], found[3];

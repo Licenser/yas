@@ -1006,6 +1006,7 @@ impl Steps {
     }
 
     /// The value an earlier step sets in `value`, once it has, `idle` run over and over until then.
+    // TODO: read the next layer's weights into the card's L2 while it waits for the host's experts: about 0.05 ms of a drafted DeepSeek pass of 30 ms (calculated, A40).
     fn wait<'v, T>(&self, value: &'v OnceLock<T>, idle: impl Fn()) -> &'v T {
         loop {
             if let Some(value) = value.get() {

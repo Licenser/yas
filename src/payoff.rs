@@ -175,7 +175,7 @@ impl Payoff {
     /// drafter: by what steps take as `foreseen`, or else as measured.
     #[must_use]
     pub fn plan(&self, most: usize, foreseen: Option<&StepCosts>) -> Option<Plan> {
-        // TODO: find what moves the drafts an answer between starts: Qwen4-35B drafts 478 or 514 of 512 tokens in two starts of one build, 4.47 and 4.38 ms a token (A40); 374 for 384 with its streams in kernels of their own, 6.38 ms for 6.33 at the same time a step (RTX 2080 Ti).
+        // TODO: find what moves the drafts an answer between starts: Qwen4-35B drafts 478 or 514 tokens for an answer of 512 in two starts of one build, 4.47 and 4.38 ms a token (A40); 374 for 384 with its streams in kernels of their own, 6.38 ms for 6.33 at the same time a step (RTX 2080 Ti).
         if foreseen.is_none() && self.measured.checks() {
             return None;
         }
