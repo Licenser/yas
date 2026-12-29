@@ -13,6 +13,7 @@
 
 #include "architecture.cuh"
 #include "int8.cuh"
+#include "sizes.cuh"
 
 // Rows and columns that are rotated together, and those of a tile.
 constexpr int STQ_RUN = 128, STQ_SIDE = 16;
@@ -402,10 +403,12 @@ __device__ __forceinline__ bool stq_sums(const StqPiece& piece, const __half* x,
     Sums acc[2][EIGHTS] = {};
     StqFetched<EIGHTS> next;
     // TODO: time letting the dependents start after the columns, as Aether's dense kernels do, on a Blackwell card.
-    Arch::start_dependents();
+    if constexpr (SIZED<0, 0, 1> == 0) {
+        Arch::start_dependents();
+    }
     // A warp launched ahead asks for its chunks while the kernels queued before it run: no kernel writes the weights.
     // TODO: time the sums without the L2 asked for the chunks on a Blackwell card.
-    if (ahead) {
+    if (ahead && SIZED<1, 0> != 0) {
         stq_prefetch<Arch>(tiles, quads, static_cast<size_t>(parts) * quads, cols - part * STQ_CHUNK, stride_cols,
                            lane);
     }
@@ -462,6 +465,9 @@ __device__ __forceinline__ bool stq_sums(const StqPiece& piece, const __half* x,
             acc[1][e].end_chunk();
         }
     }
+    if constexpr (SIZED<0, 0, 1> != 0) {
+        Arch::start_dependents();
+    }
     if constexpr (Sums::BOUNDED) {
         float sizes = 0.0f;
 #pragma unroll
@@ -499,10 +505,14 @@ __device__ __forceinline__ bool stq_piece(StqPiece piece, const __half* x, float
                : stq_sums<Arch, Sums, EIGHTS, 2>(piece, x, out, rows, cols, parts, stride, ahead, chunk);
 }
 
+// The blocks at once on a multiprocessor of a kernel that takes `BLOCKS` in the build that yas runs.
+template <int BLOCKS>
+constexpr int STQ_BLOCKS = SIZED<BLOCKS, BLOCKS, BLOCKS, BLOCKS / 2>;
+
 // The sums of pieces of up to 8 EIGHTS tokens, whatever their rates, in blocks of a warp, BLOCKS of them at once on a
 // multiprocessor: as many as leave a lane registers for what it fetches ahead.
 #define STQ_SUMS(Arch, name, EIGHTS, BLOCKS)                                                                     \
-    extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                     \
+    extern "C" __global__ void __launch_bounds__(32, STQ_BLOCKS<BLOCKS>)                                         \
         name(const StqPiece* pieces, const __half* x, float* out, int rows, int cols, int parts, size_t stride, \
              int ahead) {                                                                                        \
         __shared__ uint4 chunk[64];                                                                              \
@@ -512,7 +522,7 @@ __device__ __forceinline__ bool stq_piece(StqPiece piece, const __half* x, float
 
 // The same with sums in f16, and in f32 for the pieces that f16 does not hold those of.
 #define STQ_HALF_SUMS(Arch, name, EIGHTS, BLOCKS)                                                                \
-    extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                     \
+    extern "C" __global__ void __launch_bounds__(32, STQ_BLOCKS<BLOCKS>)                                         \
         name(const StqPiece* pieces, const __half* x, float* out, int rows, int cols, int parts, size_t stride, \
              int ahead) {                                                                                        \
         __shared__ uint4 chunk[64];                                                                              \
@@ -526,7 +536,7 @@ __device__ __forceinline__ bool stq_piece(StqPiece piece, const __half* x, float
 // The sums of the picks that have a matrix. A block without one waits too, so that the kernel ends after those
 // queued before it.
 #define STQ_PICKED_SUMS(Arch, name, BLOCKS)                                                                         \
-    extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                        \
+    extern "C" __global__ void __launch_bounds__(32, STQ_BLOCKS<BLOCKS>)                                            \
         name(const StqPiece* table, const uint32_t* ids, const __half* x, float* out, int rows, int cols, int parts, \
              size_t stride, int count, int span, int ahead) {                                                       \
         __shared__ uint4 chunk[64];                                                                                 \

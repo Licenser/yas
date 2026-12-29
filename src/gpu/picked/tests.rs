@@ -305,7 +305,7 @@ proptest! {
         bulk_row in proptest::option::of(1_usize..5000),
         room in 0_usize..=ROOM,
     ) {
-        let kind = Kind { by_16_bytes, bulk_row, ..kind };
+        let kind = Kind { by_16_bytes, bulk_row: bulk_row.zip(Some(Counts::default().bulk)), ..kind };
         let picked = Picked { rows, cols, count: tokens * per_token, tokens, awaited, ..FLASH_NEXT_DOWNS };
         prop_assert!(picked.in_way(picked.begun(kind, room), kind, room).is_some());
         let choice = Choice::PickedRows { kind: Rows(WeightType::IQ2_S), rows: 1, columns: 1, picks: 1, runs: 1, awaited };

@@ -10,6 +10,8 @@ mod blackwell;
 mod held;
 #[cfg(feature = "arc")]
 mod opencl;
+#[cfg(feature = "blackwell-profile")]
+mod sizes;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "cuda")]
@@ -24,6 +26,8 @@ pub(crate) use blackwell::Blackwell;
 pub(crate) use held::Holding;
 #[cfg(feature = "arc")]
 pub(crate) use opencl::{OpenCl, Xe2};
+#[cfg(feature = "blackwell-profile")]
+pub use sizes::Sizes;
 #[cfg(feature = "cuda")]
 pub(crate) use turing::Turing;
 
@@ -221,6 +225,19 @@ pub(crate) struct Counts {
     pub(crate) stq_decoded_from: usize,
     /// The blocks a multiprocessor from which a kernel starts beside those before it, else as many as fill it.
     pub(crate) starts_from: Option<usize>,
+    /// What a block of [`BulkRows`] takes.
+    pub(crate) bulk: BulkBlock,
+}
+
+/// What a block that copies rows in bulk takes: its threads, and the tiles whose bytes it holds or waits for at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BulkBlock {
+    /// The kernels' `BULK_THREADS`.
+    pub(crate) threads: u32,
+    /// The kernels' `BULK_STAGES`.
+    pub(crate) stages: usize,
+    /// How many times the threads of a packed row its rows take at least.
+    pub(crate) times: usize,
 }
 
 impl Default for Counts {
@@ -235,6 +252,11 @@ impl Default for Counts {
             float_tiles: 1,
             stq_decoded_from: 64,
             starts_from: None,
+            bulk: BulkBlock {
+                threads: 256,
+                stages: 3,
+                times: 1,
+            },
         }
     }
 }
@@ -262,11 +284,16 @@ pub(crate) struct ScoreBlock {
 impl ScoreBlock {
     /// That of the kernels' `index_scores_block`: two tiles of its keys and two of its tokens' four
     /// heads, 32 columns each.
-    const CUDA: Self = Self {
-        keys: 128,
-        tokens: 32,
-        shared: 2 * (128 + 32 * 4) * 32 * 4,
-    };
+    const CUDA: Self = Self::of(128, 32);
+
+    /// That of a build of the kernels whose blocks take `keys` keys and `tokens` tokens.
+    const fn of(keys: u32, tokens: u32) -> Self {
+        Self {
+            keys: keys as usize,
+            tokens: tokens as usize,
+            shared: 2 * (keys + tokens * 4) * 32 * 4,
+        }
+    }
 }
 
 /// Bytes of shared memory that a block of the attention over grouped heads takes, over rows in f16

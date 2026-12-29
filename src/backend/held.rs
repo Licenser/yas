@@ -1,5 +1,7 @@
 //! An architecture whose launches go by some settings at other values than its own, as a run holds them.
 
+#[cfg(feature = "blackwell-profile")]
+use super::Sizes;
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
     Counts, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, Many,
@@ -16,13 +18,26 @@ use std::ops::Range;
 pub(crate) struct Holding {
     of: &'static dyn Backend,
     held: Vec<Held>,
+    #[cfg(feature = "blackwell-profile")]
+    sizes: Option<Sizes>,
 }
 
 impl Holding {
     /// `of` with `held`, of which the last at a setting holds.
     pub(crate) fn new(of: &'static dyn Backend, held: &[Held]) -> Self {
-        let held = held.to_vec();
-        Self { of, held }
+        Self {
+            of,
+            held: held.to_vec(),
+            #[cfg(feature = "blackwell-profile")]
+            sizes: None,
+        }
+    }
+
+    /// The backend for the kernels of the build with `sizes`.
+    #[cfg(feature = "blackwell-profile")]
+    pub(crate) fn with_sizes(self, sizes: Sizes) -> Self {
+        let sizes = Some(sizes);
+        Self { sizes, ..self }
     }
 
     /// Where `setting` is held, if it is.
@@ -87,6 +102,10 @@ impl Backend for Holding {
                 Some(At::Count(from)) => Some(from as usize),
                 _ => own.starts_from,
             },
+            #[cfg(feature = "blackwell-profile")]
+            bulk: (self.sizes).map_or(own.bulk, |sizes| sizes.bulk(own.bulk)),
+            #[cfg(not(feature = "blackwell-profile"))]
+            bulk: own.bulk,
         }
     }
 
@@ -138,6 +157,20 @@ impl Backend for Holding {
         }
     }
 
+    fn score_block(&self) -> ScoreBlock {
+        let own = self.of.score_block();
+        #[cfg(feature = "blackwell-profile")]
+        let own = self.sizes.map_or(own, |sizes| sizes.score_block(own));
+        own
+    }
+
+    fn fp8(&self) -> Option<Fp8> {
+        let own = self.of.fp8();
+        #[cfg(feature = "blackwell-profile")]
+        let own = own.map(|own| self.sizes.map_or(own, |sizes| sizes.fp8(own)));
+        own
+    }
+
     fn starts_dependents(&self) -> bool {
         self.of.starts_dependents() && !self.is_off(Setting::StartKernelsBesideThoseBefore)
     }
@@ -159,14 +192,12 @@ impl Backend for Holding {
         fn experts_few_halves(kind: WeightType) -> Option<ExpertsFew>;
         fn rows() -> Rows;
         fn index() -> Index;
-        fn score_block() -> ScoreBlock;
         fn attention() -> Attention;
         fn attention_shared() -> AttentionShared;
         fn delta() -> Delta;
         fn deepseek() -> DeepSeek;
         fn qwen4() -> Qwen4;
         fn vision() -> Vision;
-        fn fp8() -> Option<Fp8>;
         fn stq() -> Stq;
         fn stq_many_in_half() -> Option<Entry>;
         fn clustered() -> Option<Clustered>;

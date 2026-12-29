@@ -54,6 +54,8 @@ arc = []
 probes = ["dep:probe"]
 # Keeps weights in memory from one run to the next, for repeated tests; see `share-weights --help`.
 share-weights = []
+# Builds `blackwell-profile` and its kernels of other sizes; see `blackwell-profile --help`.
+blackwell-profile = ["cuda"]
 # Writes steps as programs of what GLADOS decided and what came of it; see `src/program.rs`.
 glados-program = ["yas-plan/program"]
 

@@ -67,6 +67,8 @@ pub(crate) use fixture::{
     spreads_all,
 };
 
+#[cfg(feature = "blackwell-profile")]
+pub use crate::backend::Sizes;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
@@ -597,7 +599,7 @@ struct Finder {
 const FINDERS: &[Finder] = &[
     #[cfg(feature = "cuda")]
     cuda::FINDER,
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(any(all(test, feature = "cuda"), feature = "blackwell-profile"))]
     cuda::BLACKWELL_STAND_INS,
     #[cfg(feature = "arc")]
     cards::FINDER,
@@ -1949,15 +1951,37 @@ impl Gpu {
     /// As [`Gpu::new`].
     pub fn running(ordinal: Ordinal, own: OwnKernels, held: &[Held]) -> Result<Self, GpuError> {
         let (finder, at) = finder_of(ordinal)?;
-        Self::of(ordinal, (finder.open)(at)?, own, held)
+        let opened = (finder.open)(at)?;
+        let mut backend = opened.architecture.backend(own);
+        if !held.is_empty() {
+            // One for each time that a GPU is opened with some, which a program does once.
+            backend = Box::leak(Box::new(Holding::new(backend, held)));
+        }
+        Self::of(ordinal, opened, own, backend)
     }
 
-    /// The GPU `opened`, which yas numbers `ordinal`, with the kernels loaded that `own` leaves on and the settings `held`.
+    /// The GPU yas numbers `ordinal`, with the kernels of the build with `sizes` in the place of its own, for a program
+    /// that times them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::new`].
+    #[cfg(feature = "blackwell-profile")]
+    pub fn resized(ordinal: Ordinal, sizes: Sizes) -> Result<Self, GpuError> {
+        let (finder, at) = finder_of(ordinal)?;
+        let mut opened = (finder.open)(at)?;
+        opened.kernels = opened.kernels.with_sizes(sizes);
+        let own = OwnKernels::default();
+        let of = Holding::new(opened.architecture.backend(own), &[]).with_sizes(sizes);
+        Self::of(ordinal, opened, own, Box::leak(Box::new(of)))
+    }
+
+    /// The GPU `opened`, which yas numbers `ordinal`, with the kernels of `backend`, those that `own` leaves on.
     fn of(
         ordinal: Ordinal,
         opened: Opened,
         own: OwnKernels,
-        held: &[Held],
+        backend: &'static dyn Backend,
     ) -> Result<Self, GpuError> {
         let Opened {
             api,
@@ -1970,11 +1994,6 @@ impl Gpu {
             multiprocessors,
             clusters,
         } = opened;
-        let mut backend = architecture.backend(own);
-        if !held.is_empty() {
-            // One for each time that a GPU is opened with some, which a program does once.
-            backend = Box::leak(Box::new(Holding::new(backend, held)));
-        }
         let products = (WeightType::ALL.iter())
             .map(|&kind| {
                 Ok(match backend.product(kind) {
@@ -2904,7 +2923,7 @@ impl Gpu {
             }
             (_, Some((_, tiles))) => run(LaunchConfig {
                 grid_dim: (each.min(self.bulk_blocks(tiles)), 1, 1),
-                block_dim: (bulk::THREADS, 1, 1),
+                block_dim: (tiles.threads, 1, 1),
                 shared_mem_bytes: tiles.shared,
             })?,
             _ => run(LaunchConfig {
@@ -3131,7 +3150,8 @@ impl Gpu {
                     .and_then(|int8| int8.picked_by_16_bytes.as_ref())
                     .map(|by| by.begins),
                 bulk_row: (self.bulk[of.kind as usize].as_ref())
-                    .and_then(|_| of.bytes.checked_div(table.rows())),
+                    .and_then(|_| of.bytes.checked_div(table.rows()))
+                    .map(|bytes| (bytes, self.counts.bulk)),
             };
             let room = self.spread_shared;
             let begun = match picked.begun(kind, room) {

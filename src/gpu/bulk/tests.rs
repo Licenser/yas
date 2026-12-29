@@ -1,4 +1,5 @@
-use super::{BulkTiles, COPIED, FEWEST, MOST_LANES, STAGES, THREADS};
+use super::{BulkTiles, COPIED, MOST_LANES, fewest_rows};
+use crate::backend::BulkBlock;
 use crate::gpu::fixture::own_blackwell;
 use crate::gpu::picked::PickedBy;
 use crate::gpu::tests::{KINDS, rows_for};
@@ -7,6 +8,7 @@ use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
 use proptest::prelude::*;
+use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -17,19 +19,25 @@ proptest! {
     fn tiles_fill_a_block_and_fit_in_its_memory(
         cols in (1..=128_usize).prop_map(|steps| steps * 128),
         row in 1..20_000_usize,
-        rows in (1..10_000_usize).prop_map(|warps| warps * FEWEST),
+        warps in 1..10_000_usize,
+        threads in select(vec![128_u32, 256]),
+        stages in 2..=3_usize,
+        times in 1..=2_usize,
         room in 0..=228_usize << 10,
     ) {
-        if let Some(tiles) = BulkTiles::of(cols, row, room) {
+        let fewest = fewest_rows(threads);
+        let rows = warps * fewest;
+        let block = BulkBlock { threads, stages, times };
+        if let Some(tiles) = BulkTiles::of(cols, row, block, room) {
             let (lanes, each) = (tiles.lanes as usize, tiles.rows as usize);
-            prop_assert!((2..=MOST_LANES).contains(&lanes) && lanes.is_power_of_two());
-            prop_assert_eq!(lanes * each, THREADS as usize);
-            prop_assert!((STAGES * each * row..=room).contains(&(tiles.shared as usize)));
-            prop_assert!(BulkTiles::take(rows) && (each * row).is_multiple_of(COPIED));
+            prop_assert!((2 * times..=MOST_LANES).contains(&lanes) && lanes.is_power_of_two());
+            prop_assert_eq!(lanes * each, threads as usize);
+            prop_assert!((stages * each * row..=room).contains(&(tiles.shared as usize)));
+            prop_assert!(tiles.take(rows) && (each * row).is_multiple_of(COPIED));
             prop_assert_eq!(tiles.over(rows) as usize, rows.div_ceil(each));
         } else {
-            let least = STAGES * ((FEWEST * row).next_multiple_of(128) + 8);
-            prop_assert!(!(FEWEST * row).is_multiple_of(COPIED) || least > room);
+            let least = stages * ((fewest * row).next_multiple_of(128) + 8);
+            prop_assert!(!(fewest * row).is_multiple_of(COPIED) || least > room);
         }
     }
 }
@@ -101,10 +109,14 @@ fn tiles_that_take_a_stage_in_turn_multiply_once_there() {
     let mut rng = StdRng::seed_from_u64(42);
     let cols = 2048;
     for kind in [NumberFormat::Q8_0, NumberFormat::MXFP4] {
-        let few = held(gpu, kind, FEWEST, cols, &mut rng);
+        let BulkBlock {
+            threads, stages, ..
+        } = gpu.counts().bulk;
+        let fewest = fewest_rows(threads);
+        let few = held(gpu, kind, fewest, cols, &mut rng);
         let (_, tiles) = gpu.in_bulk(&[&few]).unwrap();
-        let taken = (2 * STAGES + 1) * (gpu.bulk_blocks(tiles) * tiles.rows) as usize;
-        let many = held(gpu, kind, taken + FEWEST, cols, &mut rng);
+        let taken = (2 * stages + 1) * (gpu.bulk_blocks(tiles) * tiles.rows) as usize;
+        let many = held(gpu, kind, taken + fewest, cols, &mut rng);
         assert_as_by_warps(gpu, &[&many], 3, &mut rng);
     }
 }
@@ -142,7 +154,8 @@ fn picks_copied_in_bulk_multiply_as_where_they_lie() {
             awaited: true,
         };
         for of in &table.kinds {
-            let tiles = BulkTiles::of(cols, of.bytes / rows, gpu.spread_shared).unwrap();
+            let (bytes, block) = (of.bytes / rows, gpu.counts().bulk);
+            let tiles = BulkTiles::of(cols, bytes, block, gpu.spread_shared).unwrap();
             let ran = |by| {
                 let mut out = gpu.zeros(runs * count * rows).unwrap();
                 let rounded: &Slice<u8> = rounded.get(of.kind.rounding());

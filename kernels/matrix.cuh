@@ -13,6 +13,7 @@
 #include "half_gemm.cuh"
 #include "int8.cuh"
 #include "levels.cuh"
+#include "sizes.cuh"
 
 // The f32 of an IEEE half given as its bits.
 __device__ __forceinline__ float from_f16(uint16_t bits) {
@@ -147,7 +148,9 @@ __device__ void products(Decode decode, int row, const float* x, float* out, int
 // TODO: time BF16 rows copied ahead to shared memory at 1 and 2 tokens: 256 x 5,120 in 6.78 us for 7.40 (Mistral 5 Nano, A40).
 // TODO: have yas time 32 for one token: BF16 33 us a pass less on an RTX 2080 Ti, 5 on an A40 (Mistral 5 Nano).
 template <int N>
-constexpr int BATCH = N == 1 ? 1 : N == 3 ? 12 : N <= 4 ? 16 : N == 5 ? 8 : N <= 7 ? 6 : 2;
+constexpr int OWN_BATCH = N == 1 ? 1 : N == 3 ? 12 : N <= 4 ? 16 : N == 5 ? 8 : N <= 7 ? 6 : 2;
+template <int N>
+constexpr int BATCH = SIZED<OWN_BATCH<N>, N == 1 ? 32 : 2 * OWN_BATCH<N>, N == 1 ? 16 : OWN_BATCH<N> / 2>;
 // Tokens of a warp of `N` whose inputs a lane loads before their products, timed with the batches.
 template <int N>
 constexpr int GROUP = N == 2 || N == 4 ? 2 : N;
@@ -483,7 +486,7 @@ __device__ __forceinline__ void run_mxfp8(const BlockMxfp8* w, int row, int col,
     extern "C" __global__ void __launch_bounds__(THREADS, PER)                                                   \
         matrix_##name##_##A##x##B(const Value* w, const float* x, float* out, int rows, int cols, int tokens) {  \
         const auto decode = [=](int row, int col, float (&run)[RUN]) { run_##name(w, row, col, cols, run); };    \
-        rows_a_warp<A, B, STEPS, RUN>(decode, x, out, rows, cols, tokens);                                       \
+        rows_a_warp<A, B, SIZED<STEPS, 2 * (STEPS), ((STEPS) + 1) / 2>, RUN>(decode, x, out, rows, cols, tokens); \
     }
 
 // A type's kernels of several rows a warp, a lane loading 8 or 4 of a row's values at once, their loads and blocks as

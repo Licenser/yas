@@ -30,6 +30,15 @@ impl Module {
     }
 }
 
+/// A module of `kernels/blackwell/` built with other sizes, in which its kernels have the same names.
+#[cfg(feature = "blackwell-profile")]
+pub(crate) struct Resized {
+    /// The number of the build, as [`Sizes`](crate::backend::Sizes) has it.
+    pub(crate) sizes: u8,
+    pub(crate) of: &'static Module,
+    pub(crate) module: Module,
+}
+
 /// A kernel of a compiled module, by its name there.
 #[derive(Clone, Copy)]
 pub struct Entry {
@@ -63,6 +72,16 @@ pub(crate) enum Loader {
 }
 
 impl Loader {
+    /// The loader, for the kernels of the build with `sizes` where the GPU runs those.
+    #[cfg(feature = "blackwell-profile")]
+    pub(crate) fn with_sizes(self, sizes: crate::backend::Sizes) -> Self {
+        match self {
+            Self::Cuda(loader) => Self::Cuda(loader.with_sizes(sizes)),
+            #[cfg(feature = "arc")]
+            Self::OpenCl(loader) => Self::OpenCl(loader),
+        }
+    }
+
     /// The kernel of `entry`, loaded onto the GPU.
     pub(crate) fn function(&self, entry: Entry) -> Result<Function, GpuError> {
         on_api!(Loader(loader) = self => loader.function(entry).map(Function::from))

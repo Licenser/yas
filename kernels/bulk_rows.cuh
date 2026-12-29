@@ -7,11 +7,12 @@
 #pragma once
 
 #include "matrix.cuh"
+#include "sizes.cuh"
 #include "spread.cuh"
 
-// Threads of a block, and the tiles whose bytes it holds or waits for at once: the crate's `THREADS` and `STAGES`.
-constexpr int BULK_THREADS = 256;
-constexpr int BULK_STAGES = 3;
+// Threads of a block, and the tiles whose bytes it holds or waits for at once: the crate's `BulkBlock`.
+constexpr int BULK_THREADS = SIZED<256, 256, 128>;
+constexpr int BULK_STAGES = SIZED<3, 2>;
 
 // Where each tile starts in shared memory is a multiple of this, the crate's `ALIGN`.
 constexpr uint32_t BULK_ALIGN = 128;

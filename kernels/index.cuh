@@ -10,9 +10,10 @@
 #include "architecture.cuh"
 #include "halves.cuh"
 #include "select.cuh"
+#include "sizes.cuh"
 
 // Tokens and keys a block of index_scores takes, the heads it takes at a time, and the columns of its tiles.
-constexpr int SCORE_TOKENS = 32, SCORE_KEYS = 128, SCORE_HEADS = 4, SCORE_DEPTH = 32;
+constexpr int SCORE_TOKENS = SIZED<32, 32, 16>, SCORE_KEYS = SIZED<128, 64>, SCORE_HEADS = 4, SCORE_DEPTH = 32;
 
 // The score of each of `tokens` queries, the first at `start`, against each index key it sees: over its
 // `heads` heads, the head's product with the key, below zero taken as zero, times the head's weight times

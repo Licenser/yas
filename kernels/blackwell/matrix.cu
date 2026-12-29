@@ -15,8 +15,10 @@
 // TODO: time these ordinary loads on a Blackwell card.
 template <>
 struct ManyLevels<Blackwell, Q5KLevels> {
-    using Type = Q5KPlainLevels;
+    using Type = std::conditional_t<SIZED<1, 0> != 0, Q5KPlainLevels, Q5KLevels>;
 };
+// The levels that its matrices are decoded to f16 by.
+using DecodedQ5K = std::conditional_t<SIZED<0, 1> != 0, Q5KPlainLevels, Q5KLevels>;
 
 INT8_PRODUCTS(Blackwell, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Blackwell, iq2_xs, Iq2XsLevels)
@@ -100,7 +102,7 @@ DECODE_TO_HALF(q2_k, Q2KLevels)
 DECODE_TO_HALF(q3_k, Q3KLevels)
 DECODE_TO_HALF(q4_k, Q4KLevels)
 // TODO: time this by `Q5KPlainLevels` : its blocks fill the GPU as the tiles of many matrices do.
-DECODE_TO_HALF(q5_k, Q5KLevels)
+DECODE_TO_HALF(q5_k, DecodedQ5K)
 DECODE_TO_HALF(q6_k, Q6KLevels)
 DECODE_TO_HALF(q8_0, Q8_0Levels)
 DECODE_TO_HALF(q8_f32, Q8F32Levels)

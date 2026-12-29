@@ -22,6 +22,13 @@ struct Nvcc {
 }
 
 impl Nvcc {
+    /// The compiler that the environment names, or else that of CUDA's usual place.
+    fn found() -> Self {
+        let cuda = env::var_os("CUDA_PATH").map_or_else(|| "/usr/local/cuda".into(), PathBuf::from);
+        let nvcc = env::var_os("NVCC").map_or_else(|| cuda.join("bin/nvcc"), PathBuf::from);
+        Self::at(nvcc)
+    }
+
     /// The compiler at `path`.
     fn at(path: PathBuf) -> Self {
         let told = Command::new(&path).arg("--version").output();
@@ -81,6 +88,14 @@ const ARCHITECTURES: [(&str, &[&str]); 4] = [
     ("turing", &["-gencode=arch=compute_75,code=sm_75"]),
 ];
 
+/// The builds of Blackwell's kernels with other sizes, for `blackwell-profile` to time beside those that yas runs, from
+/// `SIZES` 1 on: the sources of kernels that go by a size which the build changes.
+const RESIZED: [&[&str]; 3] = [
+    &["delta", "fp8", "index", "matrix", "stq"],
+    &["fp8", "index", "matrix", "stq"],
+    &["fp8", "stq"],
+];
+
 /// The variants of the OpenCL sources, and what the preprocessor defines for each.
 const VARIANTS: [(&str, &[&str]); 2] = [
     // The portable forms, with warps of 32 as Intel's subgroups and NVIDIA's PTX give them.
@@ -104,6 +119,9 @@ fn main() {
     let mut constants = String::new();
     if cuda {
         constants += &cuda_kernels(&out);
+        if env::var_os("CARGO_FEATURE_BLACKWELL_PROFILE").is_some() {
+            constants += &resized_kernels(&out);
+        }
     }
     if arc {
         constants += &opencl_variants(&out);
@@ -113,9 +131,7 @@ fn main() {
 
 /// Compiles the CUDA kernels into `out`: the Rust modules that list them, one an architecture.
 fn cuda_kernels(out: &Path) -> String {
-    let cuda = env::var_os("CUDA_PATH").map_or_else(|| "/usr/local/cuda".into(), PathBuf::from);
-    let nvcc = env::var_os("NVCC").map_or_else(|| cuda.join("bin/nvcc"), PathBuf::from);
-    let nvcc = Nvcc::at(nvcc);
+    let nvcc = Nvcc::found();
     thread::scope(|scope| {
         // Every source compiles at once; their constants are listed in the order of their names.
         let modules = ARCHITECTURES.map(|(architecture, targets)| {
@@ -141,6 +157,45 @@ fn cuda_kernels(out: &Path) -> String {
         }
         constants
     })
+}
+
+/// Compiles the builds of [`RESIZED`] into `out`: the Rust list of their modules, each with the one of
+/// `kernels/blackwell/` in whose place it goes.
+fn resized_kernels(out: &Path) -> String {
+    let nvcc = &Nvcc::found();
+    let (_, targets) = ARCHITECTURES
+        .into_iter()
+        .find(|(architecture, _)| *architecture == "blackwell")
+        .expect("Blackwell's targets");
+    let modules: Vec<String> = thread::scope(|scope| {
+        let builds = (1..).zip(RESIZED).flat_map(|(sizes, sources)| {
+            let binaries = out.join(format!("blackwell_{sizes}"));
+            fs::create_dir_all(&binaries).expect("a directory for the build's binaries");
+            let of = sources
+                .iter()
+                .map(move |name| (sizes, *name, binaries.clone()));
+            of.collect::<Vec<_>>()
+        });
+        let compiled: Vec<_> = builds
+            .map(|(sizes, name, binaries)| {
+                scope.spawn(move || {
+                    let source = Path::new("kernels/blackwell").join(name).with_extension("cu");
+                    let define = format!("-DSIZES={sizes}");
+                    let targets: Vec<&str> = targets.iter().copied().chain([&*define]).collect();
+                    let module = built(&source, &targets, &binaries, nvcc).module;
+                    format!("Resized {{ sizes: {sizes}, of: &blackwell::{name}::MODULE, module: {module} }},\n")
+                })
+            })
+            .collect();
+        (compiled.into_iter())
+            .map(|module| module.join().unwrap_or_else(|e| panic::resume_unwind(e)))
+            .collect()
+    });
+    format!(
+        "/// The modules of `kernels/blackwell/` built with other sizes.\n\
+         pub(crate) static RESIZED: &[Resized] = &[\n{}];\n",
+        modules.concat()
+    )
 }
 
 /// Preprocesses the OpenCL kernels into `out`: the Rust modules that list them, one a variant.
@@ -278,9 +333,21 @@ fn sources(architecture: &str) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-/// Compiles the kernel source at `source` for `targets` into `binaries`, unless the binary there is
-/// made of the same: the Rust module that lists its kernels.
+/// Compiles the kernel source at `source` as [`built`] does: the Rust module that lists its kernels.
 fn compile(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Nvcc) -> String {
+    let Built { binary, module } = built(source, targets, binaries, nvcc);
+    let kernels = kernels_in(&binary, &nvcc.path.with_file_name("cuobjdump"));
+    listed(source, &module, &kernels)
+}
+
+/// The fat binary made of a kernel source, and the Rust `Module` of it.
+struct Built {
+    binary: PathBuf,
+    module: String,
+}
+
+/// Compiles the kernel source at `source` for `targets` into `binaries`, unless the binary there is made of the same.
+fn built(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Nvcc) -> Built {
     let name = source.file_stem().expect("a named kernel source");
     let binary = binaries.join(name).with_extension("fatbin");
     let made_of = binary.with_extension("inputs");
@@ -302,12 +369,9 @@ fn compile(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Nvcc) -> Str
         );
         fs::write(&made_of, all).expect("a file for the binary's inputs");
     }
-    let kernels = kernels_in(&binary, &nvcc.path.with_file_name("cuobjdump"));
-    listed(
-        source,
-        &format!("Module::Cuda(Made {{ code: include_bytes!({binary:?}), build: {build:?} }})"),
-        &kernels,
-    )
+    let module =
+        format!("Module::Cuda(Made {{ code: include_bytes!({binary:?}), build: {build:?} }})");
+    Built { binary, module }
 }
 
 /// Hashes of what a binary is made of: nvcc's version, its arguments, and the text of its source and of each
@@ -369,7 +433,7 @@ fn listed(source: &Path, module: &str, kernels: &BTreeSet<String>) -> String {
     };
     let mut module = format!(
         "/// The kernels of `{}`.\n{only}pub mod {} {{\nuse crate::kernels::{{Entry, Made, Module}};\n\
-         static MODULE: Module = {module};\n",
+         pub(in crate::kernels) static MODULE: Module = {module};\n",
         source.display(),
         name.display()
     );

@@ -100,8 +100,10 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
     const uint4* tiles = piece.tiles + (static_cast<size_t>(two_rows) * (cols / STQ_CHUNK) + part) * quads;
     float acc[2][EIGHTS][4] = {};
     StqFetched<EIGHTS, uint2> next;
-    Arch::start_dependents();
-    if (ahead) {
+    if constexpr (SIZED<0, 0, 1> == 0) {
+        Arch::start_dependents();
+    }
+    if (ahead && SIZED<1, 0> != 0) {
         stq_prefetch<Arch>(tiles, quads, static_cast<size_t>(parts) * quads, cols - part * STQ_CHUNK, stride_cols,
                            lane);
     }
@@ -146,6 +148,9 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
                 }
             }
         }
+    }
+    if constexpr (SIZED<0, 0, 1> != 0) {
+        Arch::start_dependents();
     }
     float* to = out + part * stride + two_rows * STQ_ROWS + g;
 #pragma unroll
@@ -227,7 +232,7 @@ __device__ __forceinline__ void stq_decode(const StqPiece& piece, BlockMxfp8* bl
 // As STQ_SUMS, for tokens rounded by `half_to_fp8`, whose scales are `Scales`.
 // TODO: time 64 tokens a piece, whose codes take the registers of 32 in f16, on an Ada card.
 #define STQ_FP8_SUMS(Arch, name, EIGHTS, BLOCKS, Scales)                                                               \
-    extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                           \
+    extern "C" __global__ void __launch_bounds__(32, STQ_BLOCKS<BLOCKS>)                                               \
         name(const StqPiece* pieces, const uint8_t* x, const Scales::Scale* scales, float* out, int rows, int cols,    \
              int parts, size_t stride, int ahead) {                                                                    \
         __shared__ uint4 chunk[64];                                                                                    \

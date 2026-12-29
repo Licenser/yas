@@ -9,11 +9,14 @@
 #pragma once
 
 #include "ampere.cuh"
+#include "sizes.cuh"
 
 // TODO: write the kernels listed in `kernels/ampere/` once for Blackwell too, as `forms!` writes the backend's forms.
 // TODO: time Ampere's rows, stages and chunked levels on a Blackwell card.
 struct Blackwell : Ampere {
     using E4m3 = E4m3InHardware;
+    static constexpr int STAGES = SIZED<Ampere::STAGES, 2>;
+    static constexpr bool CHUNKED_LEVELS = SIZED<1, 1, 0> != 0;
 
     // C += A B in 8-bit floats, the fragments those of `mma_fp8_in_halves`, each row of A and column of B times a power
     // of two, which byte `a_at` or `b_at` of its word codes 127 above the exponent. Of each four lanes g, the first two
