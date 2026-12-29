@@ -7,9 +7,10 @@ use std::env;
 use std::fmt::Write;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{self, Command, Stdio};
 use std::thread;
 
 #[path = "src/quant/grids.rs"]
@@ -346,28 +347,54 @@ struct Built {
     module: String,
 }
 
-/// Compiles the kernel source at `source` for `targets` into `binaries`, unless the binary there is made of the same.
+/// Where every checkout and build profile of this user finds the kernels that another has compiled.
+fn shared() -> Option<PathBuf> {
+    let caches = env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let caches = caches.or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cache")))?;
+    Some(caches.join("yas/kernels"))
+}
+
+/// Copies the kernel at `from` to `to` in one step, so that a build beside this one never reads half of it.
+fn share(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to.parent().expect("a file in a directory"))?;
+    let partial = to.with_extension(process::id().to_string());
+    fs::copy(from, &partial)?;
+    fs::rename(partial, to)
+}
+
+/// Compiles the kernel source at `source` for `targets` into `binaries`, unless the binary there or a [`shared`] one is
+/// made of the same.
 fn built(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Nvcc) -> Built {
     let name = source.file_stem().expect("a named kernel source");
     let binary = binaries.join(name).with_extension("fatbin");
     let made_of = binary.with_extension("inputs");
     let Inputs { all, build } = inputs(source, targets, nvcc);
+    let named = format!("{}-{all}.fatbin", name.display());
+    let shared = shared().map(|kernels| kernels.join(named));
     let made = fs::read_to_string(&made_of).is_ok_and(|made| made == all) && binary.exists();
     if !made {
         // Removed first, so a compile that stops halfway leaves no word of what the binary is of.
         let _ = fs::remove_file(&made_of);
-        let status = nvcc
-            .command(source, targets)
-            .arg("--fatbin")
-            .arg("-o")
-            .arg(&binary)
-            .status();
-        assert!(
-            status.is_ok_and(|s| s.success()),
-            "nvcc failed on {}",
-            source.display()
-        );
+        let found = shared.as_ref().map(|shared| fs::copy(shared, &binary));
+        if !found.is_some_and(|copied| copied.is_ok()) {
+            let status = nvcc
+                .command(source, targets)
+                .arg("--fatbin")
+                .arg("-o")
+                .arg(&binary)
+                .status();
+            assert!(
+                status.is_ok_and(|s| s.success()),
+                "nvcc failed on {}",
+                source.display()
+            );
+        }
         fs::write(&made_of, all).expect("a file for the binary's inputs");
+    }
+    if let Some(shared) = shared.filter(|shared| !shared.exists())
+        && let Err(e) = share(&binary, &shared)
+    {
+        println!("cargo::warning=cannot share {}: {e}", shared.display());
     }
     let module =
         format!("Module::Cuda(Made {{ code: include_bytes!({binary:?}), build: {build:?} }})");
