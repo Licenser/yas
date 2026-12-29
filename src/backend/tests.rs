@@ -133,20 +133,22 @@ fn own_kernels_can_be_turned_off() {
     }
 }
 
-/// Only an Ada card with its own kernels multiplies in FP8, in blocks of the shared memory that f16 takes.
+/// Only Ada and Blackwell cards with their own kernels multiply in FP8, in blocks of the shared memory that f16 takes.
 #[cfg(feature = "cuda")]
 #[test]
-fn fp8_products_come_with_adas_own_kernels() {
-    let fp8 = Ada { own: true }.fp8().expect("products in FP8");
+fn fp8_products_come_with_own_kernels() {
+    let own: [&dyn Backend; 2] = [&Ada { own: true }, &Blackwell { own: true }];
     let Many::Decoded { shared, .. } = *Ampere.product(WeightType::BF16).many() else {
         panic!("products in f16");
     };
-    assert_eq!(fp8.shared, shared);
+    for backend in own {
+        assert_eq!(backend.fp8().expect("products in FP8").shared, shared);
+    }
     let others: [&dyn Backend; 4] = [
         &Turing,
         &Ampere,
         &Ada { own: false },
-        &Blackwell { own: true },
+        &Blackwell { own: false },
     ];
     assert!(others.iter().all(|backend| backend.fp8().is_none()));
 }

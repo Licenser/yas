@@ -191,13 +191,16 @@ impl Default for OwnKernels {
     }
 }
 
-/// Whether Ada's own kernels multiply long passes with matrices of `kind` in FP8, where they
-/// [may](Gpu::with_fp8_products).
+/// Whether the kernels written for Ada or for Blackwell cards multiply long passes with matrices of `kind` in FP8, where
+/// they [may](Gpu::with_fp8_products).
 pub(crate) fn multiplies_in_fp8(kind: WeightType) -> bool {
     #[cfg(feature = "cuda")]
     {
-        let ada = Ada { own: true };
-        ada.fp8().is_some() && matches!(ada.product(kind).many(), Many::Decoded { .. })
+        let own: [&dyn Backend; 2] = [&Ada { own: true }, &Blackwell { own: true }];
+        own.iter().any(|backend| {
+            let decoded = matches!(backend.product(kind).many(), Many::Decoded { .. });
+            decoded && backend.fp8().is_some()
+        })
     }
     #[cfg(not(feature = "cuda"))]
     {

@@ -1,8 +1,8 @@
 use super::{CHUNK, MANY, MOST_PARTS, Picked};
 use crate::backend::TileForm;
-use crate::gpu::fixture::{each_architecture, own_ada};
-use crate::gpu::fp8::tests::{NORMAL, nearest, rounded};
-use crate::gpu::{FEW_TOKENS, GpuMatrix, TokenPicks};
+use crate::gpu::fixture::{each_architecture, own_in_fp8};
+use crate::gpu::fp8::tests::{NORMAL, in_fp8, nearest, sharing};
+use crate::gpu::{FEW_TOKENS, Gpu, GpuMatrix, TokenPicks};
 use crate::matrix::Matrix;
 use crate::quant::TURNED;
 use crate::quant::fixture::drawn_stq;
@@ -281,12 +281,19 @@ fn sums_in_f16_are_near_those_in_f32_or_the_same() {
     }
 }
 
-/// In FP8 a piece's sums are those of the values nearest to its weights times 2^15 and to its tokens over their own powers
-/// of two, in narrow tiles and in wide ones, however the columns are split: tokens of a single 1 tell the weights.
+/// In FP8 a piece's sums are those of the values nearest to its weights times 2^15 and to its tokens over the powers of two
+/// that their columns share, in narrow tiles and in wide ones, however the columns are split: tokens of a single 1 tell the
+/// weights.
 #[test]
 fn sums_in_fp8_are_those_of_the_nearest_weights_and_tokens() {
-    let Some(gpu) = own_ada() else { return };
+    for gpu in own_in_fp8() {
+        sums_in_fp8(gpu);
+    }
+}
+
+fn sums_in_fp8(gpu: &Gpu) {
     let shape @ [rows, cols] = [TURNED, 2 * TURNED];
+    let in_fp8_by = gpu.fp8().unwrap().expect("products in FP8");
     let rng = &mut StdRng::seed_from_u64(5);
     // The last piece holds fewer tokens than it may.
     let others = MANY + MANY / 2;
@@ -324,17 +331,17 @@ fn sums_in_fp8_are_those_of_the_nearest_weights_and_tokens() {
         let weight = |row: usize, col: usize| nearest(8.0 * stored[col * rows + row]);
         for (t, token) in tokens.chunks(cols).enumerate() {
             let wide: Vec<f64> = token.iter().map(|v| v.to_f64()).collect();
-            let (scale, values) = rounded(&wide).expect("a token of more than zeros");
+            let values = in_fp8(&wide, sharing(in_fp8_by.scaled, cols));
             for row in 0..rows {
                 let (mut want, mut within) = (0.0, 0.0);
-                for (col, v) in values.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+                for (col, (scale, v)) in values.iter().enumerate().filter(|(_, (_, v))| *v != 0.0) {
                     let w = weight(row, col);
-                    want += w * v;
+                    want += w * v * scale;
                     // The tensor cores may take a value below the least of full precision as 0.
                     let below = w.abs() < NORMAL || v.abs() < NORMAL;
-                    within += (w * v).abs() * if below { 1.0 } else { 3e-5 };
+                    within += (w * v).abs() * scale * if below { 1.0 } else { 3e-5 };
                 }
-                let [want, within] = [want, within].map(|sum| sum * scale / 8.0);
+                let [want, within] = [want, within].map(|sum| sum / 8.0);
                 let got = got[t * rows + row];
                 assert!(
                     (got - want).abs() <= within,

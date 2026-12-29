@@ -1,14 +1,16 @@
 //! Compute capability 12: Ampere's forms and token counts over the kernels of `kernels/blackwell/`, or where these are
 //! turned off over Ampere's own in machine code for 12.0.
 
-use super::ampere::OnBlackwell;
+use super::ampere::{DECODED_SHARED, OnBlackwell};
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Vision, Warps, WriteReads,
+    Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock, Stq, Vision, Warps,
+    WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
+use crate::kernels::blackwell::fp8;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
@@ -145,8 +147,14 @@ impl Backend for Blackwell {
     }
 
     fn fp8(&self) -> Option<Fp8> {
-        // TODO: multiply in FP8 with a scale for each 32 columns, which the tensor cores of 12.x take.
-        None
+        self.own.then_some(Fp8 {
+            scaled: Scaled::ByColumns,
+            from_half: fp8::HALF_TO_FP8,
+            from_mxfp8: fp8::MXFP8_TO_FP8,
+            multiply: fp8::FP8_GEMM,
+            shared: DECODED_SHARED,
+            stq_many: fp8::STQ_MANY_IN_FP8,
+        })
     }
 
     fn stq(&self) -> Stq {

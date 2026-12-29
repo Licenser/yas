@@ -14,8 +14,8 @@ __device__ __forceinline__ int swizzled_32(int r, int c) {
     return r * 32 + ((c ^ (r % 8 / 2)) * 8);
 }
 
-// What a block of `half_gemm_sums` multiplies: `count` tokens from `first_token` on, the rows that `row_at(first_row, r)`
-// names, of which a warp takes 64 tokens from its `wm` on and 64 rows from its `wn` on, in `steps` steps of columns.
+// What a block of `half_gemm_sums` multiplies: `count` tokens from `first_token` on and the rows that
+// `row_at(first_row, r)` names, a warp 64 of each from its `wm` and its `wn` on, in `steps` steps of columns.
 struct GemmTile {
     int first_row, first_token, count, wm, wn, steps;
 };

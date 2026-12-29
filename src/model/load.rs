@@ -501,9 +501,9 @@ fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     }
 }
 
-/// What a model of `files` can do of [`Asked::fp8_products`]: its matrices in STQ, and those that an Ada card multiplies
-/// long passes with in f16, multiply so, but the routers, whose picks f16 decides to the bit, and the experts in other
-/// types, which take int8 tiles.
+/// What a model of `files` can do of [`Asked::fp8_products`]: its matrices in STQ, and those that an Ada or Blackwell
+/// card multiplies long passes with in f16, multiply so, but the routers, whose picks f16 decides to the bit, and the
+/// experts in other types, which take int8 tiles.
 fn fp8_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     let multiplies = |(name, tensor): (&str, TensorRef)| {
         let in_stq = matches!(tensor.kind, NumberFormat::STQ(_));
@@ -514,7 +514,7 @@ fn fp8_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
         Answer::Acts
     } else {
         Answer::Cannot(
-            "the model has no matrices in STQ, and none that an Ada card multiplies in f16 but its routers",
+            "the model has no matrices in STQ, and none but its routers that an Ada or Blackwell card multiplies in f16",
         )
     }
 }

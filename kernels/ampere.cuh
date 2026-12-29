@@ -86,8 +86,8 @@ struct Ampere {
             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
     }
 
-    // C += A B, in f32 as mma_f16's: A 16 x 32 values in E4M3 by row, B 32 x 8 by column, two values to each of the 16 bits
-    // of those of 16 columns in f16. Two products in f16, which holds every value.
+    // C += A B, in f32 as mma_f16's: A 16 x 32 values in E4M3 by row, B 32 x 8 by column, two values to each of the 16
+    // bits of those of 16 columns in f16. Two products in f16, which holds every value.
     __device__ __forceinline__ static void mma_fp8_in_halves(float (&c)[4], const uint32_t (&a)[4], uint32_t b0,
                                                              uint32_t b1) {
         const auto halves = [](uint32_t codes) {

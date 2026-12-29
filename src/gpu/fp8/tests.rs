@@ -1,5 +1,7 @@
 use super::Fp8Rows;
-use crate::gpu::{Gpu, GpuMatrix, Stacked, multiplies_in_fp8, own_ada};
+use crate::backend::Scaled;
+use crate::gpu::fixture::own_in_fp8;
+use crate::gpu::{Gpu, GpuMatrix, Stacked, multiplies_in_fp8};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
@@ -48,42 +50,95 @@ fn value(code: u8) -> f64 {
     }
 }
 
-/// The least power of two that `row`'s values divided by are all within E4M3's, and those rounded; none of a row of zeros.
-pub(in crate::gpu) fn rounded(row: &[f64]) -> Option<(f64, Vec<f64>)> {
-    let most = row.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
-    let mut scale = 2_f64.powi(-200);
-    while most > scale * MOST {
-        scale *= 2.0;
+/// The columns of a row of `cols` that share a power of two.
+pub(in crate::gpu) fn sharing(scaled: Scaled, cols: usize) -> usize {
+    match scaled {
+        Scaled::ByRow => cols,
+        Scaled::ByColumns => 32,
     }
-    (most > 0.0).then(|| (scale, row.iter().map(|v| nearest(v / scale)).collect()))
 }
 
-/// Checks that `rows` hold `want`'s rows of `cols` values, rounded.
-fn check_rows(gpu: &Gpu, rows: &Fp8Rows, want: &[f64], cols: usize) -> Result<(), TestCaseError> {
-    let codes = gpu.download(&rows.codes).unwrap();
-    let scales = gpu.download(&rows.scales).unwrap();
-    prop_assert_eq!([codes.len(), scales.len() * cols], [want.len(); 2]);
-    for ((codes, scale), row) in codes.chunks(cols).zip(scales).zip(want.chunks(cols)) {
-        let got: Vec<f64> = codes.iter().map(|&code| value(code)).collect();
-        match rounded(row) {
-            Some((power, values)) => {
-                prop_assert_eq!(f64::from(scale).to_bits(), power.to_bits());
-                prop_assert_eq!(got, values);
+/// `row` in FP8, each `columns` values times a power of two of their own: beside each value's power the value of E4M3
+/// nearest it. The power is the least by which all of them are within E4M3's, and 0 where they are all 0.
+pub(in crate::gpu) fn in_fp8(row: &[f64], columns: usize) -> Vec<(f64, f64)> {
+    let share = |values: &[f64]| {
+        let most = values.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
+        let mut scale = 2_f64.powi(-200);
+        while most > scale * MOST {
+            scale *= 2.0;
+        }
+        let of = |v: &f64| match most {
+            0.0 => (0.0, 0.0),
+            _ => (scale, nearest(v / scale)),
+        };
+        values.iter().map(of).collect::<Vec<_>>()
+    };
+    row.chunks(columns).flat_map(share).collect()
+}
+
+/// The powers of two that the values of `rows`, each of `cols`, are times.
+fn powers(rows: &[u32], scaled: Scaled, cols: usize) -> Vec<f64> {
+    let of_row = |words: &[u32]| -> Vec<f64> {
+        let power = |col: usize| match scaled {
+            Scaled::ByRow => f64::from(f32::from_bits(words[0])),
+            Scaled::ByColumns => {
+                let [word, byte] = [col / 128, col % 128 / 32];
+                2_f64.powi(i32::from(words[word].to_le_bytes()[byte]) - 127)
             }
-            None => prop_assert!(got.iter().all(|&v| v == 0.0)),
+        };
+        (0..cols).map(power).collect()
+    };
+    rows.chunks(scaled.words(cols)).flat_map(of_row).collect()
+}
+
+/// The power of two and the value of E4M3 of each of the `rows` on the GPU, of `cols` values.
+fn stored(gpu: &Gpu, rows: &Fp8Rows, scaled: Scaled, cols: usize) -> Vec<(f64, f64)> {
+    let codes = gpu.download(&rows.codes).unwrap();
+    let powers = powers(&gpu.download(&rows.scales).unwrap(), scaled, cols);
+    assert_eq!(powers.len(), codes.len(), "a power a value");
+    powers
+        .into_iter()
+        .zip(codes.into_iter().map(value))
+        .collect()
+}
+
+/// Checks that `got` are the values of rows of `cols` that `want` gives, times their powers unless they are all 0.
+fn check_rows(
+    got: &[(f64, f64)],
+    want: &[f64],
+    columns: usize,
+    cols: usize,
+) -> Result<(), TestCaseError> {
+    prop_assert_eq!(got.len(), want.len());
+    let want = want.chunks(cols).flat_map(|row| in_fp8(row, columns));
+    for (&(power, value), (its_power, its_value)) in got.iter().zip(want) {
+        prop_assert!(value - its_value == 0.0, "{} for {}", value, its_value);
+        if its_power != 0.0 {
+            prop_assert_eq!(power.to_bits(), its_power.to_bits());
         }
     }
     Ok(())
 }
 
-/// Checks products of `matrix` with `x`, of every 16th token and the last tile's, against those of the rows and tokens
-/// rounded to FP8, a matrix not in MXFP8 to f16 first.
-fn check_products(matrix: &Matrix, x: &[f32], got: &[f32]) {
+/// The powers of two and the values of E4M3 that a block of MXFP8 holds, 32 values a scale, for each row of `cols`.
+fn held(bytes: &[u8]) -> Vec<(f64, f64)> {
+    let of_block = |block: &[u8]| -> Vec<(f64, f64)> {
+        let (scales, codes) = block.split_at(4);
+        let of =
+            |(at, &code): (usize, &u8)| (2_f64.powi(i32::from(scales[at / 32]) - 127), value(code));
+        codes.iter().enumerate().map(of).collect()
+    };
+    let (blocks, _) = bytes.as_chunks::<132>();
+    blocks.iter().flat_map(|block| of_block(block)).collect()
+}
+
+/// Checks products of `matrix` with `x`, of every 16th token and the last tile's, against those of the rows and tokens in
+/// FP8 as `scaled` has them, a matrix not in MXFP8 rounded to f16 first.
+fn check_products(scaled: Scaled, matrix: &Matrix, x: &[f32], got: &[f32]) {
     let (rows, cols) = (matrix.rows(), matrix.cols());
-    let tokens = x.len() / cols;
+    let (tokens, columns) = (x.len() / cols, sharing(scaled, cols));
     let half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
-    // The scale beside each value, 0 of a row of zeros.
-    let in_fp8 = |row: Vec<f64>| rounded(&row).unwrap_or_else(|| (0.0, vec![0.0; cols]));
+    let in_fp8 = |row: Vec<f64>| in_fp8(&row, columns);
     let sampled = (0..tokens).filter(|t| t % 16 == 0 || *t >= tokens / 128 * 128);
     let inputs: Vec<_> = (sampled.map(|t| (t, &x[t * cols..][..cols])))
         .map(|(t, token)| (t, in_fp8(token.iter().map(half).collect())))
@@ -92,18 +147,24 @@ fn check_products(matrix: &Matrix, x: &[f32], got: &[f32]) {
     let mut row = vec![0.0; cols];
     for r in 0..rows {
         matrix.row(r, &mut row);
-        let exact = matrix.kind() == NumberFormat::MXFP8;
-        let wide = |v: &f32| if exact { f64::from(*v) } else { half(v) };
-        let (row_scale, weights) = in_fp8(row.iter().map(wide).collect());
-        for (t, (scale, values)) in &inputs {
+        let weights = match (matrix.kind(), scaled) {
+            (NumberFormat::MXFP8, Scaled::ByColumns) => {
+                let bytes = matrix.bytes();
+                held(&bytes[r * bytes.len() / rows..][..bytes.len() / rows])
+            }
+            (NumberFormat::MXFP8, Scaled::ByRow) => {
+                in_fp8(row.iter().copied().map(f64::from).collect())
+            }
+            _ => in_fp8(row.iter().map(half).collect()),
+        };
+        for (t, values) in &inputs {
             let (mut want, mut within) = (0.0, 0.0);
-            for (w, v) in weights.iter().zip(values) {
-                let (term, below) = (w * v, w.abs() < NORMAL || v.abs() < NORMAL);
+            for ((its, w), (scale, v)) in weights.iter().zip(values) {
+                let (term, below) = (w * v * its * scale, w.abs() < NORMAL || v.abs() < NORMAL);
                 want += term;
                 // The tensor cores may take a value below the least of full precision as 0.
                 within += term.abs() * if below { 1.0 } else { roundings };
             }
-            let (want, within) = (want * scale * row_scale, within * scale * row_scale);
             let got = f64::from(got[t * rows + r]);
             assert!(
                 (got - want).abs() <= within,
@@ -133,35 +194,38 @@ fn matrix_of(kind: NumberFormat, rows: usize, cols: usize, bytes: &[u8]) -> Matr
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// A row of any f16 numbers takes the least power of two that keeps its largest within 448, and each of its values the
-    /// nearest of E4M3, whose magnitudes below 2^-6 lie 2^-9 apart.
+    /// Any f16 numbers that share a power of two take the least that keeps the largest within 448, and each the nearest
+    /// value of E4M3, whose magnitudes below 2^-6 lie 2^-9 apart.
     #[test]
     fn rows_of_f16_round_to_the_nearest_fp8(
-        runs in 1_usize..600,
+        shares in 1_usize..150,
         rows in 1_usize..5,
         // The exponents that a row's values spread over.
         spread in 0_u32..31,
         seed in any::<u64>(),
     ) {
-        let Some(gpu) = own_ada() else { return Ok(()) };
         let mut rng = StdRng::seed_from_u64(seed);
-        let cols = 8 * runs;
+        let cols = 32 * shares;
         let halves: Vec<f16> = (0..rows * cols)
             .map(|_| {
                 let exponent = u16::try_from(rng.random_range(0..=spread)).unwrap().min(30);
                 f16::from_bits(rng.random::<u16>() & 0x83FF | exponent << 10)
             })
             .collect();
-        let kernels = gpu.fp8().unwrap().expect("products in FP8");
-        let got = Fp8Rows::of_halves(gpu, kernels, &gpu.upload(&halves).unwrap(), cols).unwrap();
         let want: Vec<f64> = halves.iter().map(|v| v.to_f64()).collect();
-        check_rows(gpu, &got, &want, cols)?;
+        for gpu in own_in_fp8() {
+            let kernels = gpu.fp8().unwrap().expect("products in FP8");
+            let on_gpu = gpu.upload(&halves).unwrap();
+            let got = Fp8Rows::of_halves(gpu, kernels, &on_gpu, cols).unwrap();
+            let got = stored(gpu, &got, kernels.scaled, cols);
+            check_rows(&got, &want, sharing(kernels.scaled, cols), cols)?;
+        }
     }
 
-    /// A matrix in MXFP8 keeps its values, but for those below 2^-6 of its row's power of two, which take the nearest.
+    /// A matrix in MXFP8 keeps its codes and scales where 32 columns share one, and where a row does its values, but for
+    /// those below 2^-6 of its power of two, which take the nearest.
     #[test]
     fn rows_of_mxfp8_keep_their_values(blocks in 1_usize..40, rows in 1_usize..5, seed in any::<u64>()) {
-        let Some(gpu) = own_ada() else { return Ok(()) };
         let (kind, cols) = (NumberFormat::MXFP8, 128 * blocks);
         let bytes = drawn(kind, rows, cols, &mut StdRng::seed_from_u64(seed));
         let matrix = matrix_of(kind, rows, cols, &bytes);
@@ -169,27 +233,30 @@ proptest! {
         for (r, row) in want.chunks_mut(cols).enumerate() {
             matrix.row(r, row);
         }
-        let kernels = gpu.fp8().unwrap().expect("products in FP8");
-        let on_gpu = gpu.matrix(&matrix).unwrap();
-        let got = Fp8Rows::of_matrices(gpu, kernels, &[&on_gpu], 1).unwrap();
         let wide: Vec<f64> = want.iter().copied().map(f64::from).collect();
-        check_rows(gpu, &got, &wide, cols)?;
-        let codes = gpu.download(&got.codes).unwrap();
-        let scales = gpu.download(&got.scales).unwrap();
-        for ((codes, scale), row) in codes.chunks(cols).zip(scales).zip(wide.chunks(cols)) {
-            let scale = f64::from(scale);
-            for (&code, &want) in codes.iter().zip(row).filter(|(_, want)| want.abs() >= scale * NORMAL) {
-                prop_assert_eq!((value(code) * scale).to_bits(), want.to_bits());
+        for gpu in own_in_fp8() {
+            let kernels = gpu.fp8().unwrap().expect("products in FP8");
+            let on_gpu = gpu.matrix(&matrix).unwrap();
+            let got = Fp8Rows::of_matrices(gpu, kernels, &[&on_gpu], 1).unwrap();
+            let got = stored(gpu, &got, kernels.scaled, cols);
+            if kernels.scaled == Scaled::ByColumns {
+                prop_assert_eq!(&got, &held(&bytes));
+                continue;
+            }
+            check_rows(&got, &wide, cols, cols)?;
+            for (&(power, code), &want) in got.iter().zip(&wide) {
+                if want.abs() >= power * NORMAL {
+                    prop_assert_eq!((code * power).to_bits(), want.to_bits());
+                }
             }
         }
     }
 }
 
-/// Long passes through a matrix of each type that Ada's own kernels multiply in FP8 give the products of the rows and
-/// tokens rounded so, for tiles of rows and tokens cut short.
+/// Long passes through a matrix of each type that Ada's and Blackwell's own kernels multiply in FP8 give the products of
+/// the rows and tokens rounded so, for tiles of rows and tokens cut short.
 #[test]
 fn many_tokens_multiply_the_matrix_rounded_to_fp8() {
-    let Some(gpu) = own_ada() else { return };
     let mut rng = StdRng::seed_from_u64(19);
     let (rows, tokens, cols) = (131, 1_030, 256);
     let kinds = WeightType::ALL.iter().copied();
@@ -200,10 +267,13 @@ fn many_tokens_multiply_the_matrix_rounded_to_fp8() {
         let bytes = drawn(kind, rows, cols, &mut rng);
         let matrix = matrix_of(kind, rows, cols, &bytes);
         let x = some_tokens(tokens, cols, &mut rng);
-        let mut out = gpu.zeros(tokens * rows).unwrap();
-        let weights = gpu.matrix(&matrix).unwrap();
-        (weights.apply(gpu, &gpu.upload(&x).unwrap(), &mut out)).unwrap();
-        check_products(&matrix, &x, &gpu.download(&out).unwrap());
+        for gpu in own_in_fp8() {
+            let mut out = gpu.zeros(tokens * rows).unwrap();
+            let weights = gpu.matrix(&matrix).unwrap();
+            (weights.apply(gpu, &gpu.upload(&x).unwrap(), &mut out)).unwrap();
+            let scaled = gpu.fp8().unwrap().expect("products in FP8").scaled;
+            check_products(scaled, &matrix, &x, &gpu.download(&out).unwrap());
+        }
     }
 }
 
@@ -211,9 +281,15 @@ fn many_tokens_multiply_the_matrix_rounded_to_fp8() {
 /// launches of some of the tokens each.
 #[test]
 fn matrices_beside_each_other_multiply_in_fp8() {
-    let Some(gpu) = own_ada() else { return };
+    for gpu in own_in_fp8() {
+        beside_each_other(gpu);
+    }
+}
+
+fn beside_each_other(gpu: &Gpu) {
     let mut rng = StdRng::seed_from_u64(20);
     let (tokens, cols) = (1_024, 384);
+    let scaled = gpu.fp8().unwrap().expect("products in FP8").scaled;
     let shapes = [
         (NumberFormat::MXFP8, 200),
         (NumberFormat::BF16, 1),
@@ -238,7 +314,7 @@ fn matrices_beside_each_other_multiply_in_fp8() {
     GpuMatrix::products_from_half(gpu, &all, &on_card, &mut each).unwrap();
     let outs: Vec<_> = outs.iter().map(|out| gpu.download(out).unwrap()).collect();
     for (matrix, got) in matrices.iter().zip(&outs) {
-        check_products(matrix, &x, got);
+        check_products(scaled, matrix, &x, got);
     }
     let mut rows = Stacked::new(&all);
     let height = rows.rows();

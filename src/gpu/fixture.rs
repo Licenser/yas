@@ -26,15 +26,35 @@ pub(crate) fn each_architecture() -> &'static [Gpu] {
 pub(crate) fn own_ada() -> Option<&'static Gpu> {
     #[cfg(feature = "cuda")]
     {
-        static ADA: LazyLock<Option<Gpu>> = LazyLock::new(|| {
-            let (ordinal, opened) = super::cuda::opened_as(Architecture::Ada).unwrap()?;
-            let gpu = Gpu::of(ordinal, opened, OwnKernels::default()).unwrap();
-            Some(gpu.with_fp8_products(true))
-        });
+        static ADA: LazyLock<Option<Gpu>> = LazyLock::new(|| in_fp8(Architecture::Ada));
         ADA.as_ref()
     }
     #[cfg(not(feature = "cuda"))]
     None
+}
+
+/// As [`own_ada`], of Blackwell's own modules.
+pub(crate) fn own_blackwell() -> Option<&'static Gpu> {
+    #[cfg(feature = "cuda")]
+    {
+        static BLACKWELL: LazyLock<Option<Gpu>> = LazyLock::new(|| in_fp8(Architecture::Blackwell));
+        BLACKWELL.as_ref()
+    }
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// The cards whose own kernels multiply in FP8, for all that are in the machine or stood in for.
+pub(crate) fn own_in_fp8() -> impl Iterator<Item = &'static Gpu> {
+    own_ada().into_iter().chain(own_blackwell())
+}
+
+/// A card with the own kernels of `architecture` that may multiply in FP8, if the machine has one to run them.
+#[cfg(feature = "cuda")]
+fn in_fp8(architecture: Architecture) -> Option<Gpu> {
+    let (ordinal, opened) = super::cuda::opened_as(architecture).unwrap()?;
+    let gpu = Gpu::of(ordinal, opened, OwnKernels::default()).unwrap();
+    Some(gpu.with_fp8_products(true))
 }
 
 /// The GPUs of [`each_architecture`], opened anew.

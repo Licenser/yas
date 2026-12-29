@@ -3,4 +3,4 @@
 #include "../ada.cuh"
 #include "../stq_fp8.cuh"
 
-STQ_FP8_SUMS(Ada, stq_many_in_fp8, 4, 10)
+STQ_FP8_SUMS(Ada, stq_many_in_fp8, 4, 10, StqRowScales<Ada>)

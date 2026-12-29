@@ -1,8 +1,8 @@
-// The primitives in the instructions of compute capability 9.0 on: Ampere's, a kernel's start while the kernels queued
-// before it still run, and requests to the L2.
+// The primitives in the instructions of compute capability 12: Ampere's, the conversions of 8-bit floats, products of
+// them that scale, a kernel's start while the kernels queued before it still run, and requests to the L2.
 //
-// The last two derive from Aether's `pdl.hpp` and `exl3_kernels.cu`, which are Basalt's files, under the MIT licences
-// in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
+// The last three derive from Aether's `moe_mxfp8.cu`, `pdl.hpp` and `exl3_kernels.cu`, which are Basalt's files, under
+// the MIT licences in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
 
 #pragma once
 
@@ -11,10 +11,41 @@
 // TODO: write the kernels listed in `kernels/ampere/` once for Blackwell too, as `forms!` writes the backend's forms.
 // TODO: time Ampere's rows, stages and chunked levels on a Blackwell card.
 // TODO: copy a tile into shared memory with one bulk copy (`cp.async.bulk`), as Aether's `dec_moe.cuh` does.
-// TODO: behind a flag, as it changes the numbers: sum in f16 on the tensor cores, as Aether's `stq_pair_common.cuh`.
-// TODO: behind that flag, multiply tokens rounded to FP8 with block scales, as Aether's `stq_prompt_mxfp8.cu` does.
-// TODO: take `E4m3InHardware`, which 9.0 has too, once Ada's tests of it have passed on a card.
 struct Blackwell : Ampere {
+    using E4m3 = E4m3InHardware;
+
+    // C += A B in 8-bit floats, the fragments those of `mma_fp8_in_halves`, each row of A and column of B times a power
+    // of two, which byte `at` of its word codes 127 above the exponent. Of each four lanes g, the first two or the last,
+    // by `pair`, hold in `a_scales` the words of rows g and g + 8, and lane `one` in `b_scales` that of column g.
+    __device__ __forceinline__ static void mma_mxfp8(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
+                                                     uint32_t a_scales, uint32_t b_scales, int at, int pair, int one) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        const auto byte = static_cast<unsigned short>(at);
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%11,%12}, %13, {%14,%15};"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(a_scales), "h"(byte),
+              "h"(static_cast<unsigned short>(pair)), "r"(b_scales), "h"(byte), "h"(static_cast<unsigned short>(one)));
+#else
+        // Before 12.0, for the tests: the sums without the scales, then times those that the lanes hold.
+        float sums[4] = {};
+        mma_fp8_in_halves(sums, a, b0, b1);
+        const auto power = [at](uint32_t word) {
+            return __uint_as_float(max((word >> (8 * at) & 0xff) << 23, 0x00400000u));
+        };
+        const int lane = threadIdx.x % 32, row_lane = lane / 4 * 4 + 2 * pair, column = lane % 4 * 2;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float row = power(__shfl_sync(~0u, a_scales, row_lane + h));
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                c[2 * h + i] += sums[2 * h + i] * row * power(__shfl_sync(~0u, b_scales, 4 * (column + i) + one));
+            }
+        }
+#endif
+    }
+
     // Lets the kernels launched as dependents of this one start once each of its blocks has asked for it or ended.
     __device__ __forceinline__ static void start_dependents() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

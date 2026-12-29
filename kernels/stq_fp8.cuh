@@ -1,5 +1,5 @@
 // Products of matrices in STQ in 8-bit floats on the tensor cores: weights and prepared tokens each take the nearest value
-// of E4M3, the weights times 2^15 and a token's row times its own power of two.
+// of E4M3, the weights times 2^15 and a token's row, or 32 columns of it, times a power of two of its own.
 
 #pragma once
 
@@ -8,12 +8,52 @@
 // What the weights are times for E4M3, which holds the largest, 31, and rounds only the least coarser than the others.
 constexpr float STQ_FP8_SCALE = 32768.0f;
 
-// As stq_sums with `Sums` in f32, for the codes `x` of tokens prepared as stq_put lays them, whose rows are times
-// `scales`: 32 columns of a lane's fragments are those that it holds of two tiles in f16.
-template <Architecture Arch, int EIGHTS, int SPANS>
-__device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_t* x, const float* scales, float* out,
+// The scales of tokens rounded by `row_to_fp8`, one a row, which the sums are times in the end.
+template <typename Arch>
+struct StqRowScales {
+    using Scale = float;
+    const float* scales;
+    __device__ __forceinline__ void begin(const StqPiece&, int) {}
+    __device__ __forceinline__ void fetch(int) {}
+    __device__ __forceinline__ void take() {}
+    // Adds the products of 32 columns, the chunk's `k`th, with the tokens from 8 `e` on.
+    __device__ __forceinline__ void add(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, int, int) const {
+        Arch::mma_fp8(c, a, b0, b1);
+    }
+    __device__ __forceinline__ float of_token(int token) const { return scales[token]; }
+};
+
+// The scales of tokens rounded by `row_to_mxfp8`, one for 32 columns, which the tensor cores take: of each four lanes one
+// holds those of every fourth 8 tokens.
+template <typename Arch>
+struct StqBlockScales {
+    using Scale = uint32_t;
+    static constexpr int COLUMNS = 32;
+    const uint32_t* scales;
+    const unsigned short* own;
+    uint32_t next, now;
+    __device__ __forceinline__ void begin(const StqPiece& piece, int cols) {
+        const int lane = threadIdx.x % 32, token = piece.first + min(lane % 4 * 8 + lane / 4, piece.count - 1);
+        own = reinterpret_cast<const unsigned short*>(scales + static_cast<size_t>(token) * ((cols + 127) / 128));
+    }
+    // Both scales of the chunk from column `col` on.
+    __device__ __forceinline__ void fetch(int col) { next = own[col / (2 * COLUMNS)]; }
+    __device__ __forceinline__ void take() { now = next; }
+    __device__ __forceinline__ void add(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, int k,
+                                        int e) const {
+        // The weights are times 2^0.
+        Arch::mma_mxfp8(c, a, b0, b1, 0x7f7f7f7fu, now, k, 0, e);
+    }
+    __device__ __forceinline__ float of_token(int) const { return 1.0f; }
+};
+
+// As stq_sums with `Sums` in f32, for the codes `x` of tokens prepared as stq_put lays them, times `scales`: 32 columns of
+// a lane's fragments are those that it holds of two tiles in f16.
+template <Architecture Arch, int EIGHTS, int SPANS, typename Scales>
+__device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_t* x, Scales scales, float* out,
                                              int rows, int cols, int parts, size_t stride, bool ahead,
                                              uint4 (&chunk)[64]) {
+    static_assert(EIGHTS <= 4, "a lane of four for each 8 tokens' scales");
     const int unit = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, part = unit % parts, two_rows = unit / parts;
     const int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     const StqLane<SPANS> at(lane, piece.words);
@@ -35,6 +75,8 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
     }
     Arch::wait_for_previous();
     next.fetch(tiles, quads, tokens, part * STQ_CHUNK, lane);
+    scales.begin(piece, cols);
+    scales.fetch(part * STQ_CHUNK);
 #pragma unroll 1
     for (int col = part * STQ_CHUNK; col < cols; col += stride_cols) {
         // The warp has read the chunk before.
@@ -53,7 +95,9 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
             b[e][1] = next.tokens[e][1];
         }
         tiles += parts * quads;
+        scales.take();
         if (col + stride_cols < cols) {
+            scales.fetch(col + stride_cols);
             next.fetch(tiles, quads, tokens, col + stride_cols, lane);
         }
         const uint32_t* tile = reinterpret_cast<const uint32_t*>(chunk);
@@ -86,7 +130,7 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
             for (int h = 0; h < 2; ++h) {
 #pragma unroll
                 for (int e = 0; e < EIGHTS; ++e) {
-                    Arch::mma_fp8(acc[h][e], a[h], b[e][k].x, b[e][k].y);
+                    scales.add(acc[h][e], a[h], b[e][k].x, b[e][k].y, k, e);
                 }
             }
         }
@@ -99,7 +143,7 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
             const int token = 8 * e + 2 * t + i;
             if (token < count) {
                 // The sums as those of the weights times 4,096.
-                const float scale = scales[piece.first + token] * (4096.0f / STQ_FP8_SCALE);
+                const float scale = scales.of_token(piece.first + token) * (4096.0f / STQ_FP8_SCALE);
                 float* its = to + static_cast<size_t>(piece.first + token) * rows;
                 its[0] = acc[0][e][i] * scale;
                 its[8] = acc[0][e][2 + i] * scale;
@@ -110,17 +154,18 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
     }
 }
 
-// As STQ_SUMS, for tokens rounded by `half_to_fp8`.
+// As STQ_SUMS, for tokens rounded by `half_to_fp8`, whose scales are `Scales`.
 // TODO: time 64 tokens a piece, whose codes take the registers of 32 in f16, on an Ada card.
-#define STQ_FP8_SUMS(Arch, name, EIGHTS, BLOCKS)                                                                       \
+#define STQ_FP8_SUMS(Arch, name, EIGHTS, BLOCKS, Scales)                                                               \
     extern "C" __global__ void __launch_bounds__(32, BLOCKS)                                                           \
-        name(const StqPiece* pieces, const uint8_t* x, const float* scales, float* out, int rows, int cols, int parts, \
-             size_t stride, int ahead) {                                                                               \
+        name(const StqPiece* pieces, const uint8_t* x, const Scales::Scale* scales, float* out, int rows, int cols,    \
+             int parts, size_t stride, int ahead) {                                                                    \
         __shared__ uint4 chunk[64];                                                                                    \
         const StqPiece piece = pieces[blockIdx.y];                                                                     \
+        const Scales of{scales};                                                                                       \
         if (piece.words <= STQ_NARROW) {                                                                               \
-            stq_fp8_sums<Arch, EIGHTS, 1>(piece, x, scales, out, rows, cols, parts, stride, ahead != 0, chunk);        \
+            stq_fp8_sums<Arch, EIGHTS, 1>(piece, x, of, out, rows, cols, parts, stride, ahead != 0, chunk);            \
         } else {                                                                                                       \
-            stq_fp8_sums<Arch, EIGHTS, 2>(piece, x, scales, out, rows, cols, parts, stride, ahead != 0, chunk);        \
+            stq_fp8_sums<Arch, EIGHTS, 2>(piece, x, of, out, rows, cols, parts, stride, ahead != 0, chunk);            \
         }                                                                                                              \
     }

@@ -1647,9 +1647,33 @@ impl<K> Many<K> {
     }
 }
 
+/// The values of a row in FP8 that share a power of two, the least that keeps them within what FP8 holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(dead_code, reason = "CUDA's architectures multiply in FP8")
+)]
+pub(crate) enum Scaled {
+    /// All of them, by an f32.
+    ByRow,
+    /// Those of 32 columns, by a byte 127 above the exponent, four a word.
+    ByColumns,
+}
+
+impl Scaled {
+    /// The words of 32 bits that hold the scales of a row of `cols` values.
+    pub(crate) const fn words(self, cols: usize) -> usize {
+        match self {
+            Self::ByRow => 1,
+            Self::ByColumns => cols.div_ceil(4 * 32),
+        }
+    }
+}
+
 /// The kernels that round rows to FP8 and multiply them so.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Fp8<K = Entry> {
+    pub(crate) scaled: Scaled,
     /// Rounds rows of f16.
     pub(crate) from_half: K,
     /// Takes the rows of a matrix in MXFP8, which are in FP8 but for their scales.
@@ -1669,6 +1693,7 @@ impl Fp8 {
         sharing: impl Fn(Entry, u32) -> Result<L, E>,
     ) -> Result<Fp8<L>, E> {
         Ok(Fp8 {
+            scaled: self.scaled,
             from_half: load(self.from_half)?,
             from_mxfp8: load(self.from_mxfp8)?,
             multiply: sharing(self.multiply, self.shared)?,

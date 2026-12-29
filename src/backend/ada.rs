@@ -8,7 +8,8 @@ use super::ampere::{ATTEND_SHARED, DECODED_SHARED};
 use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Common, DeepSeek, Delta,
     DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, Vision, Warps, WriteReads,
+    Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock, Stq, Vision, Warps,
+    WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -150,6 +151,7 @@ impl Backend for Ada {
         // TODO: offer FP8 in place of the int8 tiles of the types that have no products in f16, for yas to time.
         // TODO: multiply Qwen4's projections of long passes in FP8 too, which `kernels/qwen4.cuh` sums from f16.
         self.own.then_some(Fp8 {
+            scaled: Scaled::ByRow,
             from_half: matrix::HALF_TO_FP8,
             from_mxfp8: matrix::MXFP8_TO_FP8,
             multiply: matrix::FP8_GEMM,

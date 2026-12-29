@@ -77,14 +77,27 @@ fn kernels_turned_off_say_what_they_leave_undone() {
     assert_eq!(Architecture::Ampere.opt_out(), None);
     assert_eq!(Architecture::Ada.opt_out(), Some("--no-ada"));
     assert_eq!(Architecture::Blackwell.opt_out(), Some("--no-blackwell"));
-    assert_eq!(Architecture::Ada.without_fp8(on), None);
-    let why = Architecture::Ada.without_fp8(no_ada).unwrap();
-    assert!(why.contains("turned off"), "{why}");
-    for architecture in [Architecture::Ampere, Architecture::Blackwell] {
-        let why = architecture.without_fp8(on);
-        assert!(why.is_some(), "{architecture:?}");
-        assert_eq!(architecture.without_fp8(no_ada), why, "{architecture:?}");
+    let no_blackwell = OwnKernels {
+        blackwell: false,
+        ..on
+    };
+    let cards = [
+        (Architecture::Ada, no_ada, no_blackwell),
+        (Architecture::Blackwell, no_blackwell, no_ada),
+    ];
+    for (architecture, off, of_others) in cards {
+        assert_eq!(architecture.without_fp8(on), None, "{architecture:?}");
+        assert_eq!(
+            architecture.without_fp8(of_others),
+            None,
+            "{architecture:?}"
+        );
+        let why = architecture.without_fp8(off).unwrap();
+        assert!(why.contains("turned off"), "{why}");
     }
+    let never = Architecture::Ampere.without_fp8(on);
+    assert!(never.is_some());
+    assert_eq!(Architecture::Ampere.without_fp8(no_ada), never);
 }
 
 /// Memory stays page-locked for CUDA's GPUs while its lock lives, and is let go when it drops.

@@ -1,5 +1,5 @@
-//! Products in FP8 (E4M3) on the tensor cores: the rows of matrices and tokens each as a power of two times the values that
-//! FP8 holds nearest theirs, the least power that keeps the largest within 448.
+//! Products in FP8 (E4M3) on the tensor cores: the rows of matrices and tokens, or 32 columns of each, as a power of two
+//! times the values that FP8 holds nearest theirs, the least power that keeps the largest within 448.
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -8,7 +8,7 @@ use super::{
     Buffer, Gpu, GpuError, GpuMatrix, HALF_GEMM_TILE, HALF_THREADS, Kernel, LaunchConfig, Launched,
     Slice, ViewMut, Way,
 };
-use crate::backend::Fp8;
+use crate::backend::{Fp8, Scaled};
 use crate::quant::WeightType;
 use half::f16;
 
@@ -16,8 +16,8 @@ use half::f16;
 pub(super) struct Fp8Rows {
     /// Each value's code.
     pub(super) codes: Buffer<u8>,
-    /// What each row's values are times.
-    pub(super) scales: Buffer<f32>,
+    /// What the values are times, each row's words as [`Scaled`] has them.
+    pub(super) scales: Buffer<u32>,
 }
 
 /// The rows of matrices and of tokens that a launch on the tensor cores multiplies.
@@ -48,15 +48,24 @@ impl LongRows<'_> {
 }
 
 impl Fp8Rows {
-    /// Room for `rows` rows of `cols` values.
+    /// Room for `rows` rows of `cols` values, `scaled` so.
     ///
     /// # Safety
     ///
     /// Every row is written before it is read.
-    unsafe fn unwritten(gpu: &Gpu, rows: usize, cols: usize) -> Result<Self, GpuError> {
+    unsafe fn unwritten(
+        gpu: &Gpu,
+        scaled: Scaled,
+        [rows, cols]: [usize; 2],
+    ) -> Result<Self, GpuError> {
+        let words = rows * scaled.words(cols);
         // SAFETY: as the caller ensures.
-        let (codes, scales) = unsafe { (gpu.unwritten(rows * cols)?, gpu.unwritten(rows)?) };
-        Ok(Self { codes, scales })
+        unsafe {
+            Ok(Self {
+                codes: gpu.unwritten(rows * cols)?,
+                scales: gpu.unwritten(words)?,
+            })
+        }
     }
 
     /// The rows of `cols` values of `halves`, each value rounded.
@@ -71,12 +80,13 @@ impl Fp8Rows {
         cols: usize,
     ) -> Result<Self, GpuError> {
         // SAFETY: the kernel writes every row.
-        let mut rows = unsafe { Self::unwritten(gpu, halves.len() / cols, cols) }?;
+        let mut rows =
+            unsafe { Self::unwritten(gpu, kernels.scaled, [halves.len() / cols, cols]) }?;
         let (codes, scales) = (
             &mut rows.codes.slice_mut(..),
             &mut rows.scales.slice_mut(..),
         );
-        round_halves(gpu, kernels, halves, codes, scales)?;
+        round_halves(gpu, kernels, (halves, cols), codes, scales)?;
         Ok(rows)
     }
 
@@ -92,13 +102,14 @@ impl Fp8Rows {
         let rows = matrices.iter().fold(0, end);
         let cols = matrices[0].cols();
         // SAFETY: the kernels write every row that a product reads.
-        let mut all = unsafe { Self::unwritten(gpu, rows, cols) }?;
+        let mut all = unsafe { Self::unwritten(gpu, kernels.scaled, [rows, cols]) }?;
+        let words = kernels.scaled.words(cols);
         let mut done = 0;
         for matrix in matrices {
             let to = end(done, matrix);
             let from = to - matrix.rows();
             let codes = &mut all.codes.slice_mut(from * cols..to * cols);
-            let scales = &mut all.scales.slice_mut(from..to);
+            let scales = &mut all.scales.slice_mut(from * words..to * words);
             if matrix.row_type() == WeightType::MXFP8 {
                 let kernel = &kernels.from_mxfp8;
                 let bytes = matrix.bytes();
@@ -107,13 +118,13 @@ impl Fp8Rows {
                 let mut launch = gpu.launcher(&kernel.function);
                 launch.arg(codes).arg(scales).arg(&bytes).arg(&width);
                 gpu.timed(kernel.name, matrix.at.len(), || {
-                    // SAFETY: a block reads a row of the matrix, in MXFP8, and writes as many codes and a scale.
+                    // SAFETY: a block reads a row of the matrix, in MXFP8, and writes as many codes and their scales.
                     unsafe { launch.launch(config) }?;
                     Ok(())
                 })?;
             } else {
                 let halves = GpuMatrix::decoded(gpu, &[matrix], 1)?;
-                round_halves(gpu, kernels, &halves, codes, scales)?;
+                round_halves(gpu, kernels, (&halves, cols), codes, scales)?;
             }
             done = to;
         }
@@ -131,27 +142,29 @@ fn a_block_a_row(rows: usize, cols: usize) -> Result<LaunchConfig, GpuError> {
     })
 }
 
-/// Queues the rounding of `halves` into a row of `codes` for each of `scales`.
+/// Queues the rounding of `halves`, rows of `cols` values, into `codes` and their `scales`.
 fn round_halves(
     gpu: &Gpu,
     kernels: &Fp8<Kernel>,
-    halves: &Slice<f16>,
+    (halves, cols): (&Slice<f16>, usize),
     codes: &mut ViewMut<u8>,
-    scales: &mut ViewMut<f32>,
+    scales: &mut ViewMut<u32>,
 ) -> Result<(), GpuError> {
-    let (rows, cols) = (scales.len(), halves.len() / scales.len());
+    let rows = halves.len() / cols;
     assert!(cols.is_multiple_of(8), "whole runs of a thread");
+    let values = rows * cols;
+    assert_eq!([halves.len(), codes.len()], [values; 2], "a code a value");
     assert_eq!(
-        [halves.len(), codes.len()],
-        [rows * cols; 2],
-        "a code a value"
+        scales.len(),
+        rows * kernels.scaled.words(cols),
+        "its scales a row"
     );
     let config = a_block_a_row(rows, cols)?;
     let width = i32::try_from(cols).map_err(|_| GpuError::TooLarge { rows, cols })?;
     let mut launch = gpu.launcher(&kernels.from_half.function);
     launch.arg(codes).arg(scales).arg(halves).arg(&width);
     gpu.timed(kernels.from_half.name, halves.num_bytes(), || {
-        // SAFETY: a block reads a row of `halves` and writes as many codes and a scale.
+        // SAFETY: a block reads a row of `halves` and writes as many codes and their scales.
         unsafe { launch.launch(config) }?;
         Ok(())
     })

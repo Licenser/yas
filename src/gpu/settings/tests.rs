@@ -158,7 +158,7 @@ fn an_entry_tells_its_types_case_value_and_cards() {
     );
 }
 
-/// Ada's own kernels round to FP8 at the counts from which others multiply in f16, which no card has timed.
+/// Ada's and Blackwell's own kernels round to FP8 at the counts from which others multiply in f16, which no card has timed.
 #[cfg(feature = "cuda")]
 #[test]
 fn no_card_has_timed_products_in_fp8() {
@@ -167,10 +167,16 @@ fn no_card_has_timed_products_in_fp8() {
         (Setting::MultiplyFloatTilesInFp8WhereAllowed, 96),
     ];
     for (setting, tokens) in counts {
-        let own = told(&of(&Ada { own: true }), setting);
-        let mut values = own.iter().map(|of| (&of["from_tokens"], &of["timed_on"]));
-        assert_eq!(values.next_back(), Some((&json!(tokens), &json!([]))));
-        assert_eq!(told(&of(&Ada { own: false }), setting), Vec::<Json>::new());
+        let cards: [[&dyn Backend; 2]; 2] = [
+            [&Ada { own: true }, &Ada { own: false }],
+            [&Blackwell { own: true }, &Blackwell { own: false }],
+        ];
+        for [own, shared] in cards {
+            let own = told(&of(own), setting);
+            let mut values = own.iter().map(|of| (&of["from_tokens"], &of["timed_on"]));
+            assert_eq!(values.next_back(), Some((&json!(tokens), &json!([]))));
+            assert_eq!(told(&of(shared), setting), Vec::<Json>::new());
+        }
     }
 }
 
