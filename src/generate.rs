@@ -39,15 +39,20 @@ pub struct Answered {
     pub drafting: Option<DraftTook>,
 }
 
+/// The GPUs had no memory for a conversation past this many tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Full(pub TokenCount);
+
 /// Answers `job` with the model behind `next`, which has read the prompt's first `read` tokens,
 /// reads what follows, told its phase, and gives the logits after it as far as it is told the answer
-/// needs them; `context` bounds prompt and answer together. Gives what the answer came to.
+/// needs them; `context` bounds prompt and answer together, as GPUs that are [`Full`] do. Gives what
+/// the answer came to.
 pub fn answer(
     job: Job,
     read: TokenCount,
     tokenizer: &Tokenizer,
     context: TokenCount,
-    mut next: impl FnMut(&[TokenId], Phase, Needs) -> Logits,
+    mut next: impl FnMut(&[TokenId], Phase, Needs) -> Result<Logits, Full>,
 ) -> Answered {
     let Job {
         mut request,
@@ -105,6 +110,14 @@ pub fn answer(
             Some((reason, completion))
         }
         Err(Cut::Gone) => None,
+        Err(Cut::Full(Full(context))) => {
+            // A client that has gone needs no reason.
+            let _ = reply.send(Event::TooLong {
+                prompt: prompted,
+                context,
+            });
+            None
+        }
         Err(Cut::Unknown(err)) => {
             tracing::error!("cannot decode the model's answer: {err}");
             None
@@ -136,12 +149,16 @@ pub struct Pace {
 
 impl Pace {
     /// Gives `next`'s logits for `tokens`, timing the call.
-    fn time(&mut self, tokens: &[TokenId], next: &mut impl FnMut(&[TokenId]) -> Logits) -> Logits {
+    fn time(
+        &mut self,
+        tokens: &[TokenId],
+        next: &mut impl FnMut(&[TokenId]) -> Result<Logits, Full>,
+    ) -> Result<Logits, Full> {
         let begun = Instant::now();
-        let logits = next(tokens);
+        let logits = next(tokens)?;
         let fed = TokenCount(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
         self.record(fed, begun, Instant::now());
-        logits
+        Ok(logits)
     }
 
     /// Counts a call that fed `tokens` from `begun` to `ended`.
@@ -224,6 +241,8 @@ enum Cut {
     Gone,
     /// The model gave a token the tokenizer does not know.
     Unknown(TokenizerError),
+    /// The GPUs had no memory to read all of the prompt.
+    Full(Full),
 }
 
 /// One answer as it is generated.
@@ -257,7 +276,7 @@ impl Generation<'_> {
     fn run(
         mut self,
         unread: Vec<TokenId>,
-        mut next: impl FnMut(&[TokenId], Phase, Needs) -> Logits,
+        mut next: impl FnMut(&[TokenId], Phase, Needs) -> Result<Logits, Full>,
     ) -> Result<(FinishReason, TokenCount), Cut> {
         let mut fed = unread;
         // Log probabilities are shares of the whole vocabulary's.
@@ -270,7 +289,11 @@ impl Generation<'_> {
                 return self.end(FinishReason::Length);
             }
             let phase = self.stage.phase();
-            let mut logits = next(&fed, phase, needs);
+            let mut logits = match next(&fed, phase, needs) {
+                Ok(logits) => logits,
+                Err(full) if self.completion == TokenCount(0) => return Err(Cut::Full(full)),
+                Err(_) => return self.end(FinishReason::Length),
+            };
             // The sampler weighs the logits in place; the scores are of the model's own.
             let scoring = self.scores.is_some() && phase == Phase::Answer;
             let own = scoring.then(|| logits.all().to_vec());

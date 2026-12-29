@@ -1,4 +1,4 @@
-use super::{Answered, Pace, answer};
+use super::{Answered, Full, Pace, answer};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, QueueDepth};
 use crate::logits::Logits;
@@ -47,7 +47,9 @@ impl Run {
     fn text(&self) -> String {
         let texts = self.events.iter().filter_map(|event| match event {
             Event::Text(text) | Event::Scored(text, _) => Some(text.as_str()),
-            Event::Reasoning(_) | Event::Call(_) | Event::Finish { .. } => None,
+            Event::Reasoning(_) | Event::Call(_) | Event::Finish { .. } | Event::TooLong { .. } => {
+                None
+            }
         });
         texts.collect()
     }
@@ -56,7 +58,11 @@ impl Run {
     fn scored(&self) -> Vec<(&str, &[TokenLogprob])> {
         let scored = self.events.iter().filter_map(|event| match event {
             Event::Scored(text, tokens) => Some((text.as_str(), tokens.as_slice())),
-            Event::Reasoning(_) | Event::Text(_) | Event::Call(_) | Event::Finish { .. } => None,
+            Event::Reasoning(_)
+            | Event::Text(_)
+            | Event::Call(_)
+            | Event::Finish { .. }
+            | Event::TooLong { .. } => None,
         });
         scored.collect()
     }
@@ -71,7 +77,11 @@ impl Run {
     fn reasoning(&self) -> String {
         let texts = self.events.iter().filter_map(|event| match event {
             Event::Reasoning(text) => Some(text.as_str()),
-            Event::Text(_) | Event::Scored(..) | Event::Call(_) | Event::Finish { .. } => None,
+            Event::Text(_)
+            | Event::Scored(..)
+            | Event::Call(_)
+            | Event::Finish { .. }
+            | Event::TooLong { .. } => None,
         });
         texts.collect()
     }
@@ -79,7 +89,11 @@ impl Run {
     fn calls(&self) -> Vec<&FunctionCall> {
         let calls = self.events.iter().filter_map(|event| match event {
             Event::Call(call) => Some(call),
-            Event::Reasoning(_) | Event::Text(_) | Event::Scored(..) | Event::Finish { .. } => None,
+            Event::Reasoning(_)
+            | Event::Text(_)
+            | Event::Scored(..)
+            | Event::Finish { .. }
+            | Event::TooLong { .. } => None,
         });
         calls.collect()
     }
@@ -92,7 +106,11 @@ impl Run {
                 completion,
                 ..
             } => Some((*reason, *prompt, *completion)),
-            Event::Reasoning(_) | Event::Text(_) | Event::Scored(..) | Event::Call(_) => None,
+            Event::Reasoning(_)
+            | Event::Text(_)
+            | Event::Scored(..)
+            | Event::Call(_)
+            | Event::TooLong { .. } => None,
         }
     }
 
@@ -100,7 +118,11 @@ impl Run {
     fn take_kept(&mut self) -> Option<TokenCount> {
         match self.events.last_mut()? {
             Event::Finish { kept, .. } => Some(std::mem::take(kept)),
-            Event::Reasoning(_) | Event::Text(_) | Event::Scored(..) | Event::Call(_) => None,
+            Event::Reasoning(_)
+            | Event::Text(_)
+            | Event::Scored(..)
+            | Event::Call(_)
+            | Event::TooLong { .. } => None,
         }
     }
 }
@@ -114,6 +136,21 @@ fn run(extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
 
 /// Answers as `run` does, by a model that has read the prompt's first `read` tokens.
 fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
+    run_until(usize::MAX, read, extra, script, context, listening)
+}
+
+/// Where the GPUs of [`run_until`] are full.
+const FULL: Full = Full(TokenCount(3));
+
+/// Answers as `run_after` does, by a model on GPUs that are [`FULL`] after `calls` calls.
+fn run_until(
+    calls: usize,
+    read: usize,
+    extra: &Value,
+    script: &[u32],
+    context: u32,
+    listening: bool,
+) -> Run {
     let template = ChatTemplate::new(TEMPLATE.concat(), "<｜begin▁of▁sentence｜>", "").unwrap();
     let prompter = Prompter::new(template, Arc::clone(&SHARED), TokenCount(context));
     let (engine, jobs) = Engine::new(
@@ -136,11 +173,14 @@ fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening
     // One logit beyond the vocabulary, so the model can give a token the tokenizer does not know.
     let vocab = VOCABULARY.tokens.len() + 1;
     let model = |tokens: &[TokenId], phase, _| {
+        if fed.len() == calls {
+            return Err(FULL);
+        }
         let mut logits = vec![0.0; vocab];
         logits[script.get(fed.len()).map_or(EOS, |&t| t) as usize] = 1.0;
         fed.push(tokens.to_vec());
         phases.push(phase);
-        Logits::All(logits)
+        Ok(Logits::All(logits))
     };
     let answered = answer(
         jobs.recv().unwrap(),
@@ -506,6 +546,29 @@ fn a_token_the_tokenizer_does_not_know_ends_the_job_unfinished() {
     let run = run(&json!({}), &[ids("He"), vec![outside]].concat(), 100, true);
     assert_eq!(run.text(), "He");
     assert_eq!(run.finish(), None);
+}
+
+#[test]
+fn a_prompt_that_full_gpus_cannot_read_is_too_long() {
+    let run = run_until(0, 0, &json!({}), &ids("Hello"), 100, true);
+    let too_long = Event::TooLong {
+        prompt: count(prompt().len()),
+        context: FULL.0,
+    };
+    assert_eq!(run.events, [too_long]);
+    assert_eq!(run.answered.finish, None);
+}
+
+/// Wherever the GPUs are full within an answer, it ends there with all its text, as at the end of the context.
+#[test]
+fn an_answer_ends_where_the_gpus_are_full() {
+    let script = ids("Hello world, how are you?");
+    for calls in 1..script.len() {
+        let run = run_until(calls, 0, &json!({}), &script, 100, true);
+        assert_eq!(run.text(), decoded(&script[..calls]));
+        let finish = (FinishReason::Length, count(prompt().len()), count(calls));
+        assert_eq!(run.finish(), Some(finish));
+    }
 }
 
 /// Where the prompt opens no reasoning the answer may: from its first token on.

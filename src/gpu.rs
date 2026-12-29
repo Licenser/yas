@@ -63,7 +63,7 @@ pub use worked::{Streams, Worked};
 
 #[cfg(test)]
 pub(crate) use fixture::{
-    Each, Own, architecture, cuda_in_turn, each_architecture, gpu_of, in_turn, opened,
+    Each, Own, architecture, cuda_in_turn, each_architecture, full_after, gpu_of, in_turn, opened,
     opened_for_models, own_ada, own_blackwell, own_of_each_architecture,
     own_of_each_cuda_architecture, own_with_stand_ins, several_of_each_architecture, spreading,
     spreads_all,
@@ -446,7 +446,7 @@ pub enum GpuError {
 
 impl GpuError {
     /// Whether the GPU had no memory left for an allocation.
-    fn is_full(&self) -> bool {
+    pub(crate) fn is_full(&self) -> bool {
         match self {
             #[cfg(feature = "cuda")]
             Self::Driver(error) => cuda::is_full(*error),
@@ -5461,6 +5461,8 @@ fn retrying<T>(
     wait: impl FnOnce() -> Result<(), GpuError>,
     hand_back: impl FnOnce() -> Result<(), GpuError>,
 ) -> Result<T, GpuError> {
+    #[cfg(test)]
+    fixture::fill()?;
     let full = |got: &Result<T, GpuError>| matches!(got, Err(error) if error.is_full());
     let mut got = alloc();
     if full(&got) {

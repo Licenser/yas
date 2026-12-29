@@ -1204,6 +1204,31 @@ async fn a_prompt_the_model_cannot_take_is_a_bad_request() {
     assert!(message.contains(wording), "{message}");
 }
 
+/// A prompt that the engine finds too long is refused as one too long for the model is, plain and streamed.
+#[tokio::test]
+async fn a_prompt_the_gpus_have_no_memory_for_is_too_long() {
+    for stream in [false, true] {
+        let (engine, _requests) = engine(vec![Event::TooLong {
+            prompt: TokenCount(9),
+            context: TokenCount(4),
+        }]);
+        let request = chat(&json!({"stream": stream}));
+        let (status, body) = call(app(loaded(engine)), request).await;
+        let error = if stream {
+            assert_eq!(status, StatusCode::OK);
+            json_of(sse_data(&body).last().unwrap())
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            json_of(&body)
+        };
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert_eq!(error["error"]["code"], "context_length_exceeded");
+        let message = error["error"]["message"].as_str().unwrap();
+        let wording = "maximum context length is 4 tokens";
+        assert!(message.contains(wording), "{message}");
+    }
+}
+
 /// A bias may name any token of the fixture's vocabulary, which ends at 742, and no other.
 #[tokio::test]
 async fn a_bias_for_a_token_the_model_does_not_know_is_a_bad_request() {

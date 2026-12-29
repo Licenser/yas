@@ -13,6 +13,7 @@ use crate::openai::{
 };
 use crate::prompt::PromptError;
 use crate::stats::{Experts, Heat, Stats};
+use crate::tokens::TokenCount;
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
@@ -564,6 +565,7 @@ async fn complete(
                     warnings: answer.warnings,
                 });
             }
+            Event::TooLong { prompt, context } => return Err(ApiError::too_long(prompt, context)),
         }
     }
     Err(ApiError::Interrupted)
@@ -657,6 +659,10 @@ fn chunks(
                     };
                     streaming.answer.delta(Delta::default(), Some(reason))
                 }
+                Some(Event::TooLong { prompt, context }) => {
+                    let error = ApiError::too_long(prompt, context);
+                    sse::Event::default().json_data(error.body())
+                }
                 None => {
                     let error = ApiError::Interrupted;
                     tracing::error!("{error}");
@@ -704,6 +710,14 @@ enum ApiError {
 }
 
 impl ApiError {
+    /// That a prompt of `tokens` is longer than a conversation of `context` tokens may be.
+    fn too_long(tokens: TokenCount, context: TokenCount) -> Self {
+        Self::Submit(SubmitError::Prompt(PromptError::TooLong {
+            tokens,
+            context,
+        }))
+    }
+
     fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_)

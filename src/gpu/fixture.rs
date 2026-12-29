@@ -3,16 +3,69 @@
 
 #[cfg(feature = "cuda")]
 use super::OwnKernels;
-use super::{Architecture, Bytes, Formed, Forms, Gpu, Ordinal, Slice};
+use super::{Architecture, Bytes, Formed, Forms, Gpu, GpuError, Ordinal, Slice};
 use crate::backend::Few;
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use proptest::prelude::*;
 use proptest::sample::select;
+use std::cell::Cell;
 use std::fmt::Debug;
 use std::ops::Deref;
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 use std::thread;
+
+/// The allocations of a thread while a test fills the GPUs.
+#[derive(Clone, Copy)]
+struct Filling {
+    /// How many more find memory.
+    left: usize,
+    /// Whether one found none.
+    full: bool,
+}
+
+thread_local! {
+    static FILLING: Cell<Option<Filling>> = const { Cell::new(None) };
+}
+
+/// What `run` gives where the GPUs have no memory for this thread's allocations after the first `allocations`, and
+/// whether it asked for more.
+pub(crate) fn full_after<T>(allocations: usize, run: impl FnOnce() -> T) -> (T, bool) {
+    FILLING.set(Some(Filling {
+        left: allocations,
+        full: false,
+    }));
+    let got = run();
+    (got, FILLING.take().is_some_and(|filling| filling.full))
+}
+
+/// That a GPU has no memory left.
+fn full() -> GpuError {
+    #[cfg(feature = "cuda")]
+    let error = super::cuda::full();
+    #[cfg(not(feature = "cuda"))]
+    let error = super::opencl::ClError::Call {
+        call: "clCreateBuffer",
+        code: super::opencl::Code(-4),
+    };
+    error.into()
+}
+
+/// Takes one of the allocations that [`full_after`] leaves.
+///
+/// # Errors
+///
+/// That the GPU is full once none is left.
+pub(super) fn fill() -> Result<(), GpuError> {
+    let Some(Filling { left, full: before }) = FILLING.get() else {
+        return Ok(());
+    };
+    FILLING.set(Some(Filling {
+        left: left.saturating_sub(1),
+        full: before || left == 0,
+    }));
+    if left == 0 { Err(full()) } else { Ok(()) }
+}
 
 /// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
 /// tests of this process.

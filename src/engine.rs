@@ -25,7 +25,7 @@ pub use teller::Teller;
 use crate::calls::{Call, CallLog};
 use crate::drafting::{DraftCounts, DraftTook, Pass};
 use crate::experts::limits::PREFETCH_TOKENS;
-use crate::generate::{self, Answered, Span};
+use crate::generate::{self, Answered, Full, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
 use crate::logits::{Logits, Needs};
@@ -91,7 +91,8 @@ pub struct Holding {
     pub files: Bytes,
 }
 
-/// What the engine produces for a job, in order: reasoning, text and tool calls, then one `Finish`.
+/// What the engine produces for a job, in order: reasoning, text and tool calls, then one `Finish`; or
+/// `TooLong` alone.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// The next piece of the reasoning the model writes before its answer, when asked to think.
@@ -111,6 +112,11 @@ pub enum Event {
         kept: TokenCount,
         completion: TokenCount,
         timings: Timings,
+    },
+    /// The GPUs have no memory for a conversation of the prompt's tokens, only for one of `context`.
+    TooLong {
+        prompt: TokenCount,
+        context: TokenCount,
     },
 }
 
@@ -1305,7 +1311,17 @@ fn answer<'d, 'a>(
             before = conversation.counts();
             logits = feed(conversation, &again);
         }
-        let logits = logits.unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"));
+        let logits = match logits {
+            Ok(logits) => logits,
+            Err(err) if err.is_full() => {
+                let held = TokenCount(conversation.sequence.next().0);
+                tracing::warn!("{err}: the conversation ends after {} tokens", held.0);
+                conversation.restart(model);
+                before = conversation.counts();
+                return Err(Full(held));
+            }
+            Err(err) => panic!("the GPU cannot run the pass: {err}"),
+        };
         let now = Instant::now();
         if let Some(before) = gave {
             model
@@ -1313,10 +1329,17 @@ fn answer<'d, 'a>(
                 .wrote(TokenCount::of(tokens.len()), now - before);
         }
         gave = Some(now);
-        logits
+        Ok(logits)
     });
-    let drafts = (conversation.settle(model, before))
-        .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));
+    let drafts = match conversation.settle(model, before) {
+        Ok(drafts) => drafts,
+        Err(err) if err.is_full() => {
+            tracing::warn!("{err}: the conversation is not kept");
+            conversation.restart(model);
+            DraftCounts::default()
+        }
+        Err(err) => panic!("the GPU cannot take the drafts back: {err}"),
+    };
     answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));
     answered.drafts_kept = TokenCount(u32::try_from(drafts.kept).unwrap_or(u32::MAX));
     answered.drafting = conversation.drafting();

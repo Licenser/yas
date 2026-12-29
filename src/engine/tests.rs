@@ -15,7 +15,7 @@ use crate::drafting::DraftCounts;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Picks};
 use crate::generate::Answered;
-use crate::gpu::{Bytes, GpuError, own_of_each_architecture};
+use crate::gpu::{Bytes, GpuError, full_after, own_of_each_architecture};
 use crate::logits::{Logits, Needs};
 use crate::lookup::given::Given;
 use crate::model::fixture::{
@@ -23,7 +23,7 @@ use crate::model::fixture::{
     on_each, on_each_counting, thinker,
 };
 use crate::model::{Drafting, Model};
-use crate::openai::Timings;
+use crate::openai::{FinishReason, Timings};
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::prompt::Prompt;
 use crate::prompt::form::Form;
@@ -2276,6 +2276,52 @@ fn give_up(model: &mut Model) {
         Model::Qwen4(model) => model.give_up(),
         _ => unreachable!("a Qwen4 model"),
     }
+}
+
+/// Wherever in a turn the GPUs are full, the turn ends as too long, or at its length once its answer began, and the
+/// conversation then reads the prompt as a new one does: with drafts and without.
+#[test]
+fn full_gpus_end_a_turn_and_no_more() {
+    let prompt = ids(&[0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3]);
+    let read = |tiny: &Tiny, conversation: &mut Conversation| {
+        let (_, marks) = conversation.resume(&prompt_of(&prompt, &[]), &tiny.model, &FORM);
+        let left = &prompt[conversation.read.len()..];
+        let logits = conversation.feed(left, Phase::Answer, Needs::All, &tiny.model, &marks);
+        logits.unwrap().all().to_vec()
+    };
+    let check = |tiny: &mut Tiny| {
+        for with_drafts in [true, false] {
+            let new = |tiny: &Tiny| {
+                let drafts = drafts_of(&tiny.model, None, with_drafts);
+                Conversation::new(&tiny.model, drafts)
+            };
+            let want = read(tiny, &mut new(tiny));
+            let mut allocations = 0;
+            loop {
+                let mut conversation = new(tiny);
+                let ((answered, events), full) = full_after(allocations, || {
+                    turn(&mut tiny.model, &mut conversation, prompt.clone(), 6)
+                });
+                let what = format!("full after {allocations}, drafts {with_drafts}");
+                if let [Event::TooLong { prompt: told, .. }] = &events[..] {
+                    assert!(full, "{what}");
+                    assert_eq!(*told, TokenCount::of(prompt.len()), "{what}");
+                } else {
+                    let (reason, tokens) = answered.finish.expect(&what);
+                    assert_eq!(reason, FinishReason::Length, "{what}");
+                    let whole = tokens.0 == 6;
+                    assert!(whole || full && tokens.0 > 0, "{what}: {tokens:?}");
+                }
+                tiny.assert_agree(&read(tiny, &mut conversation), &want, &what);
+                if !full {
+                    break;
+                }
+                allocations += 1 + allocations / 4;
+            }
+        }
+    };
+    each_of(&QWEN4, check);
+    on_each_counting(check);
 }
 
 /// An answer goes on where a read of its prompt gave up, before the conversation has a mark and

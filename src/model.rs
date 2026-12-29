@@ -65,6 +65,16 @@ impl Sequence {
         }
     }
 
+    /// The position of its next token.
+    #[must_use]
+    pub fn next(&self) -> Position {
+        match self {
+            Self::DeepSeek(sequence) => sequence.next(),
+            Self::Qwen4(sequence) => sequence.next(),
+            Self::NemoChonk(sequence) => sequence.next(),
+        }
+    }
+
     /// The most tokens of a pass it takes back inside: a step's token and its drafts.
     #[must_use]
     pub fn back(&self) -> usize {

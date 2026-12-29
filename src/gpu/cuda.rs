@@ -131,6 +131,12 @@ pub(super) fn is_full(DriverError(code): DriverError) -> bool {
     code == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY
 }
 
+/// That a GPU has no memory left for an allocation.
+#[cfg(test)]
+pub(super) fn full() -> DriverError {
+    DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)
+}
+
 /// How many GPUs CUDA runs: none where its driver is missing.
 pub(super) fn count() -> Result<usize, DriverError> {
     // SAFETY: the check only looks for the driver's library.
