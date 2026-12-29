@@ -10,9 +10,11 @@ use super::{joined_parts, touched};
 use crate::backend::{Ampere, Backend, Turing};
 use crate::experts::activation::Activation;
 use crate::fixture::{assert_close, layer_norm, needed, norm, values};
+#[cfg(feature = "cuda")]
+use crate::gpu::Bytes;
 use crate::gpu::{
-    Architecture, Bytes, Formed, Forms, Gpu, Roundings, architecture, cuda_in_turn,
-    each_architecture, in_turn, int8_row_bytes, own_blackwell,
+    Architecture, Formed, Forms, Gpu, Roundings, architecture, cuda_in_turn, each_architecture,
+    in_turn, int8_row_bytes, own_blackwell,
 };
 use crate::logits::{Logits, Needs};
 use crate::matrix::Matrix;

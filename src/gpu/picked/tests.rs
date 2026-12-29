@@ -105,6 +105,7 @@ const DEEPSEEK_GATES: Picked = Picked {
     per_row: 6,
     ..FLASH_NEXT_GATES
 };
+#[cfg(feature = "cuda")]
 const FLASH_DOWNS: Picked = Picked {
     rows: 1536,
     cols: 7168,
