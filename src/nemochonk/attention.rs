@@ -7,7 +7,7 @@ use crate::attention::at::At;
 use crate::attention::kept::KeyValues;
 use crate::attention::{AttentionKernels, HeadsIn, Picks, Prepare};
 use crate::gpu::{Beside, Buffer, Forms, Gpu, GpuError, Slice, Tokens};
-use crate::index::{Exact, IndexHeads, IndexKernels, Seen};
+use crate::index::{Best, Exact, IndexHeads, IndexKernels, Seen};
 use crate::products::{self, Written};
 use crate::rows::{LayerNorm, RowKernels};
 use crate::sequence::{Part, Walk};
@@ -292,18 +292,12 @@ impl Indexer<'_> {
             ratio: 1,
             keys: seen,
         };
-        let index = &kernels.index;
-        index.scores_in_runs(
-            &queries,
-            &weights,
-            keys.on_gpu(),
-            shape,
-            seen,
-            |scores, seen, run| {
-                let picks = &mut lists.slice_mut(run.start * budget..run.end * budget);
-                index.pick(scores, seen, budget, picks, &mut counts.slice_mut(run))
-            },
-        )?;
+        let best = Best {
+            k: budget,
+            picks: &mut lists,
+            counts: &mut counts,
+        };
+        (kernels.index).best(&queries, &weights, keys.on_gpu(), shape, seen, best)?;
         Ok(Some(lists))
     }
 }

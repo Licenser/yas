@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::backend::{Index, IndexWide, ScoreBlock};
+use crate::backend::{Index, IndexWide, NearFrom, ScoreBlock};
 use crate::gpu::{
     Buffer, CLUSTER, Choice, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View, ViewMut,
     Way,
@@ -17,7 +17,8 @@ use std::ops::Range;
 const MOST_SCORES: usize = 16 << 20;
 
 /// The most tokens `index_scores_few` scores, a thread a key and token.
-const FEW_TOKENS: usize = 16;
+// TODO: keep the index keys in f16 too: one token reads 17 MB of them at 33,877 keys, 34 of its 87 us (A40).
+pub(crate) const FEW_TOKENS: usize = 16;
 
 /// The most shared memory `index_scores_few` takes for a token's heads.
 const FEW_BYTES: usize = 48 << 10;
@@ -36,6 +37,14 @@ const INDEX_TILE_TOKENS: usize = 32;
 const INDEX_FEW_KEYS: usize = 32;
 const INDEX_FEW_HEADS: usize = 32;
 
+/// Keys and tokens a block of `index_tiles_near` takes, and the most heads of a token.
+const INDEX_NEAR_KEYS: usize = 128;
+const INDEX_NEAR_TOKENS: usize = 32;
+const INDEX_NEAR_HEADS: usize = 32;
+
+/// The most tokens that pick from scores in f16 however few keys they see.
+pub(crate) const INDEX_MOST_TOKENS_OF_FEW_KEYS: usize = 512;
+
 /// The index keys a run of tokens sees: each token those of the groups done by its own token.
 #[derive(Clone, Copy, Debug)]
 pub struct Seen {
@@ -48,7 +57,27 @@ pub struct Seen {
     pub keys: usize,
 }
 
+impl NearFrom {
+    /// Whether a pass of `seen` is one of these.
+    const fn holds(self, seen: Seen) -> bool {
+        let Seen { tokens, keys, .. } = seen;
+        tokens >= self.tokens
+            && (tokens > FEW_TOKENS || tokens * keys >= self.scores_of_few)
+            && (tokens <= INDEX_MOST_TOKENS_OF_FEW_KEYS || keys >= self.keys_of_many)
+    }
+}
+
 impl Seen {
+    /// What the tokens of `run` see of it.
+    fn of(self, run: &Range<usize>) -> Self {
+        let first = u32::try_from(run.start).expect("tokens fit in u32");
+        Self {
+            start: Position(self.start.0 + first),
+            tokens: run.len(),
+            ..self
+        }
+    }
+
     /// The key count, tokens, start and ratio, as the kernels take them.
     pub(crate) fn args(self) -> [i32; 4] {
         let start = i32::try_from(self.start.0).expect("positions fit in i32");
@@ -96,6 +125,14 @@ pub struct IndexHeads {
     pub exact: Exact,
 }
 
+/// Where tokens' best index keys go: up to `k` a token into its `k` slots of `picks`, and how many into `counts`.
+#[derive(Debug)]
+pub struct Best<'a> {
+    pub k: usize,
+    pub picks: &'a mut Slice<u32>,
+    pub counts: &'a mut Slice<i32>,
+}
+
 /// The indexer's kernels, loaded onto one GPU.
 #[derive(Debug)]
 pub struct IndexKernels<'g> {
@@ -128,9 +165,16 @@ impl<'g> IndexKernels<'g> {
             })
             .transpose()?;
         let wide = match gpu.backend().index_wide() {
-            IndexWide::Tiles { all, few } => IndexWide::Tiles {
+            IndexWide::Tiles {
+                all,
+                few,
+                near,
+                near_from,
+            } => IndexWide::Tiles {
                 all: load(all)?,
                 few: load(few)?,
+                near: [load(near[0])?, load(near[1])?],
+                near_from,
             },
             IndexWide::Scores => IndexWide::Scores,
         };
@@ -171,18 +215,51 @@ impl<'g> IndexKernels<'g> {
     ) -> Result<(), GpuError> {
         let width = heads.count * heads.dim;
         for run in runs(seen.tokens, seen.keys) {
-            let first = u32::try_from(run.start).expect("tokens fit in u32");
-            let seen = Seen {
-                start: Position(seen.start.0 + first),
-                tokens: run.len(),
-                ..seen
-            };
+            let seen = seen.of(&run);
             let queries = queries.slice(run.start * width..run.end * width);
             let weights = weights.slice(run.start * heads.count..run.end * heads.count);
             let scores = self.scores(&queries, &weights, keys, heads, seen)?;
             pick(&scores, seen, run)?;
         }
         Ok(())
+    }
+
+    /// The keys that [`IndexKernels::pick`] takes of each token's [`IndexKernels::scores`], into `best`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`IndexKernels::scores`], and when no token sees a key.
+    pub fn best(
+        &self,
+        queries: &Slice<f32>,
+        weights: &Slice<f32>,
+        keys: &Slice<f32>,
+        heads: IndexHeads,
+        seen: Seen,
+        best: Best,
+    ) -> Result<(), GpuError> {
+        let Best { k, picks, counts } = best;
+        // TODO: have yas time from which counts it does, once its trials have indexers pick: 2,048 tokens take 7 us longer so at
+        // 1,024 keys and 15 us less at 1,280 (A40).
+        // TODO: pick by a cluster from these scores too, as from ones in f32: 4 tokens take a block each 95 us at 33,877 keys, and 160 from f32 (A40).
+        if let IndexWide::Tiles {
+            near, near_from, ..
+        } = &self.wide
+            && heads.dim == INDEX_TILE_DIMS
+            && heads.count <= INDEX_NEAR_HEADS
+            && near_from.holds(seen)
+        {
+            let best = Best { k, picks, counts };
+            return self.best_near(near, [queries, weights, keys], heads, seen, best);
+        }
+        self.scores_in_runs(queries, weights, keys, heads, seen, |scores, seen, run| {
+            let picks = &mut picks.slice_mut(run.start * k..run.end * k);
+            self.pick(scores, seen, k, picks, &mut counts.slice_mut(run))
+        })
     }
 
     /// The score of each of `seen.tokens` queries in `queries` against each index key in `keys`
@@ -205,7 +282,7 @@ impl<'g> IndexKernels<'g> {
         seen: Seen,
     ) -> Result<Buffer<f32>, GpuError> {
         assert!(heads.dim.is_multiple_of(32), "heads of whole blocks of 32");
-        if let IndexWide::Tiles { all, few } = &self.wide
+        if let IndexWide::Tiles { all, few, .. } = &self.wide
             && heads.exact == Exact::InF16
             && heads.dim == INDEX_TILE_DIMS
         {
@@ -344,6 +421,79 @@ impl<'g> IndexKernels<'g> {
         Ok(scores)
     }
 
+    /// [`IndexKernels::best`] of heads [`INDEX_TILE_DIMS`] wide from scores in f16, by the kernels
+    /// `index_tiles_near` and `index_pick_near`, which works out in f32 those near the last picked.
+    fn best_near(
+        &self,
+        [score, pick]: &[Function; 2],
+        [queries, weights, keys]: [&Slice<f32>; 3],
+        heads: IndexHeads,
+        seen: Seen,
+        best: Best,
+    ) -> Result<(), GpuError> {
+        let Best { k, picks, counts } = best;
+        let (gpu, width) = (self.gpu, heads.count * heads.dim);
+        // In place of a token's scores come the near keys', in f32, and at most a byte for each four keys.
+        let row = seen.keys.next_multiple_of(4) + seen.keys.div_ceil(16).next_multiple_of(4);
+        let (stride, count, most) = (int(2 * row), int(heads.count), int(k));
+        let key_blocks = seen.keys.div_ceil(INDEX_NEAR_KEYS);
+        for run in runs(seen.tokens, row) {
+            let seen = seen.of(&run);
+            let queries = queries.slice(run.start * width..run.end * width);
+            let weights = weights.slice(run.start * heads.count..run.end * heads.count);
+            let picks = &mut picks.slice_mut(run.start * k..run.end * k);
+            let counts = &mut counts.slice_mut(run);
+            // SAFETY: of each the values read are written below: the scores of the keys a token sees, where it
+            // sees more than it picks, and the lengths of those the last token sees.
+            let (mut scores, mut longest) = unsafe {
+                (
+                    gpu.unwritten::<f32>(seen.tokens * row)?,
+                    gpu.unwritten::<f32>(2 * key_blocks)?,
+                )
+            };
+            let [key_count, tokens, start, ratio] = seen.args();
+            let blocks = |of: usize| u32::try_from(of).expect("blocks fit in u32");
+            let config = LaunchConfig {
+                grid_dim: (
+                    blocks(seen.tokens.div_ceil(INDEX_NEAR_TOKENS)),
+                    blocks(key_blocks),
+                    1,
+                ),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut launch = gpu.launcher(score);
+            launch.arg(&mut longest).arg(&mut scores).arg(&stride);
+            launch.arg(&queries).arg(&weights).arg(keys);
+            launch.arg(&key_count).arg(&tokens).arg(&count);
+            launch.arg(&heads.scale).arg(&start).arg(&ratio).arg(&most);
+            gpu.timed(c"index_tiles_near", 0, || {
+                // SAFETY: a block reads its tokens' heads and weights and its keys, and writes their scores
+                // within the tokens' rows and its keys' lengths.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })?;
+            let config = LaunchConfig {
+                grid_dim: (blocks(seen.tokens), 1, 1),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: near_shared(heads.count),
+            };
+            let mut launch = gpu.launcher(pick);
+            launch.arg(&mut scores).arg(&stride).arg(&longest);
+            launch.arg(&queries).arg(&weights).arg(keys);
+            launch.arg(&count).arg(&heads.scale);
+            launch.arg(picks).arg(counts).arg(&most);
+            launch.arg(&key_count).arg(&start).arg(&ratio);
+            gpu.timed(c"index_pick_near", 0, || {
+                // SAFETY: a block reads its token's heads and weights, the keys and their lengths, and writes
+                // its token's scores, picks and count.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// The `k` index keys with the highest `scores` that each token sees, in key order, an
     /// earlier of equal scores before a later one, into its `k` slots of `picks`, and how many
     /// into `counts`.
@@ -440,6 +590,12 @@ pub(crate) fn pick_keys<'a>(
             launch_by(launch, config((count(tokens), 1, 1)))
         }
     })
+}
+
+/// The shared memory a block of `index_pick_near` takes for a token's `heads` heads and what weighs them.
+fn near_shared(heads: usize) -> u32 {
+    let bytes = heads * (INDEX_TILE_DIMS + 1) * size_of::<f32>();
+    u32::try_from(bytes).expect("heads fit in shared memory")
 }
 
 /// The runs of `tokens` tokens whose scores of `keys` keys each are at most [`MOST_SCORES`], or a

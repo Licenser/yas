@@ -23,7 +23,7 @@ use crate::experts::{self, Expert, Picking, Router};
 use crate::gpu::{
     self, Begun, Buffer, Bytes, Formed, Forms, Gpu, GpuError, Slice, TokenFloats, Tokens, View, Way,
 };
-use crate::index::{Exact, IndexHeads, Seen};
+use crate::index::{Best, Exact, IndexHeads, Seen};
 use crate::logits::{Logits, Needs};
 use crate::lookup::given::Given;
 use crate::lookup::remembered::Lookups;
@@ -2108,11 +2108,12 @@ impl<'a> Model<'a> {
             keys: seen,
         };
         let (index, ones) = (&k.index, k.rows.ones(tokens * i.heads)?);
-        index.scores_in_runs(&queries, &ones, blocks, shape, seen, |scores, seen, run| {
-            let mut picks = picks.slice_mut(run.start * budget..run.end * budget);
-            let mut counts = counts.slice_mut(run);
-            index.pick(scores, seen, budget, &mut picks, &mut counts)
-        })?;
+        let best = Best {
+            k: budget,
+            picks: &mut picks,
+            counts: &mut counts,
+        };
+        index.best(&queries, &ones, blocks, shape, seen, best)?;
         // A token that sees more blocks than the budget picks as many as its list holds.
         if tokens == 1 || lists {
             return Ok(Some(Index::Lists(picks)));

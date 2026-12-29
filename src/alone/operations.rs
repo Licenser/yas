@@ -68,6 +68,7 @@ pub enum Operation {
         tokens: usize,
     },
     /// The best `picks` of those that each token sees.
+    // TODO: time them from scores in f16 too, as `IndexKernels::best` takes them for keys that f16 does not hold.
     IndexPicks {
         keys: usize,
         picks: usize,

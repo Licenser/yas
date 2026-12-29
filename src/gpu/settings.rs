@@ -14,6 +14,7 @@ use crate::backend::{
     AttendWide, Backend, DeltaMany, DeltaNet, ExpertsFew, Few, FewBlocks, IndexWide, Levels, Many,
     ManyRoutes, Product, ROW_FORMS, ReadShape, RowForm, TWICE_COLS, WriteReads,
 };
+use crate::index::{FEW_TOKENS, INDEX_MOST_TOKENS_OF_FEW_KEYS};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 pub use held::{At, Held, HeldError, Trials};
@@ -136,6 +137,8 @@ pub enum Setting {
     IndexScoresABlock,
     /// Tokens score wide index keys one after another, each over the whole GPU.
     IndexScoresATokenAtATime,
+    /// Tokens pick index keys from scores in f16, those near the last picked worked out again in f32.
+    PickIndexKeysFromF16Scores,
     /// Neighbouring tokens attend together over the rows that any of them picks.
     AttendOverSharedRows,
     /// Eight query heads to a key head have a kernel of their own.
@@ -209,6 +212,14 @@ pub enum Value {
     From {
         products: usize,
         tokens: TokenCount,
+    },
+    /// For so many tokens or more: up to `few_tokens` with so many scores in all, past `many_tokens` with so many keys each.
+    FromScores {
+        tokens: TokenCount,
+        few_tokens: TokenCount,
+        scores_of_few: usize,
+        many_tokens: TokenCount,
+        keys_of_many: usize,
     },
     FromBytes(Bytes),
     UpToBytes(Bytes),
@@ -617,11 +628,20 @@ fn routes(backend: &dyn Backend) -> Vec<Values> {
     let near = matches!(backend.many_routes(), ManyRoutes::Near { .. });
     let block = backend.score_block();
     let (keys, tokens) = (block.keys, block.tokens);
-    let few = match backend.index_wide() {
-        IndexWide::Tiles { .. } => any(Value::UpToTokens(TokenCount::of(
-            backend.counts().index_few_tokens,
-        ))),
-        IndexWide::Scores => Vec::new(),
+    let (few, near_scores) = match backend.index_wide() {
+        IndexWide::Tiles { near_from, .. } => (
+            any(Value::UpToTokens(TokenCount::of(
+                backend.counts().index_few_tokens,
+            ))),
+            any(Value::FromScores {
+                tokens: TokenCount::of(near_from.tokens),
+                few_tokens: TokenCount::of(FEW_TOKENS),
+                scores_of_few: near_from.scores_of_few,
+                many_tokens: TokenCount::of(INDEX_MOST_TOKENS_OF_FEW_KEYS),
+                keys_of_many: near_from.keys_of_many,
+            }),
+        ),
+        IndexWide::Scores => (Vec::new(), Vec::new()),
     };
     let wide = matches!(backend.index_wide(), IndexWide::Tiles { .. });
     vec![
@@ -636,6 +656,7 @@ fn routes(backend: &dyn Backend) -> Vec<Values> {
             any(Value::Block { keys, tokens }),
         ),
         (Setting::IndexScoresATokenAtATime, few),
+        (Setting::PickIndexKeysFromF16Scores, near_scores),
     ]
 }
 

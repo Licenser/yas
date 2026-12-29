@@ -1,4 +1,7 @@
-use super::{Exact, IndexHeads, IndexKernels, MOST_SCORES, Seen, THREADS, picking, runs};
+use super::{
+    Best, Exact, INDEX_TILE_DIMS, IndexHeads, IndexKernels, IndexWide, MOST_SCORES, Seen, THREADS,
+    picking, runs,
+};
 use crate::fixture::values;
 use crate::gpu::{
     Architecture, LaunchConfig, Slice, architecture, each_architecture, own_blackwell,
@@ -44,6 +47,9 @@ struct Case {
     ratio: usize,
 }
 
+/// The scale of the drawn heads' weights.
+const SCALE: f32 = 0.5;
+
 /// Cases of heads and keys that f16 holds, and of others.
 fn cases() -> impl Strategy<Value = Case> {
     let shapes = (1_usize..9, select(vec![32_usize, 128]), any::<bool>());
@@ -58,7 +64,7 @@ fn cases() -> impl Strategy<Value = Case> {
         let shape = IndexHeads {
             count,
             dim,
-            scale: 0.5,
+            scale: SCALE,
             exact: if halved { Exact::InF16 } else { Exact::InF32 },
         };
         let queries = vec(value.clone(), tokens * count * dim);
@@ -76,7 +82,168 @@ fn cases() -> impl Strategy<Value = Case> {
     })
 }
 
+/// How the index keys that tokens pick from lie to each other.
+#[derive(Clone, Copy, Debug)]
+enum Keys {
+    /// Each drawn by itself.
+    Apart,
+    /// So many keys over and over, so that scores tie.
+    Repeated(usize),
+    /// One key moved by up to so much of it, which f16 tells from the others by little or not at all.
+    Near(f32),
+    /// Each turned away from its token's heads or near them, so that many score zero.
+    Away,
+    /// One key moved by little, weighed so that each token's scores lie on both sides of the largest f16.
+    PastF16,
+}
+
+/// What the values hold beside those drawn.
+#[derive(Clone, Copy, Debug)]
+enum Odd {
+    Nothing,
+    /// One weight, value of a head or value of a key that is NaN or infinite.
+    Weight(f32),
+    Head(f32),
+    Key(f32),
+    /// Every other head so small that f32 loses its squares, under a weight that makes up for it.
+    Lost,
+}
+
+/// The largest f16.
+const MOST: f32 = 65504.0;
+
+/// Cases of heads and keys that f16 rounds or cannot hold, by which their scores tie or lie close to each other.
+fn close_cases() -> impl Strategy<Value = Case> {
+    let lie = prop_oneof![
+        Just(Keys::Apart),
+        (1_usize..400).prop_map(Keys::Repeated),
+        select(vec![1e-2_f32, 1e-3, 1e-5]).prop_map(Keys::Near),
+        Just(Keys::Away),
+        Just(Keys::PastF16),
+    ];
+    let unbounded = || select(vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    let odd = prop_oneof![
+        4 => Just(Odd::Nothing),
+        1 => unbounded().prop_map(Odd::Weight),
+        1 => unbounded().prop_map(Odd::Head),
+        1 => unbounded().prop_map(Odd::Key),
+        1 => Just(Odd::Lost),
+    ];
+    // Of 1e-6 and 1e4 f16 loses the scores, of 1e6 the keys too.
+    let size = select(vec![1.0_f32, 1.0, 1e-6, 1e4, 1e6]);
+    let sizes = (1_usize..7, 1_usize..70, 1_usize..3000);
+    let seen = (0_usize..6000, 1_usize..3);
+    (lie, odd, size, sizes, seen, any::<u64>()).prop_map(
+        |(lie, odd, size, (count, tokens, keys), (start, ratio), seed)| {
+            let shape = IndexHeads {
+                count,
+                dim: INDEX_TILE_DIMS,
+                scale: SCALE,
+                exact: Exact::InF32,
+            };
+            let mut case = Case {
+                shape,
+                tokens,
+                keys,
+                queries: values(seed, tokens * count * shape.dim, 1.0),
+                weights: values(seed ^ 2, tokens * count, 1.0),
+                rows: values(seed ^ 1, keys * shape.dim, size),
+                start,
+                ratio,
+            };
+            case.lay(lie);
+            case.spoil(odd, seed);
+            case
+        },
+    )
+}
+
+/// Moves each of the keys `rows` but the first, `dim` wide, to within `by` of itself from the first.
+fn draw_near(rows: &mut [f32], dim: usize, by: f32) {
+    let (first, others) = rows.split_at_mut(dim);
+    for row in others.chunks_exact_mut(dim) {
+        for (v, &near) in row.iter_mut().zip(&*first) {
+            *v = near + *v * by;
+        }
+    }
+}
+
+/// The `k` keys with the highest of a token's `scores` in key order, an earlier of equal ones before a later one.
+fn highest(scores: &[f32], k: usize) -> Vec<u32> {
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    order.truncate(k);
+    order.sort_unstable();
+    order.iter().map(|&i| u32::try_from(i).unwrap()).collect()
+}
+
 impl Case {
+    /// Has the drawn keys `lie` to each other as told.
+    fn lay(&mut self, lie: Keys) {
+        let IndexHeads { count, dim, .. } = self.shape;
+        let rows = &mut self.rows;
+        match lie {
+            Keys::Apart => {}
+            Keys::Repeated(each) => {
+                for at in (each * dim..rows.len()).step_by(dim) {
+                    rows.copy_within(at - each * dim..at - (each - 1) * dim, at);
+                }
+            }
+            Keys::Near(by) => draw_near(rows, dim, by),
+            Keys::Away => {
+                for v in &mut self.queries {
+                    *v = v.abs();
+                }
+                for (key, row) in rows.chunks_exact_mut(dim).enumerate() {
+                    let to = if key % 5 == 0 { 1.0 } else { -1.0 };
+                    for v in row {
+                        *v = v.abs() * to;
+                    }
+                }
+            }
+            Keys::PastF16 => {
+                draw_near(rows, dim, 1e-3);
+                let heads = self.queries.chunks_exact(count * dim);
+                for (heads, weights) in heads.zip(self.weights.chunks_exact_mut(count)) {
+                    let products = heads
+                        .chunks_exact(dim)
+                        .map(|head| dot(head, &rows[..dim]).max(0.0));
+                    let score: f32 = (products.zip(&*weights))
+                        .map(|(product, weight)| product * weight * SCALE)
+                        .sum();
+                    if score != 0.0 {
+                        for weight in weights {
+                            *weight *= MOST / score;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts `odd` among the values, at a place by `seed`.
+    fn spoil(&mut self, odd: Odd, seed: u64) {
+        let put = |values: &mut [f32], value| {
+            let place = seed % u64::try_from(values.len()).unwrap();
+            values[usize::try_from(place).unwrap()] = value;
+        };
+        match odd {
+            Odd::Nothing => {}
+            Odd::Weight(value) => put(&mut self.weights, value),
+            Odd::Head(value) => put(&mut self.queries, value),
+            Odd::Key(value) => put(&mut self.rows, value),
+            Odd::Lost => {
+                let heads = self.queries.chunks_exact_mut(self.shape.dim);
+                for (head, weight) in heads.zip(&mut self.weights).step_by(2) {
+                    for v in head {
+                        *v *= 1e-30;
+                    }
+                    *weight *= 1e30;
+                }
+            }
+        }
+    }
+
     /// How many keys token `token` sees.
     fn visible(&self, token: usize) -> usize {
         visible(self.start + token, self.ratio, self.keys)
@@ -201,6 +368,37 @@ fn scores_go_to_the_form_that_holds_them() {
     }
 }
 
+/// Passes of enough tokens pick from scores in f16, those of a few from enough scores and those of many from enough keys.
+#[cfg(feature = "cuda")]
+#[test]
+fn passes_pick_from_f16_scores_from_enough_of_them() {
+    use super::NearFrom;
+    let from = NearFrom {
+        tokens: 2,
+        scores_of_few: 40_000,
+        keys_of_many: 1000,
+    };
+    for (tokens, keys, near) in [
+        (1, 100_000, false),
+        (2, 19_999, false),
+        (2, 20_000, true),
+        (16, 2499, false),
+        (16, 2500, true),
+        (17, 1, true),
+        (512, 1, true),
+        (513, 999, false),
+        (513, 1000, true),
+    ] {
+        let seen = Seen {
+            start: Position(0),
+            tokens,
+            ratio: 1,
+            keys,
+        };
+        assert_eq!(from.holds(seen), near, "{tokens} tokens, {keys} keys");
+    }
+}
+
 /// Tokens, the keys that each has a score of, and the first token's position: some see fewer than a thread each, some
 /// more than the threads of any form hold.
 fn picks() -> impl Strategy<Value = (usize, usize, usize)> {
@@ -299,10 +497,7 @@ proptest! {
         for token in 0..tokens {
             let row = &scores[token * keys..][..keys];
             let n = visible(start + token, ratio, keys);
-            let mut order: Vec<usize> = (0..n).collect();
-            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
-            let mut want: Vec<u32> = order.iter().take(k).map(|&i| u32::try_from(i).unwrap()).collect();
-            want.sort_unstable();
+            let want = highest(&row[..n], k);
             let count = usize::try_from(counts[token]).unwrap();
             prop_assert_eq!(count, want.len());
             prop_assert_eq!(&picks[token * k..][..count], &want[..]);
@@ -350,5 +545,41 @@ proptest! {
             (gpu.download(&picks).unwrap(), gpu.download(&counts).unwrap())
         };
         prop_assert!(picked(true) == picked(false));
+    }
+
+    /// The best keys of many tokens are those with the highest f32 scores, however close the others lie, whatever f16
+    /// makes of them and however many tie.
+    #[test]
+    fn the_best_keys_are_those_of_the_f32_scores(
+        architecture in architecture(),
+        case in close_cases(),
+        k in 1_usize..1200,
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let on_gpu = |values: &[f32]| gpu.upload(values).unwrap();
+        let (queries, weights, rows) = (on_gpu(&case.queries), on_gpu(&case.weights), on_gpu(&case.rows));
+        let seen = Seen {
+            start: Position(u32::try_from(case.start).unwrap()),
+            tokens: case.tokens,
+            ratio: case.ratio,
+            keys: case.keys,
+        };
+        let mut picks = gpu.zeroed::<u32>(case.tokens * k).unwrap();
+        let mut counts = gpu.zeroed::<i32>(case.tokens).unwrap();
+        let best = Best { k, picks: &mut picks, counts: &mut counts };
+        match &kernels.wide {
+            IndexWide::Tiles { near, .. } => {
+                kernels.best_near(near, [&queries, &weights, &rows], case.shape, seen, best).unwrap();
+            }
+            IndexWide::Scores => kernels.best(&queries, &weights, &rows, case.shape, seen, best).unwrap(),
+        }
+        let (picks, counts) = (gpu.download(&picks).unwrap(), gpu.download(&counts).unwrap());
+        let scores = case.scores(kernels, 0..case.tokens);
+        for token in 0..case.tokens {
+            let want = highest(&scores[token * case.keys..][..case.visible(token)], k);
+            prop_assert_eq!(usize::try_from(counts[token]).unwrap(), want.len(), "token {}", token);
+            prop_assert_eq!(&picks[token * k..][..want.len()], &want[..], "token {}", token);
+        }
     }
 }

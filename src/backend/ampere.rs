@@ -3,11 +3,11 @@
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
     DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8,
-    Grouped, IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, NormsHalf, OtherColumns,
-    PickedTokens, Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, ScoreBlock, Stq,
-    TileForm, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared,
-    floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes,
-    spread_row, squared, wider, write_reads,
+    Grouped, IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, NearFrom, NormsHalf,
+    OtherColumns, PickedTokens, Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows,
+    ScoreBlock, Stq, TileForm, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit,
+    float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
+    spread_by_8_bytes, spread_row, squared, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -472,6 +472,12 @@ macro_rules! forms {
                 IndexWide::Tiles {
                     all: index::INDEX_TILES,
                     few: index::INDEX_TILES_FEW,
+                    near: [index::INDEX_TILES_NEAR, index::INDEX_PICK_NEAR],
+                    near_from: NearFrom {
+                        tokens: 3,
+                        scores_of_few: 64 << 10,
+                        keys_of_many: 1100,
+                    },
                 }
             }
 

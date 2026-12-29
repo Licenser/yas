@@ -5,7 +5,7 @@ use crate::gpu::settings::{Fixed, Setting, of};
 use proptest::prelude::*;
 
 /// The settings that yas leaves to a run on each card.
-const TRIED: [Setting; 19] = [
+const TRIED: [Setting; 20] = [
     Setting::DecodeAMatrixToF16Once,
     Setting::MultiplyFloatsInTiles,
     Setting::TilesOfFloatsAMultiprocessor,
@@ -15,6 +15,7 @@ const TRIED: [Setting; 19] = [
     Setting::BlocksOfPicksBesideLongerWork,
     Setting::IndexScoresABlock,
     Setting::IndexScoresATokenAtATime,
+    Setting::PickIndexKeysFromF16Scores,
     Setting::AttendOverSharedRows,
     Setting::AttendWithEightHeadsAKey,
     Setting::AttendWithQueriesInRegisters,
@@ -31,7 +32,10 @@ const TRIED: [Setting; 19] = [
 fn following(setting: Setting) -> &'static [Setting] {
     match setting {
         Setting::DecodeAMatrixToF16Once => &[Setting::MultiplyInFp8WhereAllowed],
-        Setting::ScoreWideIndexKeysInTiles => &[Setting::IndexScoresATokenAtATime],
+        Setting::ScoreWideIndexKeysInTiles => &[
+            Setting::IndexScoresATokenAtATime,
+            Setting::PickIndexKeysFromF16Scores,
+        ],
         _ => &[],
     }
 }

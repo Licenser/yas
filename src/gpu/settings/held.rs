@@ -148,6 +148,7 @@ impl Setting {
             Self::IndexScoresATokenAtATime => {
                 (&[Off, Count(4), Count(16), Count(32)], Some([1, 64]))
             }
+            Self::PickIndexKeysFromF16Scores => (&[Off, Count(2), Count(17)], Some([1, 1 << 20])),
             Self::AttendOverSharedRows => (&[Off, Count(1), Count(2), Count(6)], Some([1, 16])),
             Self::AttendWithQueriesInRegisters => {
                 (&[Off, Count(0), Count(2), Count(8)], Some([0, 64]))

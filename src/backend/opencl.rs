@@ -229,7 +229,7 @@ macro_rules! opencl_backend {
             }
 
             fn index_wide(&self) -> IndexWide {
-                // TODO: port `index_tiles` and `index_tiles_few`.
+                // TODO: port `index_tiles`, `index_tiles_few`, `index_tiles_near` and `index_pick_near`.
                 IndexWide::Scores
             }
 

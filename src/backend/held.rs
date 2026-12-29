@@ -151,10 +151,14 @@ impl Backend for Holding {
 
     fn index_wide(&self) -> IndexWide {
         if self.is_off(Setting::ScoreWideIndexKeysInTiles) {
-            IndexWide::Scores
-        } else {
-            self.of.index_wide()
+            return IndexWide::Scores;
         }
+        let mut wide = self.of.index_wide();
+        let held = self.count(Setting::PickIndexKeysFromF16Scores, u32::MAX);
+        if let (IndexWide::Tiles { near_from, .. }, Some(held)) = (&mut wide, held) {
+            near_from.tokens = held as usize;
+        }
+        wide
     }
 
     fn score_block(&self) -> ScoreBlock {

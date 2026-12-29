@@ -1181,10 +1181,27 @@ pub(crate) enum AttendWide<K = Entry> {
     expect(dead_code, reason = "OpenCL's architectures run one form")
 )]
 pub(crate) enum IndexWide<K = Entry> {
-    /// On the tensor cores, the passes of a few tokens with `few`.
-    Tiles { all: K, few: K },
+    /// On the tensor cores, the passes of a few tokens with `few`. Keys that f16 does not hold are scored in f16 by the
+    /// first of `near`, and the second picks from those scores as from ones in f32, in passes `near_from` tells.
+    Tiles {
+        all: K,
+        few: K,
+        near: [K; 2],
+        near_from: NearFrom,
+    },
     /// As any other keys.
     Scores,
+}
+
+/// The passes that pick index keys from scores in f16 sooner than from ones in f32.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NearFrom {
+    /// The fewest tokens.
+    pub(crate) tokens: usize,
+    /// The fewest scores in all of a few tokens.
+    pub(crate) scores_of_few: usize,
+    /// The fewest keys a token of many.
+    pub(crate) keys_of_many: usize,
 }
 
 /// How a GPU picks the experts of many tokens by a router of floats.
