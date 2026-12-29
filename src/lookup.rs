@@ -78,6 +78,7 @@ fn decode<N: Copy + Sync>(
 /// Writes into `out` the row that each of `tokens` enters as: its own in `embedding`, which has one for each
 /// token of the vocabulary, or the one given for it.
 fn embed(embedding: &Matrix, tokens: Entering, mut out: &mut [f32]) {
+    // TODO: have `ModelFiles::read_ahead` bring an embedding that stays in its file (Qwen4, Mistral 5): a token first read waited 0.7 ms for an SSD.
     let table = embedding.table();
     let row = |token: TokenId, out: &mut [f32]| table.row(token.0 as usize, out);
     for Piece { tokens, rows } in tokens.pieces() {
@@ -429,7 +430,7 @@ pub fn reading_ahead<R>(lookups: &[Lookup], work: impl FnOnce() -> R) -> R {
     {
         return work();
     }
-    // TODO: wake no reader while the page cache holds the rows: 0.1 to 0.2 ms a token less on DeepSeek; `mincore` takes 0.12.
+    // TODO: time a whole pass whose rows all come from the drive, the usual case of a table on disk: a token's 48 rows take 5.03 ms from NVMe drives under ZFS (DeepSeek 1214, look-ups alone).
     READ_AHEAD.in_place_scope_fifo(|scope| {
         // One job queues the reads, as waking the threads takes longer than a layer waits.
         scope.spawn_fifo(move |scope| match known {
