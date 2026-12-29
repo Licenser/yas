@@ -115,6 +115,7 @@ struct Meta {
     tensors: Map<String, Json>,
     head_i8: Option<Head>,
     dense_i8: Option<Dense>,
+    hc_fp8: Option<Connections>,
     /// The settings of the release that the model was made from, as it states them.
     params: Option<Json>,
 }
@@ -150,6 +151,23 @@ struct Levels {
     offset: usize,
     /// Where the scales start in the section.
     scales_offset: usize,
+}
+
+/// Hyper-connections in rows of FP8, by their names.
+#[derive(Deserialize)]
+struct Connections {
+    section: String,
+    scale: String,
+    tensors: BTreeMap<String, Connection>,
+}
+
+/// A matrix as rows of FP8 codes (E4M3) and a scale for each row, and where both start in their section.
+#[derive(Deserialize)]
+struct Connection {
+    rows: u64,
+    cols: u64,
+    codes: usize,
+    scales: usize,
 }
 
 /// A tensor of `meta`, its dimensions innermost first.
@@ -209,6 +227,17 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
         let lies = (&*head.section, &*head.scale);
         tensors.push(head.levels.parsed(HEAD.to_owned(), lies, &sections)?);
         read.push(head.section);
+    }
+    if let Some(Connections {
+        section,
+        scale,
+        tensors: connections,
+    }) = meta.hc_fp8
+    {
+        for (name, connection) in connections {
+            tensors.push(connection.parsed(name, (&section, &scale), &sections)?);
+        }
+        read.push(section);
     }
     if sections.find("dense.index").is_some() {
         floats(&sections, meta.dense_i8.as_ref(), &mut tensors)?;
@@ -463,6 +492,40 @@ impl Levels {
             shape: Shape::from(dims.to_vec()),
             bytes,
             held: Held::Levels { scales },
+        })
+    }
+}
+
+impl Connection {
+    /// The tensor `name` in `section`, its scales in the format `scale`: read in BF16, which rounds each value once.
+    // TODO: multiply the rows in FP8 as they lie where `--fp8-products` allows it, as Basalt does on Ada's cards and
+    // later; that is lossy, as it rounds the tokens to FP8 too.
+    fn parsed(
+        &self,
+        name: String,
+        (section, scale): (&str, &str),
+        sections: &Sections,
+    ) -> Result<Parsed, AetherProblem> {
+        if scale != "bf16" {
+            let format = format!("FP8 rows under scales in {scale}");
+            return Err(AetherProblem::Format { name, format });
+        }
+        let Some(within) = sections.find(section) else {
+            return Err(AetherProblem::Elsewhere(name));
+        };
+        let dims = [self.cols, self.rows];
+        let held = |start, dims: &[u64], kind| part(&within, start, size(kind, dims)?);
+        let codes = held(self.codes, &dims, NumberFormat::F8_E4M3);
+        let scales = held(self.scales, &[self.rows], NumberFormat::BF16);
+        let Some((bytes, scales)) = codes.zip(scales) else {
+            return Err(AetherProblem::Truncated(format!("`{name}`")));
+        };
+        Ok(Parsed {
+            name,
+            kind: NumberFormat::BF16,
+            shape: Shape::from(dims.to_vec()),
+            bytes,
+            held: Held::Fp8 { scales },
         })
     }
 }

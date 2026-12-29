@@ -10,7 +10,7 @@ use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::Rate;
 use crate::vision::config::Config;
 use crate::vision::fixture::tiny;
-use half::f16;
+use half::{bf16, f16};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -454,6 +454,85 @@ fn matrices_of_8_bit_rows_hold_their_levels_under_their_scales() {
     }
     let float = held.iter().find(|tensor| tensor.name == TWICE).unwrap();
     assert_eq!(*model.tensor(TWICE).unwrap().bytes(), float.data);
+}
+
+/// Hyper-connections in rows of FP8 are read in BF16, each value the nearest to its code times the scale of its row,
+/// and refused where their scales are of another format, or their section is too short or not there.
+#[test]
+fn hyper_connections_in_fp8_are_read_in_bf16() {
+    const NAME: &str = "blk.1.hc_attn_down.weight";
+    let (rows, cols) = (3, 512);
+    let mut rng = StdRng::seed_from_u64(48);
+    let codes: Vec<u8> = (0..rows * cols)
+        .map(|_| rng.random_range(0..0x7F) | rng.random_range(0..2) << 7)
+        .collect();
+    let scales: Vec<bf16> = (0..rows)
+        .map(|_| bf16::from_f32(rng.random_range(1e-5..0.03)))
+        .collect();
+    let (from, apart) = (256, 2048);
+    let mut section = vec![0; from];
+    section.extend(&codes);
+    section.resize(apart, 0);
+    section.extend(scales.iter().flat_map(|scale| scale.to_le_bytes()));
+    let told = json!({
+        "section": "fp8", "scale": "bf16",
+        "tensors": {NAME: {"rows": rows, "cols": cols, "codes": from, "scales": apart}},
+    });
+    let written = |told: &Json, section: &[u8]| {
+        let (mut sections, _) = model();
+        let (_, meta) = (sections.iter_mut().find(|(name, _)| name == "meta")).unwrap();
+        let mut all: Json = serde_json::from_slice(meta).unwrap();
+        all["hc_fp8"] = told.clone();
+        *meta = all.to_string().into_bytes();
+        sections.push(("fp8".to_owned(), section.to_vec()));
+        file(&sections)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fp8.aether");
+    fs::write(&path, written(&told, &section)).unwrap();
+    let model = ModelFiles::open(&path).unwrap();
+    let got = model.tensor(NAME).unwrap();
+    assert_eq!(
+        (got.kind, got.shape.dims()),
+        (NumberFormat::BF16, &[512, 3][..])
+    );
+    let mut values = vec![0.0; rows * cols];
+    dequantize(got.kind, &got.bytes(), &mut values).unwrap();
+    let mut unscaled = vec![0.0; rows * cols];
+    dequantize(NumberFormat::F8_E4M3, &codes, &mut unscaled).unwrap();
+    for (at, (value, unscaled)) in values.iter().zip(&unscaled).enumerate() {
+        assert_eq!(
+            *value,
+            bf16::from_f32(unscaled * scales[at / cols].to_f32()).to_f32()
+        );
+    }
+    let mut of_f16 = told.clone();
+    of_f16["scale"] = json!("fp16");
+    let mut elsewhere = told.clone();
+    elsewhere["section"] = json!("elsewhere");
+    let format = "FP8 rows under scales in fp16".to_owned();
+    for (told, section, problem) in [
+        (
+            &of_f16,
+            &section[..],
+            AetherProblem::Format {
+                name: NAME.to_owned(),
+                format,
+            },
+        ),
+        (
+            &elsewhere,
+            &section,
+            AetherProblem::Elsewhere(NAME.to_owned()),
+        ),
+        (
+            &told,
+            &section[..apart + 4],
+            AetherProblem::Truncated(format!("`{NAME}`")),
+        ),
+    ] {
+        assert_eq!(parse(&written(told, section)).err(), Some(problem));
+    }
 }
 
 /// The parts of a packed matrix of rows of 512 weights, each as its blocks and as the file holds it, and the entry of

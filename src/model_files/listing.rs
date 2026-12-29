@@ -2,6 +2,7 @@
 
 use super::{Mapped, NumberFormat, Order, Shape};
 use crate::quant::{Interleaved, decoder_of};
+use half::bf16;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -51,6 +52,8 @@ pub(super) enum Recipe {
         levels: Span,
         scales: Span,
     },
+    /// The BF16 values of rows of FP8 `codes`, each row under one of the BF16 `scales`.
+    Fp8 { codes: Span, scales: Span },
     /// The values of the rows in `held`, of `value` bytes each and `each` of them for one input of a patch after another,
     /// put patch after patch.
     Regrouped {
@@ -75,6 +78,7 @@ impl fmt::Debug for Recipe {
             Self::Scaled { levels, scales, .. } => {
                 f.debug_tuple("Scaled").field(levels).field(scales).finish()
             }
+            Self::Fp8 { codes, scales } => f.debug_tuple("Fp8").field(codes).field(scales).finish(),
             Self::Regrouped { held, .. } => f.debug_tuple("Regrouped").field(held).finish(),
             Self::Interleaved { held, rows, .. } => {
                 (f.debug_tuple("Interleaved").field(held).field(rows)).finish()
@@ -180,6 +184,7 @@ impl Unmade<'_> {
                 levels,
                 scales,
             } => scaled(*kind, at(levels), at(scales)),
+            Recipe::Fp8 { codes, scales } => halved(at(codes), at(scales)),
             Recipe::Regrouped {
                 held,
                 row,
@@ -204,6 +209,20 @@ fn scaled(kind: NumberFormat, levels: &[u8], scales: &[u8]) -> Vec<u8> {
         }
     }
     blocks
+}
+
+/// The BF16 values of rows of FP8 `codes`, each row under one of the BF16 `scales`: those nearest to the products.
+fn halved(codes: &[u8], scales: &[u8]) -> Vec<u8> {
+    let (all, mut unscaled) = ((0..=u8::MAX).collect::<Vec<_>>(), [0.0; 256]);
+    decoder_of(NumberFormat::F8_E4M3).expect("a decoder of FP8")(&all, &mut unscaled);
+    let (scales, _) = scales.as_chunks::<2>();
+    let mut halves = Vec::with_capacity(2 * codes.len());
+    for (row, scale) in codes.chunks_exact(codes.len() / scales.len()).zip(scales) {
+        let scale = bf16::from_le_bytes(*scale).to_f32();
+        let values = unscaled.map(|value| bf16::from_f32(value * scale).to_le_bytes());
+        halves.extend(row.iter().flat_map(|&code| values[usize::from(code)]));
+    }
+    halves
 }
 
 /// The bytes of rows of `row` bytes, whose values of `value` bytes come `each` for one input after another, with those
@@ -242,7 +261,13 @@ impl From {
                     span.file += files;
                 }
             }
-            Self::Made(Recipe::Scaled { levels, scales, .. }) => {
+            Self::Made(
+                Recipe::Scaled { levels, scales, .. }
+                | Recipe::Fp8 {
+                    codes: levels,
+                    scales,
+                },
+            ) => {
                 levels.file += files;
                 scales.file += files;
             }
@@ -258,7 +283,13 @@ impl From {
             Self::File(span) | Self::Ordered(_, span) => vec![span],
             Self::Made(Recipe::Joined(spans)) => spans.iter().collect(),
             Self::Made(Recipe::Values { of, .. }) => of.iter().map(|(_, span)| span).collect(),
-            Self::Made(Recipe::Scaled { levels, scales, .. }) => vec![levels, scales],
+            Self::Made(
+                Recipe::Scaled { levels, scales, .. }
+                | Recipe::Fp8 {
+                    codes: levels,
+                    scales,
+                },
+            ) => vec![levels, scales],
             Self::Made(Recipe::Regrouped { held, .. } | Recipe::Interleaved { held, .. }) => {
                 vec![held]
             }

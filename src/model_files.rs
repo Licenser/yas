@@ -833,6 +833,8 @@ enum Held {
     Blocks(Order),
     /// The 8-bit levels of its rows alone, of which each of `scales` counts for as many in turn.
     Levels { scales: Range<usize> },
+    /// The FP8 codes of its rows, which are read in BF16, each row under one of `scales`.
+    Fp8 { scales: Range<usize> },
     /// The words of its blocks, those of many rows in turn.
     Interleaved(Interleaved),
 }
@@ -848,6 +850,10 @@ impl Parsed {
             Held::Levels { scales } => Origin::Made(Recipe::Scaled {
                 kind,
                 levels: bytes,
+                scales: span(scales),
+            }),
+            Held::Fp8 { scales } => Origin::Made(Recipe::Fp8 {
+                codes: bytes,
                 scales: span(scales),
             }),
             Held::Interleaved(of) => Origin::Made(Recipe::Interleaved {
