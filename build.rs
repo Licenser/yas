@@ -96,7 +96,7 @@ const RESIZED: [&[&str]; 3] = [
     &["fp8", "stq"],
 ];
 
-/// The sources of `kernels/blackwell/` that only `blackwell-profile` runs.
+/// The sources that only `blackwell-profile` runs.
 const OF_THE_PROFILE: [&str; 1] = ["basics"];
 
 /// The variants of the OpenCL sources, and what the preprocessor defines for each.

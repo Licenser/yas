@@ -1,5 +1,5 @@
-use super::{Basics, ring};
-use crate::gpu::own_with_stand_ins;
+use super::{Basics, Kernels, ring};
+use crate::gpu::{Own, own_ada, own_with_stand_ins};
 use proptest::prelude::*;
 use std::collections::BTreeSet;
 
@@ -22,7 +22,8 @@ proptest! {
 /// starts one, as it would seem where a compiler left some out.
 #[test]
 fn a_card_tells_its_speeds() {
-    for gpu in own_with_stand_ins() {
+    let measured = |gpu: &Own| Kernels::of(gpu.architecture()).is_ok();
+    for gpu in own_with_stand_ins().filter(measured) {
         let mut speeds = Vec::new();
         let basics = Basics::new(&gpu).unwrap();
         basics.measure(4 << 20, |speed| speeds.push(speed)).unwrap();
@@ -41,4 +42,21 @@ fn a_card_tells_its_speeds() {
             );
         }
     }
+}
+
+/// Ada's products of 8-bit floats are counted beside the instructions that it shares with Ampere.
+#[test]
+fn ada_counts_its_own_products() {
+    let Some(gpu) = own_ada() else {
+        return;
+    };
+    let mut counted = BTreeSet::new();
+    let basics = Basics::new(gpu).unwrap();
+    basics
+        .instructions(&mut |speed| {
+            counted.insert(speed.by);
+        })
+        .unwrap();
+    assert_eq!(counted.len(), basics.kernels.instructions.len());
+    assert!(counted.contains("multiplies_fp8"), "{counted:?}");
 }

@@ -4,9 +4,9 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Function, Gpu, GpuError, Graph, Lane, LaunchConfig, TimedWork};
+use super::{Architecture, Function, Gpu, GpuError, Graph, Lane, LaunchConfig, TimedWork};
 use crate::kernels::Entry;
-use crate::kernels::blackwell::basics;
+use crate::kernels::{ada, blackwell};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -47,7 +47,7 @@ impl<'g> Holds<'g> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot load the kernel.
     pub(crate) fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let hold = gpu.function(basics::HOLD)?;
+        let hold = gpu.function(Kernels::of(gpu.architecture())?.hold)?;
         Ok(Self { gpu, hold })
     }
 
@@ -82,24 +82,98 @@ const COMPUTERS: u32 = 1024;
 /// How often a thread runs each instruction that a kernel counts: the kernels' `CHAINS` times `TURNS`.
 const COMPUTED: u32 = 8 * 4096;
 
-/// The kernels that count instructions.
-const INSTRUCTIONS: [Entry; 15] = [
-    basics::ADDS,
-    basics::MULTIPLIES_AND_ADDS,
-    basics::LOGIC,
-    basics::DOTS,
-    basics::MULTIPLIES_AND_ADDS_FLOATS,
-    basics::SHUFFLES,
-    basics::LOADS_SHARED,
-    basics::LOADS_FRAGMENTS,
-    basics::MULTIPLIES_INT8_BY_32,
-    basics::MULTIPLIES_INT8_BY_16,
-    basics::MULTIPLIES_HALVES,
-    basics::MULTIPLIES_HALVES_IN_HALF,
-    basics::MULTIPLIES_FP8,
-    basics::MULTIPLIES_MXFP8,
-    basics::MULTIPLIES_MXFP4,
-];
+/// The kernels that measure the cards of an architecture.
+struct Kernels {
+    hold: Entry,
+    /// One without work, and where the cards have them, one that starts beside the kernel before it.
+    nothing: Entry,
+    nothing_ahead: Option<Entry>,
+    clusters: Option<Clusters>,
+    /// Those that count instructions, each with how many of them it runs in the place of one.
+    instructions: Vec<(Entry, u32)>,
+    /// Reads by the L1 and past it.
+    reads: [Entry; 2],
+    chase: Entry,
+    /// Copies into shared memory.
+    staging: Vec<Entry>,
+}
+
+/// The kernels that measure clusters: one without work, one that waits and one that reads.
+struct Clusters {
+    nothing: Entry,
+    waits: Entry,
+    reads: Entry,
+}
+
+/// The kernels of `$architecture` that every one has, where so many instructions make a product of int8 by 32 columns, and
+/// so many each of the others on the tensor cores.
+macro_rules! of_each {
+    ($architecture:ident, $by_32:literal, $others:literal) => {{
+        use crate::kernels::$architecture::basics;
+        Kernels {
+            hold: basics::HOLD,
+            nothing: basics::NOTHING,
+            nothing_ahead: None,
+            clusters: None,
+            instructions: vec![
+                (basics::ADDS, 1),
+                (basics::MULTIPLIES_AND_ADDS, 1),
+                (basics::LOGIC, 1),
+                (basics::DOTS, 1),
+                (basics::MULTIPLIES_AND_ADDS_FLOATS, 1),
+                (basics::SHUFFLES, 1),
+                (basics::LOADS_SHARED, 1),
+                (basics::LOADS_FRAGMENTS, 1),
+                (basics::MULTIPLIES_INT8_BY_32, $by_32),
+                (basics::MULTIPLIES_INT8_BY_16, $others),
+                (basics::MULTIPLIES_HALVES, $others),
+                (basics::MULTIPLIES_HALVES_IN_HALF, $others),
+            ],
+            reads: [basics::READ_BY_L1, basics::READ_PAST_L1],
+            chase: basics::CHASE,
+            staging: vec![basics::STAGE_BY_THREADS],
+        }
+    }};
+}
+
+impl Kernels {
+    /// Those for cards of `architecture`.
+    fn of(architecture: Architecture) -> Result<Self, GpuError> {
+        Ok(match architecture {
+            Architecture::Turing => of_each!(turing, 4, 2),
+            Architecture::Ampere => of_each!(ampere, 1, 1),
+            Architecture::Ada => {
+                let mut kernels = of_each!(ampere, 1, 1);
+                (kernels.instructions).push((ada::basics::MULTIPLIES_FP8, 1));
+                kernels
+            }
+            Architecture::Blackwell => {
+                use blackwell::basics;
+                let mut kernels = of_each!(blackwell, 1, 1);
+                (kernels.instructions).extend([
+                    (basics::MULTIPLIES_FP8, 1),
+                    (basics::MULTIPLIES_MXFP8, 1),
+                    (basics::MULTIPLIES_MXFP4, 1),
+                ]);
+                kernels.staging.push(basics::STAGE_IN_BULK);
+                Self {
+                    nothing_ahead: Some(basics::NOTHING_AHEAD),
+                    clusters: Some(Clusters {
+                        nothing: basics::NOTHING_IN_CLUSTER,
+                        waits: basics::CLUSTER_WAITS,
+                        reads: basics::CLUSTER_READS,
+                    }),
+                    ..kernels
+                }
+            }
+            // TODO: measure the basic speeds of OpenCL's cards too, once `yas profile --thorough` runs on them.
+            #[cfg(feature = "arc")]
+            Architecture::OpenCl | Architecture::Xe2 => {
+                return Err(GpuError::CudaOnly("measuring a card's basic speeds"));
+            }
+        })
+    }
+}
 
 /// Launches in a row, and rounds in a cluster.
 const LAUNCHES: u32 = 256;
@@ -109,17 +183,21 @@ const ROUNDS: i32 = 2048;
 pub struct Basics<'g> {
     gpu: &'g Gpu,
     holds: Holds<'g>,
+    kernels: Kernels,
 }
 
 impl<'g> Basics<'g> {
-    /// Of `gpu`, which runs Blackwell's kernels.
+    /// Of `gpu`.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when the GPU cannot load the kernels.
+    /// [`GpuError::Driver`] when the GPU cannot load the kernels, and [`GpuError::CudaOnly`] on one that CUDA does not run.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let holds = Holds::new(gpu)?;
-        Ok(Self { gpu, holds })
+        Ok(Self {
+            gpu,
+            holds: Holds::new(gpu)?,
+            kernels: Kernels::of(gpu.architecture())?,
+        })
     }
 
     /// Measures every speed with buffers of up to `most` bytes, and gives each to `tell`.
@@ -133,7 +211,9 @@ impl<'g> Basics<'g> {
         self.memory(most, &mut tell)?;
         self.waits(most, &mut tell)?;
         self.staging(most, &mut tell)?;
-        self.clusters(&mut tell)?;
+        if let Some(clusters) = &self.kernels.clusters {
+            self.clusters(clusters, &mut tell)?;
+        }
         self.copies(most, &mut tell)
     }
 
@@ -158,32 +238,30 @@ impl<'g> Basics<'g> {
 
     /// What launches without work take: of the host's time, of the card's, and until the host knows of its end.
     fn launches(&self, tell: &mut impl FnMut(Speed)) -> Result<(), GpuError> {
-        type Launched<'a> = &'a dyn Fn() -> Result<(), GpuError>;
+        type Launched<'a> = Box<dyn Fn() -> Result<(), GpuError> + 'a>;
         let gpu = self.gpu;
-        let [plain, ahead, clustered] = [
-            basics::NOTHING,
-            basics::NOTHING_AHEAD,
-            basics::NOTHING_IN_CLUSTER,
-        ]
-        .map(|entry| gpu.function(entry));
-        let (plain, ahead, clustered) = (plain?, ahead?, clustered?);
+        let load = |entry: Option<Entry>| entry.map(|entry| gpu.function(entry)).transpose();
+        let plain = gpu.function(self.kernels.nothing)?;
+        let ahead = load(self.kernels.nothing_ahead)?;
+        let clustered = load(self.kernels.clusters.as_ref().map(|of| of.nothing))?;
         let blocks = gpu.cluster(gpu.multiprocessors());
         // SAFETY: none of the kernels reads or writes memory.
         let one = || unsafe { gpu.launcher(&plain).launch(grid(1, READERS)) };
-        let one_ahead = || {
+        let mut kinds: Vec<(&str, Launched)> = vec![("a kernel", Box::new(one))];
+        if let Some(ahead) = &ahead {
             // SAFETY: as above.
-            unsafe { gpu.dependent_launcher(&ahead).launch(grid(1, READERS)) }
-        };
-        let one_cluster = || {
-            let mut launch = gpu.clustered_launcher(&clustered, blocks);
-            // SAFETY: as above.
-            unsafe { launch.launch(grid(blocks, READERS)) }
-        };
-        let kinds: [(&str, Launched); 3] = [
-            ("a kernel", &one),
-            ("a kernel that starts beside the one before", &one_ahead),
-            ("a kernel in clusters", &one_cluster),
-        ];
+            let launch = move || unsafe { gpu.dependent_launcher(ahead).launch(grid(1, READERS)) };
+            let by = "a kernel that starts beside the one before";
+            kinds.push((by, Box::new(launch)));
+        }
+        if let Some(clustered) = &clustered {
+            let launch = move || {
+                let mut launch = gpu.clustered_launcher(clustered, blocks);
+                // SAFETY: as above.
+                unsafe { launch.launch(grid(blocks, READERS)) }
+            };
+            kinds.push(("a kernel in clusters", Box::new(launch)));
+        }
         // SAFETY: the kernels touch no memory.
         let _untracked = unsafe { gpu.untracked() };
         for (by, launch) in kinds {
@@ -237,7 +315,7 @@ impl<'g> Basics<'g> {
     /// The warps' instructions that a multiprocessor runs in a clock, of each kind, and the clock meanwhile.
     fn instructions(&self, tell: &mut impl FnMut(Speed)) -> Result<(), GpuError> {
         let blocks = self.gpu.multiprocessors();
-        for entry in INSTRUCTIONS {
+        for &(entry, instructions) in &self.kernels.instructions {
             let kernel = self.gpu.function(entry)?;
             // Codes and floats of a common size, so that no sum overflows.
             let (a, b, zero) = (0x3000_3000_u32, 0x2c00_2c00_u32, 0_u32);
@@ -253,7 +331,7 @@ impl<'g> Basics<'g> {
                     unsafe { launch.launch(grid(blocks, COMPUTERS)) }
                 })?;
                 let clocks = mean(&self.gpu.download(&clocks)?);
-                rates.push(f64::from(COMPUTED * (COMPUTERS / 32)) / clocks);
+                rates.push(f64::from(COMPUTED * instructions * (COMPUTERS / 32)) / clocks);
                 hertz.push(clocks / took / 1e6);
             }
             let by = entry.name.to_string_lossy();
@@ -278,10 +356,8 @@ impl<'g> Basics<'g> {
         let blocks = self.gpu.multiprocessors() as usize;
         let of_each = [16, 32, 48, 64, 96, 128, 192, 256].map(|kib| (kib << 10) * blocks);
         let of_all = (20..=30).map(|power| 1_usize << power);
-        for (entry, sizes) in [
-            (basics::READ_BY_L1, of_each.to_vec()),
-            (basics::READ_PAST_L1, of_all.collect()),
-        ] {
+        let [by_l1, past_l1] = self.kernels.reads;
+        for (entry, sizes) in [(by_l1, of_each.to_vec()), (past_l1, of_all.collect())] {
             let kernel = self.gpu.function(entry)?;
             for bytes in sizes.into_iter().filter(|&bytes| bytes <= most) {
                 // Whole turns of a block's threads, each of 16 bytes.
@@ -319,7 +395,7 @@ impl<'g> Basics<'g> {
     fn waits(&self, most: usize, tell: &mut impl FnMut(Speed)) -> Result<(), GpuError> {
         /// Bytes from one place that a load may take to the next, a line of the L2.
         const APART: usize = 128;
-        let kernel = self.gpu.function(basics::CHASE)?;
+        let kernel = self.gpu.function(self.kernels.chase)?;
         for power in (16..=28).step_by(2) {
             let places = (1_usize << power) / APART;
             if places * APART > most {
@@ -350,7 +426,7 @@ impl<'g> Basics<'g> {
     fn staging(&self, most: usize, tell: &mut impl FnMut(Speed)) -> Result<(), GpuError> {
         let blocks = self.gpu.multiprocessors() as usize;
         let from = self.gpu.zeroed::<u8>(most.min(1 << 30))?;
-        for entry in [basics::STAGE_IN_BULK, basics::STAGE_BY_THREADS] {
+        for &entry in &self.kernels.staging {
             let kernel = self.gpu.function(entry)?;
             for bytes in [1, 2, 4, 8, 16].map(|kib| kib << 10) {
                 let tiles = from.len() / blocks / bytes;
@@ -375,9 +451,8 @@ impl<'g> Basics<'g> {
     }
 
     /// The clocks in which a cluster's blocks wait for each other, and the loads a clock from each other's memory.
-    fn clusters(&self, tell: &mut impl FnMut(Speed)) -> Result<(), GpuError> {
-        let [waits, reads] =
-            [basics::CLUSTER_WAITS, basics::CLUSTER_READS].map(|entry| self.gpu.function(entry));
+    fn clusters(&self, of: &Clusters, tell: &mut impl FnMut(Speed)) -> Result<(), GpuError> {
+        let [waits, reads] = [of.waits, of.reads].map(|entry| self.gpu.function(entry));
         let kernels = [(waits?, "cluster_waits"), (reads?, "cluster_reads")];
         for blocks in [2, 4, 8] {
             if self.gpu.cluster(blocks) != blocks {
