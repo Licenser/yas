@@ -8,6 +8,7 @@ use super::gguf::{self, IDS};
 use super::{Header, Held, NumberFormat, Order, Parsed, Shape, Value};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::Interleaved;
+use crate::quant::basalt::Part;
 use crate::quant::packed::{Packed as PackedExpert, Side};
 use crate::quant::stq::Rate;
 use serde::Deserialize;
@@ -36,11 +37,11 @@ const STQ: usize = 192;
 /// The ids of the formats that a layout has beside GGUF's and STQ.
 const OWN: [(usize, NumberFormat); 1] = [(46, NumberFormat::MXFP8)];
 
+/// The id of `NVFP4`, in which a layout means experts of [`Part`]s.
+const NVFP4: usize = 40;
+
 /// The format of matrices whose levels a trellis codes, each of parts that lie one after another.
 const PACKED: &str = "PACKED_DENSE";
-
-/// The names of formats of experts that yas does not know, by their ids.
-const UNKNOWN: [(usize, &str); 1] = [(40, "NVFP4")];
 
 /// The output head, whose rows of 8-bit levels `meta` tells of apart from its tensors.
 const HEAD: &str = "output.weight";
@@ -650,13 +651,26 @@ fn experts(
         for number in 0..count {
             let (kinds, bytes) = layer.own.get(number).unwrap_or(&layer.all);
             let start = at;
+            let name =
+                |part: &str, end: &str| format!("blk.{}.ffn_{part}.{number}.{end}", layer.number);
+            if kinds.contains(&NumberFormat::NVFP4) {
+                let expert = format!("expert {number} of layer {}", layer.number);
+                let held = part(&within, at, *bytes);
+                let held = held.ok_or_else(|| AetherProblem::Truncated(format!("`{expert}`")))?;
+                let matrices = nvfp4(expert, *kinds, held, [hidden, width])?;
+                for ((part, _), matrix) in parts.iter().zip(matrices) {
+                    let name = name(part, "weight");
+                    tensors.push(Parsed { name, ..matrix });
+                }
+                at += bytes;
+                continue;
+            }
             let mut add = |name: String, kind, dims: &[u64]| {
                 let tensor = tensor(name, kind, dims, (&within, at))?;
                 at += tensor.bytes.len();
                 tensors.push(tensor);
                 Ok(())
             };
-            let name = |part, end| format!("blk.{}.ffn_{part}.{number}.{end}", layer.number);
             for ((part, dims), kind) in parts.iter().zip(kinds) {
                 add(name(part, "weight"), *kind, dims)?;
             }
@@ -672,6 +686,35 @@ fn experts(
         }
     }
     Ok(())
+}
+
+/// The matrices gate, up and down of `expert` in `NVFP4`, of `hidden` activations for tokens of `width` values, whose
+/// bytes are `held`.
+fn nvfp4(
+    expert: String,
+    kinds: [NumberFormat; 3],
+    held: Range<usize>,
+    [hidden, width]: [u64; 2],
+) -> Result<[Parsed; 3], AetherProblem> {
+    if let Some(kind) = kinds.iter().find(|kind| **kind != NumberFormat::NVFP4) {
+        return Err(AetherProblem::Format {
+            name: expert,
+            format: format!("NVFP4 beside {}", kind.name()),
+        });
+    }
+    let whole = [hidden, width].map(|dim| usize::try_from(dim).unwrap_or(usize::MAX));
+    let parts = Part::of_expert(whole).filter(|[part, ..]| part.whole() == held.len());
+    let parts = parts.ok_or(AetherProblem::Shape(expert))?;
+    Ok(parts.map(|part| {
+        let dims = part.shape().map(|dim| dim as u64);
+        Parsed {
+            name: String::new(),
+            kind: NumberFormat::NVFP4,
+            shape: Shape::from(vec![dims[1], dims[0]]),
+            bytes: held.clone(),
+            held: Held::Blocks(Order::Basalt(part)),
+        }
+    }))
 }
 
 /// Adds to `tensors` the matrices of every expert of `layers`, `count` in each, that have no gate and take tokens of
@@ -690,6 +733,13 @@ fn ungated(
         for number in 0..count {
             let expert = format!("experts.{}.{number}", layer.number);
             let ([_, up, down], bytes) = *layer.own.get(number).unwrap_or(&layer.all);
+            if [up, down].contains(&NumberFormat::NVFP4) {
+                let format = "NVFP4 without a gate".to_owned();
+                return Err(AetherProblem::Format {
+                    name: expert,
+                    format,
+                });
+            }
             let blocks = [size(up, &dims[0]), size(down, &dims[1])];
             if blocks.into_iter().sum::<Option<usize>>() != Some(bytes) {
                 return Err(AetherProblem::Shape(expert));
@@ -826,11 +876,9 @@ fn formats(layer: usize, ids: [usize; 3]) -> Result<[NumberFormat; 3], AetherPro
     let mut kinds = [NumberFormat::F32; 3];
     for (kind, id) in kinds.iter_mut().zip(ids) {
         *kind = format_of(id).ok_or_else(|| {
-            let named = UNKNOWN.iter().find(|(known, _)| *known == id);
-            AetherProblem::Format {
-                name: format!("an expert of layer {layer}"),
-                format: named.map_or_else(|| format!("type {id}"), |(_, name)| (*name).to_owned()),
-            }
+            let name = format!("an expert of layer {layer}");
+            let format = format!("type {id}");
+            AetherProblem::Format { name, format }
         })?;
     }
     Ok(kinds)
@@ -838,6 +886,9 @@ fn formats(layer: usize, ids: [usize; 3]) -> Result<[NumberFormat; 3], AetherPro
 
 /// The format that a layout calls `id`.
 fn format_of(id: usize) -> Option<NumberFormat> {
+    if id == NVFP4 {
+        return Some(NumberFormat::NVFP4);
+    }
     if id <= LAST_SHARED {
         let mut shared = IDS.iter();
         return shared

@@ -231,6 +231,27 @@ pub fn drawn_packed([hidden, dim]: [usize; 2], rng: &mut StdRng) -> Vec<u8> {
 }
 
 #[cfg(test)]
+/// An expert in `NVFP4` as files hold it, drawn from `rng`, of `hidden` activations for tokens of `dim` values, whose
+/// scales lie within ±2 but for those that stand for zero.
+pub fn drawn_nvfp4([hidden, dim]: [usize; 2], rng: &mut StdRng) -> Vec<u8> {
+    let mut expert = vec![0; 3 * hidden * dim / 64 * 36];
+    rng.fill(&mut expert[..]);
+    for held in expert.as_chunks_mut::<36>().0 {
+        for scale in &mut held[..4] {
+            // The top bit counts for nothing.
+            *scale = match *scale {
+                0xF8.. => *scale | 0x7F,
+                scale => scale & 0x80 | (scale % 65),
+            };
+        }
+    }
+    let mut scale = || rng.random_range(-1.0_f32..1.0);
+    let scales = [scale(), scale(), scale(), 0.0];
+    expert.extend(scales.into_iter().flat_map(f32::to_le_bytes));
+    expert
+}
+
+#[cfg(test)]
 /// `rows` rows of `cols` values of `kind` drawn from `rng`, of a size that gives products with
 /// values near 1 values near 1.
 pub fn drawn_to_size(kind: NumberFormat, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {

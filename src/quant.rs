@@ -1,5 +1,6 @@
 //! Decodes ggml's quantized blocks to f32: the plain reference that fast kernels are checked against.
 
+pub mod basalt;
 pub(crate) mod grids;
 mod halves;
 pub mod int8;
@@ -554,6 +555,9 @@ fn mxfp4(block: &[u8; 17], out: &mut [f32; 32]) {
     }
 }
 
+/// The bytes of a block of `NVFP4`: an f32, a scale for each of 8 runs of 16 values, and their codes.
+const NVFP4_BLOCK: usize = 4 + 8 + 64;
+
 /// The scale of NVFP4's doubled levels, half of the UE4M3 number `x`, which is under 0x7F.
 fn ue4m3_half(x: u8) -> f32 {
     if x < 8 {
@@ -565,7 +569,7 @@ fn ue4m3_half(x: u8) -> f32 {
 
 /// `d: f32, scales: [u8; 8], qs: [u8; 64]`: per 16 values a UE4M3 scale in units of `d`, and per 32 the codes of an
 /// [`mxfp4`] block.
-fn nvfp4(block: &[u8; 76], out: &mut [f32; 128]) {
+fn nvfp4(block: &[u8; NVFP4_BLOCK], out: &mut [f32; 128]) {
     let (d, rest) = block.split_first_chunk::<4>().expect("a scale");
     let d = f32::from_le_bytes(*d);
     let (scales, codes) = rest.split_at(8);

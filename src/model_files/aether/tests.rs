@@ -3,8 +3,9 @@ use super::{AetherProblem, parse};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::model_files::fixture::{Spec, gguf, parts, spec};
 use crate::model_files::{Listing, MakeError, ModelFiles, NumberFormat, Value};
+use crate::quant::basalt::Part;
 use crate::quant::dequantize;
-use crate::quant::fixture::{drawn_interleaved, drawn_packed};
+use crate::quant::fixture::{drawn_interleaved, drawn_nvfp4, drawn_packed};
 use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::Rate;
 use crate::vision::config::Config;
@@ -641,6 +642,58 @@ fn experts_without_a_gate_are_told_in_blocks() {
     }
 }
 
+/// Experts in `NVFP4`, whose bytes end in the scales of their matrices, are told as these in blocks.
+#[test]
+fn nvfp4_experts_are_told_in_blocks() {
+    let mut rng = StdRng::seed_from_u64(49);
+    let shape = [HIDDEN, WIDTH].map(|dim| usize::try_from(dim).unwrap());
+    let experts = [(); 3].map(|()| drawn_nvfp4(shape, &mut rng));
+    let len = experts[0].len();
+    let (sections, _) = model();
+    let of = |name: &str| {
+        sections
+            .iter()
+            .position(|(known, _)| known == name)
+            .unwrap()
+    };
+    let start = sections[of("experts")].1.len();
+    let listing = |len: usize| {
+        let mut sections = sections.clone();
+        sections[of("experts")].1.extend(experts.concat());
+        let line = format!("2 40 40 {start} {len}\n");
+        sections[of("experts.layout")].1.extend(line.into_bytes());
+        sections
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nvfp4.aether");
+    fs::write(&path, file(&listing(len))).unwrap();
+    let model = ModelFiles::open(&path).unwrap();
+    for (number, expert) in experts.iter().enumerate() {
+        let parts = ["gate", "up", "down"]
+            .into_iter()
+            .zip(Part::of_expert(shape).unwrap());
+        for (name, part) in parts {
+            let tensor = model
+                .tensor(&format!("blk.2.ffn_{name}.{number}.weight"))
+                .unwrap();
+            let [rows, cols] = part.shape().map(|dim| dim as u64);
+            assert_eq!(
+                (tensor.kind, tensor.shape.dims()),
+                (NumberFormat::NVFP4, &[cols, rows][..])
+            );
+            let mut blocks = vec![0; part.size()];
+            part.lay(expert, &mut blocks);
+            assert!(*tensor.bytes() == *blocks, "expert {number} {name}");
+        }
+    }
+    assert_eq!(
+        why(&listing(len - 16)),
+        AetherProblem::Shape("expert 0 of layer 2".into())
+    );
+    let beyond = AetherProblem::Truncated("`expert 0 of layer 2`".into());
+    assert_eq!(why(&listing(4 * len)), beyond);
+}
+
 /// A format, version or place that yas does not know is named, as only that tells what the file needs.
 #[test]
 fn what_yas_does_not_know_is_named() {
@@ -652,7 +705,7 @@ fn what_yas_does_not_know_is_named() {
     let layout = |from: &str, to: &str| why(&edited(&sections, "experts.layout", from, to));
     assert_eq!(
         layout("\n1 20 46 ", "\n1 40 46 "),
-        format("an expert of layer 1", "NVFP4")
+        format("expert 0 of layer 1", "NVFP4 beside IQ4_NL")
     );
     assert_eq!(
         layout("\ne 0 1 204 ", "\ne 0 1 213 "),

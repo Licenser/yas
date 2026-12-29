@@ -1,5 +1,6 @@
 //! The number formats that files hold tensors in.
 
+use crate::quant::basalt;
 use crate::quant::packed::{Packed, Side, Torn};
 use crate::quant::stq::Rate;
 use crate::quant::weave;
@@ -23,6 +24,8 @@ pub enum Order {
     Planar,
     /// Packed with the other matrix of an expert, whose bytes are those of both.
     Packed(Packed),
+    /// In Basalt's form of an expert in `NVFP4`, in bytes that are those of all its matrices.
+    Basalt(basalt::Part),
 }
 
 impl Order {
@@ -31,6 +34,7 @@ impl Order {
         match self {
             Self::Blocks | Self::Planar => bytes,
             Self::Packed(packed) => packed.unpacked(),
+            Self::Basalt(part) => part.size(),
         }
     }
 
@@ -39,6 +43,7 @@ impl Order {
         match self {
             Self::Blocks | Self::Planar => None,
             Self::Packed(packed) => Some((NumberFormat::MXFP4, packed.shape())),
+            Self::Basalt(part) => Some((NumberFormat::NVFP4, part.shape())),
         }
     }
 
@@ -47,6 +52,7 @@ impl Order {
         match self {
             Self::Blocks | Self::Planar => true,
             Self::Packed(packed) => packed.may_take(bytes),
+            Self::Basalt(part) => bytes == part.whole(),
         }
     }
 
@@ -55,6 +61,7 @@ impl Order {
         match self {
             Self::Blocks | Self::Planar => true,
             Self::Packed(packed) => packed.side() == Side::Up,
+            Self::Basalt(part) => part.is_first(),
         }
     }
 
@@ -72,6 +79,7 @@ impl Order {
             Self::Blocks => out.copy_from_slice(bytes),
             Self::Planar => weave(bytes, out),
             Self::Packed(packed) => packed.unpack(bytes, out)?,
+            Self::Basalt(part) => part.lay(bytes, out),
         }
         Ok(())
     }
