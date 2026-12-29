@@ -86,6 +86,21 @@ struct Ampere {
             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
     }
 
+    // C += A B, in f32 as mma_f16's: A 16 x 32 values in E4M3 by row, B 32 x 8 by column, two values to each of the 16 bits
+    // of those of 16 columns in f16. Two products in f16, which holds every value.
+    __device__ __forceinline__ static void mma_fp8_in_halves(float (&c)[4], const uint32_t (&a)[4], uint32_t b0,
+                                                             uint32_t b1) {
+        const auto halves = [](uint32_t codes) {
+            const __half2 two = E4m3InHardware::halves(static_cast<__nv_fp8x2_storage_t>(codes & 0xffff));
+            return *reinterpret_cast<const uint32_t*>(&two);
+        };
+        // Each product takes 8 columns of both halves of a fragment's.
+        const uint32_t first[4] = {halves(a[0]), halves(a[1]), halves(a[0] >> 16), halves(a[1] >> 16)};
+        const uint32_t second[4] = {halves(a[2]), halves(a[3]), halves(a[2] >> 16), halves(a[3] >> 16)};
+        mma_f16(c, first, halves(b0), halves(b0 >> 16));
+        mma_f16(c, second, halves(b1), halves(b1 >> 16));
+    }
+
     // A kernel starts once the kernels queued before it are done.
     __device__ __forceinline__ static void start_dependents() {}
     __device__ __forceinline__ static void wait_for_previous() {}

@@ -14,10 +14,25 @@ __device__ __forceinline__ int swizzled_32(int r, int c) {
     return r * 32 + ((c ^ (r % 8 / 2)) * 8);
 }
 
+// What a block of `half_gemm_sums` multiplies: `count` tokens from `first_token` on, the rows that `row_at(first_row, r)`
+// names, of which a warp takes 64 tokens from its `wm` on and 64 rows from its `wn` on, in `steps` steps of columns.
+struct GemmTile {
+    int first_row, first_token, count, wm, wn, steps;
+};
+
+// Columns whose values are all that a product takes: what `half_gemm_sums` asks of its `Columns` beside `add`.
+struct BareColumns {
+    // Before the first step, and before the products of each.
+    __device__ __forceinline__ void begin(const GemmTile&, const auto&) {}
+    __device__ __forceinline__ void step(int) {}
+};
+
 // The products of a fragment of 16 columns in f16.
 template <Architecture Arch>
-struct HalfColumns {
-    __device__ __forceinline__ static void add(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+struct HalfColumns : BareColumns {
+    // Adds those of slice `slice` of a step, the warp's 16 tokens `mt` and 8 rows `nt`.
+    __device__ __forceinline__ void add(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, int, int,
+                                        int) const {
         Arch::mma_f16(c, a, b0, b1);
     }
 };
@@ -30,7 +45,7 @@ struct HalfColumns {
 // `Columns` multiplies the fragments, which may hold other values in the place of f16.
 template <Architecture Arch, typename Columns = HalfColumns<Arch>>
 __device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x, int rows, int cols, int tokens,
-                                               const auto& row_at, const auto& put) {
+                                               const auto& row_at, const auto& put, Columns columns = {}) {
     // Stages of the ring of tiles in shared memory, halves in each tile, and chunks of it each thread copies.
     constexpr int GEMM_STAGES = Arch::STAGES, TILE = 128 * 32, COPIES = 128 * 4 / 128;
     // Tiles of tokens the blocks walk the rows' tiles with at once, so L2 keeps the tiles they share.
@@ -79,6 +94,7 @@ __device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x,
             Arch::ldmatrix_x4(a[into][mt], xs + a_at + mt * 16 * 32 + (((2 * slice + a_chunk) ^ swap) * 8));
         }
     };
+    columns.begin(GemmTile{first_row, first_token, count, wm, wn, steps}, row_at);
     float acc[4][8][4] = {};
 #pragma unroll
     for (int s = 0; s < GEMM_STAGES - 1; ++s) {
@@ -99,6 +115,7 @@ __device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x,
             stage(step + GEMM_STAGES - 1);
         }
         Arch::copies_grouped();
+        columns.step(step);
 #pragma unroll
         for (int slice = 0; slice < 2; ++slice) {
             if (slice == 1) {
@@ -113,8 +130,8 @@ __device__ __forceinline__ void half_gemm_sums(const __half* w, const __half* x,
                 for (int mt = 0; mt < 4; ++mt) {
 #pragma unroll
                     for (int nt = 0; nt < 8; ++nt) {
-                        Columns::add(acc[mt][nt], a[slice][mt], b[slice][nt / 2][2 * (nt % 2)],
-                                     b[slice][nt / 2][2 * (nt % 2) + 1]);
+                        columns.add(acc[mt][nt], a[slice][mt], b[slice][nt / 2][2 * (nt % 2)],
+                                    b[slice][nt / 2][2 * (nt % 2) + 1], slice, mt, nt);
                     }
                 }
             }
@@ -154,7 +171,7 @@ struct Unscaled {
 template <Architecture Arch, typename Columns = HalfColumns<Arch>, typename Factor = Unscaled>
 __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x, const HalfOuts& of, int all, int cols,
                                                 int tokens, const Factor& row_factor = {},
-                                                const Factor& token_factor = {}) {
+                                                const Factor& token_factor = {}, const Columns& columns = {}) {
     // Past its matrix's last row a block loads rows from the first on, as blocks that all load one row wait for each other.
     const auto row_at = [&](int first_row, int r) {
         const int m = matrix_of(of, first_row), first = of.first[m], rows = of.rows[m];
@@ -199,5 +216,5 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
             }
         }
     };
-    half_gemm_sums<Arch, Columns>(w, x, all, cols, tokens, row_at, put);
+    half_gemm_sums<Arch, Columns>(w, x, all, cols, tokens, row_at, put, columns);
 }

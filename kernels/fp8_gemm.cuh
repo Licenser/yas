@@ -54,6 +54,17 @@ struct Mxfp8Row {
     }
 };
 
+// Writes a thread's values `v` times `inverse` to `to` as the codes nearest them.
+template <Architecture Arch>
+__device__ __forceinline__ void put_fp8_run(uint8_t* to, const float (&v)[FP8_RUN], float inverse) {
+    uint32_t two[FP8_RUN / 2];
+#pragma unroll
+    for (int i = 0; i < FP8_RUN / 2; ++i) {
+        two[i] = Arch::E4m3::codes(make_float2(v[2 * i] * inverse, v[2 * i + 1] * inverse));
+    }
+    *reinterpret_cast<uint2*>(to) = make_uint2(two[0] | two[1] << 16, two[2] | two[3] << 16);
+}
+
 // Block (row) of 256 threads: the `cols` values of `row`, a multiple of 8, as those of E4M3 nearest them into row
 // `blockIdx.x` of `codes`, and the power of two they are times into `scales`.
 template <Architecture Arch, typename Row>
@@ -70,12 +81,7 @@ __device__ __forceinline__ void row_to_fp8(uint8_t* codes, float* scales, const 
     uint8_t* to = codes + static_cast<size_t>(blockIdx.x) * cols;
     for (int at = threadIdx.x * FP8_RUN; at < cols; at += blockDim.x * FP8_RUN) {
         row.run(at, v);
-        uint32_t two[FP8_RUN / 2];
-#pragma unroll
-        for (int i = 0; i < FP8_RUN / 2; ++i) {
-            two[i] = Arch::E4m3::codes(make_float2(v[2 * i] * inverse, v[2 * i + 1] * inverse));
-        }
-        *reinterpret_cast<uint2*>(to + at) = make_uint2(two[0] | two[1] << 16, two[2] | two[3] << 16);
+        put_fp8_run<Arch>(to + at, v, inverse);
     }
     if (threadIdx.x == 0) {
         scales[blockIdx.x] = scale;
@@ -84,8 +90,9 @@ __device__ __forceinline__ void row_to_fp8(uint8_t* codes, float* scales, const 
 
 // The products of a fragment of 32 columns in E4M3, two in the place of an f16.
 template <typename Arch>
-struct Fp8Columns {
-    __device__ __forceinline__ static void add(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+struct Fp8Columns : BareColumns {
+    __device__ __forceinline__ void add(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, int, int,
+                                        int) const {
         Arch::mma_fp8(c, a, b0, b1);
     }
 };
