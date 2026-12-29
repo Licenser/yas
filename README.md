@@ -1,37 +1,37 @@
 # YAS
 
-Yet Another Strata style engine.
+Yet Another Strata-style engine.
 
 Why another one?
 
 I just want an engine that works for me.
 
-- Strata dropped DS41F support, my currently favorite model
+- Strata dropped DS41F support, my current favorite model
 - llama.cpp is really slow
-- Project Maya and RustingSTrata started to have their own non OSI licenses
-- Basalt is 50x only
+- Project Maya and RustingStrata started to have their own non-OSI licenses
+- Basalt is Blackwell only
 
 Dual card support in all of them is flaky, and worst of all, I'm really tired of
 all the tuning, an engine should just work!
 
 So here is yas. Built from the ground up with the idea of sharing VRAM and RAM from
-Strata, plus in rust because if I might as well enjoy it.
+Strata, plus in Rust because I might as well enjoy it.
 
 ## Core philosophy
 
-The most important part of the design is tha the engine is build from the ground up
-to be self tuning.
+The most important part of the design is that the engine is built from the ground up
+to be self-tuning.
 
 The whole 'select the right drafter, memory share ...' and 200 CLI options really
-is tiring to me especially since you got to pick the numbers AFTER running benchmarks
-and then the results of the benchmarks don't match what your actual usecase looks
+is tiring to me, especially since you got to pick the numbers AFTER running benchmarks
+and then the results of the benchmarks don't match what your actual use case looks
 like. This is how [GLADOS](#glados) was born.
 
-So yas does tune itself, it moves experts, it adjusts drafting, it can update it's
-initial placement. 
+So yas does tune itself, it moves experts, it adjusts drafting, it can update its
+initial placement.
 
-The drafter is probably the most imteresting part, it learns as tokens are generated
-so it adopts to how well the drafting model can predit your **current** prompt instead
+The drafter is probably the most interesting part, it learns as tokens are generated
+so it adapts to how well the drafting model can predict your **current** prompt instead
 of forcing you to select those values upfront.
 
 ## Speeeed
