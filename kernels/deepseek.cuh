@@ -670,15 +670,19 @@ __device__ __forceinline__ float half_warp_max(float value) {
     return value;
 }
 
-// Rounds each block of 32 floats of `x`, `n` in all, to e2m1 by a power of two, as `rounding::fp4` does. A thread a
-// float.
+// `value`, one of a block of 32 held one a lane, rounded to e2m1 by a power of two, as `rounding::fp4` does.
+__device__ __forceinline__ float fp4(float value) {
+    const float scale = pow2_ceil(fmaxf(warp_max(fabsf(value)), FP4_MAX * 1.17549435e-38f) * (1.0f / FP4_MAX));
+    return e2m1(fminf(fmaxf(value / scale, -FP4_MAX), FP4_MAX)) * scale;
+}
+
+// Rounds each block of 32 floats of `x`, `n` in all, as `fp4` does. A thread a float.
 extern "C" __global__ void fp4_rows(float* x, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const bool inside = i < n;
-    const float value = inside ? x[i] : 0.0f;
-    const float scale = pow2_ceil(fmaxf(warp_max(fabsf(value)), FP4_MAX * 1.17549435e-38f) * (1.0f / FP4_MAX));
+    const float rounded = fp4(inside ? x[i] : 0.0f);
     if (inside) {
-        x[i] = e2m1(fminf(fmaxf(value / scale, -FP4_MAX), FP4_MAX)) * scale;
+        x[i] = rounded;
     }
 }
 
@@ -742,6 +746,11 @@ struct InBlocks {
     __device__ unsigned operator()(int i) const { return blocks[i / block] * block + i % block; }
 };
 
+// The rows of a token's `held` candidate blocks at `blocks`, of `block` rows each, of which it sees `visible`.
+__device__ __forceinline__ int rows_in_blocks(const unsigned* blocks, int held, int block, int visible) {
+    return held == 0 ? 0 : (held - 1) * block + min(block, visible - static_cast<int>(blocks[held - 1]) * block);
+}
+
 // As the shared `index_pick`, among the rows of the token's `candidate_counts[t]` blocks of `block` rows in its `keep`
 // slots of `candidates` alone.
 extern "C" __global__ void __launch_bounds__(256)
@@ -749,8 +758,7 @@ extern "C" __global__ void __launch_bounds__(256)
                    int block, unsigned* picks, int* counts, int k, int key_count, int start, int ratio) {
     const int token = blockIdx.x, visible = seen(start + token, ratio, key_count);
     const unsigned* blocks = candidates + static_cast<size_t>(token) * keep;
-    const int held = candidate_counts[token];
-    const int n = held == 0 ? 0 : (held - 1) * block + min(block, visible - static_cast<int>(blocks[held - 1]) * block);
+    const int n = rows_in_blocks(blocks, candidate_counts[token], block, visible);
     highest(scores + static_cast<size_t>(token) * stride, n, InBlocks{blocks, block},
             picks + static_cast<size_t>(token) * k, k);
     if (threadIdx.x == 0) {
