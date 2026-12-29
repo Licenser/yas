@@ -101,6 +101,15 @@ pub enum Choice {
         rows: u32,
         columns: u32,
     },
+    /// Products in STQ, each matrix with tokens of its own, for each power of two of tokens' rows: of one matrix, or of
+    /// several of which the highest rate is `kind`.
+    StqProducts {
+        launched: Launched,
+        #[serde(rename = "type")]
+        kind: Kind,
+        rows: u32,
+        columns: u32,
+    },
     /// How many tiles of tokens the int8 products of a matrix take over its rows together.
     TileGroups {
         #[serde(rename = "type")]
@@ -414,6 +423,7 @@ impl Choice {
                 Way::TilesInOrder,
             ],
             Self::LongProducts { .. } => &[Way::Tiles, Way::DecodedToF16, Way::DecodedToFp8],
+            Self::StqProducts { .. } => &[Way::Tiles, Way::DecodedToFp8],
             Self::TileGroups { .. } => &[Way::GroupsOf8, Way::GroupsOf2, Way::GroupsOf32],
             Self::PartsOrder { .. } => &[Way::PartsApart, Way::PartsInTurn],
             Self::PromptExperts { .. } => &[

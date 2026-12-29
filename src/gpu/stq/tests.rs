@@ -1,8 +1,8 @@
-use super::{CHUNK, MANY, MOST_PARTS, Picked};
+use super::{CHUNK, DECODED_FROM, FEW, MANY, MOST_PARTS, Picked};
 use crate::backend::TileForm;
 use crate::gpu::fixture::{each_architecture, own_in_fp8};
 use crate::gpu::fp8::tests::{NORMAL, in_fp8, nearest, sharing};
-use crate::gpu::{FEW_TOKENS, Gpu, GpuMatrix, TokenPicks};
+use crate::gpu::{FEW_TOKENS, Gpu, GpuMatrix, Slice, TokenPicks};
 use crate::matrix::Matrix;
 use crate::quant::TURNED;
 use crate::quant::fixture::drawn_stq;
@@ -282,8 +282,8 @@ fn sums_in_f16_are_near_those_in_f32_or_the_same() {
 }
 
 /// In FP8 a piece's sums are those of the values nearest to its weights times 2^15 and to its tokens over the powers of two
-/// that their columns share, in narrow tiles and in wide ones, however the columns are split: tokens of a single 1 tell the
-/// weights.
+/// that their columns share, in narrow tiles and in wide ones, however the columns are split or decoded first: tokens of a
+/// single 1 tell the weights.
 #[test]
 fn sums_in_fp8_are_those_of_the_nearest_weights_and_tokens() {
     for gpu in own_in_fp8() {
@@ -310,13 +310,9 @@ fn sums_in_fp8(gpu: &Gpu) {
         let [tiles, scales] = drawn_stq(1.0, rate, [cols, rows], rng);
         let matrix = Matrix::stq(rate, [cols, rows], &tiles, &scales).unwrap();
         let matrix = gpu.matrix(&matrix).unwrap();
-        let sums = |form| -> Vec<f64> {
-            let kernels = gpu.stq_launches(Some(form)).unwrap();
-            let split = kernels
-                .split(&[(&matrix, (0, cols + others))], shape)
-                .unwrap();
-            let sums = kernels.multiply(&split, &on_gpu, shape, parts).unwrap();
-            let sums = gpu.download(&sums).unwrap();
+        let all = [(&matrix, (0, cols + others))];
+        let added = |sums: &Slice<f32>, parts: usize| -> Vec<f64> {
+            let sums = gpu.download(sums).unwrap();
             let stride = sums.len() / parts;
             (0..stride)
                 .map(|at| {
@@ -326,7 +322,20 @@ fn sums_in_fp8(gpu: &Gpu) {
                 })
                 .collect()
         };
-        let [stored, got] = [TileForm::Words, TileForm::Fp8].map(sums);
+        let [stored, in_pieces] = [TileForm::Words, TileForm::Fp8].map(|form| {
+            let kernels = gpu.stq_launches(Some(form)).unwrap();
+            let split = kernels.split(&all, shape).unwrap();
+            let sums = kernels.multiply(&split, &on_gpu, shape, parts).unwrap();
+            added(&sums, parts)
+        });
+        let decoded = in_fp8_by.experts.is_some().then(|| {
+            let kernels = gpu.stq_launches(None).unwrap();
+            let tokens = (&*on_gpu, cols + others);
+            let sums = kernels
+                .multiply_decoded(in_fp8_by, &all, tokens, shape)
+                .unwrap();
+            added(&sums, 1)
+        });
         // The kernels' sums are of the weights times 2^12.
         let weight = |row: usize, col: usize| nearest(8.0 * stored[col * rows + row]);
         for (t, token) in tokens.chunks(cols).enumerate() {
@@ -342,12 +351,81 @@ fn sums_in_fp8(gpu: &Gpu) {
                     within += (w * v).abs() * scale * if below { 1.0 } else { 3e-5 };
                 }
                 let [want, within] = [want, within].map(|sum| sum / 8.0);
-                let got = got[t * rows + row];
-                assert!(
-                    (got - want).abs() <= within,
-                    "{words} half words, token {t}, row {row}: {got} against {want}"
-                );
+                for (first, got) in [Some(&in_pieces), decoded.as_ref()].into_iter().enumerate() {
+                    let Some(got) = got.map(|got| got[t * rows + row]) else {
+                        continue;
+                    };
+                    assert!(
+                        (got - want).abs() <= within,
+                        "{words} half words, decoded first {first}, token {t}, row {row}: {got} against {want}"
+                    );
+                }
             }
+        }
+    }
+}
+
+/// Matrices of many tokens decoded first beside others of few give each token the sums that its matrix gives in pieces, and
+/// write no row between their tokens.
+#[test]
+fn matrices_decoded_first_keep_to_their_tokens() {
+    let shape @ [rows, cols] = [2 * TURNED, 3 * TURNED];
+    let rng = &mut StdRng::seed_from_u64(7);
+    // Those decoded first end in more tokens than a piece in f32 takes, so each token is rounded to FP8 both ways.
+    let spans = [
+        (0, DECODED_FROM),
+        (66, 5),
+        (75, 3 * TURNED + FEW + 1),
+        (470, 40),
+    ];
+    let count = 510;
+    let tokens: Vec<f16> = (0..count * cols)
+        .map(|_| f16::from_f32(rng.random_range(-1.0..1.0)))
+        .collect();
+    let drawn = [24, 44, 42, 64].map(|words| {
+        let rate = Rate::new(words).unwrap();
+        (rate, drawn_stq(1.0, rate, [cols, rows], rng))
+    });
+    for gpu in own_in_fp8() {
+        let kernels = gpu.fp8().unwrap().expect("products in FP8");
+        if kernels.experts.is_none() {
+            continue;
+        }
+        let on_gpu = gpu.upload(&tokens).unwrap();
+        let matrices = drawn.each_ref().map(|(rate, [tiles, scales])| {
+            let matrix = Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap();
+            gpu.matrix(&matrix).unwrap()
+        });
+        let all: Vec<_> = matrices.iter().zip(spans).collect();
+        let launches = gpu.stq_launches(Some(TileForm::Fp8)).unwrap();
+        let split = launches.split(&all, shape).unwrap();
+        let want = launches.multiply(&split, &on_gpu, shape, 1).unwrap();
+        let got = launches
+            .multiply_decoded(kernels, &all, (&on_gpu, count), shape)
+            .unwrap();
+        let [want, got] = [want, got].map(|sums| gpu.download(&sums).unwrap());
+        for row in 0..count {
+            let [want, got] = [&want, &got].map(|sums| &sums[row * rows..][..rows]);
+            if !spans
+                .iter()
+                .any(|&(first, its)| (first..first + its).contains(&row))
+            {
+                assert!(
+                    got.iter().all(|sum| sum.is_nan()),
+                    "row {row} is no token's"
+                );
+                continue;
+            }
+            let off: f32 = got
+                .iter()
+                .zip(want)
+                .map(|(got, want)| (got - want).powi(2))
+                .sum();
+            let all: f32 = want.iter().map(|want| want.powi(2)).sum();
+            assert!(
+                off.sqrt() < 1e-4 * all.sqrt(),
+                "token {row}: off by {off} of {all}"
+            );
         }
     }
 }

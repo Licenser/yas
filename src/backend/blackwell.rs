@@ -167,6 +167,7 @@ impl Backend for Blackwell {
                     shared: 2 * 128 * (96 + 80),
                     narrow: Some((fp8::FP8_GROUPED_MXFP4_NARROW, 2 * 128 * (32 + 80))),
                 },
+                from_stq: fp8::STQ_TO_MXFP8,
             }),
         })
     }

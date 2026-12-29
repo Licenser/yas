@@ -157,7 +157,8 @@ impl Backend for Ada {
             multiply: matrix::FP8_GEMM,
             shared: DECODED_SHARED,
             stq_many: stq::STQ_MANY_IN_FP8,
-            // TODO: multiply MXFP8 and MXFP4 experts together in FP8, their rows rounded to a power of two each.
+            // TODO: multiply MXFP8 and MXFP4 experts together in FP8, their rows rounded to a power of two each, and
+            // matrices in STQ decoded so.
             experts: None,
         })
     }

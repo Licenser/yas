@@ -1691,6 +1691,8 @@ pub(crate) struct Fp8<K = Entry> {
 pub(crate) struct Fp8Experts<K = Entry> {
     pub(crate) mxfp8: Fp8Tiles<K>,
     pub(crate) mxfp4: Fp8Tiles<K>,
+    /// Decodes matrices in STQ to MXFP8, for the first with tokens that [`Stq::stq_prepare`] prepared.
+    pub(crate) from_stq: K,
 }
 
 /// One of [`Fp8Experts`], with the tokens of its tiles and the bytes of shared memory that a block takes, and where there
@@ -1732,10 +1734,11 @@ impl Fp8 {
                 narrow: narrow.transpose()?,
             })
         };
-        let experts = |Fp8Experts { mxfp8, mxfp4 }| {
+        let experts = |experts: Fp8Experts| {
             Ok(Fp8Experts {
-                mxfp8: tiles(mxfp8)?,
-                mxfp4: tiles(mxfp4)?,
+                mxfp8: tiles(experts.mxfp8)?,
+                mxfp4: tiles(experts.mxfp4)?,
+                from_stq: load(experts.from_stq)?,
             })
         };
         Ok(Fp8 {

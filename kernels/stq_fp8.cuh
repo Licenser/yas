@@ -1,8 +1,12 @@
 // Products of matrices in STQ in 8-bit floats on the tensor cores: weights and prepared tokens each take the nearest value
 // of E4M3, the weights times 2^15 and a token's row, or 32 columns of it, times a power of two of its own.
+//
+// Matrices decoded to MXFP8 before their products derive from Aether's `stq_prompt_mxfp8.cu`, which is Basalt's file,
+// under the MIT licences in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
 
 #pragma once
 
+#include "levels.cuh"
 #include "stq.cuh"
 
 // What the weights are times for E4M3, which holds the largest, 31, and rounds only the least coarser than the others.
@@ -161,6 +165,64 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
         }
     }
 }
+
+// The power of two of the decoded weights, 127 above its exponent: their sums are those of the weights times 4,096.
+constexpr uint8_t STQ_MXFP8_SCALE = 127 - 3;
+
+// Chunk `unit` of the piece's matrix, a warp's 32 rows of 64 columns, as MXFP8 into the `blocks` of the matrix, of `cols`
+// columns: each 32 in the order that stq_put gives tokens'.
+template <Architecture Arch, int SPANS>
+__device__ __forceinline__ void stq_decode(const StqPiece& piece, BlockMxfp8* blocks, int unit, int cols,
+                                           uint4 (&chunk)[64]) {
+    const int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, quads = 2 * piece.words;
+    const int chunks = cols / STQ_CHUNK, first_row = unit / chunks * STQ_ROWS, col = unit % chunks * STQ_CHUNK;
+    const StqLane<SPANS> at(lane, piece.words);
+    const StqCodebook codebook(piece);
+    const uint4* tiles = piece.tiles + static_cast<size_t>(unit) * quads;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        if (lane + 32 * k < quads) {
+            chunk[lane + 32 * k] = tiles[lane + 32 * k];
+        }
+    }
+    __syncwarp();
+    const uint32_t* tile = reinterpret_cast<const uint32_t*>(chunk);
+#pragma unroll
+    for (int k = 0; k < STQ_CHUNK / (2 * STQ_SIDE); ++k) {
+        uint32_t a[2][4];
+        stq_fp8_fragments<Arch>(a, tile, piece.words, at, codebook);
+        tile += 4 * piece.words;
+        const int run = col % 128 / 32 + k;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = first_row + 8 * i + g;
+            BlockMxfp8& block = blocks[static_cast<size_t>(row) * (cols / 128) + col / 128];
+            // Codes start at a multiple of 4 bytes.
+            uint32_t* to = reinterpret_cast<uint32_t*>(block.codes + 32 * run + 8 * t);
+            to[0] = a[i / 2][i % 2];
+            to[1] = a[i / 2][2 + i % 2];
+            if (t == 0) {
+                block.scales[run] = STQ_MXFP8_SCALE;
+            }
+        }
+    }
+}
+
+// Block (8 chunks, piece): the matrix of each of `pieces`, of `rows` rows of `cols` columns, into `out` after the one
+// before.
+#define STQ_TO_MXFP8(Arch)                                                                                             \
+    extern "C" __global__ void __launch_bounds__(256)                                                                  \
+        stq_to_mxfp8(const StqPiece* pieces, BlockMxfp8* out, int rows, int cols) {                                    \
+        __shared__ uint4 chunks[8][64];                                                                                \
+        const StqPiece piece = pieces[blockIdx.y];                                                                     \
+        const int warp = threadIdx.x / 32, unit = blockIdx.x * 8 + warp;                                               \
+        BlockMxfp8* blocks = out + static_cast<size_t>(blockIdx.y) * rows * (cols / 128);                              \
+        if (piece.words <= STQ_NARROW) {                                                                               \
+            stq_decode<Arch, 1>(piece, blocks, unit, cols, chunks[warp]);                                              \
+        } else {                                                                                                       \
+            stq_decode<Arch, 2>(piece, blocks, unit, cols, chunks[warp]);                                              \
+        }                                                                                                              \
+    }
 
 // As STQ_SUMS, for tokens rounded by `half_to_fp8`, whose scales are `Scales`.
 // TODO: time 64 tokens a piece, whose codes take the registers of 32 in f16, on an Ada card.
