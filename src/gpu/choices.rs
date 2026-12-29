@@ -174,6 +174,8 @@ pub enum Choice {
     PickedKeys { keys: u32, of_blocks: bool },
     /// The index keys of compressed groups, a token each, by a matrix.
     IndexKeys { rows: u32, columns: u32 },
+    /// The steps of a few tokens through a delta net's `heads` matrices.
+    DeltaSteps { rows: u32, columns: u32, heads: u32 },
     /// Many tokens' routes by a router.
     ManyRoutes {
         #[serde(rename = "type")]
@@ -462,9 +464,10 @@ impl Choice {
                 Way::Tokens4096,
             ],
             Self::SummedStreams { .. } => &[Way::StepsAhead, Way::StepByStep],
-            Self::LikeliestToken { .. } | Self::PickedKeys { .. } | Self::IndexKeys { .. } => {
-                &[Way::Spread, Way::InCluster]
-            }
+            Self::LikeliestToken { .. }
+            | Self::PickedKeys { .. }
+            | Self::IndexKeys { .. }
+            | Self::DeltaSteps { .. } => &[Way::Spread, Way::InCluster],
             Self::ManyRoutes { .. } => &[Way::FromF16, Way::FromF32],
         }
     }

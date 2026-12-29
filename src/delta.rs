@@ -7,12 +7,12 @@ mod tests;
 
 use crate::backend::{DeltaChunks, DeltaMany, DeltaNet, DeltaWalk};
 use crate::gpu::{
-    Buffer, Bytes, DeviceRepr, Forms, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Queue,
-    Slice, View, int8_row_bytes,
+    Buffer, Bytes, Choice, DeviceRepr, Forms, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig,
+    Queue, Slice, View, Way, int8_row_bytes,
 };
 use crate::products::Written;
 use crate::quant::Rounding;
-use crate::sequence::{Part, Walk};
+use crate::sequence::{Part, STEP, Walk};
 use crate::tokens::TokenCount;
 use half::f16;
 use std::mem;
@@ -352,6 +352,8 @@ pub struct Delta<'g> {
     groups: usize,
     /// Runs a call's tokens in order, a block a value head.
     scan: Function,
+    /// The same for up to [`STEP`] tokens, a cluster of blocks a value head.
+    scan_in_cluster: Option<Function>,
     /// Takes layers' states through the changes of a call's first tokens, a block a value head.
     replay: Function,
     /// Most tokens whose changes a scan takes a state through again before its own.
@@ -434,18 +436,22 @@ impl<'g> Delta<'g> {
             updates,
             ..
         } = sizes;
-        let (net, groups, scan, replay) = match (key_dim, value_dim, updates, rules.gate) {
+        let clustered = gpu.backend().clustered();
+        let net_of = (key_dim, value_dim, updates, rules.gate);
+        let (net, groups, scan, replay, in_cluster) = match net_of {
             (16, 16, 1, OutputGate::Last) => {
                 let (scan, replay) = (scans.delta_scan_16, scans.delta_replay_16);
-                (DeltaNet::Small, 4, scan, replay)
+                (DeltaNet::Small, 4, scan, replay, None)
             }
             (128, 128, 1, OutputGate::Last) => {
                 let (scan, replay) = (scans.delta_scan_128, scans.delta_replay_128);
-                (DeltaNet::Once, 4, scan, replay)
+                let in_cluster = clustered.map(|kernels| kernels.delta_scan_128);
+                (DeltaNet::Once, 4, scan, replay, in_cluster)
             }
             (128, 64, 3, OutputGate::First) => {
                 let (scan, replay) = (scans.delta_scan_128_64_3, scans.delta_replay_128_64_3);
-                (DeltaNet::Thrice, 8, scan, replay)
+                let in_cluster = clustered.map(|kernels| kernels.delta_scan_128_64_3);
+                (DeltaNet::Thrice, 8, scan, replay, in_cluster)
             }
             _ => {
                 return Err(GpuError::Shape(format!(
@@ -469,6 +475,7 @@ impl<'g> Delta<'g> {
             rules,
             groups,
             scan,
+            scan_in_cluster: in_cluster.map(|entry| gpu.function(entry)).transpose()?,
             replay,
             scans_back,
             chunks,
@@ -705,6 +712,26 @@ impl<'g> Delta<'g> {
         }
     }
 
+    /// As [`Self::heads`], a cluster of `blocks` blocks for each matrix.
+    fn heads_in_clusters(&self, blocks: u32) -> LaunchConfig {
+        let heads = self.heads();
+        LaunchConfig {
+            grid_dim: (blocks, heads.grid_dim.0, 1),
+            block_dim: (heads.block_dim.0 / blocks, 1, 1),
+            ..heads
+        }
+    }
+
+    /// How the first scan of `tokens` tokens runs: in clusters where a block a value head leaves
+    /// multiprocessors idle.
+    fn begun(&self, tokens: usize) -> Way {
+        let idle = count(self.sizes.value_heads) < self.gpu.multiprocessors();
+        match &self.scan_in_cluster {
+            Some(_) if idle && tokens <= STEP => Way::InCluster,
+            _ => Way::Spread,
+        }
+    }
+
     /// The tokens of `inputs` a token at a time, the outputs to `y` and in int8 to `rows` where given.
     /// What takes the state back inside them goes to `steps` where given: the new state goes to the
     /// buffers of the one before the last call, and the two trade places. A state that is behind its
@@ -714,14 +741,48 @@ impl<'g> Delta<'g> {
         weights: &DeltaWeights,
         inputs: &Inputs,
         state: &mut DeltaState,
-        mut steps: Option<&mut DeltaSteps>,
+        steps: Option<&mut DeltaSteps>,
         y: &mut Buffer<f32>,
         rows: Option<&mut Buffer<u8>>,
     ) -> Result<(), GpuError> {
         let (sizes, tokens) = (self.sizes, inputs.tokens);
+        let choice = Choice::DeltaSteps {
+            rows: count(sizes.key_dim),
+            columns: count(sizes.value_dim),
+            heads: count(sizes.value_heads),
+        };
+        let clustered = (self.scan_in_cluster.as_ref()).filter(|_| tokens <= STEP);
+        let runs = |way| way == Way::Spread || (way == Way::InCluster && clustered.is_some());
+        let work = |way| {
+            let clustered = clustered.filter(|_| way == Way::InCluster);
+            self.scan_by(clustered, weights, inputs, state, steps, (y, rows))
+        };
+        self.gpu
+            .choose(choice, tokens, self.begun(tokens), runs, work)
+    }
+
+    /// [`Self::scan`] by the kernel `clustered` in clusters of blocks, or by the one with a block a
+    /// value head.
+    fn scan_by(
+        &self,
+        clustered: Option<&Function>,
+        weights: &DeltaWeights,
+        inputs: &Inputs,
+        state: &mut DeltaState,
+        mut steps: Option<&mut DeltaSteps>,
+        (y, rows): (&mut Buffer<f32>, Option<&mut Buffer<u8>>),
+    ) -> Result<(), GpuError> {
+        let (sizes, tokens) = (self.sizes, inputs.tokens);
+        let (mut launch, blocks) = match clustered {
+            Some(function) => {
+                let blocks = self.gpu.cluster(count(sizes.value_dim / INT8_GROUP));
+                let launch = self.gpu.clustered_launcher(function, blocks);
+                (launch, self.heads_in_clusters(blocks))
+            }
+            None => (self.gpu.launcher(&self.scan), self.heads()),
+        };
         let [key_heads, value_heads, tokens_in] =
             [sizes.key_heads, sizes.value_heads, tokens].map(int);
-        let mut launch = self.gpu.launcher(&self.scan);
         for rows in &inputs.rows {
             launch.arg(rows);
         }
@@ -773,9 +834,9 @@ impl<'g> Delta<'g> {
             states * sizes.recurrent() + changed + tokens * (sizes.projected() + sizes.output());
         self.gpu
             .timed(c"delta_scan", floats * size_of::<f32>(), || {
-                // SAFETY: a block reads its head's part of each row of `inputs` and the weights,
-                // and writes its own history, matrix, changes, outputs and their int8 groups.
-                unsafe { launch.launch(self.heads()) }?;
+                // SAFETY: a block, or a cluster, reads its head's part of each row of `inputs` and the
+                // weights, and writes its own history, matrix, changes, outputs and their int8 groups.
+                unsafe { launch.launch(blocks) }?;
                 Ok(())
             })?;
         if let Some(steps) = steps {

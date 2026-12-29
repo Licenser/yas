@@ -10,7 +10,7 @@ use super::{
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
-use crate::kernels::blackwell::{deepseek, fp8, index, rows};
+use crate::kernels::blackwell::{deepseek, delta, fp8, index, rows};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
@@ -106,7 +106,6 @@ impl Backend for Blackwell {
     }
 
     fn delta(&self) -> Delta {
-        // TODO: update a head's state in a cluster of blocks, as Aether's `gdn_window.cu` does.
         self.forms().delta()
     }
 
@@ -185,6 +184,8 @@ impl Backend for Blackwell {
             index_pick: index::INDEX_PICK_IN_CLUSTER,
             candidate_pick: deepseek::CANDIDATE_PICK_IN_CLUSTER,
             index_keys: deepseek::INDEX_KEYS_IN_CLUSTER,
+            delta_scan_128: delta::DELTA_SCAN_IN_CLUSTER_128,
+            delta_scan_128_64_3: delta::DELTA_SCAN_IN_CLUSTER_128_64_3,
         })
     }
 

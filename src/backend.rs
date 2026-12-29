@@ -1687,6 +1687,9 @@ pub(crate) struct Clustered {
     pub(crate) candidate_pick: Entry,
     /// DeepSeek-V4.1's index keys from their latents, with a cluster to each group.
     pub(crate) index_keys: Entry,
+    /// [`Delta::delta_scan_128`] and [`Delta::delta_scan_128_64_3`] with a cluster to each value head.
+    pub(crate) delta_scan_128: Entry,
+    pub(crate) delta_scan_128_64_3: Entry,
 }
 
 /// The kernels that round rows to FP8 and multiply them so.

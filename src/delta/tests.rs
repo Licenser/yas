@@ -3,7 +3,9 @@ use super::{
     Projected, SCANNED_BACK,
 };
 use crate::backend::{DeltaMany, DeltaNet};
-use crate::gpu::{Forms, Gpu, architecture, each_architecture, gpu_of, own_with_stand_ins};
+use crate::gpu::{
+    Forms, Gpu, Way, architecture, each_architecture, gpu_of, own_blackwell, own_with_stand_ins,
+};
 use crate::products::Written;
 use crate::quant::Rounding;
 use crate::sequence::fixture::{Only, only};
@@ -607,6 +609,60 @@ proptest! {
         let ((_, want), (y, got)) = (ran(Forms::FLOATS), ran(Forms::int8(Rounding::Plain)));
         prop_assert!(got == want, "{:?}", sizes);
         prop_assert!(rounded_as_on_its_own(gpu, sizes, &y), "{:?}", sizes);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// A cluster of blocks to each value head gives the bits of a block to each: the outputs, their int8 rows, the
+    /// history and the matrices, whether calls keep their steps and the next one takes them back or not.
+    #[test]
+    fn a_cluster_steps_as_a_block_does(
+        net in prop::sample::select([MODEL, THRICE].as_slice()),
+        calls in prop::collection::vec((1..=STEP, 1..=SCANNED_BACK.0 as usize), 1..4),
+        (keeps, rounds) in any::<(bool, bool)>(),
+        seed: u64,
+    ) {
+        let Some(gpu) = own_blackwell() else { return Ok(()) };
+        let (sizes, rules) = net;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let weights = Weights::drawn(net, &mut rng);
+        let (projected, gates) = inputs(sizes, calls.len() * STEP + 1, &mut rng);
+        let on_gpu = weights.on(gpu);
+        let reads = if rounds { Forms::int8(Rounding::Plain) } else { Forms::FLOATS };
+        let ran = |way| {
+            let mut delta = Delta::new(gpu, sizes, rules).unwrap();
+            delta.scans_back = SCANNED_BACK;
+            if way == Way::Spread {
+                delta.scan_in_cluster = None;
+            }
+            assert_eq!(delta.begun(STEP), way);
+            let (mut state, mut steps) = (state(&delta), delta.steps(STEP).unwrap());
+            let mut at = 0;
+            let mut outputs = Vec::new();
+            for &(tokens, kept) in calls.iter().chain(&[(1, 1)]) {
+                let up = |values: &[f32], width: usize| {
+                    gpu.upload(&values[at * width..(at + tokens) * width]).unwrap()
+                };
+                let (projected, gates) = (up(&projected, sizes.projected()), up(&gates, sizes.gates()));
+                let held = (&mut state.parts_mut().held, keeps.then_some(&mut steps));
+                let rows = Projected::Together(&projected);
+                let y = delta.forward(&on_gpu, rows, &gates, tokens, held, reads).unwrap();
+                assert!(!rounds || rounded_as_on_its_own(gpu, sizes, &y), "{sizes:?}");
+                outputs.push(bits(&gpu.download(y.tokens().floats().unwrap()).unwrap()));
+                let kept = if keeps { kept.min(tokens) } else { tokens };
+                if kept < tokens {
+                    let held = &mut state.parts_mut().held;
+                    delta.go_back([(&mut steps, held)], TokenCount::of(kept)).unwrap();
+                }
+                at += kept;
+            }
+            let held = &state.parts().held;
+            let held = [held.history.on_gpu(), held.recurrent.on_gpu()];
+            (outputs, held.map(|part| bits(&gpu.download(part).unwrap())))
+        };
+        prop_assert!(ran(Way::InCluster) == ran(Way::Spread), "{:?}", sizes);
     }
 }
 

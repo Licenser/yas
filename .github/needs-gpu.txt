@@ -18,6 +18,7 @@ deepseek41::kernels::tests::rows_in_4_bits_attend_as_their_values
 deepseek41::kernels::tests::streams_average_as_on_the_host
 deepseek41::kernels::tests::tokens_attend_as_on_the_host
 deepseek41::rope::tests::a_pass_uploads_each_ropes_table_once
+delta::tests::a_cluster_steps_as_a_block_does
 delta::tests::rows_given_equal_a_rounding_of_their_own
 experts::placement::tests::routers_score_in_bf16_as_in_f32
 experts::places::tests::smaller_experts_from_disk_leave_larger_ones_their_places
