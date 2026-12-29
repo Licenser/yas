@@ -243,6 +243,7 @@ impl<'g> IndexKernels<'g> {
         best: Best,
     ) -> Result<(), GpuError> {
         let Best { k, picks, counts } = best;
+        // TODO: check at the start that the card's tensor cores round as the bound of `index_pick_near` takes them to, at most 2^-23 of the largest value a product, and score in f32 where they do not.
         // TODO: have yas time from which counts it does, once its trials have indexers pick: 2,048 tokens take 7 us longer so at
         // 1,024 keys and 15 us less at 1,280 (A40).
         // TODO: pick by a cluster from these scores too, as from ones in f32: 4 tokens take a block each 95 us at 33,877 keys, and 160 from f32 (A40).
