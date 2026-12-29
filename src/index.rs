@@ -36,11 +36,6 @@ const INDEX_TILE_TOKENS: usize = 32;
 const INDEX_FEW_KEYS: usize = 32;
 const INDEX_FEW_HEADS: usize = 32;
 
-/// The longest pass `index_tiles_few` scores: past a quarter of the tokens `index_tiles` always
-/// multiplies, reading each token's heads apart costs more than the empty rows.
-// TODO: have yas time it, in conversations of more keys than its passes have.
-pub(crate) const INDEX_FEW_TOKENS: usize = INDEX_TILE_TOKENS / 4;
-
 /// The index keys a run of tokens sees: each token those of the groups done by its own token.
 #[derive(Clone, Copy, Debug)]
 pub struct Seen {
@@ -280,7 +275,8 @@ impl<'g> IndexKernels<'g> {
         let [key_count, tokens, start, ratio] = seen.args();
         let stride = int(seen.keys);
         let count = int(heads.count);
-        let few = seen.tokens <= INDEX_FEW_TOKENS && heads.count <= INDEX_FEW_HEADS;
+        let few =
+            seen.tokens <= self.gpu.counts().index_few_tokens && heads.count <= INDEX_FEW_HEADS;
         let (kernel, name, threads, keys_each, tokens_each) = if few {
             // Each token's keys go to blocks of their own while a multiprocessor takes each block.
             let blocks = seen.keys.div_ceil(INDEX_FEW_KEYS);

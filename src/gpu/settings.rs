@@ -5,18 +5,14 @@
 #[cfg(test)]
 mod tests;
 
-use super::picked::{AS_SEVERAL, BLOCKS_BESIDE, FOUR_LANES, FOUR_LANES_MIXED, NARROW, WIDE};
-use super::spread::STAGING_WARPS;
+use super::picked::{AS_SEVERAL, FOUR_LANES, FOUR_LANES_MIXED, NARROW, WIDE};
 use super::{
-    Bytes, Gpu, IN_ORDER_FROM, IN_TURN_PARTS, IN_TURN_ROUNDS, INT8_TOKEN_GROUP, SPLIT_BLOCKS,
-    SPLIT_STEPS, TILED_FROM,
+    Bytes, Gpu, IN_ORDER_FROM, IN_TURN_PARTS, IN_TURN_ROUNDS, INT8_TOKEN_GROUP, SPLIT_STEPS,
 };
-use crate::attention::SPLITS;
 use crate::backend::{
     Backend, DeltaMany, DeltaNet, ExpertsFew, Few, FewBlocks, IndexWide, Levels, Many, ManyRoutes,
     Product, ROW_FORMS, ReadShape, RowForm, TWICE_COLS, WriteReads,
 };
-use crate::index::INDEX_FEW_TOKENS;
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use serde::Serialize;
@@ -413,7 +409,7 @@ fn matrices(backend: &dyn Backend) -> Vec<Values> {
     });
     let share = backend.row_share();
     let parts = Value::Parts {
-        blocks: SPLIT_BLOCKS,
+        blocks: backend.counts().split_blocks,
         columns: SPLIT_STEPS * 128,
     };
     let in_turn = Value::InTurn {
@@ -430,7 +426,9 @@ fn matrices(backend: &dyn Backend) -> Vec<Values> {
         (Setting::MultiplyFloatTilesInFp8WhereAllowed, tiles_in_fp8),
         (
             Setting::MultiplyFloatsInTiles,
-            any(Value::FromProductsAMultiprocessor(TILED_FROM)),
+            any(Value::FromProductsAMultiprocessor(
+                backend.counts().tiled_from,
+            )),
         ),
         (Setting::MultiplyLevelsInF32Tiles, in_order),
         (Setting::SeveralFloatRowsAWarp, warp_rows),
@@ -463,7 +461,7 @@ fn spread(backend: &dyn Backend) -> Vec<Values> {
     let least = if most.is_empty() {
         Vec::new()
     } else {
-        any(Value::Warps(STAGING_WARPS))
+        any(Value::Warps(backend.counts().least_warps.0))
     };
     vec![
         (Setting::MostWarpsOfSpreadRows, most),
@@ -530,7 +528,9 @@ fn picks(backend: &dyn Backend) -> Vec<Values> {
         ),
         (
             Setting::BlocksOfPicksBesideLongerWork,
-            any(Value::UpToBlocksAMultiprocessor(BLOCKS_BESIDE)),
+            any(Value::UpToBlocksAMultiprocessor(
+                backend.counts().blocks_beside,
+            )),
         ),
     ]
 }
@@ -623,7 +623,9 @@ fn routes(backend: &dyn Backend) -> Vec<Values> {
     let block = backend.score_block();
     let (keys, tokens) = (block.keys, block.tokens);
     let few = match backend.index_wide() {
-        IndexWide::Tiles { .. } => any(Value::UpToTokens(TokenCount::of(INDEX_FEW_TOKENS))),
+        IndexWide::Tiles { .. } => any(Value::UpToTokens(TokenCount::of(
+            backend.counts().index_few_tokens,
+        ))),
         IndexWide::Scores => Vec::new(),
     };
     vec![
@@ -657,7 +659,7 @@ fn attention(backend: &dyn Backend) -> Vec<Values> {
     vec![
         (
             Setting::AttendOverSharedRows,
-            any(Value::FromOneMultiprocessorIn(SPLITS)),
+            any(Value::FromOneMultiprocessorIn(backend.counts().splits)),
         ),
         (
             Setting::AttendWithEightHeadsAKey,

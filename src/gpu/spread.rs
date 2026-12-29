@@ -277,16 +277,12 @@ impl Launch {
     }
 }
 
-/// The fewest warps of a block where the most allow them: fewer stage 8 tokens later on the GPUs timed.
-// TODO: have yas time fewer too.
-pub(super) const STAGING_WARPS: u32 = 8;
-
-/// A block's warps for `rows` rows over `blocks` blocks: the fewest in `most`'s rounds that stage the tokens.
-fn even_warps(rows: usize, blocks: u32, most: Warps) -> Warps {
+/// A block's warps for `rows` rows over `blocks` blocks: the fewest in `most`'s rounds, but `least` where it allows them.
+fn even_warps(rows: usize, blocks: u32, [least, most]: [Warps; 2]) -> Warps {
     let each = rows.div_ceil(blocks as usize).max(1);
     let rounds = each.div_ceil(most.0 as usize);
     let even = u32::try_from(each.div_ceil(rounds)).expect("no more than the most");
-    Warps(even.max(STAGING_WARPS.min(most.0)))
+    Warps(even.max(least.0.min(most.0)))
 }
 
 /// The launches that give `pieces` with up to `most_rows` rows staged by a block: one, where it
@@ -586,11 +582,13 @@ impl Gpu {
         launch: impl FnOnce(Warps) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
         let most = self.most_warps(like);
-        let warps =
-            |way: Way| even_warps(rows, self.multiprocessors, way.most_warps().unwrap_or(most));
+        let up_to = |most| {
+            let least = self.counts.least_warps;
+            even_warps(rows, self.multiprocessors, [least, most])
+        };
+        let warps = |way: Way| up_to(way.most_warps().unwrap_or(most));
         if let Some(chosen) = self.chosen_warps() {
-            let most = Warps(chosen.0.min(most.0));
-            return launch(even_warps(rows, self.multiprocessors, most));
+            return launch(up_to(Warps(chosen.0.min(most.0))));
         }
         let begun = Way::of_most_warps(most);
         let choice = Choice::SpreadBlocks {
@@ -721,7 +719,8 @@ impl Gpu {
         let blocks = (self.multiprocessors / groups).max(1);
         let dealt = like.rows() * launch.matrices / launch.groups;
         // TODO: time these warps as `Gpu::in_even_warps` does, by sizes that stay the same whatever is picked.
-        let warps = even.then(|| even_warps(dealt, blocks, self.most_warps(like)));
+        let up_to = || [self.counts.least_warps, self.most_warps(like)];
+        let warps = even.then(|| even_warps(dealt, blocks, up_to()));
         let threads = warps.map_or(THREADS, Warps::threads);
         let config = LaunchConfig {
             grid_dim: (blocks, groups, 1),

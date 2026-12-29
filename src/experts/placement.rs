@@ -35,10 +35,10 @@ pub(crate) enum Cut {
 }
 
 impl Cut {
-    /// `matrix` with its products cut so.
-    fn of(self, mut matrix: GpuMatrix) -> GpuMatrix {
+    /// `matrix` with its products on `gpu` cut so.
+    fn of(self, gpu: &Gpu, mut matrix: GpuMatrix) -> GpuMatrix {
         if self == Self::Columns {
-            matrix.split_columns();
+            matrix.split_columns(gpu);
         }
         matrix
     }
@@ -73,7 +73,7 @@ pub(crate) fn place_routers<'w, 'a: 'w>(
             Matrix::new(NumberFormat::BF16, &dims, halves).expect("the router's shape")
         });
         let copy = gpu.matrix(narrow.as_ref().unwrap_or(&read));
-        *router = Weights::Gpu(gpu, cut.of(copy.map_err(ReadError::Gpu)?));
+        *router = Weights::Gpu(gpu, cut.of(gpu, copy.map_err(ReadError::Gpu)?));
     }
     Ok(())
 }
@@ -104,8 +104,8 @@ pub(crate) fn plan_weights<'w, 'a: 'w>(
         let weights = weights.place_change(gpu)?;
         if let Weights::Made(made) = weights {
             *weights = made.place(gpu)?;
-            if let (Weights::Gpu(_, matrix), Cut::Columns) = (&mut *weights, cut) {
-                matrix.split_columns();
+            if let (Weights::Gpu(gpu, matrix), Cut::Columns) = (&mut *weights, cut) {
+                matrix.split_columns(gpu);
             }
         } else if let Some(matrix) = weights.mapped() {
             planned.push((weights, plan_matrix(plan, gpu, matrix, cut)?));
@@ -133,7 +133,7 @@ fn plan_matrix<'a>(
     let Some(gpu) = gpu else {
         return Ok(plan.memory(matrix));
     };
-    let copy = cut.of(gpu.reserve(&matrix)?);
+    let copy = cut.of(gpu, gpu.reserve(&matrix)?);
     gpu.expect_tiles(Launched::Alone, &copy);
     Ok(plan.gpu_in(gpu, matrix, copy))
 }

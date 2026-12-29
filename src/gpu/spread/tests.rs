@@ -1,7 +1,4 @@
-use super::{
-    FEW, Launch, MOST, Piece, STAGING_WARPS, Sums, even_warps, int8_row_bytes, launches,
-    same_tokens,
-};
+use super::{FEW, Launch, MOST, Piece, Sums, even_warps, int8_row_bytes, launches, same_tokens};
 use crate::backend::Warps;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Backend, Blackwell, Turing};
@@ -107,17 +104,18 @@ proptest! {
         prop_assert_eq!(given, pieces);
     }
 
-    /// Even warps lie between those that stage and the most, and are the fewest for the most's rounds.
+    /// Even warps lie between the least and the most, and are the fewest for the most's rounds.
     #[test]
     fn even_warps_fill_the_fewest_rounds(
         rows in 1..40_000_usize,
         blocks in 1..200_u32,
+        least in 1..=24_u32,
         most in 1..=24_u32,
     ) {
-        let Warps(warps) = even_warps(rows, blocks, Warps(most));
+        let Warps(warps) = even_warps(rows, blocks, [least, most].map(Warps));
         let each = rows.div_ceil(blocks as usize);
         let rounds = |warps: u32| each.div_ceil(warps as usize);
-        let fewest = STAGING_WARPS.min(most);
+        let fewest = least.min(most);
         prop_assert!((fewest..=most).contains(&warps));
         prop_assert_eq!(rounds(warps), rounds(most));
         prop_assert!(warps == fewest || rounds(warps - 1) > rounds(warps));

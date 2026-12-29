@@ -5,10 +5,10 @@ use super::{
     INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile, LANDING, LaunchConfig,
     MATRIX_ALIGN, MOST_MATRICES, Moved, OfKind, Ordinal, Parts, ProductsTo, ROWS_PER_BLOCK,
     Roundings, SPAN_ALIGN, STAGE, Slice, SquaredRows, TILE_COLS, TILE_ROWS, TILE_THREADS,
-    TILED_FROM, TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture,
-    each_architecture, form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn,
-    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
-    roomiest_first, row_form_for, tile_for, tiles_of, token_blocks,
+    TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture,
+    form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn, int8_row_bytes,
+    monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once, roomiest_first,
+    row_form_for, tile_for, tiles_of, token_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -1099,7 +1099,7 @@ proptest! {
         let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
         let whole = gpu.matrix(&matrix).unwrap();
         let mut split = gpu.matrix(&matrix).unwrap();
-        split.split_columns();
+        split.split_columns(gpu);
         prop_assert!(split.column_parts > 1);
         let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let products = |weights: &GpuMatrix, x: &[f32]| {
@@ -1815,7 +1815,7 @@ fn tiles_of_256_tokens_multiply_as_the_tiles_of_128() {
             let kernels = gpu.int8_of(&whole).unwrap();
             let tile = Int8Tile::of(kernels.wide.in_form(TileForm::Words), INT8_WIDE);
             let mut split = gpu.matrix(&matrix).unwrap();
-            split.split_columns();
+            split.split_columns(gpu);
             assert!(split.column_parts > 1);
             let x: Vec<f32> = (0..tokens * cols)
                 .map(|_| rng.random_range(-1.0..1.0))
@@ -1867,7 +1867,7 @@ fn the_forms_of_each_types_tiles_give_the_same_bits() {
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             let whole = gpu.matrix(&matrix).unwrap();
             let mut split = gpu.matrix(&matrix).unwrap();
-            split.split_columns();
+            split.split_columns(gpu);
             assert!(split.column_parts > 1);
             let int8 = gpu.int8_of(&whole).unwrap();
             let x: Vec<f32> = (0..tokens * cols)
@@ -2116,7 +2116,7 @@ fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(11);
     let rows = 130;
     for gpu in each_architecture() {
-        let tokens = (TILED_FROM * gpu.multiprocessors as usize).div_ceil(rows) | 1;
+        let tokens = (gpu.counts.tiled_from * gpu.multiprocessors as usize).div_ceil(rows) | 1;
         for &kind in &KINDS[0] {
             let cols = whole(kind, 96);
             let bytes = drawn(kind, rows, cols, &mut rng);
@@ -2465,7 +2465,7 @@ fn float_tiles_give_way_to_f16_from_the_backends_count_where_allowed() {
                 continue;
             };
             // Rows enough to take tiles a token below the count too.
-            let rows = (TILED_FROM * gpu.multiprocessors as usize).div_ceil(from - 1);
+            let rows = (gpu.counts.tiled_from * gpu.multiprocessors as usize).div_ceil(from - 1);
             let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &dims, &bytes).unwrap();

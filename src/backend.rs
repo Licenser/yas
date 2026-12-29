@@ -166,6 +166,11 @@ pub(crate) trait Backend: Sync {
     /// projection.
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)];
 
+    /// The counts that take the same value on every architecture.
+    fn counts(&self) -> Counts {
+        Counts::default()
+    }
+
     /// The card that the value of `setting` was timed on, for `kind` and in `case` where it depends on those.
     fn timed_on(
         &self,
@@ -173,6 +178,55 @@ pub(crate) trait Backend: Sync {
         kind: Option<WeightType>,
         case: Option<Case>,
     ) -> Option<TimedOn>;
+}
+
+/// The counts at which launches change their kernel or their blocks on every architecture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Counts {
+    /// Products of a row with a token that a multiprocessor makes, a warp a row, in the time a block of the
+    /// tiled kernels takes for a tile, full or not.
+    // TODO: have yas time it where products may differ slightly, as tiles add them in another order.
+    pub(crate) tiled_from: usize,
+    /// The blocks of a tile of tokens that a matrix split by its columns fills: with a chunk's tiles,
+    /// enough to keep each multiprocessor busy.
+    // TODO: time on Turing: 3,072 rows ran 14,183 tokens 12% sooner whole on a 2080 Ti; the parts set a product's bits.
+    // TODO: time row tiles of fewer rows for 9 to 64 tokens: more blocks that keep every float.
+    pub(crate) split_blocks: u32,
+    /// The fewest warps of a block that spreads rows where the most allow them: fewer stage 8 tokens later on the
+    /// GPUs timed.
+    // TODO: have yas time fewer too.
+    pub(crate) least_warps: Warps,
+    /// Blocks of picks a multiprocessor takes beside longer work, one fewer than the kernels' `ROUNDS_AT_ONCE`.
+    // TODO: have yas time it by whole passes, as it shortens the launches beside the picks.
+    pub(crate) blocks_beside: u32,
+    /// The longest pass that scores wide index keys a token at a time: past a quarter of the tokens that a block of
+    /// several multiplies, reading each token's heads apart costs more than the empty rows.
+    // TODO: have yas time it, in conversations of more keys than its passes have.
+    pub(crate) index_few_tokens: usize,
+    /// The parts that a token's rows are split in at most to fill the multiprocessors: where the units
+    /// of `attend_shared` need no more, their fewer rows beat the splits of `attend_groups`.
+    // TODO: have yas time it where products may differ slightly, as parts add up in another order.
+    pub(crate) splits: usize,
+    /// The tiles of floats that each multiprocessor may take before tiles of more tokens go in their place.
+    pub(crate) float_tiles: usize,
+    /// The least tokens of a matrix in STQ that is decoded before its products where some are.
+    // TODO: time other counts on a Blackwell card.
+    pub(crate) stq_decoded_from: usize,
+}
+
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            tiled_from: 1536,
+            split_blocks: 48,
+            least_warps: Warps(8),
+            blocks_beside: 3,
+            index_few_tokens: 8,
+            splits: 3,
+            float_tiles: 1,
+            stq_decoded_from: 64,
+        }
+    }
 }
 
 /// A count of warps, of 32 threads each.

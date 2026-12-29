@@ -70,8 +70,8 @@ pub(crate) use fixture::{
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
-    Backend, BulkRows, Common, Few, Floats, Fp8, Grouped, InOrder, Int8, Levels, Many, Product,
-    ROW_FORMS, RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS, TileForm,
+    Backend, BulkRows, Common, Counts, Few, Floats, Fp8, Grouped, InOrder, Int8, Levels, Many,
+    Product, ROW_FORMS, RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS, TileForm,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -239,11 +239,6 @@ pub(crate) const TILE_COLS: usize = 32;
 /// Bytes a matrix's start aligns to for the tiled kernels' loads.
 const TILE_ALIGN: usize = 16;
 
-/// Products of a row with a token that a multiprocessor makes, a warp a row, in the time a block of the
-/// tiled kernels takes for a tile, full or not.
-// TODO: have yas time it where products may differ slightly, as tiles add them in another order.
-const TILED_FROM: usize = 1536;
-
 /// Threads in a block of the [`InOrder`] kernels.
 const IN_ORDER_THREADS: u32 = 256;
 
@@ -372,12 +367,6 @@ const IN_TURN_ROUNDS: u32 = 6;
 /// Token tiles whose blocks pass over a matrix's row tiles together in a launch of the int8 kernels
 /// of several tokens: those blocks share a tile of the matrix while their tokens stay in the cache.
 const INT8_TOKEN_GROUP: NonZeroU32 = NonZeroU32::new(8).unwrap();
-
-/// The blocks of a tile of tokens that a matrix split by its columns fills: with a chunk's tiles,
-/// enough to keep each multiprocessor busy.
-// TODO: time on Turing: 3,072 rows ran 14,183 tokens 12% sooner whole on a 2080 Ti; the parts set a product's bits.
-// TODO: time row tiles of fewer rows for 9 to 64 tokens: more blocks that keep every float.
-const SPLIT_BLOCKS: u32 = 48;
 
 /// The fewest steps of 128 columns a part of a split matrix takes.
 const SPLIT_STEPS: u32 = 4;
@@ -533,6 +522,8 @@ pub struct Gpu {
     own: OwnKernels,
     /// What it runs for every operation.
     backend: &'static dyn Backend,
+    /// [`Backend::counts`].
+    counts: Counts,
     kernels: Loader,
     /// Bytes of shared memory of a multiprocessor, all of which a block may take.
     spread_shared: usize,
@@ -2021,6 +2012,7 @@ impl Gpu {
             architecture,
             own,
             backend,
+            counts: backend.counts(),
             kernels,
             spread_shared: shared as usize,
             resident_blocks: multiprocessors * BLOCKS_PER_MULTIPROCESSOR,
@@ -2077,10 +2069,10 @@ impl Gpu {
         let multiprocessors = self.multiprocessors as usize;
         // Fewer tiles than multiprocessors take as long as one for each.
         let tiles = tiles_of(TILE_TOKENS[0], rows, tokens);
-        let many = rows * tokens >= TILED_FROM * tiles.max(multiprocessors);
+        let many = rows * tokens >= self.counts.tiled_from * tiles.max(multiprocessors);
         let fits = cols.is_multiple_of(TILE_COLS) && start.is_multiple_of(TILE_ALIGN);
         let floats = (many && fits).then(|| self.floats_of(kind)).flatten()?;
-        let at = tile_for(rows, tokens, multiprocessors);
+        let at = tile_for(rows, tokens, multiprocessors * self.counts.float_tiles);
         Some((&floats.tiled[at], TILE_TOKENS[at]))
     }
 
@@ -3095,7 +3087,7 @@ impl Gpu {
             tokens,
             per_row,
             awaited,
-            aside: self.is_aside().then_some(self.multiprocessors),
+            aside: (self.is_aside()).then_some(self.multiprocessors * self.counts.blocks_beside),
         };
         let of_all = |n: usize| u32::try_from(n).expect("fits in u32");
         let (a_token, runs_of) = (of_all(count / tokens), of_all(runs));
@@ -5170,6 +5162,11 @@ impl Gpu {
         self.backend
     }
 
+    /// The counts at which its launches change their kernel or their blocks.
+    pub(crate) fn counts(&self) -> Counts {
+        self.counts
+    }
+
     /// The kernel of `entry`, loaded onto the GPU.
     pub(crate) fn function(&self, entry: Entry) -> Result<Function, GpuError> {
         self.kernels.function(entry)
@@ -5676,12 +5673,12 @@ fn tiles_of(each: u32, rows: usize, tokens: usize) -> usize {
     rows.div_ceil(TILE_ROWS) * tokens.div_ceil(each as usize)
 }
 
-/// Index in [`TILE_TOKENS`] of the smallest tile whose tiles number at most `multiprocessors`, else of the largest.
+/// Index in [`TILE_TOKENS`] of the smallest tile whose tiles number at most `most`, else of the largest.
 // TODO: time the tiles' sizes on Ada, Blackwell and OpenCL cards: this is timed on an A40 and a 2080 Ti.
 // TODO: have yas time them: a router's 256 tokens by 64 180 us for 188 on a 2080 Ti, `down`'s 192 187 for 146 on an A40.
-fn tile_for(rows: usize, tokens: usize, multiprocessors: usize) -> usize {
+fn tile_for(rows: usize, tokens: usize, most: usize) -> usize {
     (TILE_TOKENS.iter())
-        .rposition(|&each| tiles_of(each, rows, tokens) <= multiprocessors)
+        .rposition(|&each| tiles_of(each, rows, tokens) <= most)
         .unwrap_or(0)
 }
 
@@ -5770,22 +5767,19 @@ fn parts_order(parts: u32, blocks: u32, at_once: u32) -> Parts {
     }
 }
 
-/// The parts that [`GpuMatrix::split_columns`] splits `cols` columns of `rows` rows into. They hang
-/// on the shape alone, so a token's products are the same in any batch.
-fn column_parts(rows: u32, cols: u32) -> u32 {
+/// The parts that [`GpuMatrix::split_columns`] splits `cols` columns of `rows` rows into, to fill `blocks` blocks. They
+/// hang on the shape alone, so a token's products are the same in any batch.
+fn column_parts(blocks: u32, rows: u32, cols: u32) -> u32 {
     let row_tiles = rows.div_ceil(INT8_ROWS);
     let steps = cols / 128;
-    SPLIT_BLOCKS
-        .div_ceil(row_tiles)
-        .min(steps / SPLIT_STEPS)
-        .max(1)
+    blocks.div_ceil(row_tiles).min(steps / SPLIT_STEPS).max(1)
 }
 
 /// The most GPU memory beside its input and output that a token's product takes with a matrix of
 /// `rows` by `cols` whose columns may be split: its input in f16, or the products of each part.
 pub(crate) fn product_bytes(rows: usize, cols: usize) -> usize {
     let size = |count: usize| u32::try_from(count).expect("a matrix's sides fit in u32");
-    let parts = match column_parts(size(rows), size(cols)) {
+    let parts = match column_parts(Counts::default().split_blocks, size(rows), size(cols)) {
         1 => 0,
         parts => parts as usize * rows * size_of::<f32>(),
     };
@@ -5795,8 +5789,10 @@ pub(crate) fn product_bytes(rows: usize, cols: usize) -> usize {
 impl GpuMatrix {
     /// Lets the products of several tokens split its columns into parts, summed after, where its
     /// rows alone leave too few blocks to keep the GPU busy.
-    pub(crate) fn split_columns(&mut self) {
-        self.column_parts = column_parts(self.rows.unsigned_abs(), self.cols.unsigned_abs());
+    pub(crate) fn split_columns(&mut self, gpu: &Gpu) {
+        let blocks = gpu.counts.split_blocks;
+        self.column_parts =
+            column_parts(blocks, self.rows.unsigned_abs(), self.cols.unsigned_abs());
     }
 
     /// Its first `rows` rows, a matrix in its memory.

@@ -449,7 +449,7 @@ impl<'a> Reader<'_, 'a> {
             (name("ssm_alpha.weight"), heads),
         ];
         let mut gates = (self.tensors).joined(dim, &parts, |matrix| self.gpu.matrix(matrix))??;
-        gates.split_columns();
+        gates.split_columns(self.gpu);
         let [(beta, _), (alpha, _)] = &parts;
         let held = [(&**beta, 0..betas), (&**alpha, betas..betas + heads)];
         let gates = (self.tensors).changed(Weights::Gpu(self.gpu, gates), &held)?;

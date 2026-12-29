@@ -67,11 +67,6 @@ struct SharedBlocks {
     per: usize,
 }
 
-/// The parts that a token's rows are split in at most to fill the multiprocessors: where the units
-/// of `attend_shared` need no more, their fewer rows beat the splits of `attend_groups`.
-// TODO: have yas time it where products may differ slightly, as parts add up in another order.
-pub(crate) const SPLITS: usize = 3;
-
 /// The most tokens of a unit, a bit each in an entry of its list.
 const SHARED_TOKENS: usize = 8;
 
@@ -696,7 +691,7 @@ impl<'g> AttentionKernels<'g> {
         let processors = self.gpu.multiprocessors() as usize;
         if let Some(Picks::Mask(mask)) = picked
             && let Some(per) = Self::unit(heads.queries / heads.keys)
-            && tokens.div_ceil(per) * heads.keys * SPLITS >= processors
+            && tokens.div_ceil(per) * heads.keys * self.gpu.counts().splits >= processors
         {
             let shared = self.share_blocks(mask, tokens, start, per)?;
             let halves = reads == Forms::HALVES;

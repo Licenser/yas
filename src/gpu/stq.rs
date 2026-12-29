@@ -41,10 +41,6 @@ const ROW_VALUES: usize = 1024;
 const BUSY: usize = 16;
 pub(super) const BUSY_MANY: usize = 10;
 
-/// The least tokens of a matrix that is decoded before its products where some are.
-// TODO: time other counts on a Blackwell card.
-const DECODED_FROM: usize = 64;
-
 /// The bytes of the matrices decoded at once, but for one larger than that.
 const DECODED_AT_ONCE: Bytes = Bytes::mib(64);
 
@@ -546,7 +542,8 @@ impl<'g> StqKernels<'g> {
             let parts = parts.unwrap_or_else(|| self.parts(split.count() * rows / ROWS, cols));
             Ok((self.multiply(split, tokens, shape, parts)?, parts))
         };
-        let chosen = parts.is_none() && self.form.is_none() && matrices.iter().any(is_long);
+        let chosen =
+            parts.is_none() && self.form.is_none() && matrices.iter().any(|m| self.is_long(m));
         let kernels = if chosen { self.gpu.fp8()? } else { None };
         let decodes = kernels.filter(|kernels| kernels.experts.is_some());
         let (Some(kernels), Some(rate)) = (decodes, split.all().map(|pieces| pieces.rate).max())
@@ -590,7 +587,8 @@ impl<'g> StqKernels<'g> {
         let experts = (kernels.experts.as_ref()).expect("kernels of experts in FP8");
         // SAFETY: the launches write the rows of each matrix's tokens, and no work reads another row.
         let mut sums = unsafe { self.gpu.unwritten::<f32>(count * rows) }?;
-        let (long, short): (Vec<Spanned>, Vec<Spanned>) = matrices.iter().partition(|m| is_long(m));
+        let (long, short): (Vec<Spanned>, Vec<Spanned>) =
+            matrices.iter().partition(|m| self.is_long(m));
         self.multiply_into(&self.split(&short, shape)?, tokens, shape, (1, &mut sums))?;
         let rounded = Fp8Rows::of_halves(self.gpu, kernels, tokens, cols)?;
         let bytes = decoded_bytes(shape);
@@ -864,6 +862,11 @@ impl<'g> StqKernels<'g> {
         }
     }
 
+    /// Whether a matrix has as many tokens as one that is decoded first.
+    fn is_long(&self, &(_, (_, tokens)): &Spanned) -> bool {
+        tokens >= self.gpu.counts().stq_decoded_from
+    }
+
     /// The parts that `cols` columns are split into where a part each would give `blocks` blocks.
     fn parts(&self, blocks: usize, cols: usize) -> usize {
         let busy = self.gpu.multiprocessors() as usize * BUSY;
@@ -937,11 +940,6 @@ impl<'g> StqKernels<'g> {
 const fn decoded_bytes([rows, cols]: [usize; 2]) -> usize {
     let layout = NumberFormat::MXFP8.layout();
     rows * cols / layout.block * layout.bytes
-}
-
-/// Whether a matrix has as many tokens as one that is decoded first.
-const fn is_long(&(_, (_, tokens)): &Spanned) -> bool {
-    tokens >= DECODED_FROM
 }
 
 impl Piece {

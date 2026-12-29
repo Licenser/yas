@@ -1,5 +1,5 @@
-use super::{CHUNK, DECODED_FROM, FEW, MANY, MOST_PARTS, Picked};
-use crate::backend::TileForm;
+use super::{CHUNK, FEW, MANY, MOST_PARTS, Picked};
+use crate::backend::{Counts, TileForm};
 use crate::gpu::fixture::{each_architecture, own_in_fp8};
 use crate::gpu::fp8::tests::{NORMAL, in_fp8, nearest, sharing};
 use crate::gpu::{FEW_TOKENS, Gpu, GpuMatrix, Slice, TokenPicks};
@@ -371,9 +371,10 @@ fn sums_in_fp8(gpu: &Gpu) {
 fn matrices_decoded_first_keep_to_their_tokens() {
     let shape @ [rows, cols] = [2 * TURNED, 3 * TURNED];
     let rng = &mut StdRng::seed_from_u64(7);
+    let decoded_from = Counts::default().stq_decoded_from;
     // Those decoded first end in more tokens than a piece in f32 takes, so each token is rounded to FP8 both ways.
     let spans = [
-        (0, DECODED_FROM),
+        (0, decoded_from),
         (66, 5),
         (75, 3 * TURNED + FEW + 1),
         (470, 40),

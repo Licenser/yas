@@ -522,7 +522,7 @@ impl<'a> Model<'a> {
             Weights::Mapped(tensors.matrix(whole, cols, rows)?)
         } else {
             let mut matrix = tensors.joined(cols, parts, |matrix| gpu.matrix(matrix))??;
-            matrix.split_columns();
+            matrix.split_columns(gpu);
             Weights::Gpu(gpu, matrix)
         };
         let held = [(whole, 0..rows), (first, 0..*above), (second, *above..rows)];

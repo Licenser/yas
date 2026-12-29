@@ -33,10 +33,6 @@ const ADDRESS: usize = size_of::<u64>();
 /// Warps of a block of the few-bit types' kernels of one token, the kernels' `Levels::ROWS`.
 const WARPS: usize = 8;
 
-/// Blocks of picks a multiprocessor takes beside longer work, one fewer than the kernels' `ROUNDS_AT_ONCE`.
-// TODO: have yas time it by whole passes, as it shortens the launches beside the picks.
-pub(super) const BLOCKS_BESIDE: u32 = 3;
-
 /// Columns from which a row takes a warp several steps; timed at 4096, 5120 and 7168.
 pub(super) const WIDE: usize = 4096;
 
@@ -62,7 +58,7 @@ pub(super) struct Picked {
     pub(super) per_row: usize,
     /// Whether the picks' next products wait for these, as an expert's downs do for its ups.
     pub(super) awaited: bool,
-    /// The GPU's multiprocessors, where longer work runs beside the picks.
+    /// The most blocks that the picks take at once, where longer work runs beside them.
     pub(super) aside: Option<u32>,
 }
 
@@ -259,13 +255,13 @@ impl Picked {
     // TODO: time several for 2 to 4 tokens' downs: a layer 2.1 us less at 2, 10 at 4 on an A40, 3.4 to 3.9 at 2 on an RTX 2080 Ti.
     fn rounds(self) -> u32 {
         let last = self.tokens == 1 && !self.awaited;
-        let Some(multiprocessors) = self.aside.filter(|_| last) else {
+        let Some(most) = self.aside.filter(|_| last) else {
             return 1;
         };
         let blocks = (self.rows).div_ceil(WARPS * 32 / single_lanes(self.cols));
         let [blocks, picks] =
             [blocks, self.runs * self.count].map(|n| u32::try_from(n).expect("fits in u32"));
-        rounds_of(blocks, picks, multiprocessors * BLOCKS_BESIDE)
+        rounds_of(blocks, picks, most)
     }
 
     /// Whether the spread kernels outran the others at as many columns on the cards timed.

@@ -1,7 +1,7 @@
 use super::{Kind, Packing, Picked, PickedBy, PickedReads, SHARING, rounds_of};
-use crate::backend::PickedTokens;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Product, Turing};
+use crate::backend::{Counts, PickedTokens};
 use crate::gpu::Choice;
 use crate::gpu::Kind::Rows;
 use crate::gpu::in_turn;
@@ -229,7 +229,7 @@ fn each_card_takes_its_own_forms() {
 #[test]
 fn last_picks_leave_room_for_longer_work_beside_them() {
     let aside = |multiprocessors, picked| Picked {
-        aside: Some(multiprocessors),
+        aside: Some(multiprocessors * Counts::default().blocks_beside),
         ..picked
     };
     let awaited = Picked {
