@@ -1,7 +1,8 @@
 //! Which way a few tokens' streams are read, after the write that waits for the read where one does.
 
 use super::{Kernels, PERSIST_TOKENS, Persistent, Projections, ReadShape, Sharing, TWO_TOKENS};
-use crate::gpu::{Begun, Choice, GpuError, GpuMatrix, Way, Written};
+use crate::backend::ClusterReads;
+use crate::gpu::{Begun, Choice, Function, GpuError, GpuMatrix, Way, Written};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 
@@ -47,9 +48,9 @@ pub(super) const fn sharing(way: Way) -> Option<Sharing> {
     }
 }
 
-/// Whether a read goes in one launch in `way`, its route after it.
+/// Whether a read goes in `way` in one launch, or in the two of a read in clusters, its route after it.
 pub(crate) const fn is_at_once(way: Way) -> bool {
-    sharing(way).is_some()
+    sharing(way).is_some() || matches!(way, Way::InCluster)
 }
 
 impl Kernels<'_> {
@@ -88,13 +89,29 @@ impl Kernels<'_> {
         })
     }
 
+    /// The kernels that read streams as `reading` says in clusters, with their write, where there are some.
+    pub(super) fn in_clusters(&self, reading: Reading) -> Option<&ClusterReads<Function>> {
+        let Reading {
+            shape, up, write, ..
+        } = reading;
+        let held =
+            (self.cluster_reads.iter()).find(|(read, kind, _)| (*read, *kind) == (shape, up));
+        held.map(|(.., reads)| reads)
+            .filter(|reads| !matches!(write, Some(Written::Parts(picks)) if picks != reads.picks))
+    }
+
     /// Whether `tokens` tokens' streams can be read through `by` as `reading` says in `way`, but for [`Way::Routed`].
     fn reads_in(&self, by: Projections, reading: Reading, tokens: usize, way: Way) -> bool {
-        match sharing(way) {
-            Some(sharing) => {
+        match (way, sharing(way)) {
+            (_, Some(sharing)) => {
                 (self.at_once(reading, tokens, sharing)).is_some_and(|read| self.persists(by, read))
             }
-            None => way == Way::Apart,
+            (Way::InCluster, None) => {
+                tokens <= PERSIST_TOKENS
+                    && self.in_clusters(reading).is_some()
+                    && self.multiplies(by, reading.shape)
+            }
+            _ => way == Way::Apart,
         }
     }
 
@@ -108,7 +125,7 @@ impl Kernels<'_> {
     /// after the read: the one that the backend names, or else one that there is a kernel for.
     pub(super) fn begun_way(&self, by: Projections, reading: Reading, tokens: usize) -> Way {
         let named = self.named_way(reading, TokenCount::of(tokens));
-        let ways = [named, Way::ByRows, Way::ByColumns];
+        let ways = [named, Way::ByRows, Way::ByColumns, Way::InCluster];
         (ways.into_iter())
             .find(|&way| self.reads_in(by, reading, tokens, way))
             .unwrap_or(Way::Apart)

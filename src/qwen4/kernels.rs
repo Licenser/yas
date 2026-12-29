@@ -5,7 +5,7 @@ mod tests;
 mod ways;
 
 use crate::attention::{AttentionKernels, GROUP_DIM, MOST_HEAD};
-use crate::backend::{ManyReads, Qwen4, ReadShape, Reads, WriteReads};
+use crate::backend::{ClusterReads, ManyReads, Qwen4, ReadShape, Reads, WriteReads};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{
     self, Buffer, Choice, Formed, Forms, Function, Gpu, GpuError, GpuMatrix, INT8_GROUP,
@@ -39,6 +39,8 @@ pub struct Kernels<'g> {
     reads: Vec<(ReadShape, WeightType, Reads<Function>)>,
     /// The same that add a write to the streams first.
     write_reads: Vec<(ReadShape, WeightType, WriteReads<Function>)>,
+    /// The reads in clusters of blocks, where the GPU has them.
+    cluster_reads: Vec<(ReadShape, WeightType, ClusterReads<Function>)>,
     /// The reads of many tokens in f16, by how many streams a token has.
     many: Vec<ManyReads<Function>>,
     /// The persistent read's barrier count, left as the next launch reads it, a word its warming
@@ -84,6 +86,8 @@ const COLUMN_WARPS: usize = 16;
 const COLUMN_BLOCKS: usize = 64;
 const LOW_COPIES: usize = 4;
 const LANE_SUMS: usize = 32 * 32;
+/// Rows of the down projection that a cluster of a read takes: the kernels' `CLUSTER_ROWS`.
+const CLUSTER_ROWS: usize = 8;
 /// The warps of the blocks `norm_rows` sums a stream in: the kernels' `NORM_WARPS`.
 const NORM_WARPS: usize = THREADS as usize / 32;
 
@@ -468,6 +472,10 @@ impl<'g> Kernels<'g> {
         let write_reads = (gpu.backend().write_reads().iter())
             .map(|(shape, up, reads)| Ok((*shape, *up, reads.load(|entry| gpu.function(entry))?)))
             .collect::<Result<_, GpuError>>()?;
+        let clustered = gpu.backend().clustered();
+        let cluster_reads = (clustered.iter().flat_map(|kernels| kernels.stream_reads))
+            .map(|(shape, up, reads)| Ok((*shape, *up, reads.load(|entry| gpu.function(entry))?)))
+            .collect::<Result<_, GpuError>>()?;
         let many = (gpu.backend().many_reads().iter()).map(|many| {
             Ok(ManyReads {
                 copies: many.copies,
@@ -489,6 +497,7 @@ impl<'g> Kernels<'g> {
             attention: AttentionKernels::new(gpu)?,
             reads,
             write_reads,
+            cluster_reads,
             functions,
             arrived: gpu.lasting_zeros(GAVE_UP + 1)?,
             unchecked: AtomicBool::new(false),
@@ -1074,7 +1083,7 @@ impl<'g> Kernels<'g> {
         held.map(|(.., reads)| reads)
     }
 
-    /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of the kernels
+    /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch or in clusters, the bits of the kernels
     /// of each step, after the write that waits for the read as [`Kernels::hyper_write`] or
     /// [`Kernels::hyper_write_parts`] adds it, which goes as [`Kernels::begin_read`] began it in `way`.
     ///
@@ -1115,6 +1124,12 @@ impl<'g> Kernels<'g> {
             router: None,
         };
         let reading = Reading::of(by, dim, copies, with).expect("projections in rows");
+        if way == Way::InCluster {
+            let read = self
+                .in_clusters(reading)
+                .expect("kernels for the shape and types");
+            return self.read_in_clusters(read, reading.shape, streams, norm, by, eps, rows);
+        }
         let read = ways::sharing(way).and_then(|sharing| self.at_once(reading, tokens, sharing));
         let read = read.expect("a kernel for the shape, types and tokens");
         self.read_by(read, streams, norm, by, eps, rows)
@@ -1215,6 +1230,125 @@ impl<'g> Kernels<'g> {
             mixed,
             projected,
             injected,
+        })
+    }
+
+    /// [`Kernels::hyper_read_persistent`] by the kernels `read` in two launches, the first with a cluster of blocks to
+    /// every [`CLUSTER_ROWS`] rows of the down projection and as many tokens as the cluster has blocks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the streams' shape, weights and outputs"
+    )]
+    fn read_in_clusters(
+        &self,
+        read: &ClusterReads<Function>,
+        shape: ReadShape,
+        streams: Source,
+        norm: &Slice<f32>,
+        by: Projections,
+        eps: f32,
+        mut rows: Option<&mut Slice<u8>>,
+    ) -> Result<HyperRead, GpuError> {
+        assert!(self.multiplies(by, shape), "matrices of the read's shape");
+        let ReadShape {
+            copies, dim, rank, ..
+        } = shape;
+        let (width, down_rows) = (copies * dim, by.down.rows());
+        assert_eq!(norm.len(), width, "a weight a value");
+        assert!(streams.len().is_multiple_of(width), "whole tokens");
+        let tokens = streams.len() / width;
+        assert!((1..=PERSIST_TOKENS).contains(&tokens), "a few tokens");
+        if let Some(rows) = rows.as_deref_mut() {
+            int8_rows(rows, tokens * dim, dim);
+        }
+        let write = match &streams {
+            Source::Settled(_) => None,
+            Source::Writing(_, write) => Some(*write),
+        };
+        let write = write.map(|write| WriteArgs::of(&write, tokens, dim, copies));
+        let (written, write_sizes) = write.map_or(([None; 4], [0; 2]), |w| (w.rows, w.sizes));
+        // SAFETY: the kernels write each value before they read it.
+        let (mut projected, mut factors, mut mixed) = unsafe {
+            (
+                self.gpu.unwritten::<f32>(tokens * down_rows)?,
+                self.gpu.unwritten::<f32>(tokens * copies)?,
+                self.gpu.unwritten::<f32>(tokens * dim)?,
+            )
+        };
+        let weights = [by.down.bytes(), by.up.bytes()];
+        let [rows_in, tokens_in] = [down_rows, tokens].map(int);
+        let null: u64 = 0;
+        let count = |n: usize| u32::try_from(n).expect("a launch's sizes fit in u32");
+
+        let blocks = self.gpu.cluster(count(copies));
+        let mut launch = self.gpu.clustered_launcher(&read.down, blocks);
+        match &streams {
+            Source::Settled(streams) => launch.arg(*streams),
+            Source::Writing(streams, _) => launch.arg(&**streams),
+        };
+        launch.arg(norm).arg(&weights[0]);
+        launch.arg(&mut projected).arg(&mut factors);
+        launch.arg(&rows_in).arg(&eps).arg(&tokens_in);
+        for rows in written {
+            match rows {
+                Some(rows) => launch.arg(rows),
+                None => launch.arg(&null),
+            };
+        }
+        for size in &write_sizes {
+            launch.arg(size);
+        }
+        let row_groups = count(down_rows.div_ceil(CLUSTER_ROWS));
+        let config = LaunchConfig {
+            grid_dim: (blocks, row_groups, count(tokens).div_ceil(blocks)),
+            block_dim: (count(CLUSTER_ROWS * dim / 64), 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let bytes = weights[0].len();
+        self.gpu.timed(c"hyper_down_in_cluster", bytes, || {
+            // SAFETY: a cluster reads its tokens' streams and write and its rows of the matrix, and writes these rows'
+            // products, and those of the first rows the tokens' factors.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+
+        let mut launch = self.gpu.launcher(&read.mix);
+        match streams {
+            Source::Settled(streams) => launch.arg(streams),
+            Source::Writing(streams, _) => launch.arg(streams),
+        };
+        launch.arg(norm).arg(&weights[1]);
+        launch.arg(&projected).arg(&factors).arg(&mut mixed);
+        match rows {
+            Some(rows) => launch.arg(rows),
+            None => launch.arg(&null),
+        };
+        launch.arg(&rows_in).arg(&tokens_in);
+        for rows in written {
+            match rows {
+                Some(rows) => launch.arg(rows),
+                None => launch.arg(&null),
+            };
+        }
+        for size in &write_sizes {
+            launch.arg(size);
+        }
+        let config = LaunchConfig {
+            grid_dim: (count(dim / 32), 1, 1),
+            block_dim: (count(32 * copies * (rank / 64)), 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let bytes = weights[1].len();
+        self.gpu.timed(c"hyper_mix_few", bytes, || {
+            // SAFETY: a block reads its columns' rows of the matrix and the tokens' projections and factors, and adds
+            // the write to its columns of the streams, which it alone reads then, and writes those of the mixes.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(HyperRead {
+            mixed,
+            projected,
+            injected: None,
         })
     }
 

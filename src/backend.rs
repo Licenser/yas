@@ -715,6 +715,32 @@ impl WriteReads {
     }
 }
 
+/// The kernels that read up to 8 tokens of `Qwen4`'s streams through projections of one shape and pair of types in
+/// two launches, with the write that waits for the read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClusterReads<K = Entry> {
+    /// The norms and the down projection, with a cluster to every 8 rows.
+    pub(crate) down: K,
+    /// The write, and the mix through the up projection.
+    pub(crate) mix: K,
+    /// The picked experts a token of an output that comes in parts.
+    pub(crate) picks: usize,
+}
+
+impl ClusterReads {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(
+        self,
+        load: impl Fn(Entry) -> Result<L, E>,
+    ) -> Result<ClusterReads<L>, E> {
+        Ok(ClusterReads {
+            down: load(self.down)?,
+            mix: load(self.mix)?,
+            picks: self.picks,
+        })
+    }
+}
+
 /// The kernels of [`Reads`] that route their tokens: a single one by the type of the router, and a few.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RoutedReads<K = Entry> {
@@ -1690,6 +1716,8 @@ pub(crate) struct Clustered {
     /// [`Delta::delta_scan_128`] and [`Delta::delta_scan_128_64_3`] with a cluster to each value head.
     pub(crate) delta_scan_128: Entry,
     pub(crate) delta_scan_128_64_3: Entry,
+    /// [`Reads`] and [`WriteReads`] in two launches, by shape and type of up projection.
+    pub(crate) stream_reads: &'static [(ReadShape, WeightType, ClusterReads)],
 }
 
 /// The kernels that round rows to FP8 and multiply them so.

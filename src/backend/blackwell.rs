@@ -3,17 +3,65 @@
 
 use super::ampere::{DECODED_SHARED, OnBlackwell};
 use super::{
-    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Clustered, Common,
-    DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Fp8Experts, Fp8Tiles, Index, IndexWide,
-    ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled,
-    ScoreBlock, Stq, Vision, Warps, WriteReads,
+    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, ClusterReads, Clustered,
+    Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Fp8Experts, Fp8Tiles, Index,
+    IndexWide, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare,
+    Rows, Scaled, ScoreBlock, Stq, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
-use crate::kernels::blackwell::{deepseek, delta, fp8, index, rows};
+use crate::kernels::blackwell::{deepseek, delta, fp8, index, qwen4, rows};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
+
+/// The row of [`Clustered::stream_reads`] of 4 streams of `dim` values through a bottleneck of `rank`, by a down
+/// projection of `down` and an up projection of `up`, after outputs of `picks` picked experts a token.
+const fn stream_reads(
+    (down, down_by): (WeightType, Entry),
+    (up, mix): (WeightType, Entry),
+    (dim, rank): (usize, usize),
+    picks: usize,
+) -> (ReadShape, WeightType, ClusterReads) {
+    let shape = ReadShape {
+        down,
+        copies: 4,
+        dim,
+        rank,
+        apart: false,
+    };
+    let kernels = ClusterReads {
+        down: down_by,
+        mix,
+        picks,
+    };
+    (shape, up, kernels)
+}
+
+// TODO: injections by a matrix of their own, bf16 matrices, and Q5_K projections in clusters too.
+const STREAM_READS: &[(ReadShape, WeightType, ClusterReads)] = {
+    use WeightType::{Q4_K, Q6_K, Q8_0};
+    const Q8_DOWN: (WeightType, Entry) = (Q8_0, qwen4::HYPER_DOWN_IN_CLUSTER_Q8_0_4_2048);
+    const Q6_DOWN: (WeightType, Entry) = (Q6_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q6_K_4_2048);
+    const Q4_DOWN: (WeightType, Entry) = (Q4_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q4_K_4_2048);
+    const Q8_UP: (WeightType, Entry) = (Q8_0, qwen4::HYPER_MIX_FEW_Q8_0_4_2048_256);
+    const Q6_UP: (WeightType, Entry) = (Q6_K, qwen4::HYPER_MIX_FEW_Q6_K_4_2048_256);
+    const Q4_UP: (WeightType, Entry) = (Q4_K, qwen4::HYPER_MIX_FEW_Q4_K_4_2048_256);
+    &[
+        stream_reads(Q8_DOWN, Q8_UP, (2048, 256), 8),
+        stream_reads(Q8_DOWN, Q6_UP, (2048, 256), 8),
+        stream_reads(Q8_DOWN, Q4_UP, (2048, 256), 8),
+        stream_reads(Q6_DOWN, Q6_UP, (2048, 256), 8),
+        stream_reads(Q6_DOWN, Q4_UP, (2048, 256), 8),
+        stream_reads(Q4_DOWN, Q4_UP, (2048, 256), 8),
+        stream_reads(
+            (Q8_0, qwen4::HYPER_DOWN_IN_CLUSTER_Q8_0_4_2560),
+            (Q8_0, qwen4::HYPER_MIX_FEW_Q8_0_4_2560_320),
+            (2560, 320),
+            10,
+        ),
+    ]
+};
 
 /// The backend of a Blackwell card.
 pub(crate) struct Blackwell {
@@ -186,6 +234,7 @@ impl Backend for Blackwell {
             index_keys: deepseek::INDEX_KEYS_IN_CLUSTER,
             delta_scan_128: delta::DELTA_SCAN_IN_CLUSTER_128,
             delta_scan_128_64_3: delta::DELTA_SCAN_IN_CLUSTER_128_64_3,
+            stream_reads: STREAM_READS,
         })
     }
 
@@ -206,7 +255,6 @@ impl Backend for Blackwell {
     }
 
     fn reads(&self) -> &'static [(ReadShape, WeightType, Reads)] {
-        // TODO: read a stream a block in a cluster of blocks, as Aether's `hc8_gr.cu` does.
         self.forms().reads()
     }
 

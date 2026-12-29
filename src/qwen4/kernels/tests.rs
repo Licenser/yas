@@ -10,7 +10,7 @@ use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 use crate::gpu::{Architecture, GpuError, LaunchConfig};
 use crate::gpu::{
     Buffer, Each, Forms, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, Way, architecture,
-    int8_row_bytes, opened, spreads_all,
+    int8_row_bytes, opened, own_blackwell, spreads_all,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -31,6 +31,10 @@ use std::sync::atomic::Ordering;
 /// The kernels on a GPU of each architecture.
 static KERNELS: LazyLock<Each<Kernels<'static>>> =
     LazyLock::new(|| Each::new(|gpu| Kernels::new(gpu).unwrap()));
+
+/// The kernels on the GPU of [`own_blackwell`].
+static IN_CLUSTERS: LazyLock<Option<Kernels<'static>>> =
+    LazyLock::new(|| own_blackwell().map(|gpu| Kernels::new(gpu).unwrap()));
 
 /// Those of GPUs that no other test launches on, for one that times launches.
 static OWN: LazyLock<Vec<Kernels<'static>>> = LazyLock::new(|| {
@@ -774,6 +778,71 @@ proptest! {
         let got = read(joined, waiting, tokens);
         prop_assert!(bits_of(gpu, &together) == bits_of(gpu, &apart), "streams of {tokens}");
         prop_assert!(got == want, "a read of {tokens}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// A read in clusters leaves the streams, and gives the projections, the mixes and their int8 rows, with the bits
+    /// of the write that waits for it, if any, and then the read in one launch.
+    #[test]
+    fn a_cluster_reads_streams_as_one_launch_does(
+        read in any::<prop::sample::Index>(),
+        tokens in 1..=PERSIST_TOKENS,
+        (writes, in_parts) in any::<(bool, bool)>(),
+        injects in any::<bool>(),
+        rank in prop_oneof![Just(0_usize), Just(64)],
+        seed in any::<u64>(),
+    ) {
+        let Some(kernels) = &*IN_CLUSTERS else { return Ok(()) };
+        let gpu = kernels.gpu;
+        let (shape, up, reads) = read.get(&kernels.cluster_reads);
+        let ReadShape { copies, dim, .. } = *shape;
+        let (width, rows) = (copies * dim, shape.rank + if injects { copies } else { 0 });
+        if !runs_at_once(kernels, *shape, rows) {
+            return Ok(());
+        }
+        let down = drawn_to_size(gpu, shape.down.format(), rows, width, seed);
+        let up = drawn_to_size(gpu, up.format(), width, shape.rank, seed ^ 1);
+        let sent = |n: u64, len, size| gpu.upload(&values(seed ^ n, len, size)).unwrap();
+        let weight = sent(3, width, 1.5);
+        let (out, projected) = (sent(4, tokens * dim, 2.0), sent(5, tokens * (rank + copies), 4.0));
+        let gates = sent(6, tokens, 1.0);
+        let picked = in_parts.then(|| sent(7, tokens * reads.picks * dim, 1.0));
+        let parts = picked.as_ref().map(|picked| MoeParts { shared: &out, gates: SharedGates::Made(&gates), picked });
+        let read = |streams: Source, way| {
+            let mut rows = int8_rows(gpu, tokens * dim, dim);
+            let read = kernels
+                .hyper_read_persistent(
+                    streams, &weight, through(&down, &up), dim, copies, 1e-6, Some(&mut *rows), way,
+                )
+                .unwrap();
+            (bits_of(gpu, &read.projected), bits_of(gpu, &read.mixed), gpu.download(&rows).unwrap())
+        };
+
+        let mut apart = sent(8, tokens * width, 3.0);
+        if writes {
+            match &parts {
+                Some(parts) => kernels.hyper_write_parts(&mut apart, parts, &projected, rank, copies),
+                None => kernels.hyper_write(&mut apart, &out, &projected, rank, copies),
+            }
+            .unwrap();
+        }
+        let want = read(Source::Settled(&apart), Way::ByRows);
+
+        let mut together = sent(8, tokens * width, 3.0);
+        let out = parts.map_or(BlockOutput::Summed(&out), BlockOutput::Parts);
+        let streams = if writes {
+            Source::Writing(&mut together, Write { out, projected: &projected, rank })
+        } else {
+            Source::Settled(&together)
+        };
+        let got = read(streams, Way::InCluster);
+        prop_assert!(bits_of(gpu, &together) == bits_of(gpu, &apart), "streams of {tokens}");
+        prop_assert!(got.0 == want.0, "projections of {tokens}");
+        prop_assert!(got.1 == want.1, "mixes of {tokens}");
+        prop_assert!(got.2 == want.2, "int8 rows of {tokens}");
     }
 }
 

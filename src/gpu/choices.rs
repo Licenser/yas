@@ -408,6 +408,7 @@ impl Choice {
                 Way::ByRows,
                 Way::ByRowsInTwos,
                 Way::ByColumns,
+                Way::InCluster,
                 Way::Routed,
                 Way::Apart,
             ],

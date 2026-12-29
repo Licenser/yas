@@ -1,6 +1,7 @@
 // Qwen4's kernels for Blackwell: those of every architecture, and reads of its own.
 
 #include "../blackwell.cuh"
+#include "../cluster_streams.cuh"
 #include "../columns.cuh"
 
 HYPER_READ_MANY(Blackwell, 4)
@@ -36,6 +37,16 @@ HYPER_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, 
 HYPER_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, _apart)
 HYPER_WRITE_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, 10, )
 HYPER_WRITE_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, 10, _apart)
+
+// Reads of up to PERSIST_TOKENS tokens of both models' streams in clusters, also those that add a write first.
+HYPER_DOWN_IN_CLUSTER(Blackwell, q8_0, Q8_0Levels, 4, 2048, 8)
+HYPER_DOWN_IN_CLUSTER(Blackwell, q4_k, Q4KLevels, 4, 2048, 8)
+HYPER_DOWN_IN_CLUSTER(Blackwell, q6_k, Q6KPairedLevels, 4, 2048, 8)
+HYPER_DOWN_IN_CLUSTER(Blackwell, q8_0, Q8_0Levels, 4, 2560, 10)
+HYPER_MIX_FEW(q8_0, Q8_0Levels, 4, 2048, 256, 8)
+HYPER_MIX_FEW(q4_k, Q4KLevels, 4, 2048, 256, 8)
+HYPER_MIX_FEW(q6_k, Q6KPairedLevels, 4, 2048, 256, 8)
+HYPER_MIX_FEW(q8_0, Q8_0Levels, 4, 2560, 320, 10)
 
 // Reads of both models' streams through bf16 matrices, of a single token and of a few.
 HYPER_READ_FLOATS(Blackwell, 4, 2048, 256)
