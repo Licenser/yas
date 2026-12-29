@@ -489,6 +489,33 @@ fn a_next_token_layer_is_known_by_its_tensors() {
     }
 }
 
+/// A model drafts with the drafter in its own file where that drafts for its layers; one that does not leaves it to
+/// decode without drafts.
+#[test]
+fn a_drafter_in_the_models_file_drafts_where_it_fits() {
+    let [tiny, drafter] =
+        ["tiny.gguf", "draft.gguf"].map(|name| ModelFiles::open(&file(name)).unwrap());
+    let architecture = Architecture::of(tiny.metadata()).unwrap();
+    let (settings, tensors) = parts(&drafter);
+    let past = settings.iter().cloned().map(|(key, value)| match value {
+        Value::Array(layers) if key.ends_with(".target_layers") => {
+            (key, Value::Array(vec![Value::U32(99); layers.len()]))
+        }
+        value => (key, value),
+    });
+    let unfit = model(&past.collect::<Vec<_>>(), &tensors);
+    let answer = |own: Option<ModelFiles>| {
+        let own = architecture.own_drafter(own);
+        let answers = architecture
+            .answers(own.as_ref(), [Answer::Acts; 2])
+            .unwrap();
+        (own.is_some(), answers.own_drafts == Answer::Acts)
+    };
+    assert_eq!(answer(Some(drafter)), (true, true));
+    assert_eq!(answer(Some(unfit)), (false, false));
+    assert_eq!(answer(None), (false, false));
+}
+
 /// A model opens with its keys and values in the precision asked for, and in f16 unless one is.
 #[test]
 fn a_model_keeps_the_cache_in_the_precision_asked_for() {

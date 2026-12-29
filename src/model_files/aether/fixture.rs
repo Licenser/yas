@@ -19,9 +19,8 @@ pub fn id(kind: NumberFormat) -> usize {
     if let NumberFormat::STQ(rate) | NumberFormat::PAIR1(rate) = kind {
         return 192 + (rate.tile_bytes() / 2 - 24) / 2;
     }
-    let shared = IDS.iter().map(|&(id, known)| (id as usize, known));
-    let mut known = shared.chain(OWN);
-    known.find(|(_, known)| *known == kind).unwrap().0
+    let mut known = IDS.iter().chain(&OWN);
+    known.find(|(_, known)| *known == kind).unwrap().0 as usize
 }
 
 /// `bytes` at the end of `section`, and where they start.

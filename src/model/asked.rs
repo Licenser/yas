@@ -173,7 +173,7 @@ pub struct Drafts {
 pub enum DraftSource {
     /// A drafter's file.
     File(PathBuf),
-    /// The next-token layer in the model's own file, where that holds one.
+    /// The drafter or the next-token layer in the model's own file, where that holds one.
     Own,
 }
 

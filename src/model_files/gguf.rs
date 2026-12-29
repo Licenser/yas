@@ -72,6 +72,11 @@ pub enum GgufProblem {
 const MAX_NESTING: usize = 8;
 
 pub(super) fn parse(file: &[u8]) -> Result<Header, GgufProblem> {
+    parse_with(&[], file)
+}
+
+/// [`parse`] of a file whose tensors may be of the formats of `own` too, by their ids there.
+pub(super) fn parse_with(own: &[(u32, NumberFormat)], file: &[u8]) -> Result<Header, GgufProblem> {
     let mut at = Cursor { file, at: 0 };
     at.take(4)?;
     let version = at.u32()?;
@@ -116,7 +121,8 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, GgufProblem> {
             .map(|_| at.u64())
             .collect::<Result<Vec<_>, _>>()?;
         let id = at.u32()?;
-        let Some(&(_, kind)) = IDS.iter().find(|(known, _)| *known == id) else {
+        let mut known = IDS.iter().chain(own);
+        let Some(&(_, kind)) = known.find(|(known, _)| *known == id) else {
             return Err(GgufProblem::UnknownType { tensor: name, id });
         };
         let offset = at.u64()?;
@@ -161,6 +167,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, GgufProblem> {
         tensors,
         rounded: Vec::new(),
         encoder: None,
+        drafter: None,
         part,
     })
 }

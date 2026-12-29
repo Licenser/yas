@@ -302,9 +302,12 @@ impl Architecture {
                 Answers {
                     drafter: Answer::Acts,
                     draft_card: Answer::Acts,
-                    own_drafts: Answer::Cannot(
-                        "the model drafts only with a `--drafter`, and none is given",
-                    ),
+                    own_drafts: match drafter {
+                        Some(_) => Answer::Acts,
+                        None => Answer::Cannot(
+                            "the model drafts only with a drafter, which its file lacks and no `--drafter` gives",
+                        ),
+                    },
                     cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
                     f16_products: halves,
                     no_ada: Answer::Acts,
@@ -347,6 +350,40 @@ impl Architecture {
             let told = |err: &_| tracing::warn!("the model is shown no pictures: {err}");
             beside.inspect_err(told).ok()
         }))
+    }
+
+    /// The drafter `own` of the model's own file, where the model can draft with it.
+    fn own_drafter(&self, own: Option<ModelFiles>) -> Option<ModelFiles> {
+        let own = own?;
+        match self {
+            Self::DeepSeek(config) => {
+                let told = |err: &_| tracing::warn!("the model decodes without its drafter: {err}");
+                let settings = drafter_settings(&own, config).inspect_err(told);
+                settings.is_ok().then_some(own)
+            }
+            Self::Qwen4(_) | Self::NemoChonk(_) => None,
+        }
+    }
+
+    /// The network beside the model that drafts for it, from the source `from`: the opened `drafter`, if one was, or
+    /// none where the model itself drafts.
+    fn drafting(
+        &self,
+        files: &mut ModelFiles,
+        from: &DraftSource,
+        drafter: Option<ModelFiles>,
+    ) -> Result<Option<ModelFiles>, LoadError> {
+        match (from, drafter) {
+            (DraftSource::File(path), Some(drafter)) => self.join(files, path, drafter),
+            (_, Some(drafter)) => {
+                tracing::info!("drafting with the drafter in the model's own file");
+                Ok(Some(drafter))
+            }
+            (_, None) => {
+                tracing::info!("drafting with the model's own next-token layer");
+                Ok(None)
+            }
+        }
     }
 
     /// The network that drafts from the file at `path`, opened as `drafter`: beside the model, or
@@ -586,7 +623,7 @@ pub struct Opened {
     /// The LoRAs the model takes on, if any.
     loras: Option<Loras>,
     architecture: Architecture,
-    /// The file of a drafter beside the model.
+    /// The drafter beside the model, in a file of its own or in the model's.
     drafter: Option<ModelFiles>,
     /// The image encoder beside the model.
     encoder: Option<Beside>,
@@ -658,12 +695,11 @@ impl Opened {
             Some(Drafts {
                 from: DraftSource::File(path),
                 ..
-            }) => {
-                let file = ModelFiles::open(path).map_err(LoadError::DrafterFile)?;
-                Some(file.telling(Arc::clone(progress)))
-            }
-            _ => None,
+            }) => Some(ModelFiles::open(path).map_err(LoadError::DrafterFile)?),
+            Some(_) => architecture.own_drafter(files.take_drafter()),
+            None => None,
         };
+        let drafter = drafter.map(|file| file.telling(Arc::clone(progress)));
         if let Some(drafter) = &drafter {
             architecture = architecture.drafted_by(drafter)?;
         }
@@ -685,19 +721,9 @@ impl Opened {
             architecture = architecture.capped(most);
         }
         let cap_frees_memory = architecture.room() < uncapped;
-        let drafter = match (&asked.drafts, drafter) {
-            (
-                Some(Drafts {
-                    from: DraftSource::File(path),
-                    ..
-                }),
-                Some(drafter),
-            ) => architecture.join(&mut files, path, drafter)?,
-            (Some(_), _) => {
-                tracing::info!("drafting with the model's own next-token layer");
-                None
-            }
-            (None, _) => None,
+        let drafter = match &asked.drafts {
+            Some(drafts) => architecture.drafting(&mut files, &drafts.from, drafter)?,
+            None => None,
         };
         let encoder = architecture.shown_by(asked.mmproj.as_deref(), files.take_encoder())?;
         architecture = architecture.stored_as(&files);

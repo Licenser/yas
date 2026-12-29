@@ -152,6 +152,8 @@ pub struct ModelFiles {
     files: Vec<Mapped>,
     /// The image encoder that lies in its file as a file of its own.
     encoder: Option<Box<ModelFiles>>,
+    /// The drafter that lies in its file as a file of its own.
+    drafter: Option<Box<ModelFiles>>,
     /// The shards of its split that are not on disk, when any are.
     absent: Option<Absent>,
     /// The bytes of its tensors that loads copied elsewhere.
@@ -200,11 +202,16 @@ impl ModelFiles {
             path: path.to_owned(),
             source,
         })?;
-        if let Some(encoder) = &mut model.encoder
-            && let Err(err) = encoder.translate()
-        {
-            tracing::warn!("cannot read the file's image encoder: {err}");
-            model.encoder = None;
+        for (own, what) in [
+            (&mut model.encoder, "image encoder"),
+            (&mut model.drafter, "drafter"),
+        ] {
+            if let Some(files) = own
+                && let Err(err) = files.translate()
+            {
+                tracing::warn!("cannot read the file's {what}: {err}");
+                *own = None;
+            }
         }
         Ok(model)
     }
@@ -225,11 +232,16 @@ impl ModelFiles {
             let mut model = Self::empty(header.metadata);
             let copies = header.rounded.into_iter();
             model.rounded = copies.map(|tensor| tensor.placed(0)).collect();
-            if let Some(header) = header.encoder {
-                let mut encoder = Self::empty(header.metadata);
-                encoder.place(first.again(), header.tensors)?;
-                model.encoder = Some(Box::new(encoder));
-            }
+            let own = |header: Option<Box<Header>>| {
+                let own = header.map(|header| {
+                    let mut own = Self::empty(header.metadata);
+                    own.place(first.again(), header.tensors)?;
+                    Ok::<_, FileError>(Box::new(own))
+                });
+                own.transpose()
+            };
+            model.encoder = own(header.encoder)?;
+            model.drafter = own(header.drafter)?;
             model.place(first, header.tensors)?;
             return Ok(model);
         };
@@ -289,6 +301,11 @@ impl ModelFiles {
     /// The image encoder that the model's file holds beside the model, which leaves it there.
     pub fn take_encoder(&mut self) -> Option<Self> {
         self.encoder.take().map(|encoder| *encoder)
+    }
+
+    /// The drafter that the model's file holds beside the model, which leaves it there.
+    pub fn take_drafter(&mut self) -> Option<Self> {
+        self.drafter.take().map(|drafter| *drafter)
     }
 
     /// The files, whose reads tell `progress` how far they have come; the reads of several models'
@@ -510,6 +527,7 @@ impl ModelFiles {
             rounded: HashMap::new(),
             files: Vec::new(),
             encoder: None,
+            drafter: None,
             absent: None,
             copied: AtomicUsize::new(0),
             progress: Arc::default(),
@@ -803,6 +821,8 @@ struct Header {
     rounded: Vec<Parsed>,
     /// The header of an image encoder that lies in the file as a file of its own.
     encoder: Option<Box<Header>>,
+    /// That of a drafter.
+    drafter: Option<Box<Header>>,
     /// Which shard of a split it is, where it is one.
     part: Option<Part>,
 }

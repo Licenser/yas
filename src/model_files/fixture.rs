@@ -110,7 +110,7 @@ pub fn gguf(metadata: &[(String, Value)], tensors: &[Spec]) -> Vec<u8> {
         for dim in &tensor.dims {
             out.extend(dim.to_le_bytes());
         }
-        let (id, _) = (super::gguf::IDS.iter())
+        let (id, _) = (super::gguf::IDS.iter().chain(&super::aether::OWN))
             .find(|(_, format)| *format == tensor.kind)
             .unwrap();
         out.extend(id.to_le_bytes());

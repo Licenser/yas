@@ -334,6 +334,7 @@ impl Options {
             DraftsTold {
                 from: match from {
                     DraftSource::File(_) => DraftsFrom::Drafter,
+                    // TODO: tell a drafter in the model's own file from the model's own layer.
                     DraftSource::Own => DraftsFrom::OwnLayer,
                 },
                 full_precision: *full_precision,

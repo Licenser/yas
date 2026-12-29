@@ -314,38 +314,49 @@ fn copies_in_8_bits_stand_for_their_tensors_when_asked() {
     }
 }
 
-/// The image encoder in a file comes with its own settings and tensors, apart from the model's. A file whose encoder is
-/// damaged gives the model alone.
+/// The image encoder and the drafter in a file come with their own settings and tensors, apart from the model's. A file
+/// where one of them is damaged gives the model without it.
 #[test]
-fn a_file_brings_its_image_encoder() {
+fn a_file_brings_its_image_encoder_and_its_drafter() {
+    type Take = fn(&mut ModelFiles) -> Option<ModelFiles>;
     let encoder = tiny();
-    let (settings, tensors) = parts(&encoder);
+    let (settings, mut tensors) = parts(&encoder);
+    // A format that such a file has by an id of Aether's.
+    let eights = (0..132).collect();
+    tensors.push(spec("eights", NumberFormat::MXFP8, &[128], eights));
     let written = gguf(&settings, &tensors);
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("seeing.aether");
-    let open = |section: &[u8]| {
+    let path = dir.path().join("whole.aether");
+    let open = |name: &str, section: &[u8]| {
         let (mut sections, tensors) = model();
-        sections.push(("vision/mmproj".to_owned(), section.to_vec()));
+        sections.push((name.to_owned(), section.to_vec()));
         fs::write(&path, file(&sections)).unwrap();
         let model = ModelFiles::open(&path).unwrap();
         assert!(tensors.iter().all(|own| model.tensor(&own.name).is_some()));
         assert!(model.tensor("v.patch_embd.weight").is_none());
         model
     };
-    let mut model = open(&written);
-    let held = model.take_encoder().unwrap();
-    assert!(model.take_encoder().is_none());
-    let sizes = [&held, &encoder].map(|files| Config::from_metadata(files.metadata()).unwrap());
-    assert_eq!(sizes[0], sizes[1]);
-    for tensor in &tensors {
-        let got = held.tensor(&tensor.name).unwrap();
-        assert_eq!(
-            (got.kind, got.shape.dims()),
-            (tensor.kind, &tensor.dims[..])
-        );
-        assert_eq!(*got.bytes(), tensor.data, "{}", tensor.name);
+    let takes: [(_, Take); 2] = [
+        ("vision/mmproj", ModelFiles::take_encoder),
+        ("dspark/gguf", ModelFiles::take_drafter),
+    ];
+    for (section, take) in takes {
+        let mut model = open(section, &written);
+        let held = take(&mut model).unwrap();
+        assert!(takes.iter().all(|(_, take)| take(&mut model).is_none()));
+        let sizes = [&held, &encoder].map(|files| Config::from_metadata(files.metadata()).unwrap());
+        assert_eq!(sizes[0], sizes[1]);
+        for tensor in &tensors {
+            let got = held.tensor(&tensor.name).unwrap();
+            assert_eq!(
+                (got.kind, got.shape.dims()),
+                (tensor.kind, &tensor.dims[..])
+            );
+            assert_eq!(*got.bytes(), tensor.data, "{}", tensor.name);
+        }
+        let cut = &written[..written.len() / 2];
+        assert!(take(&mut open(section, cut)).is_none());
     }
-    assert!(open(&written[..written.len() / 2]).take_encoder().is_none());
 }
 
 /// A head of 8-bit rows holds each level times the scale of its row, and is refused where its scales are of

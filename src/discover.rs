@@ -441,7 +441,7 @@ fn runs(entry: &Entry) -> bool {
     open(entry).is_ok_and(|opened| opened.into_lack().is_none())
 }
 
-/// Whether the model of `entry` runs with drafts: those of the drafter there, or else of its own next-token layer.
+/// Whether the model of `entry` runs with drafts: those of the drafter there, or else of what drafts in its own file.
 fn drafts(entry: &Entry) -> bool {
     open(entry).is_ok_and(|opened| opened.drafts().is_some() && opened.into_lack().is_none())
 }

@@ -35,8 +35,8 @@ const INDEX: &str = "# dense index v3";
 const LAST_SHARED: usize = 42;
 const STQ: usize = 192;
 
-/// The ids of the formats that a layout has beside GGUF's and STQ.
-const OWN: [(usize, NumberFormat); 1] = [(46, NumberFormat::MXFP8)];
+/// The ids of the formats that a layout, and a GGUF file that is a section, have beside GGUF's and STQ.
+pub(super) const OWN: [(u32, NumberFormat); 1] = [(46, NumberFormat::MXFP8)];
 
 /// The id of `NVFP4`, in which a layout means experts of [`Part`]s.
 const NVFP4: usize = 40;
@@ -75,8 +75,9 @@ const COPIES_HEADER: usize = 16;
 const COPY: usize = 160;
 const COPY_NAME: usize = 128;
 
-/// The section of an image encoder, a GGUF file as it is.
+/// The sections of an image encoder and of a drafter, GGUF files as they are.
 const ENCODER: &str = "vision/mmproj";
+const DRAFTER: &str = "dspark/gguf";
 
 /// What is wrong with a file of Aether's.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -252,10 +253,8 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     if rounded.is_some() {
         read.push(COPIES.to_owned());
     }
-    let mut encoder = encoder(&sections);
-    if encoder.is_some() {
-        read.push(ENCODER.to_owned());
-    }
+    let [mut encoder, drafter] = [(ENCODER, "image encoder"), (DRAFTER, "drafter")]
+        .map(|(section, what)| within(&sections, section, what, &mut read));
     let template = template(&sections, &meta.gguf_kv)?;
     let architecture = meta.gguf_kv.get("general.architecture");
     let architecture = architecture.and_then(Json::as_str).map(str::to_owned);
@@ -281,6 +280,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
         tensors,
         rounded: rounded.unwrap_or_default(),
         encoder: encoder.map(Box::new),
+        drafter: drafter.map(Box::new),
         part: None,
     })
 }
@@ -307,13 +307,19 @@ fn template<'a>(
     })
 }
 
-/// The settings and tensors of the image encoder in `sections`, if one is there that yas can read.
-fn encoder(sections: &Sections) -> Option<Header> {
-    let lies = sections.find(ENCODER)?;
-    let read = gguf::parse(&sections.file[lies.clone()]);
-    let mut header = read
-        .inspect_err(|err| tracing::warn!("cannot read the file's image encoder: {err}"))
+/// The settings and tensors of the GGUF file that is `section`, `what` it is to the model, if one is there that yas can
+/// read; the section is then among those `read`.
+fn within(
+    sections: &Sections,
+    section: &str,
+    what: &str,
+    read: &mut Vec<String>,
+) -> Option<Header> {
+    let lies = sections.find(section)?;
+    let mut header = gguf::parse_with(&OWN, &sections.file[lies.clone()])
+        .inspect_err(|err| tracing::warn!("cannot read the file's {what}: {err}"))
         .ok()?;
+    read.push(section.to_owned());
     for tensor in &mut header.tensors {
         tensor.bytes = lies.start + tensor.bytes.start..lies.start + tensor.bytes.end;
     }
@@ -329,7 +335,7 @@ fn tell_unread(sections: &Sections, read: &[String]) {
     if !unread.is_empty() {
         // A load opens the file once for its settings and once for its tensors.
         static TOLD: Once = Once::new();
-        // TODO: read those for drafts and the cache's scales.
+        // TODO: read those of Mistral 5's drafts and of the cache's scales.
         TOLD.call_once(|| tracing::warn!("sections yas does not read: {}", unread.join(", ")));
     }
 }
@@ -1002,7 +1008,7 @@ fn format_of(id: usize) -> Option<NumberFormat> {
             .find(|(known, _)| *known as usize == id)
             .map(|(_, kind)| *kind);
     }
-    if let Some((_, kind)) = OWN.iter().find(|(known, _)| *known == id) {
+    if let Some((_, kind)) = OWN.iter().find(|(known, _)| *known as usize == id) {
         return Some(*kind);
     }
     rate_of(id).map(NumberFormat::STQ)

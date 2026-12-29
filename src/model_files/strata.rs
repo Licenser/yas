@@ -158,6 +158,7 @@ pub(super) fn parse(path: &Path, file: &[u8]) -> Result<Header, StrataProblem> {
         tensors,
         rounded: Vec::new(),
         encoder: None,
+        drafter: None,
         part: None,
     })
 }
