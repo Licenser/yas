@@ -490,13 +490,21 @@ pub struct Context {
     allocated: AtomicUsize,
     /// The blocks small allocations are spans of, and the large allocations.
     heap: Mutex<Heap>,
-    /// Memory freed, each with the events the queues reach once no work uses it.
-    freed: Mutex<Vec<(u64, usize, Vec<Event>)>>,
+    /// Memory freed that work may still use.
+    freed: Mutex<Vec<Free>>,
     /// The queue and the end of the last launch whose work-groups wait for each other: the next
     /// waits for it, as two at once could each hold the compute units the other waits for.
     alone: Mutex<Option<(Handle, Event)>>,
     /// The programs built, by the address of their source and their options.
     programs: Mutex<Vec<(usize, String, Arc<Program>)>>,
+}
+
+/// Memory freed, with the events the queues reach once no work uses it.
+#[derive(Debug)]
+struct Free {
+    at: u64,
+    bytes: usize,
+    done: Vec<Arc<Event>>,
 }
 
 // SAFETY: OpenCL's contexts are safe to use from any thread; `freed` is behind a lock.
@@ -515,8 +523,8 @@ impl fmt::Debug for Context {
 impl Drop for Context {
     fn drop(&mut self) {
         let freed = mem::take(self.freed.get_mut().unwrap_or_else(PoisonError::into_inner));
-        for (.., done) in freed {
-            for event in &done {
+        for free in freed {
+            for event in &free.done {
                 event.synchronize().ok();
             }
         }
@@ -686,17 +694,19 @@ impl Context {
 
     /// Waits for the work that holds memory freed, and frees it; whether there was any.
     fn wait_for_frees(&self) -> bool {
-        let events: Vec<Handle> = (self.freed.lock().unwrap_or_else(PoisonError::into_inner))
+        // Held here, the events outlive the wait while another thread collects their frees.
+        let events: Vec<Arc<Event>> = (self.freed.lock().unwrap_or_else(PoisonError::into_inner))
             .iter()
-            .flat_map(|(.., done)| done.iter().map(|event| event.0))
+            .flat_map(|free| free.done.iter().map(Arc::clone))
             .collect();
         if events.is_empty() {
             return false;
         }
         if let Ok(api) = api() {
-            let count = u32::try_from(events.len()).unwrap_or(u32::MAX);
-            // SAFETY: the events are live while their frees are listed.
-            unsafe { (api.clWaitForEvents)(count, events.as_ptr()) };
+            let handles: Vec<Handle> = events.iter().map(|event| event.0).collect();
+            let count = u32::try_from(handles.len()).unwrap_or(u32::MAX);
+            // SAFETY: `events` keeps the events live.
+            unsafe { (api.clWaitForEvents)(count, handles.as_ptr()) };
         }
         self.collect();
         true
@@ -742,7 +752,12 @@ impl Context {
 
     /// Frees the `bytes` at `at` once the queues reach each of `done`.
     pub fn free(&self, at: u64, bytes: usize, done: Vec<Event>) {
-        (self.freed.lock().unwrap_or_else(PoisonError::into_inner)).push((at, bytes.max(1), done));
+        let free = Free {
+            at,
+            bytes: bytes.max(1),
+            done: done.into_iter().map(Arc::new).collect(),
+        };
+        (self.freed.lock().unwrap_or_else(PoisonError::into_inner)).push(free);
         self.collect();
     }
 
@@ -750,11 +765,11 @@ impl Context {
     fn collect(&self) {
         let mut freed = self.freed.lock().unwrap_or_else(PoisonError::into_inner);
         let mut kept = Vec::with_capacity(freed.len());
-        for (at, bytes, done) in freed.drain(..) {
-            if done.iter().all(|event| event.is_complete().unwrap_or(true)) {
-                self.give_back(at, bytes);
+        for free in freed.drain(..) {
+            if (free.done.iter()).all(|event| event.is_complete().unwrap_or(true)) {
+                self.give_back(free.at, free.bytes);
             } else {
-                kept.push((at, bytes, done));
+                kept.push(free);
             }
         }
         *freed = kept;
