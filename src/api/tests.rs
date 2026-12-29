@@ -15,6 +15,7 @@ use crate::openai::{
     ModelId, Temperature, Timings, TokenLogprob, TopK, TopP,
 };
 use crate::progress::{LoadProgress, Phase};
+use crate::prompt::pictures::tests::sight;
 use crate::prompt::{Prompt, Prompter};
 use crate::sampler::Recommended;
 use crate::server::runtime;
@@ -57,14 +58,19 @@ fn handle(context: u32, depth: usize) -> (Engine, Queue<Job>) {
 
 /// An engine handle for a model that reads `context` tokens and comes with `recommended` sampling.
 fn recommending(recommended: Recommended, context: u32, depth: usize) -> (Engine, Queue<Job>) {
+    prompted(prompter(context), recommended, depth)
+}
+
+/// What writes the prompts of a model that reads `context` tokens and is shown no pictures.
+fn prompter(context: u32) -> Prompter {
     let template = ChatTemplate::new(TEMPLATE.concat(), "<｜begin▁of▁sentence｜>", "").unwrap();
-    let prompter = Prompter::new(template, Arc::new(tokenizer()), TokenCount(context));
-    Engine::new(
-        ModelId(MODEL.into()),
-        prompter,
-        recommended,
-        QueueDepth(depth),
-    )
+    Prompter::new(template, Arc::new(tokenizer()), TokenCount(context))
+}
+
+/// An engine handle for the model that `prompter` writes the prompts of.
+fn prompted(prompter: Prompter, recommended: Recommended, depth: usize) -> (Engine, Queue<Job>) {
+    let depth = QueueDepth(depth);
+    Engine::new(ModelId(MODEL.into()), prompter, recommended, depth)
 }
 
 /// The finish of an answer to `prompt` tokens, `kept` of them held by the model, that took a
@@ -222,6 +228,19 @@ async fn models_lists_the_loaded_model() {
     assert_eq!(thinking["levels"].as_array().unwrap().len(), 6);
     assert_eq!(thinking["levels"][0]["effort"], "minimal");
     assert_eq!(thinking["default"], json!(null));
+}
+
+/// The list tells whether the loaded model can be shown pictures, by which the page offers to attach some.
+#[tokio::test]
+async fn models_tells_whether_the_loaded_model_sees_pictures() {
+    for sight in [None, Some(sight().0)] {
+        let sees = sight.is_some();
+        let prompter = prompter(1000).with_sight(sight);
+        let (engine, _jobs) = prompted(prompter, Recommended::default(), 1);
+        let models = Request::get("/v1/models").body(Body::empty()).unwrap();
+        let (_, body) = call(app(loaded(engine)), models).await;
+        assert_eq!(json_of(&body)["data"][0]["pictures"], sees);
+    }
 }
 
 #[tokio::test]

@@ -242,6 +242,12 @@ impl Prompter {
         self.context
     }
 
+    /// Whether the model can be shown pictures.
+    #[must_use]
+    pub fn sees(&self) -> bool {
+        self.sight.is_some()
+    }
+
     /// Bounds a prompt and its answer together to `context` tokens, where that is fewer.
     pub fn limit(&mut self, context: TokenCount) {
         self.context = self.context.min(context);

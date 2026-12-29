@@ -1061,6 +1061,9 @@ pub struct Model {
     /// The most tokens a conversation with the loaded model holds, prompt and answer together.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_model_len: Option<TokenCount>,
+    /// Whether requests can show the loaded model pictures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<bool>,
     /// The reasoning efforts the loaded model tells apart, from the least up.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<ReasoningEffort>,

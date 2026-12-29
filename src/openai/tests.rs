@@ -838,6 +838,7 @@ proptest! {
                     reasoning_efforts: Vec::new(),
                     loaded: true,
                     max_model_len: Some(TokenCount(*context)),
+                    pictures: None,
                     thinking: Some(ThinkingMenu::new(&[], true, None, TokenCount(0))),
                     loras: Vec::new(),
                     family: None,
