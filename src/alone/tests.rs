@@ -1,6 +1,6 @@
 use super::operations::spans;
 use super::{Alone, Build, Operation, ROUNDS, Ran, difference};
-use crate::gpu::{Architecture, Gpu};
+use crate::gpu::Gpu;
 use crate::quant::WeightType;
 use proptest::prelude::*;
 
@@ -43,15 +43,16 @@ fn every_type_is_timed() {
     }
 }
 
-/// Every operation runs by each build of Blackwell's kernels, and gives what yas's own gives with the same options.
+/// Every operation runs by each build of the kernels that a card has, and gives what yas's own gives with the same options.
 #[test]
 fn every_build_gives_the_same_results() {
     let mut wrong = Vec::new();
     for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
-        if Gpu::new(ordinal).unwrap().architecture() != Architecture::Blackwell {
+        let builds = Build::of(&Gpu::new(ordinal).unwrap());
+        if builds.len() == 1 {
             continue;
         }
-        let alone = Alone::open(ordinal, &Build::all()).unwrap();
+        let alone = Alone::open(ordinal, &builds).unwrap();
         for operation in Operation::small() {
             let timed = alone.time(operation).unwrap();
             for of in timed.builds {

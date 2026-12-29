@@ -1,4 +1,4 @@
-use super::{Folder, OWN_AGAIN, QUIET, Work, all, last_lines, with_own, without_paths};
+use super::{Folder, OWN_AGAIN, QUIET, Work, all, last_lines, profiles, with_own, without_paths};
 use crate::Cli;
 use crate::measured::Card;
 use clap::Parser;
@@ -21,13 +21,40 @@ proptest! {
     }
 }
 
+/// A card that runs the kernels for `architecture`.
+fn card(architecture: &str) -> Card {
+    let gpu = [("kernels".to_owned(), architecture.into())];
+    Card {
+        gpu: gpu.into_iter().collect(),
+        ..Card::default()
+    }
+}
+
+/// Only cards with kernels of their own are profiled with those that they share, by the option of their architecture, and
+/// every card twice by yas's own.
+#[test]
+fn each_card_is_profiled_with_the_kernels_it_has() {
+    for (architecture, shared) in [
+        ("Turing", None),
+        ("Ampere", None),
+        ("Ada", Some("--no-ada")),
+        ("Blackwell", Some("--no-blackwell")),
+    ] {
+        let profiles = profiles(&card(architecture));
+        let options: Vec<_> = profiles.iter().filter_map(|(_, option)| *option).collect();
+        assert_eq!(options.first().copied(), shared, "{architecture}");
+        let own = profiles.iter().filter(|(_, option)| option.is_none());
+        assert_eq!(own.count(), 2, "{architecture}");
+    }
+}
+
 /// Each part has a file of its own, and the steps' arguments are ones that this program takes.
 #[test]
 fn parts_are_steps_of_this_program() {
     let Cli { asked, .. } = Cli::parse_from(["blackwell-profile", "--model", "a", "--model", "b"]);
     let card = Card {
         trials: vec!["index_scores_a_token_at_a_time=off".to_owned()],
-        ..Card::default()
+        ..card("Blackwell")
     };
     let parts = all(&asked, &card);
     let files: BTreeSet<_> = parts.iter().map(|part| &part.file).collect();

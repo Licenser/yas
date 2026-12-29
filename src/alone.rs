@@ -28,7 +28,7 @@ pub enum Build {
     Own,
     /// The same with `--fp8-products` and `--f16-products`.
     OwnInFp8,
-    /// Those of the cards before it, as with `--no-blackwell`.
+    /// Those of the cards before it, as with `--no-ada` or `--no-blackwell`.
     Shared,
     /// Its own built with other sizes, with the same options as `OwnInFp8`.
     #[cfg(feature = "resized-kernels")]
@@ -36,12 +36,20 @@ pub enum Build {
 }
 
 impl Build {
-    /// All of them, the one that the others are compared with first.
+    /// Those that differ on `gpu`, the one that the others are compared with first.
     #[must_use]
-    pub fn all() -> Vec<Self> {
-        let mut all = vec![Self::Own, Self::OwnInFp8, Self::Shared];
+    pub fn of(gpu: &Gpu) -> Vec<Self> {
+        let mut all = vec![Self::Own];
+        if gpu.without_fp8().is_none() {
+            all.push(Self::OwnInFp8);
+        }
+        if gpu.opt_out().is_some() {
+            all.push(Self::Shared);
+        }
         #[cfg(feature = "resized-kernels")]
-        all.extend(Sizes::ALL.map(Self::Resized));
+        if gpu.runs_blackwell() {
+            all.extend(Sizes::ALL.map(Self::Resized));
+        }
         all
     }
 
@@ -58,8 +66,8 @@ impl Build {
     fn open(self, ordinal: Ordinal) -> Result<Gpu, GpuError> {
         let yas = OwnKernels::default();
         let shared = OwnKernels {
+            ada: false,
             blackwell: false,
-            ..yas
         };
         let gpu = match self {
             Self::Own | Self::OwnInFp8 => Gpu::running(ordinal, yas, &[]),

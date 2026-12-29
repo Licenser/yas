@@ -126,7 +126,8 @@ impl Step {
                 Ok(written?)
             }
             Self::Operations { output, gpu, from } => {
-                let alone = Alone::open(gpu, &Build::all())?;
+                let builds = Build::of(&Gpu::new(gpu)?);
+                let alone = Alone::open(gpu, &builds)?;
                 for operation in Operation::all().into_iter().skip(from) {
                     add_line(&output, &alone.time(operation)?)?;
                 }

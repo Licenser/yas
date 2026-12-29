@@ -6,7 +6,7 @@ mod tests;
 use crate::Measuring;
 use crate::kernel_tests;
 use crate::measured::Card;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -103,17 +103,12 @@ pub fn all(asked: &Measuring, card: &Card) -> Vec<Part> {
             quiet: QUIET_WITH_A_MODEL,
         })
     };
+    let runs = profiles(card);
     for (n, model) in (1..).zip(&asked.models) {
-        let runs: [(&str, &[&str]); 4] = [
-            ("no-blackwell", &["--no-blackwell"]),
-            ("own", &[]),
-            ("own-in-fp8", &["--fp8-products"]),
-            ("own-again", &[]),
-        ];
-        parts.extend(runs.map(|(name, options)| Part {
+        parts.extend(runs.iter().map(|(name, option)| Part {
             about: format!("a profile of model {n}, `{name}`"),
             file: format!("model-{n}/{name}.json").into(),
-            work: of_model("model", model, options),
+            work: of_model("model", model, option.as_slice()),
         }));
     }
     parts.push(Part {
@@ -146,6 +141,18 @@ pub fn all(asked: &Measuring, card: &Card) -> Vec<Part> {
         }));
     }
     parts
+}
+
+/// The profiles of a model on `card`, each with its name and the option that it is taken with: first with the kernels that
+/// it shares with the cards before it where it has its own, and by yas's own twice, to tell how far runs stray.
+fn profiles(card: &Card) -> Vec<(&'static str, Option<&'static str>)> {
+    let shared = match card.gpu.get("kernels").and_then(Value::as_str) {
+        Some("Ada") => ("no-ada", Some("--no-ada")),
+        Some("Blackwell") => ("no-blackwell", Some("--no-blackwell")),
+        _ => return vec![("own", None), ("own-again", None)],
+    };
+    let in_fp8 = ("own-in-fp8", Some("--fp8-products"));
+    vec![shared, ("own", None), in_fp8, ("own-again", None)]
 }
 
 /// The settings `held` one after another, none for yas's own at both ends and after every [`OWN_AGAIN`].
