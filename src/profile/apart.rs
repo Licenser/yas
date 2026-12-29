@@ -8,9 +8,11 @@ use crate::gpu::{At, Connected, Gpu, GpuError, Held, Ordinal, Watch};
 use crate::model::asked::Asked;
 use crate::payoff::Chooser;
 use crate::replay::ready::Opening;
+use crate::stats::Milliseconds;
 use serde::Serialize;
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 /// A card and the machine it is in.
 #[derive(Debug, Serialize)]
@@ -63,8 +65,21 @@ fn trials(gpu: &Gpu) -> Vec<Held> {
 #[derive(Debug, Serialize)]
 pub struct Speeds {
     options: Options,
+    took: Took,
     decoding: Vec<Decoding>,
     reading: Vec<Reads>,
+}
+
+/// What the time went to until the speeds were known.
+#[derive(Debug, Serialize)]
+struct Took {
+    /// Opening the files and the cards, and the ways of work that needs no pass of the model.
+    opening_milliseconds: Milliseconds,
+    load_milliseconds: Milliseconds,
+    /// The ways of work that is timed in passes of the model.
+    ways_milliseconds: Milliseconds,
+    /// The answer and the reads.
+    speeds_milliseconds: Milliseconds,
 }
 
 impl Speeds {
@@ -79,19 +94,32 @@ impl Speeds {
     ///
     /// When a GPU cannot run a pass of the answer.
     pub fn take(path: &Path, asked: Asked, template: Option<&Path>) -> Result<Self, ProfileError> {
+        let began = Instant::now();
         let opening = Opening::open(path, asked.clone(), template)?;
         let options = Options::of(&asked, opening.drafts());
         let prompt = Question::Prose.prompt(opening.prompter())?;
         let text = reading::text(opening.tokenizer())?;
         let Prepared { cards, .. } = Prepared::new(path, asked)?;
         let watch = Watch::on(&cards.0);
+        let opened = Instant::now();
         let measured = opening.on(&cards, Chooser::default(), |ready| {
+            let loaded = Instant::now();
+            ready.time_ways()?;
+            let timed = Instant::now();
             let told = Decoding::of(ready, &watch, Question::Prose, &prompt)?;
-            Ok::<_, GpuError>((told.decoding, Reads::of(ready, &watch, &text)?))
+            let reading = Reads::of(ready, &watch, &text)?;
+            let took = Took {
+                opening_milliseconds: (opened - began).into(),
+                load_milliseconds: (loaded - opened).into(),
+                ways_milliseconds: (timed - loaded).into(),
+                speeds_milliseconds: timed.elapsed().into(),
+            };
+            Ok::<_, GpuError>((took, told.decoding, reading))
         })?;
-        let (decoding, reading) = measured?;
+        let (took, decoding, reading) = measured?;
         Ok(Self {
             options,
+            took,
             decoding: vec![decoding],
             reading,
         })
