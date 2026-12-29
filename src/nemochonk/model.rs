@@ -355,7 +355,7 @@ impl<'a> Model<'a> {
             }),
             notes: NextNotes::new(self.rough.as_ref()),
         };
-        Sequence::new(held, self.context())
+        Sequence::new(held, self.context()).on(Some(self.gpu))
     }
 
     /// Whether it has the next-token layer, which drafts the token after the next.

@@ -188,6 +188,37 @@ fn kind() -> impl Strategy<Value = NumberFormat> {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// Memory that grows keeps what was written to it, the rest zeros, also past the most that it was made for; where a
+    /// GPU grows it in place, it stays at its address up to there and takes whole pages.
+    #[test]
+    fn memory_grows_around_what_it_holds(
+        architecture in architecture(),
+        lens in proptest::collection::vec(1_usize..3 << 19, 1..5),
+        most in 1_usize..3 << 19,
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut buffer = gpu.growing_zeros::<u32>(lens[0], most).unwrap();
+        let aside = most.max(lens[0]);
+        let address = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
+        let (first, mut want) = (address(&buffer), vec![0; lens[0]]);
+        for (len, mark) in lens.into_iter().zip(1..) {
+            gpu.grow(&mut buffer, len).unwrap();
+            want.resize(want.len().max(len), 0);
+            prop_assert!(gpu.download(&buffer).unwrap() == want, "{} values", want.len());
+            if let Some(page) = gpu.page().filter(|_| want.len() <= aside) {
+                prop_assert_eq!(address(&buffer), first);
+                prop_assert_eq!(buffer.takes().0, (4 * want.len()).next_multiple_of(page.0));
+            }
+            let last = want.len() - 1;
+            want[last] = mark;
+            gpu.upload_at(&[mark], &mut buffer, last).unwrap();
+        }
+    }
+}
+
+proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(32))]
 

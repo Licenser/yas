@@ -35,13 +35,13 @@ fn a_pass_holds_what_is_counted_for_its_tokens() {
     }
 }
 
-/// A sequence holds beside its rows no more than is counted for its states, with as many marks as it
-/// keeps and after a pass that can be taken back inside.
+/// A sequence holds beside its rows, which lie apart from others' pages, no more than is counted for its
+/// states, with as many marks as it keeps and after a pass that can be taken back inside.
 #[test]
 fn a_sequence_holds_what_is_counted_for_its_states() {
     on_each(|model| {
         let gpu = model.gpu();
-        let mut sequence = model.sequence();
+        let mut sequence = model.sequence().on(None);
         for _ in 0..=MARKS {
             (model.forward_each(&[TokenId(7); FEW], &mut sequence, Needs::All)).unwrap();
             assert!(sequence.mark(Some(gpu)).unwrap());

@@ -610,7 +610,7 @@ impl<'a> Model<'a> {
             memory: Memory::new(&self.config),
             lookback: Lookback::default(),
         };
-        Sequence::new(held, self.context())
+        Sequence::new(held, self.context()).on(self.gpu())
     }
 
     /// Lends the experts what a step of a new conversation leaves of the memory of the GPU that runs the

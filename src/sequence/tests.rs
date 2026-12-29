@@ -277,7 +277,8 @@ fn at(end: usize, share: f64) -> usize {
 /// Runs `events` on a sequence on `gpu`, or in host memory, asserting after each that it holds what
 /// a sequence that read only the tokens left to it would.
 fn lives(events: &[Event], gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
-    let fresh = || Sequence::new(Toy::new(), TokenCount(u32::try_from(MOST).unwrap()));
+    let most = TokenCount(u32::try_from(MOST).unwrap());
+    let fresh = || Sequence::new(Toy::new(), most).on(gpu);
     let mut sequence = fresh();
     let (mut tokens, mut marks, mut ids) = (Vec::new(), Vec::<usize>::new(), (0..).map(TokenId));
     for event in events {
@@ -490,6 +491,32 @@ proptest! {
         prop_assert!(sequence.room() <= counted);
         prop_assert!(grown <= takes, "{grown} bytes of {takes}");
         prop_assert!(stays.is_none() || takes == 0);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// Where rows grow in place, a pass takes as much more memory as the sequence said, however many passes follow.
+    #[test]
+    fn rows_that_grow_in_place_take_what_was_counted(
+        held in 1_usize..1500,
+        more in 1_usize..(MOST - 1500),
+        again in any::<bool>(),
+    ) {
+        for gpu in each_architecture().iter().filter(|gpu| gpu.page().is_some()) {
+            let most = TokenCount(u32::try_from(MOST).unwrap());
+            let mut sequence = Sequence::new(Toy::new(), most).on(Some(gpu));
+            let tokens: Vec<TokenId> = (0..).map(TokenId).take(held).collect();
+            read(&mut sequence, Some(gpu), &[], &tokens, false);
+            let (end, before) = (Position::after(held + more), sequence.bytes().0);
+            let takes = sequence.takes(end, Bytes(0), again).0;
+            let room = sequence.room_to(end);
+            sequence.make_room(Some(gpu), Position::after((held + more + STEP).min(MOST))).unwrap();
+            prop_assert_eq!(sequence.bytes().0 - before, takes);
+            prop_assert_eq!(sequence.room(), room);
+            prop_assert!(room <= held + more + STEP + LEAST_GROWTH);
+        }
     }
 }
 

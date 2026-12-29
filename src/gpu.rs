@@ -760,6 +760,9 @@ impl Drop for TrackedAsBefore<'_> {
 pub struct Buffer<T> {
     slice: ManuallyDrop<Slice<T>>,
     spare: Arc<Mutex<Spare>>,
+    /// The memory it lies in, where that grows in place.
+    #[cfg(feature = "cuda")]
+    pages: Option<Box<cuda::Pages>>,
 }
 
 impl<T> Deref for Buffer<T> {
@@ -783,6 +786,16 @@ impl<T: DeviceRepr> Clone for Buffer<T> {
 }
 
 impl<T> Buffer<T> {
+    /// The memory it takes.
+    #[must_use]
+    pub fn takes(&self) -> Bytes {
+        #[cfg(feature = "cuda")]
+        if let Some(pages) = &self.pages {
+            return Bytes(pages.held());
+        }
+        Bytes(self.slice.num_bytes())
+    }
+
     /// `slice`, whose memory `spare` may keep once the buffer is dropped.
     fn of(slice: Slice<T>, spare: &Arc<Mutex<Spare>>) -> Self {
         #[cfg(test)]
@@ -790,6 +803,8 @@ impl<T> Buffer<T> {
         Self {
             slice: ManuallyDrop::new(slice),
             spare: Arc::clone(spare),
+            #[cfg(feature = "cuda")]
+            pages: None,
         }
     }
 
@@ -818,6 +833,11 @@ impl<T> Drop for Buffer<T> {
         let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(test)]
         spare.tally.take(slice.num_bytes());
+        #[cfg(feature = "cuda")]
+        if self.pages.is_some() {
+            slice.leak();
+            return;
+        }
         let freed = spare.keep(slice);
         drop(spare);
         drop(freed);
@@ -4490,6 +4510,80 @@ impl Gpu {
             self.stream.zero(&mut zeros.slice_mut(..))
         })?;
         Ok(self.buffer(zeros))
+    }
+
+    /// `len` zeros as [`Gpu::lasting_zeros`] gives them, for up to `most` once the buffer has to [`Gpu::grow`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub fn growing_zeros<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        len: usize,
+        most: usize,
+    ) -> Result<Buffer<T>, GpuError> {
+        on_api!(Api = &self.api =>
+            Cuda(device) {
+                let pages = device.pages(most.max(len) * size_of::<T>())?;
+                // SAFETY: no values lie at the address, which stays set aside for the buffer.
+                let slice = unsafe { self.stream.upgrade::<T>(pages.at(), 0) };
+                let mut buffer = self.buffer(slice);
+                buffer.pages = Some(Box::new(pages));
+                self.grow(&mut buffer, len)?;
+                Ok(buffer)
+            }
+            OpenCl(_) { let _ = most; self.lasting_zeros(len) }
+        )
+    }
+
+    /// Has `buffer`, made by [`Gpu::growing_zeros`], hold `len` values, those beyond what it holds zeros: where it
+    /// lies on a GPU that CUDA runs, else in other memory beside it. A full GPU waits as in [`Gpu::lasting_zeros`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them; the buffer is then as before.
+    pub fn grow<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        buffer: &mut Buffer<T>,
+        len: usize,
+    ) -> Result<(), GpuError> {
+        let held = buffer.len();
+        if len <= held {
+            return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(pages) = &mut buffer.pages
+            && len * size_of::<T>() <= pages.aside()
+        {
+            retrying(
+                || Ok(pages.grow(len * size_of::<T>())?),
+                || self.stream.synchronize(),
+                || self.hand_back(),
+            )?;
+            // SAFETY: the pages hold `len` values, those after the first `held` written below before any read.
+            let grown = unsafe { self.stream.upgrade::<T>(pages.at(), len) };
+            std::mem::replace(&mut *buffer.slice, grown).leak();
+            #[cfg(test)]
+            (self
+                .spare
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .tally)
+                .add((len - held) * size_of::<T>());
+            return self.timed(c"zero", (len - held) * size_of::<T>(), || {
+                self.stream.zero(&mut buffer.slice.slice_mut(held..))
+            });
+        }
+        let mut grown = self.lasting_zeros(len)?;
+        self.copy_into(&buffer.slice(..), &mut grown.slice_mut(..held))?;
+        *buffer = grown;
+        Ok(())
+    }
+
+    /// The bytes that memory which grows in place comes in, on a GPU that has such.
+    #[must_use]
+    pub fn page(&self) -> Option<Bytes> {
+        on_api!(Api = &self.api => Cuda(device) { Some(device.page()) } OpenCl(_) { None })
     }
 
     /// `bytes` of GPU memory from the pool of buffers that outlast passes.

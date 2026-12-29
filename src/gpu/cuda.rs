@@ -15,7 +15,7 @@ pub(super) use handles::{
 };
 pub(crate) use loader::Loader;
 
-use super::{Api, Architecture, Described, Finder, GpuError, Opened, Ordinal};
+use super::{Api, Architecture, Bytes, Described, Finder, GpuError, Opened, Ordinal};
 use crate::kernels;
 use cudarc::driver::sys::{self, CUdevice_attribute};
 use cudarc::driver::{CudaContext, CudaStream, result};
@@ -211,6 +211,8 @@ fn open(
         api: Api::Cuda(Device {
             lasting: Pool::new(ordinal)?,
             streams,
+            ordinal,
+            page: page_on(ordinal)?,
             context,
         }),
     })
@@ -219,6 +221,9 @@ fn open(
 /// A GPU that CUDA runs, with the pools of its memory beside the passes' own.
 pub(super) struct Device {
     context: Arc<CudaContext>,
+    ordinal: Ordinal,
+    /// The bytes of the pages that memory which grows in place comes in.
+    page: usize,
     /// The memory of buffers that outlast passes.
     pub(super) lasting: Pool,
     /// The streams of the GPU's queues, on which its buffers are freed.
@@ -276,6 +281,29 @@ impl Device {
     /// `bytes` of the memory of lasting buffers, for work queued on `queue`.
     pub(super) fn lasting_memory(&self, queue: &Queue, bytes: usize) -> Result<u64, DriverError> {
         self.lasting.alloc(queue, bytes)
+    }
+
+    /// Addresses set aside for `bytes`, without pages.
+    pub(super) fn pages(&self, bytes: usize) -> Result<Pages, DriverError> {
+        self.context.bind_to_thread()?;
+        let aside = bytes.max(1).next_multiple_of(self.page);
+        let mut at = 0;
+        // SAFETY: the driver writes the first address to `at`.
+        unsafe { sys::cuMemAddressReserve(&raw mut at, aside, 0, 0, 0) }.result()?;
+        Ok(Pages {
+            context: Arc::clone(&self.context),
+            streams: self.streams.clone(),
+            ordinal: self.ordinal,
+            at,
+            aside,
+            held: 0,
+            page: self.page,
+        })
+    }
+
+    /// The bytes of the pages that memory which grows in place comes in.
+    pub(super) fn page(&self) -> Bytes {
+        Bytes(self.page)
     }
 
     /// Hands the memory the passes' pool holds unused back to the GPU.
@@ -377,9 +405,7 @@ impl Pool {
         // SAFETY: zeroed properties are a pool without export handles, given its kind and place.
         let mut properties: sys::CUmemPoolProps = unsafe { mem::zeroed() };
         properties.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
-        properties.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
-        properties.location.__bindgen_anon_1.id =
-            i32::try_from(ordinal.0).expect("ordinals fit in int");
+        properties.location = located(ordinal);
         let mut pool = ptr::null_mut();
         // SAFETY: the driver writes the new pool's handle to `pool`.
         unsafe { sys::cuMemPoolCreate(&raw mut pool, &raw const properties) }.result()?;
@@ -400,6 +426,117 @@ impl Drop for Pool {
         // SAFETY: the driver releases the pool once the buffers still taken from it are freed.
         let _ = unsafe { sys::cuMemPoolDestroy(self.0) }.result();
     }
+}
+
+/// GPU memory at addresses set aside for all it may hold, whose pages come from the start on as it grows.
+pub(super) struct Pages {
+    context: Arc<CudaContext>,
+    /// The streams whose work may use it.
+    streams: Vec<Arc<CudaStream>>,
+    ordinal: Ordinal,
+    at: sys::CUdeviceptr,
+    /// The bytes set aside, whole pages.
+    aside: usize,
+    /// The bytes that have pages.
+    held: usize,
+    /// The bytes of a page.
+    page: usize,
+}
+
+impl Pages {
+    /// The address of its first byte.
+    pub(super) fn at(&self) -> u64 {
+        self.at
+    }
+
+    /// The bytes it may hold.
+    pub(super) fn aside(&self) -> usize {
+        self.aside
+    }
+
+    /// The bytes it holds of the GPU's memory.
+    pub(super) fn held(&self) -> usize {
+        self.held
+    }
+
+    /// Has its first `bytes` lie in pages; those it has stay, with what they hold.
+    pub(super) fn grow(&mut self, bytes: usize) -> Result<(), DriverError> {
+        let to = bytes.next_multiple_of(self.page);
+        assert!(to <= self.aside, "as many bytes as were set aside");
+        if to <= self.held {
+            return Ok(());
+        }
+        self.context.bind_to_thread()?;
+        let (len, at) = (to - self.held, self.at + self.held as u64);
+        let (mut memory, properties) = (0, pinned(self.ordinal));
+        // SAFETY: the driver writes the memory's handle to `memory`.
+        unsafe { sys::cuMemCreate(&raw mut memory, len, &raw const properties, 0) }.result()?;
+        // SAFETY: the addresses are set aside and have no pages yet.
+        let mapped = unsafe { sys::cuMemMap(at, len, 0, memory, 0) }.result();
+        // SAFETY: mapped memory lives on until it is unmapped, and other memory is of no more use.
+        let released = unsafe { sys::cuMemRelease(memory) }.result();
+        mapped?;
+        let access = sys::CUmemAccessDesc {
+            location: located(self.ordinal),
+            flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+        };
+        // SAFETY: the addresses have just been given their pages.
+        let open = unsafe { sys::cuMemSetAccess(at, len, &raw const access, 1) }.result();
+        if let Err(error) = released.and(open) {
+            // SAFETY: no work uses the new pages yet.
+            unsafe { sys::cuMemUnmap(at, len) }.result()?;
+            return Err(error);
+        }
+        self.held = to;
+        Ok(())
+    }
+}
+
+/// Hands the pages back to the GPU, once the work queued on its streams is done.
+impl Drop for Pages {
+    fn drop(&mut self) {
+        let bound = self.context.bind_to_thread();
+        let done = bound.and_then(|()| self.streams.iter().try_for_each(|s| s.synchronize()));
+        // SAFETY: no work uses the memory any more, and all its pages leave at once.
+        let unmapped = done.and_then(|()| match self.held {
+            0 => Ok(()),
+            held => unsafe { sys::cuMemUnmap(self.at, held) }.result(),
+        });
+        // SAFETY: the addresses were set aside at once, and none has a page.
+        let freed =
+            unmapped.and_then(|()| unsafe { sys::cuMemAddressFree(self.at, self.aside) }.result());
+        if let Err(error) = freed {
+            tracing::warn!(%error, "a conversation's memory could not be handed back");
+        }
+    }
+}
+
+/// The memory of the device `ordinal`.
+fn located(ordinal: Ordinal) -> sys::CUmemLocation {
+    // SAFETY: a zeroed location is valid, given its kind and place.
+    let mut location: sys::CUmemLocation = unsafe { mem::zeroed() };
+    location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+    location.__bindgen_anon_1.id = i32::try_from(ordinal.0).expect("ordinals fit in int");
+    location
+}
+
+/// The bytes of the pages of the device `ordinal`.
+fn page_on(ordinal: Ordinal) -> Result<usize, DriverError> {
+    let least = sys::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM;
+    let (mut page, properties) = (0, pinned(ordinal));
+    // SAFETY: the driver writes the size of a page to `page`.
+    unsafe { sys::cuMemGetAllocationGranularity(&raw mut page, &raw const properties, least) }
+        .result()?;
+    Ok(page)
+}
+
+/// What memory that is given to addresses page by page is, on the device `ordinal`.
+fn pinned(ordinal: Ordinal) -> sys::CUmemAllocationProp {
+    // SAFETY: zeroed properties are memory without export handles, given its kind and place.
+    let mut properties: sys::CUmemAllocationProp = unsafe { mem::zeroed() };
+    properties.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+    properties.location = located(ordinal);
+    properties
 }
 
 /// The first stream of `context`, a context that holds no buffers yet.

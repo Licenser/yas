@@ -860,7 +860,7 @@ fn delta_net(
             state: delta.state(),
             notes: (),
         };
-        let mut state = Sequence::new(layer, TokenCount(1 << 16));
+        let mut state = Sequence::new(layer, TokenCount(1 << 16)).on(Some(gpu));
         state.make_room(Some(gpu), Position(1))?;
         Ok::<_, GpuError>(state)
     };

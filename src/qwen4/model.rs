@@ -929,7 +929,7 @@ impl<'a> Model<'a> {
                 next: NextNotes::new(self.rough.as_ref()),
             },
         };
-        Sequence::new(held, self.context())
+        Sequence::new(held, self.context()).on(Some(self.gpu))
     }
 
     /// What its passes of a few tokens captured.

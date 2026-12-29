@@ -44,6 +44,33 @@ pub fn room_for(positions: usize, most: usize) -> usize {
     room.min(most).max(positions)
 }
 
+/// How rows that outgrow their memory get more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Growth {
+    /// In other memory beside it, which they are all copied to.
+    Copied,
+    /// Where they lie, in whole pages of so many bytes.
+    InPlace { page: usize },
+}
+
+impl Growth {
+    /// The positions rows get room for when they must hold `positions` of at most `most`.
+    fn room(self, positions: usize, most: usize) -> usize {
+        match self {
+            Self::Copied => room_for(positions, most),
+            Self::InPlace { .. } => (positions + LEAST_GROWTH).min(most).max(positions),
+        }
+    }
+
+    /// The memory that rows of `bytes` take.
+    fn takes(self, bytes: usize) -> usize {
+        match self {
+            Self::Copied => bytes,
+            Self::InPlace { page } => bytes.next_multiple_of(page),
+        }
+    }
+}
+
 /// What a model's sequences hold.
 pub trait Parts {
     /// The most tokens of a pass it can be taken back inside, at most [`STEP`].
@@ -136,7 +163,31 @@ impl<T: Number> Values<T> {
 
     /// The bytes it takes.
     fn bytes(&self) -> usize {
-        self.len() * size_of::<T>()
+        match self {
+            Self::Host(values) => size_of_val(&values[..]),
+            Self::Gpu(values) => values.takes().0,
+        }
+    }
+
+    /// `len` zeros as [`Values::zeros`] gives them, which up to `most` can [`Values::grow`] to.
+    fn growing(gpu: Option<&Gpu>, len: usize, most: usize) -> Result<Self, GpuError> {
+        match gpu {
+            Some(gpu) => Ok(Self::Gpu(gpu.growing_zeros(len, most)?)),
+            None => Self::zeros(None, len),
+        }
+    }
+
+    /// Has it hold `len` values, those beyond what it holds zeros.
+    fn grow(&mut self, gpu: Option<&Gpu>, len: usize) -> Result<(), GpuError> {
+        match (self, gpu) {
+            (Self::Host(values), _) => {
+                values.reserve_exact(len.saturating_sub(values.len()));
+                values.resize(len, T::default());
+                Ok(())
+            }
+            (Self::Gpu(values), Some(gpu)) => gpu.grow(values, len),
+            (Self::Gpu(_), None) => panic!("the GPU of the part"),
+        }
     }
 
     /// Copies its values at `span` to the bytes of `to` from `at` on.
@@ -508,31 +559,24 @@ impl<T: Number> Part<T> {
     }
 
     /// Gives it room on `gpu`, else in host memory, for a pass that ends before position `to`; it
-    /// holds `at` positions, and rows that grow get room for `room`.
+    /// holds `at` positions, and rows that grow by `growth` get room for `room`, of `most` at the most.
     fn make_room(
         &mut self,
         gpu: Option<&Gpu>,
         at: usize,
         to: usize,
-        room: usize,
+        (growth, [room, most]): (Growth, [usize; 2]),
     ) -> Result<(), GpuError> {
-        let [least, rows] = [to, room].map(|positions| self.rows_for(at.max(positions)));
+        let len = |positions: usize| self.rows_for(at.max(positions)) * self.width;
+        let [least, len, most] = [to, room, most].map(len);
         if self.values.len() == 0 {
             self.begin_group(at);
-            self.values = Values::zeros(gpu, rows * self.width)?;
-        } else if self.values.len() < least * self.width {
-            let mut grown = Values::zeros(gpu, rows * self.width)?;
-            let held = self.held(at, true);
-            match (&self.values, &mut grown, gpu) {
-                (Values::Host(from), Values::Host(to), _) => {
-                    to[held.clone()].copy_from_slice(&from[held]);
-                }
-                (Values::Gpu(from), Values::Gpu(to), Some(gpu)) => {
-                    gpu.copy_into(&from.slice(held.clone()), &mut to.slice_mut(held))?;
-                }
-                _ => panic!("a part stays where its sequence is"),
-            }
-            self.values = grown;
+            self.values = match (self.shape, growth) {
+                (Shape::Rows { .. }, Growth::InPlace { .. }) => Values::growing(gpu, len, most)?,
+                _ => Values::zeros(gpu, len)?,
+            };
+        } else if self.values.len() < least {
+            self.values.grow(gpu, len)?;
         }
         self.slide(gpu, at, to)
     }
@@ -774,15 +818,21 @@ pub struct Walk<'w> {
 
 #[derive(Debug)]
 enum Doing<'w> {
-    /// Gives each room for a pass up to position `to`, rows that grow for `room`, and counts the
-    /// bytes they all take.
+    /// Gives each room for a pass up to position `to`, rows that grow so for `room` of at most `most`,
+    /// and counts the bytes they all take.
     Room {
         to: usize,
+        growth: Growth,
+        room: usize,
+        most: usize,
+        bytes: usize,
+    },
+    /// Counts the bytes that the rows that grow so take with room for `room` positions.
+    Grown {
+        growth: Growth,
         room: usize,
         bytes: usize,
     },
-    /// Counts the bytes that the rows that grow take with room for `room` positions.
-    Grown { room: usize, bytes: usize },
     /// Counts the bytes of a copy of what a mark holds, or of all the parts hold.
     Count { all: bool, bytes: usize },
     /// Copies what a mark holds to the bytes of `to` from `end` on.
@@ -851,13 +901,23 @@ impl Walk<'_> {
         let gpu = self.gpu;
         let bytes = |span: &Range<usize>| span.len() * size_of::<T>();
         match &mut self.doing {
-            Doing::Room { to, room, bytes } => {
-                part.make_room(gpu, at, *to, *room)?;
+            Doing::Room {
+                to,
+                growth,
+                room,
+                most,
+                bytes,
+            } => {
+                part.make_room(gpu, at, *to, (*growth, [*room, *most]))?;
                 *bytes += part.values.bytes();
             }
-            Doing::Grown { room, bytes } => {
+            Doing::Grown {
+                growth,
+                room,
+                bytes,
+            } => {
                 if matches!(part.shape, Shape::Rows { .. }) {
-                    *bytes += part.rows_for(*room) * part.width * size_of::<T>();
+                    *bytes += growth.takes(part.rows_for(*room) * part.width * size_of::<T>());
                 }
             }
             Doing::Count { all, bytes: count } => *count += bytes(&part.held(at, *all)),
@@ -965,6 +1025,7 @@ pub struct Sequence<P: Parts> {
     given: Given,
     /// The most positions it holds.
     most: usize,
+    growth: Growth,
     /// The positions its rows have room for.
     room: usize,
     /// The bytes its parts take.
@@ -1058,6 +1119,7 @@ impl<P: Parts> Sequence<P> {
             next: 0,
             given: Given::default(),
             most: most.0 as usize,
+            growth: Growth::Copied,
             room: 0,
             bytes: 0,
             marks: Vec::new(),
@@ -1065,6 +1127,14 @@ impl<P: Parts> Sequence<P> {
             spare: Values::default(),
             copy: None,
         }
+    }
+
+    /// The sequence, whose rows grow as they can on `gpu`, or in host memory without one.
+    #[must_use]
+    pub fn on(mut self, gpu: Option<&Gpu>) -> Self {
+        let page = gpu.and_then(Gpu::page);
+        self.growth = page.map_or(Growth::Copied, |page| Growth::InPlace { page: page.0 });
+        self
     }
 
     /// The position of its next token.
@@ -1128,7 +1198,7 @@ impl<P: Parts> Sequence<P> {
     pub fn room_to(&self, end: Position) -> usize {
         let to = self.reach(end);
         if to > self.room {
-            room_for(to, self.most)
+            self.growth.room(to, self.most)
         } else {
             self.room
         }
@@ -1159,7 +1229,13 @@ impl<P: Parts> Sequence<P> {
 
     /// The bytes its rows that grow take with room for `room` positions.
     fn grown(&mut self, room: usize) -> usize {
-        match self.walk(None, Doing::Grown { room, bytes: 0 }) {
+        let growth = self.growth;
+        let doing = Doing::Grown {
+            growth,
+            room,
+            bytes: 0,
+        };
+        match self.walk(None, doing) {
             Ok(Doing::Grown { bytes, .. }) => bytes,
             _ => unreachable!("counting copies nothing"),
         }
@@ -1181,14 +1257,15 @@ impl<P: Parts> Sequence<P> {
     /// may grow `again`.
     pub fn takes(&mut self, end: Position, pass: Bytes, again: bool) -> Bytes {
         let room = self.room_to(end);
-        let grows = room > self.room;
-        let to = self.reach(end);
-        // Rows lie beside those they grow from.
-        let rooms = [grows.then_some(room), (grows && again).then_some(to)];
-        let rows: usize = (rooms.into_iter().flatten())
-            .map(|room| self.grown(room))
-            .sum();
-        let beside = self.bytes().0 - self.grown(self.room).min(self.bytes().0);
+        let held = self.grown(self.room);
+        let rows = match self.growth {
+            _ if room == self.room => 0,
+            Growth::InPlace { .. } => self.grown(room) - held,
+            // Rows lie beside those they grow from.
+            Growth::Copied if again => self.grown(room) + self.grown(self.reach(end)),
+            Growth::Copied => self.grown(room),
+        };
+        let beside = self.bytes().0.saturating_sub(held);
         Bytes(rows + pass.0.saturating_sub(beside))
     }
 
@@ -1221,11 +1298,17 @@ impl<P: Parts> Sequence<P> {
     pub fn make_room(&mut self, gpu: Option<&Gpu>, to: Position) -> Result<(), GpuError> {
         let to = to.0 as usize;
         let room = if to > self.room {
-            room_for(to, self.most)
+            self.growth.room(to, self.most)
         } else {
             self.room
         };
-        let doing = Doing::Room { to, room, bytes: 0 };
+        let doing = Doing::Room {
+            to,
+            growth: self.growth,
+            room,
+            most: self.most,
+            bytes: 0,
+        };
         if let Doing::Room { bytes, .. } = self.walk(gpu, doing)? {
             (self.room, self.bytes) = (room, bytes);
         }
