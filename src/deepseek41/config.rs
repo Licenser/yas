@@ -127,6 +127,8 @@ pub struct Moe {
     pub scale: f32,
     /// Whether a token's routing weights are scaled to sum to one first.
     pub normalize: bool,
+    /// Whether the file holds routed experts in STQ.
+    pub in_stq: bool,
 }
 
 /// Hyper-connections: the residual stream as parallel copies, mixed by learned coefficients.
@@ -391,6 +393,7 @@ pub(super) fn moe(read: &Settings) -> Result<Moe, ConfigError> {
         hidden: read.size("expert_feed_forward_length")?,
         scale: read.float("expert_weights_scale")?,
         normalize: (read.optional("expert_weights_norm", Settings::bool)?).unwrap_or(false),
+        in_stq: false,
     })
 }
 

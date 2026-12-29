@@ -74,15 +74,16 @@ fn experts_in_stq_widen_the_room_of_a_pass() {
     };
     let in_rows = holding(NumberFormat::Q4_K);
     let in_stq = holding(NumberFormat::STQ(Rate::new(48).unwrap()));
+    let tiny = Reference::open("tiny.gguf");
+    let qwen4 = Metadata::from_iter(qwen4::fixture::metadata());
+    let nemochonk = Metadata::from_iter(nemochonk::fixture::metadata("score"));
     for (settings, used) in [
-        (qwen4::fixture::metadata(), "qwen4exp.expert_used_count"),
-        (
-            nemochonk::fixture::metadata("score"),
-            "nemochonk.expert_used_count",
-        ),
+        (tiny.gguf().metadata(), "deepseek41.expert_used_count"),
+        (&qwen4, "qwen4exp.expert_used_count"),
+        (&nemochonk, "nemochonk.expert_used_count"),
     ] {
         // As many picks as make the experts the widest part of a layer.
-        let settings = Metadata::from_iter(settings).with(used, Value::U32(8));
+        let settings = settings.with(used, Value::U32(8));
         let room = |files| Architecture::of(&settings).unwrap().stored_as(files).room();
         assert_eq!(room(&in_rows), Architecture::of(&settings).unwrap().room());
         assert!(room(&in_stq) > room(&in_rows));

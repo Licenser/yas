@@ -18,8 +18,10 @@ use crate::experts::pictured::Pictured;
 use crate::experts::placement::{Cut, place_routers, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
-use crate::experts::{Early, Moe};
-use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, Slice, TokenFloats, Tokens};
+use crate::experts::{self, Early, Moe};
+use crate::gpu::{
+    Buffer, Bytes, Download, Gpu, GpuError, Slice, TokenFloats, Tokens, int8_row_bytes,
+};
 use crate::logits::{Logits, Needs};
 use crate::lookup::given::Entering;
 use crate::lookup::remembered::Lookups;
@@ -341,9 +343,9 @@ impl<'g, 't> Tapping<'g, 't> {
 const UNTRACKED_TOKENS: usize = STEP_TOKENS;
 
 /// GPU memory the buffers of a pass of `tokens` take beyond the weights on the GPU that runs the blocks
-/// and the sequence's keys: what a layer holds at its widest and attention's output matrix.
+/// and the sequence's keys: what a layer holds in attention or in its experts, whichever takes more.
 fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
-    let a = &config.attention;
+    let (a, m) = (&config.attention, &config.moe);
     let heads = a.heads * a.head_dim;
     // The streams, the last sublayer's output, the collapsed row and attention's output.
     let rows = (config.hyper.copies + 3) * config.dim + 2 * COEFFICIENTS;
@@ -354,7 +356,12 @@ fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
     let output = a.out_groups * a.out_rank + heads / a.out_groups + a.out_rank;
     // An int8 row takes under two bytes a value, and the output matrix's input is the widest.
     let int8 = 2 * a.out_groups * a.out_rank;
-    let per_token = size_of::<f32>() * (rows + attention + output) + int8;
+    let attention = size_of::<f32>() * (attention + output) + int8;
+    // The experts' input in int8 and the picks; in rows, all picks have room beside the sums of those elsewhere.
+    let picks = |in_stq| experts::token_bytes(config.dim, m.hidden, m.used, in_stq);
+    let in_rows = picks(false) + size_of::<f32>() * config.dim;
+    let experts = int8_row_bytes(config.dim) + picks(m.in_stq).max(in_rows);
+    let per_token = size_of::<f32>() * rows + attention.max(experts);
     let parts = a.heads * listed.div_ceil(PART_KEYS) * (a.head_dim + 2) * size_of::<f32>();
     let parts = (tokens * parts).min(PARTS_BYTES.max(parts));
     // The sequence's and its marks'.

@@ -268,18 +268,14 @@ impl Architecture {
     }
 
     /// The architecture, its experts stored as `files` hold them.
-    fn stored_as(self, files: &ModelFiles) -> Self {
-        match self {
-            Self::Qwen4(mut config) => {
-                config.moe.in_stq = files.in_stq();
-                Self::Qwen4(config)
-            }
-            Self::NemoChonk(mut config) => {
-                config.moe.in_stq = files.in_stq();
-                Self::NemoChonk(config)
-            }
-            Self::DeepSeek(_) => self,
-        }
+    fn stored_as(mut self, files: &ModelFiles) -> Self {
+        let in_stq = match &mut self {
+            Self::DeepSeek(config) => &mut config.moe.in_stq,
+            Self::Qwen4(config) => &mut config.moe.in_stq,
+            Self::NemoChonk(config) => &mut config.moe.in_stq,
+        };
+        *in_stq = files.in_stq();
+        self
     }
 
     /// The number of the next-token layer, where the model can have one: that after its own.
