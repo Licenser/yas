@@ -60,6 +60,11 @@ blackwell-profile = ["cuda"]
 glados-program = ["yas-plan/program"]
 
 [[bin]]
+name = "blackwell-profile"
+path = "src/bin/blackwell-profile/main.rs"
+required-features = ["blackwell-profile"]
+
+[[bin]]
 name = "share-weights"
 path = "src/bin/share-weights/main.rs"
 required-features = ["share-weights"]

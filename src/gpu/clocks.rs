@@ -104,6 +104,17 @@ pub struct Limits {
     pub(super) default_power: Option<Watts>,
 }
 
+/// How a GPU is connected, none where it does not tell, and what else runs on it.
+#[cfg(feature = "blackwell-profile")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Connected {
+    /// The generation and the lanes of the fastest PCI Express link that it can have in this machine.
+    pub(super) most_pcie_generation: Option<u32>,
+    pub(super) most_pcie_lanes: Option<u32>,
+    /// The programs that compute or draw on it, this one among them.
+    pub(super) programs: Option<usize>,
+}
+
 /// What a GPU tells beside its power, none where it does not.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Values {
@@ -219,6 +230,11 @@ macro_rules! ask {
 impl Teller {
     fn limits(&self) -> Limits {
         ask!(self, device => device.limits())
+    }
+
+    #[cfg(feature = "blackwell-profile")]
+    pub(super) fn connected(&self) -> Connected {
+        ask!(self, device => device.connected())
     }
 
     fn power(&self) -> Option<Watts> {

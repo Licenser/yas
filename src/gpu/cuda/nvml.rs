@@ -7,6 +7,8 @@
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "blackwell-profile")]
+use crate::gpu::Connected;
 use crate::gpu::clocks::{Celsius, Held, Limits, Megahertz, Reason, Values, Watts};
 use nvml_wrapper::bitmasks::device::ThrottleReasons;
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
@@ -97,6 +99,18 @@ impl Device {
             memory: most(Clock::Memory),
             power: self.handle.enforced_power_limit().ok().map(watts),
             default_power: default_power.ok().map(watts),
+        }
+    }
+
+    #[cfg(feature = "blackwell-profile")]
+    pub(in crate::gpu) fn connected(&self) -> Connected {
+        let compute = self.handle.running_compute_processes();
+        let graphics = self.handle.running_graphics_processes();
+        Connected {
+            most_pcie_generation: self.handle.max_pcie_link_gen().ok(),
+            most_pcie_lanes: self.handle.max_pcie_link_width().ok(),
+            programs: (compute.ok().zip(graphics.ok()))
+                .map(|(compute, graphics)| compute.len() + graphics.len()),
         }
     }
 

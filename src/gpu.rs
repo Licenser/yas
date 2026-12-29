@@ -88,6 +88,8 @@ use crate::quant::stq::Rate;
 use crate::quant::{Rounding, WeightType};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
+#[cfg(feature = "blackwell-profile")]
+pub use clocks::Connected;
 use half::f16;
 #[cfg(feature = "arc")]
 use opencl::cards::{self, Card};
@@ -4089,6 +4091,20 @@ impl Gpu {
             // TODO: ask Intel's GPUs through Level Zero's Sysman, once there is a card to test it on.
             OpenCl(_card) { None }
         )
+    }
+
+    /// Whether it runs the kernels for Blackwell.
+    #[cfg(feature = "blackwell-profile")]
+    #[must_use]
+    pub fn runs_blackwell(&self) -> bool {
+        self.architecture == Architecture::Blackwell
+    }
+
+    /// How the GPU is connected, and what else runs on it.
+    #[cfg(feature = "blackwell-profile")]
+    #[must_use]
+    pub fn connected(&self) -> Connected {
+        self.teller().map_or_default(|teller| teller.connected())
     }
 
     /// How many GPUs the machine has.
