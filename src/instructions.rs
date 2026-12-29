@@ -57,6 +57,20 @@ impl InstructionSet {
             Self::X86(set) => set.runs(),
         }
     }
+
+    /// Whether every kernel has a form for it that outruns those of the sets before.
+    fn outruns_earlier(self) -> bool {
+        match self {
+            Self::Portable => false,
+            #[cfg(target_arch = "x86_64")]
+            Self::X86(set) => set == X86::Avx2,
+        }
+    }
+}
+
+/// Where the sets worth timing begin among `sets`, the plainest first.
+fn first_choice(mut sets: impl Iterator<Item = InstructionSet>) -> usize {
+    sets.position(InstructionSet::outruns_earlier).unwrap_or(0)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -114,12 +128,9 @@ impl Runnable {
         *RUNNABLE.last().expect("a set that every CPU runs")
     }
 
-    /// The sets of which the quickest is to be found: portable code only where the CPU has no other.
+    /// The sets of which the quickest is to be found: from AVX2 on, or all of a CPU without it.
     pub(crate) fn choices() -> &'static [Self] {
-        match &RUNNABLE[..] {
-            [_portable, sets @ ..] if !sets.is_empty() => sets,
-            all => all,
-        }
+        &RUNNABLE[first_choice(RUNNABLE.iter().map(|on| on.set()))..]
     }
 
     /// The forms of a kernel among the [`choices`](Self::choices), where `form` gives one for a set.

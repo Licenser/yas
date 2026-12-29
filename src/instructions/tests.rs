@@ -1,4 +1,4 @@
-use super::{InstructionSet, Runnable};
+use super::{InstructionSet, Runnable, first_choice};
 use std::io::{self, Write};
 
 /// `sets` as a list to read.
@@ -26,4 +26,20 @@ fn sets_that_this_cpu_lacks_are_told() {
         listed(lacking.copied())
     )
     .unwrap();
+}
+
+/// Portable code is the one form that every kernel has on a CPU without AVX2.
+#[test]
+fn a_cpu_without_avx2_chooses_among_all_its_sets() {
+    let older = InstructionSet::ALL.iter().copied();
+    let older = older.take_while(|set| !set.outruns_earlier());
+    assert_eq!(first_choice(older), 0);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_cpu_with_avx2_chooses_from_it_on() {
+    let first = first_choice(InstructionSet::ALL.iter().copied());
+    let avx2 = InstructionSet::X86(super::X86::Avx2);
+    assert_eq!(InstructionSet::ALL[first], avx2);
 }
