@@ -1,7 +1,8 @@
 use super::product::{self, Kernel, Rounding, portable, rounded, rounding_in};
 use super::{Rate, SIDE, Stq, StqError, Tokens, UNITS, tile, weight};
 use crate::instructions::Runnable;
-use crate::quant::TURNED;
+use crate::model_files::NumberFormat;
+use crate::quant::{TURNED, dequantize};
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -11,6 +12,10 @@ use proptest::sample::select;
 /// `exl3_pair1_tiles.safetensors`.
 const TILES: &[u8] = include_bytes!("../testdata/STQ.tiles");
 const HALVES: &[u8] = include_bytes!("../testdata/STQ.halves");
+
+/// A table's row of random bytes at each rate in order, and the values that Aether's `engram_row_f32` decodes it to.
+const ROWS: &[u8] = include_bytes!("../testdata/PAIR1.rows");
+const ROW_VALUES: &[u8] = include_bytes!("../testdata/PAIR1.values");
 
 /// Every kernel that this CPU runs, the portable one first.
 fn kernels() -> Vec<Kernel> {
@@ -46,6 +51,27 @@ fn tiles_decode_bit_for_bit_as_their_makers_decode_them() {
         }
     }
     assert_eq!(tiles, [0_u8; 0]);
+}
+
+/// The values of `rows` rows of a table at `rate` in `bytes`.
+fn table_rows(rate: Rate, bytes: &[u8], rows: usize) -> Vec<f32> {
+    let mut values = vec![f32::NAN; rows * 256];
+    dequantize(NumberFormat::PAIR1(rate), bytes, &mut values).unwrap();
+    values
+}
+
+#[test]
+fn rows_of_a_table_decode_bit_for_bit_as_aether_decodes_them() {
+    let mut rows = ROWS;
+    for (rate, values) in rates().zip(ROW_VALUES.chunks(4 * 256)) {
+        let row = rows.split_off(..rate.tile_bytes() + 2).unwrap();
+        let got = table_rows(rate, row, 1);
+        for (at, (got, want)) in got.iter().zip(values.as_chunks().0).enumerate() {
+            let want = f32::from_le_bytes(*want);
+            assert_eq!(got.to_bits(), want.to_bits(), "{rate:?} at {at}");
+        }
+    }
+    assert_eq!(rows, [0_u8; 0]);
 }
 
 /// The bytes of a matrix, and the place of a weight in it.
@@ -210,6 +236,18 @@ proptest! {
             }
         }
         prop_assert!(off.sqrt() < 1e-3 * all.sqrt(), "off by {off} of {all}");
+    }
+
+    /// Rows of a table decode together as each does alone.
+    #[test]
+    fn rows_of_a_table_decode_by_themselves(
+        (rate, rows) in (select(rates().collect::<Vec<_>>()), 1_usize..4).prop_flat_map(|(rate, rows)| {
+            let row = vec(any::<u8>(), rate.tile_bytes()).prop_map(|tile| [&tile[..], &[0, 0x3C]].concat());
+            (Just(rate), vec(row, rows))
+        })
+    ) {
+        let alone: Vec<f32> = rows.iter().flat_map(|row| table_rows(rate, row, 1)).collect();
+        prop_assert_eq!(table_rows(rate, &rows.concat(), rows.len()), alone);
     }
 
     /// Every rounding gives a run the same values and the same scale, one of zeros too.

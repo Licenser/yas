@@ -95,6 +95,8 @@ macro_rules! number_formats {
             $($name,)+
             /// The tiles of a matrix in STQ, 16 rows of 16 columns each, whose scales lie apart.
             STQ(Rate),
+            /// A table's rows of 256 values: the weights of a tile in STQ, in its windows' order, then their scale.
+            PAIR1(Rate),
         }
 
         impl NumberFormat {
@@ -104,15 +106,17 @@ macro_rules! number_formats {
                 match self {
                     $(Self::$name => Layout { block: $block, bytes: $bytes },)+
                     Self::STQ(rate) => Layout { block: 256, bytes: rate.tile_bytes() },
+                    Self::PAIR1(rate) => Layout { block: 256, bytes: rate.row_bytes() },
                 }
             }
 
-            /// Its name, which every rate of STQ shares.
+            /// Its name, which every rate shares.
             #[must_use]
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$name => stringify!($name),)+
                     Self::STQ(_) => "STQ",
+                    Self::PAIR1(_) => "PAIR1",
                 }
             }
         }
@@ -174,7 +178,7 @@ impl fmt::Display for NumberFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())?;
         match self {
-            Self::STQ(rate) => write!(f, "_{}", rate.tile_bytes() / 2),
+            Self::STQ(rate) | Self::PAIR1(rate) => write!(f, "_{}", rate.tile_bytes() / 2),
             _ => Ok(()),
         }
     }

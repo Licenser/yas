@@ -1,6 +1,6 @@
 //! Decodes STQ, the format of experts in Aether's files: a matrix rotated and scaled on both sides, in tiles
-//! whose bits give two weights to each window of 16. The codebooks are sushi's, under its MIT licence in
-//! `third_party/sushi/LICENSE`.
+//! whose bits give two weights to each window of 16; and rows of tables, a tile each. The codebooks are sushi's,
+//! under its MIT licence in `third_party/sushi/LICENSE`.
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -66,6 +66,11 @@ impl Rate {
         2 * self.0 as usize
     }
 
+    /// The bytes of a table's row: those of a tile, and of its scale.
+    pub(crate) const fn row_bytes(self) -> usize {
+        self.tile_bytes() + size_of::<f16>()
+    }
+
     /// The bytes that a matrix of `rows` rows of `cols` weights takes: those of its tiles, and of its scales.
     pub(crate) const fn matrix_bytes(self, [rows, cols]: [usize; 2]) -> [usize; 2] {
         let tiles = rows / SIDE * (cols / SIDE);
@@ -80,6 +85,11 @@ impl Rate {
     /// The rate's place among all.
     fn index(self) -> usize {
         usize::from((self.0 - Self::FEWEST) / 2)
+    }
+
+    /// The bit of a tile that window `pair` ends before.
+    fn end(self, pair: usize) -> usize {
+        (pair + 1) * usize::from(self.0) / 8
     }
 
     pub(crate) fn codebook(self) -> &'static Codebook {
@@ -176,13 +186,57 @@ fn tile<T: Copy + Default>(rate: Rate, bytes: &[u8], of: fn(u32) -> T) -> [[T; S
     let codebook = rate.codebook();
     let mut weights = [[T::default(); SIDE]; SIDE];
     for pair in 0..SIDE * SIDE / 2 {
-        let end = (pair + 1) * usize::from(rate.0) / 8;
         let row = pair / 16 + 8 * (pair / 2 % 2);
         let col = 2 * (pair / 4 % 4) + 8 * (pair % 2);
-        let halves = codebook.halves(window(bytes, end));
+        let halves = codebook.halves(window(bytes, rate.end(pair)));
         weights[row][col..col + 2].copy_from_slice(&halves.map(of));
     }
     weights
+}
+
+/// Decodes a table's rows, each the weights of a tile in the order of its windows and then the f16 they are scaled by.
+/// The lengths tell the rate.
+///
+/// # Panics
+///
+/// When no rate has rows of as many bytes.
+// TODO: decode in the vectors of the CPU's latest set: 585 ns a row at 48 words, Q6_K's take 105 (3960X).
+pub(super) fn decode_rows(bytes: &[u8], out: &mut [f32]) {
+    const VALUES: usize = SIDE * SIDE;
+    let (rows, _) = out.as_chunks_mut::<VALUES>();
+    let Some(row_bytes) = bytes.len().checked_div(rows.len()) else {
+        return;
+    };
+    let rate = Rate::all().find(|rate| rate.row_bytes() == row_bytes);
+    let rate = rate.expect("rows at a rate");
+    let codebook = rate.codebook();
+    for (row, values) in bytes.chunks_exact(row_bytes).zip(rows) {
+        let (tile, scale) = row.split_at(rate.tile_bytes());
+        let scale = f16::from_le_bytes([scale[0], scale[1]]).to_f32() * 4096.0;
+        // Each step for the whole row takes half as long as all steps for one window after another.
+        let mut pairs = [[0; 2]; VALUES / 2];
+        for (pair, halves) in pairs.iter_mut().enumerate() {
+            *halves = codebook.halves(window(tile, rate.end(pair)));
+        }
+        let [mut lows, mut highs] = [[f16::ZERO; VALUES]; 2];
+        for ((halves, low), high) in pairs.as_flattened().iter().zip(&mut lows).zip(&mut highs) {
+            let [a, b, c, d] = halves.to_le_bytes();
+            (*low, *high) = (f16::from_le_bytes([a, b]), f16::from_le_bytes([c, d]));
+        }
+        let mut others = [0.0; VALUES];
+        lows.convert_to_f32_slice(values);
+        highs.convert_to_f32_slice(&mut others);
+        for (sum, other) in values.iter_mut().zip(others) {
+            *sum += other;
+        }
+        // A weight is its sum rounded to f16.
+        let mut weights = lows;
+        weights.convert_from_f32_slice(values);
+        weights.convert_to_f32_slice(values);
+        for value in values {
+            *value *= scale;
+        }
+    }
 }
 
 /// Why bytes are not those of a matrix.

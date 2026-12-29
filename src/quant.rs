@@ -222,6 +222,7 @@ pub fn decoder_of(kind: NumberFormat) -> Option<Decode> {
                 o[0] = f8_e4m3(b[0]);
             });
         }),
+        NumberFormat::PAIR1(_) => Some(stq::decode_rows),
         _ => WeightType::of(kind).map(decoder),
     }
 }
