@@ -760,7 +760,7 @@ fn f8_e4m3(bits: u8) -> f32 {
     magnitude.copysign(if bits < 0x80 { 1.0 } else { -1.0 })
 }
 
-#[cfg(any(test, feature = "blackwell-profile"))]
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;

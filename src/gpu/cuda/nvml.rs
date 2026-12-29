@@ -7,7 +7,6 @@
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "blackwell-profile")]
 use crate::gpu::Connected;
 use crate::gpu::clocks::{Celsius, Held, Limits, Megahertz, Reason, Values, Watts};
 use nvml_wrapper::bitmasks::device::ThrottleReasons;
@@ -102,7 +101,6 @@ impl Device {
         }
     }
 
-    #[cfg(feature = "blackwell-profile")]
     pub(in crate::gpu) fn connected(&self) -> Connected {
         let compute = self.handle.running_compute_processes();
         let graphics = self.handle.running_graphics_processes();

@@ -31,7 +31,7 @@ impl Module {
 }
 
 /// A module of `kernels/blackwell/` built with other sizes, in which its kernels have the same names.
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "resized-kernels")]
 pub(crate) struct Resized {
     /// The number of the build, as [`Sizes`](crate::backend::Sizes) has it.
     pub(crate) sizes: u8,
@@ -73,7 +73,7 @@ pub(crate) enum Loader {
 
 impl Loader {
     /// The loader, for the kernels of the build with `sizes` where the GPU runs those.
-    #[cfg(feature = "blackwell-profile")]
+    #[cfg(feature = "resized-kernels")]
     pub(crate) fn with_sizes(self, sizes: crate::backend::Sizes) -> Self {
         match self {
             Self::Cuda(loader) => Self::Cuda(loader.with_sizes(sizes)),

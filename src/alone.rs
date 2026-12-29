@@ -9,8 +9,10 @@ mod tests;
 pub use operations::{Net, Operation};
 
 use crate::backend::TileForm;
+#[cfg(feature = "resized-kernels")]
+use crate::gpu::Sizes;
 use crate::gpu::basics::Holds;
-use crate::gpu::{Gpu, GpuError, Lane, Ordinal, OwnKernels, Sizes, Tiled, TimedChoice, Worked};
+use crate::gpu::{Gpu, GpuError, Lane, Ordinal, OwnKernels, Tiled, TimedChoice, Worked};
 use crate::quickest::Compared;
 use crate::stats::Milliseconds;
 use operations::Placed;
@@ -29,6 +31,7 @@ pub enum Build {
     /// Those of the cards before it, as with `--no-blackwell`.
     Shared,
     /// Its own built with other sizes, with the same options as `OwnInFp8`.
+    #[cfg(feature = "resized-kernels")]
     Resized(Sizes),
 }
 
@@ -36,16 +39,17 @@ impl Build {
     /// All of them, the one that the others are compared with first.
     #[must_use]
     pub fn all() -> Vec<Self> {
-        let yas = [Self::Own, Self::OwnInFp8, Self::Shared];
-        yas.into_iter()
-            .chain(Sizes::ALL.map(Self::Resized))
-            .collect()
+        let mut all = vec![Self::Own, Self::OwnInFp8, Self::Shared];
+        #[cfg(feature = "resized-kernels")]
+        all.extend(Sizes::ALL.map(Self::Resized));
+        all
     }
 
     /// The build whose results it is to give.
     const fn like(self) -> Self {
         match self {
             Self::Own | Self::OwnInFp8 | Self::Shared => Self::Own,
+            #[cfg(feature = "resized-kernels")]
             Self::Resized(_) => Self::OwnInFp8,
         }
     }
@@ -60,9 +64,10 @@ impl Build {
         let gpu = match self {
             Self::Own | Self::OwnInFp8 => Gpu::running(ordinal, yas, &[]),
             Self::Shared => Gpu::running(ordinal, shared, &[]),
+            #[cfg(feature = "resized-kernels")]
             Self::Resized(sizes) => Gpu::resized(ordinal, sizes),
         }?;
-        let rounds = matches!(self, Self::OwnInFp8 | Self::Resized(_));
+        let rounds = self.like() != Self::Own || self == Self::OwnInFp8;
         Ok(gpu.with_f16_products(rounds).with_fp8_products(rounds))
     }
 }

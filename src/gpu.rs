@@ -5,7 +5,7 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "cuda")]
 pub mod basics;
 mod bulk;
 mod choices;
@@ -69,7 +69,7 @@ pub(crate) use fixture::{
     spreads_all,
 };
 
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "resized-kernels")]
 pub use crate::backend::Sizes;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
@@ -88,7 +88,7 @@ use crate::quant::stq::Rate;
 use crate::quant::{Rounding, WeightType};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "cuda")]
 pub use clocks::Connected;
 use half::f16;
 #[cfg(feature = "arc")]
@@ -604,7 +604,7 @@ struct Finder {
 const FINDERS: &[Finder] = &[
     #[cfg(feature = "cuda")]
     cuda::FINDER,
-    #[cfg(any(all(test, feature = "cuda"), feature = "blackwell-profile"))]
+    #[cfg(any(all(test, feature = "cuda"), feature = "resized-kernels"))]
     cuda::BLACKWELL_STAND_INS,
     #[cfg(feature = "arc")]
     cards::FINDER,
@@ -1956,7 +1956,7 @@ impl Gpu {
     /// # Errors
     ///
     /// As [`Gpu::new`].
-    #[cfg(feature = "blackwell-profile")]
+    #[cfg(feature = "resized-kernels")]
     pub fn resized(ordinal: Ordinal, sizes: Sizes) -> Result<Self, GpuError> {
         let (finder, at) = finder_of(ordinal)?;
         let mut opened = (finder.open)(at)?;
@@ -4089,14 +4089,14 @@ impl Gpu {
     }
 
     /// Whether it runs the kernels for Blackwell.
-    #[cfg(feature = "blackwell-profile")]
+    #[cfg(feature = "cuda")]
     #[must_use]
     pub fn runs_blackwell(&self) -> bool {
         self.architecture == Architecture::Blackwell
     }
 
     /// How the GPU is connected, and what else runs on it.
-    #[cfg(feature = "blackwell-profile")]
+    #[cfg(feature = "cuda")]
     #[must_use]
     pub fn connected(&self) -> Connected {
         self.teller().map_or_default(|teller| teller.connected())

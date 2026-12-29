@@ -1,10 +1,10 @@
 //! Loads the fat binaries of `kernels/<architecture>/` onto a CUDA GPU.
 
 use super::{Function, Queue};
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "resized-kernels")]
 use crate::backend::Sizes;
 use crate::gpu::{GpuError, on_api};
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "resized-kernels")]
 use crate::kernels::RESIZED;
 use crate::kernels::{Entry, Kernel, Module};
 use crate::quant::grids;
@@ -20,7 +20,7 @@ pub(crate) struct Loader {
     context: Arc<CudaContext>,
     loaded: Mutex<Vec<(&'static Module, Arc<CudaModule>)>>,
     /// The build whose modules take the place of those with yas's own sizes.
-    #[cfg(feature = "blackwell-profile")]
+    #[cfg(feature = "resized-kernels")]
     sizes: Option<Sizes>,
 }
 
@@ -30,20 +30,20 @@ impl Loader {
         Self {
             context,
             loaded: Mutex::default(),
-            #[cfg(feature = "blackwell-profile")]
+            #[cfg(feature = "resized-kernels")]
             sizes: None,
         }
     }
 
     /// The loader, for the kernels of the build with `sizes`.
-    #[cfg(feature = "blackwell-profile")]
+    #[cfg(feature = "resized-kernels")]
     pub(crate) fn with_sizes(mut self, sizes: Sizes) -> Self {
         self.sizes = Some(sizes);
         self
     }
 
     /// What loads in the place of `module`.
-    #[cfg(feature = "blackwell-profile")]
+    #[cfg(feature = "resized-kernels")]
     fn sized(&self, module: &'static Module) -> &'static Module {
         let resized = RESIZED.iter().find(|resized| {
             self.sizes == Some(Sizes(resized.sizes)) && ptr::eq(resized.of, module)
@@ -58,9 +58,9 @@ impl Loader {
         let module = if let Some((_, module)) = held {
             Arc::clone(module)
         } else {
-            #[cfg(feature = "blackwell-profile")]
+            #[cfg(feature = "resized-kernels")]
             let code = self.sized(entry.module);
-            #[cfg(not(feature = "blackwell-profile"))]
+            #[cfg(not(feature = "resized-kernels"))]
             let code = entry.module;
             let binary = on_api!(Module = code =>
                 Cuda(made) { Ptx::from_binary(made.code.to_vec()) }

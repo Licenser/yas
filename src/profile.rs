@@ -2,7 +2,7 @@
 //! machines like it. It holds numbers, names that yas knows, and what [`Words`] lets through of those that the system
 //! tells: no paths, prompts or answers.
 
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "cuda")]
 pub mod apart;
 mod clocks;
 mod decoding;

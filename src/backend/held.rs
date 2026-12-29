@@ -1,6 +1,6 @@
 //! An architecture whose launches go by some settings at other values than its own, as a run holds them.
 
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "resized-kernels")]
 use super::Sizes;
 use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
@@ -18,7 +18,7 @@ use std::ops::Range;
 pub(crate) struct Holding {
     of: &'static dyn Backend,
     held: Vec<Held>,
-    #[cfg(feature = "blackwell-profile")]
+    #[cfg(feature = "resized-kernels")]
     sizes: Option<Sizes>,
 }
 
@@ -28,13 +28,13 @@ impl Holding {
         Self {
             of,
             held: held.to_vec(),
-            #[cfg(feature = "blackwell-profile")]
+            #[cfg(feature = "resized-kernels")]
             sizes: None,
         }
     }
 
     /// The backend for the kernels of the build with `sizes`.
-    #[cfg(feature = "blackwell-profile")]
+    #[cfg(feature = "resized-kernels")]
     pub(crate) fn with_sizes(self, sizes: Sizes) -> Self {
         let sizes = Some(sizes);
         Self { sizes, ..self }
@@ -102,9 +102,9 @@ impl Backend for Holding {
                 Some(At::Count(from)) => Some(from as usize),
                 _ => own.starts_from,
             },
-            #[cfg(feature = "blackwell-profile")]
+            #[cfg(feature = "resized-kernels")]
             bulk: (self.sizes).map_or(own.bulk, |sizes| sizes.bulk(own.bulk)),
-            #[cfg(not(feature = "blackwell-profile"))]
+            #[cfg(not(feature = "resized-kernels"))]
             bulk: own.bulk,
         }
     }
@@ -163,14 +163,14 @@ impl Backend for Holding {
 
     fn score_block(&self) -> ScoreBlock {
         let own = self.of.score_block();
-        #[cfg(feature = "blackwell-profile")]
+        #[cfg(feature = "resized-kernels")]
         let own = self.sizes.map_or(own, |sizes| sizes.score_block(own));
         own
     }
 
     fn fp8(&self) -> Option<Fp8> {
         let own = self.of.fp8();
-        #[cfg(feature = "blackwell-profile")]
+        #[cfg(feature = "resized-kernels")]
         let own = own.map(|own| self.sizes.map_or(own, |sizes| sizes.fp8(own)));
         own
     }

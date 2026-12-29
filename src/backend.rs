@@ -10,7 +10,7 @@ mod blackwell;
 mod held;
 #[cfg(feature = "arc")]
 mod opencl;
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "resized-kernels")]
 mod sizes;
 #[cfg(test)]
 mod tests;
@@ -26,7 +26,7 @@ pub(crate) use blackwell::Blackwell;
 pub(crate) use held::Holding;
 #[cfg(feature = "arc")]
 pub(crate) use opencl::{OpenCl, Xe2};
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "resized-kernels")]
 pub use sizes::Sizes;
 #[cfg(feature = "cuda")]
 pub(crate) use turing::Turing;

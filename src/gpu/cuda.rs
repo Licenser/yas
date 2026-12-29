@@ -75,13 +75,14 @@ pub(super) const FINDER: Finder = Finder {
     stands_in: |_| Ok(false),
 };
 
-/// The variable that has the tests and `blackwell-profile` run cards of compute capability 8.6 to 8.9 as Blackwell's too.
-#[cfg(any(test, feature = "blackwell-profile"))]
+/// The variable that has the tests, and builds with `resized-kernels`, run cards of compute capability 8.6 to 8.9 as
+/// Blackwell's too.
+#[cfg(any(test, feature = "resized-kernels"))]
 const BLACKWELL_ON_AMPERE: &str = "YAS_TEST_BLACKWELL_ON_AMPERE";
 
 /// How they find the cards that stand in for Blackwell's: each of CUDA's GPUs once more with
 /// [`BLACKWELL_ON_AMPERE`] set.
-#[cfg(any(test, feature = "blackwell-profile"))]
+#[cfg(any(test, feature = "resized-kernels"))]
 pub(super) const BLACKWELL_STAND_INS: Finder = Finder {
     count: || match std::env::var_os(BLACKWELL_ON_AMPERE) {
         Some(_) => Ok(count()?),
@@ -98,7 +99,7 @@ pub(super) const BLACKWELL_STAND_INS: Finder = Finder {
 
 /// Blackwell for a card that stands in for one: of compute capability 8.6 to 8.9, which runs
 /// Blackwell's kernels in their machine code for 8.6.
-#[cfg(any(test, feature = "blackwell-profile"))]
+#[cfg(any(test, feature = "resized-kernels"))]
 fn blackwell_stand_in(capability: Capability) -> Option<Architecture> {
     (capability.major == 8 && capability.minor >= 6).then_some(Architecture::Blackwell)
 }

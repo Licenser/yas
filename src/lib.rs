@@ -1,7 +1,7 @@
 #![deny(clippy::pedantic)]
 //! yas: an LLM inference server with an OpenAI-compatible API.
 
-#[cfg(feature = "blackwell-profile")]
+#[cfg(feature = "cuda")]
 pub mod alone;
 pub mod api;
 pub mod aside;
