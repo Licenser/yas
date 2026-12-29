@@ -1681,6 +1681,10 @@ pub(crate) struct Clustered {
     pub(crate) likeliest: Entry,
     /// [`Rows::write_and_read_streams`] with a cluster to each token.
     pub(crate) write_and_read_streams: Entry,
+    /// [`Index::index_pick`] with a cluster to each token.
+    pub(crate) index_pick: Entry,
+    /// [`DeepSeek::candidate_pick`] with a cluster to each token.
+    pub(crate) candidate_pick: Entry,
 }
 
 /// The kernels that round rows to FP8 and multiply them so.

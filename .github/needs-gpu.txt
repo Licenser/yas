@@ -3,6 +3,7 @@ deepseek41::attention::gpu::tests::lists_name_the_keys_the_window_holds
 deepseek41::attention::tests::chunks_attend_on_the_gpu_as_single_tokens
 deepseek41::hyper::tests::expansions_and_collapses_on_the_gpu_match_the_host
 deepseek41::hyper::tests::many_tokens_project_as_they_collapse
+deepseek41::kernels::tests::a_cluster_picks_among_blocks_as_a_block_does
 deepseek41::kernels::tests::blocks_round_to_fp8_as_on_the_host
 deepseek41::kernels::tests::columns_copy_to_their_places
 deepseek41::kernels::tests::groups_hold_the_heads_in_order
@@ -58,6 +59,7 @@ gpu::tests::tokens_of_a_batch_multiply_as_in_any_other
 gpu::tests::tokens_rounded_beforehand_multiply_as_alone
 gpu::tests::values_come_back_as_they_went_up
 gpu::tests::values_land_where_they_are_copied
+index::tests::a_cluster_picks_the_keys_that_a_block_picks
 index::tests::a_token_scores_alike_in_passes_of_any_length
 index::tests::tokens_pick_their_best_keys_earliest_first
 index::tests::tokens_score_the_keys_they_see_as_on_the_host

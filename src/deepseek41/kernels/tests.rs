@@ -1,6 +1,6 @@
 use super::{
-    APART_KEYS, AtOnce, COPIES, Columns, HeadRows, Heads, HeadsTo, Kernels, KeyRows, Launches,
-    PART_KEYS, Picked, Ring, Split, Turn, averaged,
+    APART_KEYS, AtOnce, Blocks, COPIES, Columns, HeadRows, Heads, HeadsTo, Kernels, KeyRows,
+    Launches, PART_KEYS, Picked, Ring, Split, Turn, averaged,
 };
 use crate::attention::fours;
 use crate::backend::AttendWide;
@@ -8,9 +8,11 @@ use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Buffer, Gpu, Slice, each_architecture, own_ada};
+use crate::gpu::{Buffer, Gpu, Slice, each_architecture, own_ada, own_blackwell};
+use crate::index::Seen;
 use crate::ops::rms_norm;
 use crate::products::Written;
+use crate::rows::int;
 use crate::tokens::{Position, TokenCount};
 use half::f16;
 use proptest::collection::vec;
@@ -26,6 +28,10 @@ static KERNELS: LazyLock<Vec<Kernels<'static>>> = LazyLock::new(|| {
     let gpus = each_architecture().iter().chain(own_ada());
     gpus.map(|gpu| Kernels::new(gpu).unwrap()).collect()
 });
+
+/// The kernels on the GPU of [`own_blackwell`].
+static IN_CLUSTERS: LazyLock<Option<Kernels<'static>>> =
+    LazyLock::new(|| own_blackwell().map(|gpu| Kernels::new(gpu).unwrap()));
 
 /// One of [`KERNELS`], each as likely.
 fn each_kernels() -> impl Strategy<Value = &'static Kernels<'static>> {
@@ -790,6 +796,39 @@ proptest! {
         let streams = gpu.upload(streams).unwrap();
         kernels.average_streams(&streams.slice(..), dim, &mut got, at).unwrap();
         prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
+    }
+
+    /// A cluster picks among the rows of a token's candidate blocks the ones that a block picks.
+    #[test]
+    fn a_cluster_picks_among_blocks_as_a_block_does(
+        (held, block, last) in (17_usize..40, select(vec![128_usize, 256])).prop_flat_map(|(held, block)| (
+            Just(held),
+            Just(block),
+            1..=block,
+        )),
+        apart in 1_usize..4,
+        k in 1_usize..600,
+        seed in any::<u64>(),
+    ) {
+        let Some(clustered) = &*IN_CLUSTERS else { return Ok(()) };
+        // Every `apart`-th block, the last one with `last` rows in sight.
+        let blocks: Vec<u32> = (0..held).map(|nth| u32::try_from(nth * apart).unwrap()).collect();
+        let keys = (held - 1) * apart * block + last;
+        let scores = crate::fixture::values(seed, keys, 100.0);
+        let seen = Seen { start: Position(u32::try_from(keys - 1).unwrap()), tokens: 1, ratio: 1, keys };
+        let picked = |kernels: &Kernels| {
+            let gpu = kernels.gpu;
+            let (list, counts) = (gpu.upload(&blocks).unwrap(), gpu.upload(&[int(held)]).unwrap());
+            let (list, counts) = (list.slice(..), counts.slice(..));
+            let among = Blocks { list: &list, counts: &counts, keep: held, block };
+            let mut picks = gpu.zeroed::<u32>(k).unwrap();
+            let mut count = gpu.zeroed::<i32>(1).unwrap();
+            let on_gpu = gpu.upload(&scores).unwrap();
+            let (to, of) = (&mut picks.slice_mut(..), &mut count.slice_mut(..));
+            kernels.index_pick(&on_gpu, seen, Some(among), k, to, of).unwrap();
+            (gpu.download(&picks).unwrap(), gpu.download(&count).unwrap())
+        };
+        prop_assert!(picked(clustered) == picked(&KERNELS[0]));
     }
 
     /// The ring keeps each slot's latest key: the chunk's last `slots` keys land in the slots of

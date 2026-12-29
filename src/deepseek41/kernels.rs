@@ -10,7 +10,7 @@ use crate::gpu::{
     self, Access, Buffer, DeviceRepr, Function, Gpu, GpuError, LaunchConfig, Queue, Slice, View,
     ViewMut, int8_row_bytes,
 };
-use crate::index::{IndexKernels, Seen};
+use crate::index::{IndexKernels, Seen, pick_keys};
 use crate::products::Written;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::sequence::window_slots;
@@ -217,6 +217,7 @@ pub struct Kernels<'g> {
     pub(crate) index: IndexKernels<'g>,
     /// How it attends with heads [`TILE_DIMS`] wide.
     attend_wide: AttendWide<Function>,
+    candidate_pick_in_cluster: Option<Function>,
 }
 
 /// The blocks of index keys each token may pick from, `keep` slots a token, of `block` keys each.
@@ -418,8 +419,13 @@ impl<'g> Kernels<'g> {
             },
             AttendWide::Parts => AttendWide::Parts,
         };
+        let clustered = backend.clustered();
+        let candidate_pick_in_cluster = clustered
+            .map(|kernels| gpu.function(kernels.candidate_pick))
+            .transpose()?;
         Ok(Self {
             gpu,
+            candidate_pick_in_cluster,
             functions: backend.deepseek().load(|entry| gpu.function(entry))?,
             rows: RowKernels::new(gpu)?,
             index: IndexKernels::new(gpu)?,
@@ -651,26 +657,37 @@ impl<'g> Kernels<'g> {
         let [key_count, _, start, ratio] = seen.args();
         let (stride, k) = (int(seen.keys), int(k));
         let (keep, block) = (int(blocks.keep), int(blocks.block));
-        let config = per_token(seen.tokens);
-        let mut launch = self.gpu.launcher(&self.functions.candidate_pick);
-        launch.arg(scores).arg(&stride);
-        launch
-            .arg(blocks.list)
-            .arg(blocks.counts)
-            .arg(&keep)
-            .arg(&block);
-        launch
-            .arg(picks)
-            .arg(counts)
-            .arg(&k)
-            .arg(&key_count)
-            .arg(&start)
-            .arg(&ratio);
-        self.gpu.timed(c"candidate_pick", 0, || {
-            // SAFETY: a block reads its token's scores and blocks and writes its picks and count.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })
+        let clustered = self.candidate_pick_in_cluster.as_ref();
+        let functions = (&self.functions.candidate_pick, clustered);
+        let keys = seen.keys.min(blocks.keep * blocks.block);
+        // TODO: keep a token's candidate blocks by a cluster too, where it sees many.
+        pick_keys(
+            self.gpu,
+            functions,
+            (seen.tokens, keys),
+            true,
+            |mut launch, config| {
+                launch.arg(scores).arg(&stride);
+                launch
+                    .arg(blocks.list)
+                    .arg(blocks.counts)
+                    .arg(&keep)
+                    .arg(&block);
+                launch
+                    .arg(picks)
+                    .arg(counts)
+                    .arg(&k)
+                    .arg(&key_count)
+                    .arg(&start)
+                    .arg(&ratio);
+                self.gpu.timed(c"candidate_pick", 0, || {
+                    // SAFETY: a block, or a cluster of them, reads its token's scores and blocks and writes its picks and
+                    // count.
+                    unsafe { launch.launch(config) }?;
+                    Ok(())
+                })
+            },
+        )
     }
 
     /// The blocks of `block` index keys each token may pick from later, in order, into its

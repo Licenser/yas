@@ -1,5 +1,8 @@
-use super::{Exact, IndexHeads, IndexKernels, MOST_SCORES, Seen, runs};
-use crate::gpu::{Architecture, Slice, architecture, each_architecture};
+use super::{Exact, IndexHeads, IndexKernels, MOST_SCORES, Seen, THREADS, runs};
+use crate::fixture::values;
+use crate::gpu::{
+    Architecture, LaunchConfig, Slice, architecture, each_architecture, own_blackwell,
+};
 use crate::ops::dot;
 use crate::tokens::Position;
 use proptest::collection::vec;
@@ -15,6 +18,10 @@ static KERNELS: LazyLock<Vec<IndexKernels<'static>>> = LazyLock::new(|| {
         .map(|gpu| IndexKernels::new(gpu).unwrap())
         .collect()
 });
+
+/// The kernels on the GPU of [`own_blackwell`].
+static KERNELS_IN_CLUSTERS: LazyLock<Option<IndexKernels<'static>>> =
+    LazyLock::new(|| own_blackwell().map(|gpu| IndexKernels::new(gpu).unwrap()));
 
 /// The kernels on the one of [`each_architecture`] of `architecture`.
 fn kernels_of(architecture: Architecture) -> &'static IndexKernels<'static> {
@@ -250,5 +257,47 @@ proptest! {
             prop_assert_eq!(count, want.len());
             prop_assert_eq!(&picks[token * k..][..count], &want[..]);
         }
+    }
+
+    /// A cluster picks the keys that a block picks: few values with many ties or any, up to more than a cluster loads at
+    /// once.
+    #[test]
+    fn a_cluster_picks_the_keys_that_a_block_picks(
+        (keys, k) in prop_oneof![(1_usize..3000, 0_usize..600), (16_000_usize..40_000, 1_usize..600)],
+        (tokens, start) in (1_usize..4, 0_usize..40_000),
+        few in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let Some(gpu) = own_blackwell() else { return Ok(()) };
+        let kernels = KERNELS_IN_CLUSTERS.as_ref().expect("the kernels of the same GPU");
+        let clustered = kernels.pick_in_cluster.as_ref().expect("a kernel in clusters");
+        let mut scores = values(seed, tokens * keys, 100.0);
+        if few {
+            for score in &mut scores {
+                *score = (*score / 25.0).round();
+            }
+        }
+        let on_gpu = gpu.upload(&scores).unwrap();
+        let seen = Seen { start: Position(u32::try_from(start).unwrap()), tokens, ratio: 1, keys };
+        let [key_count, _, first, ratio] = seen.args();
+        let [stride, most] = [keys, k].map(crate::rows::int);
+        let count = |n: usize| u32::try_from(n).unwrap();
+        let picked = |in_cluster: bool| {
+            let (mut picks, mut counts) =
+                (gpu.zeroed::<u32>((tokens * k).max(1)).unwrap(), gpu.zeroed::<i32>(tokens).unwrap());
+            let blocks = gpu.cluster(crate::gpu::CLUSTER);
+            let (mut launch, grid_dim) = if in_cluster {
+                (gpu.clustered_launcher(clustered, blocks), (blocks, count(tokens), 1))
+            } else {
+                (gpu.launcher(&kernels.functions.index_pick), (count(tokens), 1, 1))
+            };
+            launch.arg(&on_gpu).arg(&stride).arg(&mut picks).arg(&mut counts);
+            launch.arg(&most).arg(&key_count).arg(&first).arg(&ratio);
+            let config = LaunchConfig { grid_dim, block_dim: (THREADS, 1, 1), shared_mem_bytes: 0 };
+            // SAFETY: as `IndexKernels::pick`.
+            unsafe { launch.launch(config) }.unwrap();
+            (gpu.download(&picks).unwrap(), gpu.download(&counts).unwrap())
+        };
+        prop_assert!(picked(true) == picked(false));
     }
 }

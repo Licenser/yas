@@ -10,7 +10,7 @@ use super::{
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
-use crate::kernels::blackwell::{fp8, rows};
+use crate::kernels::blackwell::{deepseek, fp8, index, rows};
 use crate::quant::WeightType;
 use crate::tokens::TokenCount;
 use std::ops::Range;
@@ -183,6 +183,8 @@ impl Backend for Blackwell {
         self.own.then_some(Clustered {
             likeliest: rows::LIKELIEST_IN_CLUSTER,
             write_and_read_streams: rows::WRITE_AND_READ_IN_CLUSTER,
+            index_pick: index::INDEX_PICK_IN_CLUSTER,
+            candidate_pick: deepseek::CANDIDATE_PICK_IN_CLUSTER,
         })
     }
 

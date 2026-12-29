@@ -5152,6 +5152,11 @@ impl Gpu {
         }
     }
 
+    /// Whether the clusters of [`CLUSTER`] blocks that take each of `count` tokens all run at once.
+    pub(crate) fn runs_clusters(&self, count: usize) -> bool {
+        count * CLUSTER as usize <= self.multiprocessors as usize
+    }
+
     /// As [`Gpu::launcher`], in clusters of `blocks` along x, as many as [`Gpu::cluster`] gives.
     // TODO: start kernels in clusters as dependents of those before them too, as Aether's do.
     pub(crate) fn clustered_launcher<'a>(

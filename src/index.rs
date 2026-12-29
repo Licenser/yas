@@ -5,7 +5,10 @@
 mod tests;
 
 use crate::backend::{Index, IndexWide, ScoreBlock};
-use crate::gpu::{Buffer, Function, Gpu, GpuError, LaunchConfig, Slice, View, ViewMut};
+use crate::gpu::{
+    Buffer, CLUSTER, Choice, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View, ViewMut,
+    Way,
+};
 use crate::rows::{THREADS, int};
 use crate::tokens::Position;
 use std::ops::Range;
@@ -82,6 +85,7 @@ pub struct IndexHeads {
 pub struct IndexKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Index<Function>,
+    pick_in_cluster: Option<Function>,
     /// What a block of `index_scores` takes.
     block: ScoreBlock,
     /// How it scores keys [`INDEX_TILE_DIMS`] wide that f16 holds.
@@ -99,6 +103,10 @@ impl<'g> IndexKernels<'g> {
         let (entries, block) = (gpu.backend().index(), gpu.backend().score_block());
         let mut functions = entries.load(load)?;
         functions.index_scores = gpu.function_sharing(entries.index_scores, block.shared)?;
+        let clustered = gpu.backend().clustered();
+        let pick_in_cluster = clustered
+            .map(|kernels| load(kernels.index_pick))
+            .transpose()?;
         let wide = match gpu.backend().index_wide() {
             IndexWide::Tiles { all, few } => IndexWide::Tiles {
                 all: load(all)?,
@@ -109,6 +117,7 @@ impl<'g> IndexKernels<'g> {
         Ok(Self {
             gpu,
             functions,
+            pick_in_cluster,
             block,
             wide,
         })
@@ -335,26 +344,63 @@ impl<'g> IndexKernels<'g> {
     ) -> Result<(), GpuError> {
         let [key_count, _, start, ratio] = seen.args();
         let (stride, k) = (int(seen.keys), int(k));
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(seen.tokens).expect("tokens fit in u32"), 1, 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut launch = self.gpu.launcher(&self.functions.index_pick);
-        launch.arg(scores).arg(&stride);
-        launch
-            .arg(picks)
-            .arg(counts)
-            .arg(&k)
-            .arg(&key_count)
-            .arg(&start)
-            .arg(&ratio);
-        self.gpu.timed(c"index_pick", 0, || {
-            // SAFETY: a block reads its token's scores and writes its picks and count.
-            unsafe { launch.launch(config) }?;
-            Ok(())
+        let functions = (&self.functions.index_pick, self.pick_in_cluster.as_ref());
+        let sizes = (seen.tokens, seen.keys);
+        pick_keys(self.gpu, functions, sizes, false, |mut launch, config| {
+            launch.arg(scores).arg(&stride);
+            launch
+                .arg(picks)
+                .arg(counts)
+                .arg(&k)
+                .arg(&key_count)
+                .arg(&start)
+                .arg(&ratio);
+            self.gpu.timed(c"index_pick", 0, || {
+                // SAFETY: a block, or a cluster of them, reads its token's scores and writes its picks and count.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })
         })
     }
+}
+
+/// Values from which a pick begins in a cluster: more than a block loads at once.
+const CLUSTER_FROM: usize = 2048;
+
+/// Picks the best of up to `keys` keys for each of `tokens` tokens, those `of_blocks` or not, by `launch_by`: given a
+/// launch of the function that takes a block a token, or of the one that takes a cluster, whichever is sooner.
+pub(crate) fn pick_keys<'a>(
+    gpu: &'a Gpu,
+    (spread, clustered): (&'a Function, Option<&'a Function>),
+    (tokens, keys): (usize, usize),
+    of_blocks: bool,
+    launch_by: impl FnOnce(Launch<'a>, LaunchConfig) -> Result<(), GpuError>,
+) -> Result<(), GpuError> {
+    let count = |n: usize| u32::try_from(n).expect("counts fit in u32");
+    let block_dim = (THREADS, 1, 1);
+    let config = |grid_dim| LaunchConfig {
+        grid_dim,
+        block_dim,
+        shared_mem_bytes: 0,
+    };
+    let choice = Choice::PickedKeys {
+        keys: count(keys.next_power_of_two()),
+        of_blocks,
+    };
+    let begun = if clustered.is_some() && keys > CLUSTER_FROM && gpu.runs_clusters(tokens) {
+        Way::InCluster
+    } else {
+        Way::Spread
+    };
+    let runs = |way| way == Way::Spread || (way == Way::InCluster && clustered.is_some());
+    gpu.choose(choice, tokens, begun, runs, |way| match clustered {
+        Some(function) if way == Way::InCluster => {
+            let blocks = gpu.cluster(CLUSTER);
+            let launch = gpu.clustered_launcher(function, blocks);
+            launch_by(launch, config((blocks, count(tokens), 1)))
+        }
+        _ => launch_by(gpu.launcher(spread), config((count(tokens), 1, 1))),
+    })
 }
 
 /// The runs of `tokens` tokens whose scores of `keys` keys each are at most [`MOST_SCORES`], or a
