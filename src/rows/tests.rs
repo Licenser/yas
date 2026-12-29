@@ -1,7 +1,7 @@
 use super::{
     Activated, Biased, CANDIDATES, LIKELIEST_PART, LayerNorm, MOST_SHARES, MOST_STREAMS, Match,
-    Ngrams, Norm, READ_AT_ONCE, RoutedBy, RowKernels, SHARE_SPAN, Score, Squares, StreamRead,
-    StreamWrite, THREADS, candidates, fewest_parts, token,
+    Ngrams, Norm, READ_AT_ONCE, RoutedBy, RowKernels, SHARE_SPAN, Score, SharedToken, Squares,
+    StreamRead, StreamWrite, THREADS, candidates, fewest_parts, token,
 };
 #[cfg(feature = "cuda")]
 use super::{joined_parts, touched};
@@ -44,6 +44,10 @@ static KERNELS: LazyLock<Vec<RowKernels<'static>>> = LazyLock::new(|| {
         .collect()
 });
 
+/// The kernels on the GPU of [`own_blackwell`].
+static IN_CLUSTERS: LazyLock<Option<RowKernels<'static>>> =
+    LazyLock::new(|| own_blackwell().map(|gpu| RowKernels::new(gpu).unwrap()));
+
 /// The kernels on the one of [`each_architecture`] of `architecture`.
 fn kernels_of(architecture: Architecture) -> &'static RowKernels<'static> {
     KERNELS
@@ -60,8 +64,8 @@ fn bits(values: &[f32]) -> Vec<u32> {
 /// bit for bit: rows with ties, without a finite logit, and shorter than a block.
 #[test]
 fn a_cluster_picks_as_spread_blocks_do() {
-    let Some(gpu) = own_blackwell() else { return };
-    let kernels = RowKernels::new(gpu).unwrap();
+    let Some(kernels) = &*IN_CLUSTERS else { return };
+    let gpu = kernels.gpu;
     let function = kernels
         .likeliest_in_cluster
         .as_ref()
@@ -417,8 +421,9 @@ proptest! {
         let reads = || [read(0, 1e-5), read(1, 1e-2)];
         let (mut apart, mut at_once, mut once) = (streams(), streams(), streams());
         let write = StreamWrite { update: &update, beside: beside.as_deref(), weights: &turns };
-        let got = kernels.write_and_read_streams(&mut at_once, &write, reads(), parts).unwrap();
-        let [alone] = kernels.write_and_read_streams(&mut once, &write, [read(0, 1e-5)], parts).unwrap();
+        let shared = SharedToken::Parts(parts);
+        let got = kernels.write_and_read_streams(&mut at_once, &write, reads(), shared).unwrap();
+        let [alone] = kernels.write_and_read_streams(&mut once, &write, [read(0, 1e-5)], shared).unwrap();
         if let Some(beside) = &beside {
             kernels.add(&mut update, beside).unwrap();
         }
@@ -430,6 +435,41 @@ proptest! {
         let written = [&at_once, &once, &apart].map(|streams| bits(&gpu.download(streams).unwrap()));
         prop_assert_eq!(&written[0], &written[2], "written");
         prop_assert_eq!(&written[1], &written[2], "written, read once");
+    }
+
+    /// A cluster that shares a token's write and reads gives the bits of a block that makes them alone.
+    #[test]
+    fn a_cluster_writes_and_reads_streams_as_a_block_does(
+        count in prop_oneof![4 => 1_usize..=4, 1 => 5..=MOST_STREAMS],
+        n in select(vec![1028_usize, 3072, 5120, 5632, 7168, 8192]),
+        tokens in prop_oneof![3 => 1_usize..4, 1 => Just(30_usize)],
+        (forms, besides) in ([forms(), forms()], any::<bool>()),
+        seed in any::<u64>(),
+    ) {
+        let Some(kernels) = &*IN_CLUSTERS else { return Ok(()) };
+        let gpu = kernels.gpu;
+        prop_assert!(kernels.writes_in_cluster(n));
+        let drawn = |nth: u64, len, scale| gpu.upload(&values(seed.wrapping_add(nth), len, scale)).unwrap();
+        let (update, turns) = (drawn(1, tokens * n, 3.0), drawn(3, count * (count + 1), 1.5));
+        let beside = besides.then(|| drawn(2, tokens * n, 3.0));
+        let (by, norm) = ([4, 5].map(|nth| drawn(nth, count, 2.0)), [6, 7].map(|nth| drawn(nth, n, 1.5)));
+        let write = StreamWrite { update: &update, beside: beside.as_deref(), weights: &turns };
+        let read = |nth: usize, eps| {
+            let read = StreamRead { weights: &by[nth], norm: &norm[nth], eps };
+            (read, rounded_in_whole_runs(forms[nth], n))
+        };
+        let after = |shared| {
+            let [mut twice, mut once] = [0, 0].map(|nth| drawn(nth, tokens * count * n, 3.0));
+            let reads = [read(0, 1e-5), read(1, 1e-2)];
+            let both = kernels.write_and_read_streams(&mut twice, &write, reads, shared).unwrap();
+            let [alone] = kernels.write_and_read_streams(&mut once, &write, [read(0, 1e-5)], shared).unwrap();
+            let streams = [&twice, &once].map(|streams| bits(&gpu.download(streams).unwrap()));
+            (both.map(|rows| rows_in(gpu, &rows)), rows_in(gpu, &alone), streams)
+        };
+        let (want, got) = (after(SharedToken::Parts(1)), after(SharedToken::Cluster));
+        prop_assert_eq!(&got.0, &want.0, "read twice, {:?}", forms);
+        prop_assert_eq!(&got.1, &want.1, "read once, {:?}", forms[0]);
+        prop_assert!(got.2 == want.2, "written");
     }
 
     /// A stream's input row pairs the normed embedding with the stream normed by its own part, and the

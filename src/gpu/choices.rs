@@ -442,7 +442,12 @@ impl Choice {
                 &[Way::Tiles, Way::PiecesOf16Tokens, Way::PiecesOf32Tokens]
             }
             Self::PromptBlocks { .. } => &Way::BLOCKS,
-            Self::StreamWrite { .. } => &[Way::Apart, Way::Together, Way::TogetherInParts],
+            Self::StreamWrite { .. } => &[
+                Way::Apart,
+                Way::Together,
+                Way::TogetherInParts,
+                Way::InCluster,
+            ],
             Self::ReadOfMany { .. } => &[Way::RoundedWithRows, Way::RoundedAfter],
             Self::TokensOfARead { .. } => &[
                 Way::AllTokens,

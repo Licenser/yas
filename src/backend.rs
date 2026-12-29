@@ -1679,6 +1679,8 @@ impl Scaled {
 pub(crate) struct Clustered {
     /// [`Rows::likeliest`] and [`Rows::likeliest_shares`] in one launch.
     pub(crate) likeliest: Entry,
+    /// [`Rows::write_and_read_streams`] with a cluster to each token.
+    pub(crate) write_and_read_streams: Entry,
 }
 
 /// The kernels that round rows to FP8 and multiply them so.

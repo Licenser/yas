@@ -6,7 +6,7 @@ mod tests;
 
 use crate::backend::Backend;
 use crate::gpu::{Buffer, Bytes, Choice, Formed, Forms, GpuError, Slice, Way};
-use crate::rows::{RowKernels, StreamRead, StreamWrite};
+use crate::rows::{RowKernels, SharedToken, StreamRead, StreamWrite};
 
 /// A read of the streams: their weighted sum, normed.
 pub(super) struct Read {
@@ -229,22 +229,33 @@ impl<'w> TokenStreams<'w> {
             reads: count(READS),
             beside: pending.beside.is_some(),
         };
+        let clusters = kernels.writes_in_cluster(reads[0].0.norm.len());
         let begun = if !joins(gpu.backend(), floats, READS) {
             Way::Apart
-        } else if begun > 1 {
-            Way::TogetherInParts
-        } else {
+        } else if begun == 1 {
             Way::Together
+        } else if clusters {
+            Way::InCluster
+        } else {
+            Way::TogetherInParts
         };
-        let runs = |way| way != Way::TogetherInParts || most > 1;
+        let runs = |way| match way {
+            Way::TogetherInParts => most > 1,
+            Way::InCluster => clusters,
+            _ => true,
+        };
         gpu.choose(choice, tokens, begun, runs, |way| {
             if way == Way::Apart {
                 self.make(kernels, pending)?;
                 return alone(&self.values);
             }
-            let parts = if way == Way::TogetherInParts { most } else { 1 };
+            let shared = match way {
+                Way::InCluster => SharedToken::Cluster,
+                Way::TogetherInParts => SharedToken::Parts(most),
+                _ => SharedToken::Parts(1),
+            };
             let write = pending.as_kernels_take_it();
-            kernels.write_and_read_streams(&mut self.values, &write, of, parts)
+            kernels.write_and_read_streams(&mut self.values, &write, of, shared)
         })
     }
 

@@ -1,7 +1,8 @@
 // The kernels over rows for Blackwell.
 //
-// The pick in a cluster of blocks derives from Aether's `sampler_greedy.cuh`, which is Basalt's file, under the MIT
-// licences in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
+// The pick in a cluster of blocks derives from Aether's `sampler_greedy.cuh`, and the write of the streams with the reads
+// after it from its `streams.cu`, which are Basalt's files, under the MIT licences in `third_party/aether/LICENSE` and
+// `third_party/basalt/LICENSE`.
 
 #include "../blackwell.cuh"
 #include "../rows.cuh"
@@ -105,4 +106,121 @@ extern "C" __global__ void __launch_bounds__(PICK_THREADS)
         }
         __syncthreads();
     }
+}
+
+// Cluster (token) of `gridDim.x` blocks: write_and_read_streams in place, `written` being `streams`, to its bits. A block
+// takes every gridDim.x-th step of the row from its own on, and the first one sums the squares of all in their order. A
+// block's shared memory holds a float4 for each thread of each step of each read.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    write_and_read_in_cluster(const float* streams, float* written, const float* update, const float* beside,
+                              const float* turns, int count, int n, const float* weights, const float* norm, float eps,
+                              float* floats, __half* halves, uint8_t* plain, uint8_t* rotated,
+                              const float* other_weights, const float* other_norm, float other_eps,
+                              float* other_floats, __half* other_halves, uint8_t* other_plain,
+                              uint8_t* other_rotated) {
+    extern __shared__ __align__(16) float4 room[];
+    __shared__ float shared_factors[2], shared_squares[2 * NORM_WARPS];
+    float4* const sums = room;
+    float *const factors = shared_factors, *const of_warps = shared_squares;
+    Blackwell::cluster_arrive();
+    by_streams(count, [&]<int MOST>(int count) {
+        const int blocks = gridDim.x, place = blockIdx.x, threads = blockDim.x;
+        const int first = threadIdx.x * NEIGHBOURS, stretch = threads * NEIGHBOURS;
+        const int steps = (n + stretch - 1) / stretch, reads = other_weights == nullptr ? 1 : 2;
+        const size_t token = blockIdx.y;
+        const float *from = streams + token * count * n, *more = beside == nullptr ? nullptr : beside + token * n;
+        float* to = written + token * count * n;
+        const float* norms[2] = {norm, other_norm};
+        const auto slot = [&](int read, int step) { return sums + (read * steps + step) * threads + threadIdx.x; };
+        float turned_by[MOST][MOST + 1], by[2][MOST], ahead[2][NEIGHBOURS];
+        load_turns<MOST>(turns, count, turned_by);
+        load_weights<MOST>(weights, count, by[0]);
+        load_weights<MOST>(other_weights, reads == 2 ? count : 0, by[1]);
+#pragma unroll
+        for (int read = 0; read < 2; ++read) {
+            load_neighbours(norms[read], read < reads ? n : 0, first + place * stretch, ahead[read]);
+        }
+        for (int step = place; step < steps; step += blocks) {
+            const int j = first + step * stretch;
+            float summed[2][NEIGHBOURS] = {};
+            if (j < n) {
+                float turned[MOST][NEIGHBOURS];
+                turn_streams<MOST>(from, to, update + token * n, more, turned_by, count, n, j, true, turned);
+                add_streams<MOST>(turned, by[0], count, summed[0]);
+                if (reads == 2) {
+                    add_streams<MOST>(turned, by[1], count, summed[1]);
+                }
+            }
+#pragma unroll
+            for (int read = 0; read < 2; ++read) {
+                if (read < reads) {
+                    *slot(read, step) = {summed[read][0], summed[read][1], summed[read][2], summed[read][3]};
+                }
+            }
+        }
+        // The first block runs, so that it takes the others' sums.
+        Blackwell::cluster_wait();
+        if (place != 0) {
+            for (int read = 0; read < reads; ++read) {
+                for (int step = place; step < steps; step += blocks) {
+                    *Blackwell::of_block(slot(read, step), 0) = *slot(read, step);
+                }
+            }
+        }
+        Blackwell::cluster_arrive();
+        Blackwell::cluster_wait();
+        if (place == 0) {
+            const int lane = threadIdx.x % 32;
+            for (int read = 0; read < reads; ++read) {
+                float squares = 0.0f;
+                for (int step = 0; step < steps; ++step) {
+                    const float4 sum = *slot(read, step);
+                    squares = fmaf(sum.x, sum.x, squares);
+                    squares = fmaf(sum.y, sum.y, squares);
+                    squares = fmaf(sum.z, sum.z, squares);
+                    squares = fmaf(sum.w, sum.w, squares);
+                }
+                squares = warp_sum(squares);
+                if (lane == 0) {
+                    of_warps[read * NORM_WARPS + threadIdx.x / 32] = squares;
+                }
+            }
+            // The warps' sums of both reads join behind one barrier, with the bits of block_sum.
+            __syncthreads();
+            for (int read = 0; read < reads; ++read) {
+                float squares = of_warps[read * NORM_WARPS + lane % NORM_WARPS];
+#pragma unroll
+                for (int offset = NORM_WARPS / 2; offset > 0; offset /= 2) {
+                    squares += __shfl_xor_sync(0xffffffffu, squares, offset);
+                }
+                const float factor = rsqrtf(squares / n + (read == 0 ? eps : other_eps));
+                if (static_cast<int>(threadIdx.x) < blocks) {
+                    *Blackwell::of_block(factors + read, threadIdx.x) = factor;
+                }
+            }
+        }
+        Blackwell::cluster_arrive();
+        Blackwell::cluster_wait();
+        for (int read = 0; read < reads; ++read) {
+            const float factor = factors[read];
+            for (int step = place; step < steps; step += blocks) {
+                const int j = first + step * stretch;
+                const float4 sum = *slot(read, step);
+                float values[NEIGHBOURS] = {sum.x, sum.y, sum.z, sum.w}, scales[NEIGHBOURS];
+                if (step != place) {
+                    load_neighbours(norms[read], n, j, scales);
+                }
+#pragma unroll
+                for (int k = 0; k < NEIGHBOURS; ++k) {
+                    const float scale = step == place ? ahead[read][k] : scales[k];
+                    values[k] = __fmul_rn(__fmul_rn(values[k], factor), scale);
+                }
+                if (read == 0) {
+                    write_row(values, token, j, n, floats, halves, plain, rotated, nullptr);
+                } else {
+                    write_row(values, token, j, n, other_floats, other_halves, other_plain, other_rotated, nullptr);
+                }
+            }
+        }
+    });
 }

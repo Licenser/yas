@@ -201,6 +201,15 @@ pub(crate) struct StreamWrite<'w> {
     pub weights: &'w Slice<f32>,
 }
 
+/// The blocks that write a token's streams and make the reads after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SharedToken {
+    /// As many, each of which reads all of its streams.
+    Parts(usize),
+    /// A cluster, each block of which reads a part of them.
+    Cluster,
+}
+
 /// A read of a token's residual streams: their sum, each times its weight, normed to a root mean
 /// square of one and then by `norm`, as wide as a stream.
 #[derive(Clone, Copy, Debug)]
@@ -219,6 +228,12 @@ pub struct Likeliest {
 
 /// Most logits of its row a block of `likeliest` takes.
 const LIKELIEST_SPAN: usize = 2048;
+
+/// Bytes of shared memory that a block of `write_and_read_in_cluster` takes for `reads` of a token in `steps`: a
+/// `float4` for each thread of each step.
+const fn summed_in_cluster(reads: u32, steps: u32) -> u32 {
+    reads * steps * THREADS * 16
+}
 
 /// The threads of a block of `likeliest_in_cluster`.
 const CLUSTER_THREADS: u32 = 1024;
@@ -303,6 +318,7 @@ pub struct RowKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Rows<Function>,
     likeliest_in_cluster: Option<Function>,
+    write_and_read_in_cluster: Option<Function>,
     many_routes: ManyRoutes<Function>,
     /// A one for each token of the longest pass so far.
     ones: Mutex<Arc<Buffer<f32>>>,
@@ -343,11 +359,18 @@ impl<'g> RowKernels<'g> {
         let likeliest_in_cluster = clustered
             .map(|kernels| gpu.function(kernels.likeliest))
             .transpose()?;
+        let write_and_read_in_cluster = clustered
+            .map(|kernels| {
+                let most = summed_in_cluster(2, CLUSTER);
+                gpu.function_sharing(kernels.write_and_read_streams, most)
+            })
+            .transpose()?;
         let ones = Mutex::new(Arc::new(gpu.upload(&[1.0])?));
         Ok(Self {
             gpu,
             functions,
             likeliest_in_cluster,
+            write_and_read_in_cluster,
             many_routes,
             ones,
         })
@@ -697,8 +720,14 @@ impl<'g> RowKernels<'g> {
         ]
     }
 
+    /// Whether a cluster of blocks can share a token of rows of `n` floats in [`RowKernels::write_and_read_streams`].
+    pub(crate) fn writes_in_cluster(&self, n: usize) -> bool {
+        let steps = (n / READ_AT_ONCE).div_ceil(THREADS as usize);
+        self.write_and_read_in_cluster.is_some() && (2..=CLUSTER as usize).contains(&steps)
+    }
+
     /// [`RowKernels::write_streams`] of `write`, then [`RowKernels::read_streams`] for each of `reads`, in one
-    /// launch, `parts` blocks sharing a token. Where those are several, `streams` holds other memory afterwards.
+    /// launch, a token being shared as `shared` says. Where that is among parts, `streams` holds other memory afterwards.
     ///
     /// # Errors
     ///
@@ -706,13 +735,13 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// As the two.
+    /// As the two, or when [`RowKernels::writes_in_cluster`] denies a cluster.
     pub(crate) fn write_and_read_streams<const READS: usize>(
         &self,
         streams: &mut Buffer<f32>,
         write: &StreamWrite,
         reads: [(StreamRead, Forms); READS],
-        parts: usize,
+        shared: SharedToken,
     ) -> Result<[Formed; READS], GpuError> {
         const { assert!(READS == 1 || READS == 2, "as many as the kernel takes") };
         let (gpu, (first, _)) = (self.gpu, &reads[0]);
@@ -742,8 +771,29 @@ impl<'g> RowKernels<'g> {
         // Blocks that share a token read the streams that the others write, so those go elsewhere.
         // SAFETY: write_and_read_streams writes every value of every stream.
         let apart = || unsafe { gpu.unwritten::<f32>(streams.len()) };
-        let mut fresh = (parts > 1).then(apart).transpose()?;
-        let config = blocks((tokens, parts));
+        let among_parts = matches!(shared, SharedToken::Parts(parts) if parts > 1);
+        let mut fresh = among_parts.then(apart).transpose()?;
+        let (mut launch, config, label) = match shared {
+            SharedToken::Parts(parts) => (
+                gpu.launcher(&self.functions.write_and_read_streams),
+                blocks((tokens, parts)),
+                c"write_and_read_streams",
+            ),
+            SharedToken::Cluster => {
+                assert!(self.writes_in_cluster(n), "rows that a cluster shares");
+                let function = self.write_and_read_in_cluster.as_ref();
+                let steps = int((n / READ_AT_ONCE).div_ceil(THREADS as usize)).cast_unsigned();
+                let blocks = gpu.cluster(steps);
+                let config = LaunchConfig {
+                    grid_dim: (blocks, int(tokens).cast_unsigned(), 1),
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes: summed_in_cluster(int(READS).cast_unsigned(), steps),
+                };
+                let launch =
+                    gpu.clustered_launcher(function.expect("a kernel in clusters"), blocks);
+                (launch, config, c"write_and_read_in_cluster")
+            }
+        };
         let [count, n] = [count, n].map(int);
         let (null, no_eps) = (0_u64, 0.0_f32);
         let queue = streams.queue();
@@ -755,7 +805,6 @@ impl<'g> RowKernels<'g> {
             let (at, written) = streams.device_ptr_mut(&queue);
             (at, at, (None, written))
         };
-        let mut launch = gpu.launcher(&self.functions.write_and_read_streams);
         launch.arg(&from).arg(&to);
         launch.arg(update).arg(beside).arg(weights);
         launch.arg(&count).arg(&n);
@@ -769,9 +818,10 @@ impl<'g> RowKernels<'g> {
                 launch.arg(&null);
             }
         }
-        gpu.timed(c"write_and_read_streams", 0, || {
-            // SAFETY: a block reads its token's streams, rows to write, weights and norms, and writes its part
-            // of the streams and of each read's rows; blocks that share a token write streams that none reads.
+        gpu.timed(label, 0, || {
+            // SAFETY: a block reads its token's streams, rows to write, weights and norms, and writes its part of the
+            // streams and of each read's rows; blocks that share a token write streams that none reads, or in a cluster
+            // read their part alone. That kernel's shared memory holds four sums a thread, step and read.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
