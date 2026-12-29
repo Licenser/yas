@@ -373,6 +373,51 @@ extern "C" __global__ void write_streams(float* streams, const float* update, co
     });
 }
 
+// Each of the `count` streams' weights in `turns`, those of all the streams and then that of the update, zeros past them.
+template <int MOST>
+__device__ __forceinline__ void load_turns(const float* turns, int count, float (&by)[MOST][MOST + 1]) {
+#pragma unroll
+    for (int c = 0; c < MOST; ++c) {
+#pragma unroll
+        for (int k = 0; k <= MOST; ++k) {
+            by[c][k] = c < count && k <= count ? turns[c * (count + 1) + k] : 0.0f;
+        }
+    }
+}
+
+// The thread's values from value `j` on of a token's streams at `from` after the write of its rows `update` and, unless
+// null, `beside` by the weights `by`, stored at `to` where `own` says so.
+template <int MOST>
+__device__ __forceinline__ void turn_streams(const float* from, float* to, const float* update, const float* beside,
+                                             const float (&by)[MOST][MOST + 1], int count, int n, int j, bool own,
+                                             float (&turned)[MOST][NEIGHBOURS]) {
+    float held[MOST][NEIGHBOURS], added[NEIGHBOURS];
+    load_streams<MOST>(from, count, n, j, held);
+    load_neighbours(update, n, j, added);
+    if (beside != nullptr) {
+        float more[NEIGHBOURS];
+        load_neighbours(beside, n, j, more);
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            added[k] = __fadd_rn(added[k], more[k]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < MOST; ++c) {
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            turned[c][k] = c < count ? __fmul_rn(by[c][count], added[k]) : 0.0f;
+        }
+        if (c < count) {
+            add_streams<MOST>(held, by[c], count, turned[c]);
+            if (own) {
+                *reinterpret_cast<float4*>(to + static_cast<size_t>(c) * n + j) = {turned[c][0], turned[c][1],
+                                                                                 turned[c][2], turned[c][3]};
+            }
+        }
+    }
+}
+
 // Block (token, part): as write_streams of `update`, `beside` added unless null, into `written`, and read_streams there
 // once or twice. A block stores every gridDim.y-th step, so `written` is `streams` only where a token is one block.
 // TODO: load ahead as read_few_streams does, for yas to time: 5,632 floats 7 to 12% less on an A40, 15% less to 10% more on an RTX 2080 Ti.
@@ -388,42 +433,13 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         const float* from = streams + token * count * n;
         float* to = written + token * count * n;
         StreamRead<MOST> read(weights, count), other(other_weights, other_weights == nullptr ? 0 : count);
-        // Each stream's weights of them all and then of the update, loaded once.
         float by[MOST][MOST + 1];
-#pragma unroll
-        for (int c = 0; c < MOST; ++c) {
-#pragma unroll
-            for (int k = 0; k <= MOST; ++k) {
-                by[c][k] = c < count && k <= count ? turns[c * (count + 1) + k] : 0.0f;
-            }
-        }
+        load_turns<MOST>(turns, count, by);
+        const float* more = beside == nullptr ? nullptr : beside + token * n;
         each_step(n, [&]<int STEP>(int j) {
-            float held[MOST][NEIGHBOURS], added[NEIGHBOURS], turned[MOST][NEIGHBOURS];
-            load_streams<MOST>(from, count, n, j, held);
-            load_neighbours(update + token * n, n, j, added);
-            if (beside != nullptr) {
-                float more[NEIGHBOURS];
-                load_neighbours(beside + token * n, n, j, more);
-#pragma unroll
-                for (int k = 0; k < NEIGHBOURS; ++k) {
-                    added[k] = __fadd_rn(added[k], more[k]);
-                }
-            }
+            float turned[MOST][NEIGHBOURS];
             const bool own = j / stretch % parts == part;
-#pragma unroll
-            for (int c = 0; c < MOST; ++c) {
-#pragma unroll
-                for (int k = 0; k < NEIGHBOURS; ++k) {
-                    turned[c][k] = c < count ? __fmul_rn(by[c][count], added[k]) : 0.0f;
-                }
-                if (c < count) {
-                    add_streams<MOST>(held, by[c], count, turned[c]);
-                    if (own) {
-                        *reinterpret_cast<float4*>(to + static_cast<size_t>(c) * n + j) = {turned[c][0], turned[c][1],
-                                                                                         turned[c][2], turned[c][3]};
-                    }
-                }
-            }
+            turn_streams<MOST>(from, to, update + token * n, more, by, count, n, j, own, turned);
             read.template take<STEP>(turned, count);
             if (other_weights != nullptr) {
                 other.template take<STEP>(turned, count);
