@@ -175,6 +175,8 @@ struct Connection {
 struct Listed {
     #[serde(rename = "type")]
     format: String,
+    /// Aether's id of the format, which tells a table's rate in STQ.
+    type_id: Option<usize>,
     shape: Vec<u64>,
     /// Where it starts in its section.
     offset: usize,
@@ -534,7 +536,8 @@ impl Listed {
     /// The tensor under its `name`.
     fn parsed(&self, name: String, sections: &Sections) -> Result<Parsed, AetherProblem> {
         let own = OWN.iter().map(|(_, kind)| *kind);
-        let mut known = IDS.iter().map(|(_, kind)| *kind).chain(own);
+        let table = (self.type_id.and_then(rate_of)).map(NumberFormat::PAIR1);
+        let mut known = IDS.iter().map(|(_, kind)| *kind).chain(own).chain(table);
         let Some(kind) = known.find(|kind| kind.name() == self.format) else {
             let format = self.format.clone();
             return Err(AetherProblem::Format { name, format });
@@ -1002,9 +1005,14 @@ fn format_of(id: usize) -> Option<NumberFormat> {
     if let Some((_, kind)) = OWN.iter().find(|(known, _)| *known == id) {
         return Some(*kind);
     }
+    rate_of(id).map(NumberFormat::STQ)
+}
+
+/// The rate of STQ whose id is `id`.
+fn rate_of(id: usize) -> Option<Rate> {
     let step = u8::try_from(id.checked_sub(STQ)?).ok()?;
     let words = step.checked_mul(2)?.checked_add(24)?;
-    Rate::new(words).map(NumberFormat::STQ)
+    Rate::new(words)
 }
 
 #[cfg(test)]

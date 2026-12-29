@@ -14,9 +14,9 @@ const ALIGNMENT: usize = 64;
 /// STQ.
 pub type Expert = [(Spec, Option<Spec>); 3];
 
-/// The id that a layout gives `kind`.
+/// The id that Aether gives `kind`.
 pub fn id(kind: NumberFormat) -> usize {
-    if let NumberFormat::STQ(rate) = kind {
+    if let NumberFormat::STQ(rate) | NumberFormat::PAIR1(rate) = kind {
         return 192 + (rate.tile_bytes() / 2 - 24) / 2;
     }
     let shared = IDS.iter().map(|&(id, known)| (id as usize, known));
@@ -50,8 +50,8 @@ pub fn sections(
         });
         let start = put(&mut sections[at].1, &tensor.data);
         let entry = json!({
-            "type": tensor.kind.name(), "shape": tensor.dims, "offset": start,
-            "bytes": tensor.data.len(), "section": section,
+            "type": tensor.kind.name(), "type_id": id(tensor.kind), "shape": tensor.dims,
+            "offset": start, "bytes": tensor.data.len(), "section": section,
         });
         listed.insert(tensor.name.clone(), entry);
     }

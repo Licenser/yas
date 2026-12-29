@@ -77,8 +77,8 @@ fn model() -> (Vec<(String, Vec<u8>)>, Vec<Spec>) {
         (
             "engram",
             "per_layer_token_embd.weight",
-            NumberFormat::MXFP4,
-            [64, 9],
+            NumberFormat::PAIR1(Rate::new(48).unwrap()),
+            [WIDTH, 9],
         ),
     ];
     let tensors =
@@ -848,6 +848,8 @@ fn what_yas_does_not_know_is_named() {
     );
     let meta = edited(&sections, "meta", "\"Q8_0\"", "\"TQ1_0\"");
     assert_eq!(why(&meta), format("token_embd.weight", "TQ1_0"));
+    let meta = edited(&sections, "meta", "\"type_id\":204", "\"type_id\":213");
+    assert_eq!(why(&meta), format("per_layer_token_embd.weight", "PAIR1"));
     let index = |to: &str| {
         why(&edited(
             &sections,
