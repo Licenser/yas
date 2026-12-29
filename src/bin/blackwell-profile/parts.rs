@@ -56,7 +56,7 @@ pub enum Work {
 pub struct Step {
     name: &'static str,
     model: Option<PathBuf>,
-    /// The arguments after the file.
+    /// The arguments beside the model and the file.
     options: Vec<OsString>,
     quiet: Duration,
 }
@@ -70,7 +70,7 @@ impl Step {
         [name]
             .into_iter()
             .chain(model)
-            .chain([file.into()])
+            .chain(["--output".into(), file.into()])
             .chain(options)
             .collect()
     }

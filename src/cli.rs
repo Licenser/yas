@@ -101,7 +101,7 @@ pub struct Profiling {
     model: PathBuf,
 
     /// The file to write, which must not be there yet.
-    #[arg(value_name = "FILE", default_value = "yas-profile.json")]
+    #[arg(long, value_name = "FILE", default_value = "yas-profile.json")]
     output: PathBuf,
 
     #[command(flatten)]

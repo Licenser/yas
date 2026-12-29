@@ -74,14 +74,20 @@ struct Measuring {
 enum Step {
     /// Tells what the card and the machine are.
     Card {
+        #[arg(long)]
         output: PathBuf,
         #[arg(long)]
         gpu: Option<Ordinal>,
     },
     /// Measures the card's basic speeds, a line each.
-    Basics { output: PathBuf, gpu: Ordinal },
+    Basics {
+        #[arg(long)]
+        output: PathBuf,
+        gpu: Ordinal,
+    },
     /// Times the operations from the one numbered `from` on, a line each.
     Operations {
+        #[arg(long)]
         output: PathBuf,
         gpu: Ordinal,
         from: usize,

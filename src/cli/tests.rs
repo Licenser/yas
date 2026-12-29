@@ -364,6 +364,24 @@ fn the_next_model_keeps_what_was_asked_of_the_machine() {
     assert!(next("absent").is_err());
 }
 
+/// A profile goes to the file that `--output` names, by default to one of yas's own name; a plain name is the model.
+#[test]
+fn a_profile_names_its_file_by_an_option() {
+    let output = |args: &[&str]| {
+        let args = ["yas", "profile"].iter().chain(args);
+        let command = Cli::try_parse_from(args).map_err(|err| err.kind())?.command;
+        let Command::Profile(profiling) = command else {
+            panic!("a command to profile");
+        };
+        Ok(profiling.output().to_owned())
+    };
+    assert_eq!(output(&["model"]), Ok("yas-profile.json".into()));
+    let named = output(&["model", "--output", "file.json"]);
+    assert_eq!(named, Ok("file.json".into()));
+    let second = output(&["model", "file.json"]);
+    assert_eq!(second, Err(ErrorKind::UnknownArgument));
+}
+
 /// Memory is given in the option's unit; more than can be addressed is turned down.
 #[test]
 fn memory_is_given_in_units() {
