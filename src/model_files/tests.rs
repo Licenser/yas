@@ -1,7 +1,7 @@
-use super::fixture::{Spec, gguf, list_packed, model, spec};
+use super::fixture::{Spec, gguf, list_expert, model, spec};
 use super::{
     FileError, GgufProblem, Listing, Location, MakeError, Metadata, MetadataError, ModelFiles,
-    NumberFormat, Pace, Problem, READ_AHEAD, Rate, Shape, Value, shares,
+    NumberFormat, Order, Pace, Problem, READ_AHEAD, Rate, Shape, Value, shares,
 };
 use crate::gpu::Bytes;
 use crate::quant::fixture::drawn_packed;
@@ -902,9 +902,11 @@ fn packed_experts_are_told_as_matrices() {
         expert.clone(),
     );
     let mut model = model(&[], &[tensor]);
-    list_packed(&mut model, "e", shape, ["up", "down"]);
-    for (side, name) in [(Side::Up, "up"), (Side::Down, "down")] {
-        let packed = Packed::new(side, shape).unwrap();
+    let sides = [(Side::Up, "up"), (Side::Down, "down")]
+        .map(|(side, name)| (Packed::new(side, shape).unwrap(), name));
+    let matrices = sides.map(|(packed, name)| (name.to_owned(), Order::Packed(packed)));
+    list_expert(&mut model, "e", &matrices);
+    for (packed, name) in sides {
         let mut blocks = vec![0; packed.unpacked()];
         packed.unpack(&expert, &mut blocks).unwrap();
         let tensor = model.tensor(name).unwrap();

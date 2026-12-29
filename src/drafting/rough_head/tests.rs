@@ -1,6 +1,6 @@
 use super::{in_two_bits, rounded, rounded_weights};
 use crate::matrix::{Matrix, Resident};
-use crate::model_files::NumberFormat;
+use crate::model_files::{NumberFormat, Order};
 use crate::quant::rounding::to_q2_0;
 use crate::quant::{WeightType, weave};
 use crate::weights::{LowRank, Weights};
@@ -32,7 +32,7 @@ proptest! {
         // Files hold MXFP4 alone in planar order.
         let matrix = if planar && kind == WeightType::MXFP4 {
             weave(&stored, &mut blocks);
-            Matrix::planar(kind.format(), &dims, &stored).unwrap()
+            Matrix::ordered(Order::Planar, kind.format(), &dims, &stored).unwrap()
         } else {
             Matrix::new(kind.format(), &dims, &stored).unwrap()
         };

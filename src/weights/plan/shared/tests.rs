@@ -2,7 +2,7 @@ use crate::gpu::{Bytes, Gpu, cuda_in_turn};
 use crate::host;
 use crate::matrix::{Matrix, Space};
 use crate::model_files::fixture::{gguf, spec};
-use crate::model_files::{ModelFiles, NumberFormat};
+use crate::model_files::{ModelFiles, NumberFormat, Order};
 use crate::progress::LoadProgress;
 use crate::quant::fixture::drawn_packed;
 use crate::quant::packed::{Packed, Side};
@@ -217,7 +217,8 @@ fn runs_share_packed_experts() {
         file.lie_in(&Shared::open(&crate::shared::tests::path(&memory)).unwrap())
             .unwrap();
         let bytes = file.tensor("expert").unwrap().mapped().unwrap();
-        let matrices = packed.map(|packed| Matrix::packed(packed, bytes).unwrap());
+        let matrices =
+            packed.map(|packed| Matrix::of_expert(Order::Packed(packed), bytes).unwrap());
         let mut plan = Plan::new(&file);
         plan.join(&matrices);
         let planned = matrices.map(|matrix| plan.memory(matrix));

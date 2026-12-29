@@ -30,7 +30,6 @@ pub use strata::StrataProblem;
 use crate::gpu::Bytes;
 use crate::progress::LoadProgress;
 use crate::quant::Interleaved;
-use crate::quant::packed::Side;
 #[cfg(feature = "share-weights")]
 use crate::shared::Share;
 use memmap2::{Advice, Mmap};
@@ -441,10 +440,9 @@ impl ModelFiles {
     #[must_use]
     pub fn read_in_place(&self) -> Bytes {
         let held = |placed: &Placed| match &placed.from {
-            Origin::File(span) | Origin::Planar(span) => span.bytes.len(),
-            // An expert's bytes count with one of its matrices.
-            Origin::Packed(packed, span) if packed.side() == Side::Up => span.bytes.len(),
-            Origin::Packed(..) | Origin::Made(_) => 0,
+            Origin::File(span) => span.bytes.len(),
+            Origin::Ordered(order, span) if order.counts() => span.bytes.len(),
+            Origin::Ordered(..) | Origin::Made(_) => 0,
         };
         let all: usize = self.tensors.0.values().map(held).sum();
         Bytes(all.saturating_sub(self.copied.load(Ordering::Relaxed)))
@@ -529,11 +527,8 @@ impl ModelFiles {
                 Origin::File(span) => {
                     Source::Mapped(&self.files[span.file].map[span.bytes.clone()])
                 }
-                Origin::Planar(span) => {
-                    Source::Planar(&self.files[span.file].map[span.bytes.clone()])
-                }
-                Origin::Packed(packed, span) => {
-                    Source::Packed(*packed, &self.files[span.file].map[span.bytes.clone()])
+                Origin::Ordered(order, span) => {
+                    Source::Ordered(*order, &self.files[span.file].map[span.bytes.clone()])
                 }
                 Origin::Made(recipe) => Source::Made(Unmade {
                     recipe,

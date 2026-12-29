@@ -1,7 +1,6 @@
 //! The tensors of a model by name, each where a file holds it or put together from others.
 
 use super::{Mapped, NumberFormat, Order, Shape};
-use crate::quant::packed::Packed;
 use crate::quant::{Interleaved, decoder_of};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -28,10 +27,8 @@ pub(super) struct Placed {
 #[derive(Clone, Debug)]
 pub(super) enum From {
     File(Span),
-    /// Bytes of a file in [`Order::Planar`].
-    Planar(Span),
-    /// Bytes of a file that hold both matrices of an expert, in [`Order::Packed`].
-    Packed(Packed, Span),
+    /// Bytes of a file whose blocks lie in another order.
+    Ordered(Order, Span),
     Made(Recipe),
 }
 
@@ -91,10 +88,8 @@ impl fmt::Debug for Recipe {
 pub enum Source<'a> {
     /// As a file holds them.
     Mapped(&'a [u8]),
-    /// As a file holds them in [`Order::Planar`].
-    Planar(&'a [u8]),
-    /// As a file holds them together with those of an expert's other matrix, in [`Order::Packed`].
-    Packed(Packed, &'a [u8]),
+    /// As a file holds them, their blocks in another order.
+    Ordered(Order, &'a [u8]),
     /// Made anew each time they are asked for.
     Made(Unmade<'a>),
 }
@@ -137,8 +132,7 @@ impl<'a> TensorRef<'a> {
         let (order, held) = match self.source {
             Source::Mapped(bytes) => return Cow::Borrowed(bytes),
             Source::Made(unmade) => return Cow::Owned(unmade.bytes()),
-            Source::Planar(planes) => (Order::Planar, planes),
-            Source::Packed(packed, expert) => (Order::Packed(packed), expert),
+            Source::Ordered(order, held) => (order, held),
         };
         let mut bytes = vec![0; order.placed(held.len())];
         (order.lay(held, &mut bytes)).expect("the bytes of an expert");
@@ -150,7 +144,7 @@ impl<'a> TensorRef<'a> {
     pub fn mapped(&self) -> Option<&'a [u8]> {
         match self.source {
             Source::Mapped(bytes) => Some(bytes),
-            Source::Planar(_) | Source::Packed(..) | Source::Made(_) => None,
+            Source::Ordered(..) | Source::Made(_) => None,
         }
     }
 }
@@ -230,15 +224,14 @@ impl From {
     pub(super) fn file(span: Span, order: Order) -> Self {
         match order {
             Order::Blocks => Self::File(span),
-            Order::Planar => Self::Planar(span),
-            Order::Packed(packed) => Self::Packed(packed, span),
+            order => Self::Ordered(order, span),
         }
     }
 
     /// The same bytes once `files` others go before the files they are in.
     fn shift(&mut self, files: usize) {
         match self {
-            Self::File(span) | Self::Planar(span) | Self::Packed(_, span) => span.file += files,
+            Self::File(span) | Self::Ordered(_, span) => span.file += files,
             Self::Made(Recipe::Joined(spans)) => {
                 for span in spans {
                     span.file += files;
@@ -262,7 +255,7 @@ impl From {
     /// The spans of the files it reads.
     pub(super) fn spans(&self) -> Vec<&Span> {
         match self {
-            Self::File(span) | Self::Planar(span) | Self::Packed(_, span) => vec![span],
+            Self::File(span) | Self::Ordered(_, span) => vec![span],
             Self::Made(Recipe::Joined(spans)) => spans.iter().collect(),
             Self::Made(Recipe::Values { of, .. }) => of.iter().map(|(_, span)| span).collect(),
             Self::Made(Recipe::Scaled { levels, scales, .. }) => vec![levels, scales],

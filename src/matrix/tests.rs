@@ -1,5 +1,5 @@
 use super::{Matrix, MatrixError, Resident, Split};
-use crate::model_files::NumberFormat;
+use crate::model_files::{NumberFormat, Order};
 use crate::quant::fixture::{drawn_packed, drawn_stq, head_of_trellis};
 use crate::quant::int8::{self, BLOCK, Q8Token};
 use crate::quant::packed::{Packed, Side};
@@ -463,7 +463,7 @@ fn packed_matrices_are_copied_as_blocks() {
     let shape = [512, 256];
     let expert = drawn_packed(shape, &mut StdRng::seed_from_u64(31));
     let packed = [Side::Up, Side::Down].map(|side| Packed::new(side, shape).unwrap());
-    let matrices = packed.map(|packed| Matrix::packed(packed, &expert).unwrap());
+    let matrices = packed.map(|packed| Matrix::of_expert(Order::Packed(packed), &expert).unwrap());
     let parts: Vec<&[u8]> = Matrix::parts_of(&matrices).collect();
     assert_eq!(parts, [&expert[..]]);
     for (packed, matrix) in packed.into_iter().zip(matrices) {
@@ -472,7 +472,7 @@ fn packed_matrices_are_copied_as_blocks() {
         assert_eq!([matrix.rows(), matrix.cols()], packed.shape());
         assert_eq!(matrix.size().0, blocks.len());
         assert!(Resident::copy(matrix).matrix().bytes() == blocks);
-        let short = Matrix::packed(packed, &expert[1..]);
+        let short = Matrix::of_expert(Order::Packed(packed), &expert[1..]);
         assert!(matches!(short, Err(MatrixError::Length { .. })));
     }
 }

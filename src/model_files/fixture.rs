@@ -3,7 +3,6 @@
 use super::listing::{From, Placed};
 use super::{ModelFiles, NumberFormat, Order, Shape, Value};
 use crate::quant::fixture::drawn_to_size;
-use crate::quant::packed::{Packed, Side};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::io::Write;
@@ -178,28 +177,27 @@ pub fn in_planes(gguf: &ModelFiles) -> ModelFiles {
     let mut model = model(&settings, &tensors);
     for placed in model.tensors.0.values_mut() {
         if let (NumberFormat::MXFP4, From::File(span)) = (placed.kind, &placed.from) {
-            placed.from = From::Planar(span.clone());
+            placed.from = From::Ordered(Order::Planar, span.clone());
         }
     }
     model
 }
 
-/// Lists tensor `name` of `model`, whose bytes are a packed expert of `shape`, as the expert's matrices up and down, named
-/// `matrices`.
-pub fn list_packed(model: &mut ModelFiles, name: &str, shape: [usize; 2], matrices: [&str; 2]) {
+/// Lists tensor `name` of `model`, whose bytes are an expert's, as the expert's `matrices`, each by its name and the
+/// order that its blocks lie in.
+pub fn list_expert(model: &mut ModelFiles, name: &str, matrices: &[(String, Order)]) {
     let expert = model.tensors.0.remove(name).unwrap();
     let From::File(span) = expert.from else {
         panic!("{name} lies in the file as it is");
     };
-    for (side, name) in [Side::Up, Side::Down].into_iter().zip(matrices) {
-        let packed = Packed::new(side, shape).unwrap();
-        let [rows, cols] = packed.shape();
+    for (name, order) in matrices {
+        let (kind, [rows, cols]) = order.of_expert().unwrap();
         let placed = Placed {
-            kind: NumberFormat::MXFP4,
+            kind,
             shape: Shape::from(vec![cols as u64, rows as u64]),
-            from: From::file(span.clone(), Order::Packed(packed)),
+            from: From::file(span.clone(), *order),
         };
-        model.tensors.0.insert(name.to_owned(), placed);
+        model.tensors.0.insert(name.clone(), placed);
     }
 }
 

@@ -8,10 +8,10 @@ use super::table;
 use super::{Copies, Early, Expert, ExpertId, Moe, Picking, Router};
 use crate::gpu::{Buffer, Bytes, Gpu, Graph, Tokens, opened};
 use crate::matrix::{Matrix, Resident};
-use crate::model_files::fixture::{Spec, list_packed, model, parts, spec};
-use crate::model_files::{ModelFiles, NumberFormat, Source};
+use crate::model_files::fixture::{Spec, list_expert, model, parts, spec};
+use crate::model_files::{ModelFiles, NumberFormat, Order, Source};
 use crate::pass::family::Runs;
-use crate::quant::fixture::{self, drawn_stq, drawn_within};
+use crate::quant::fixture::{drawn_stq, drawn_within};
 use crate::quant::stq::Stq;
 use crate::rows::{RowKernels, Score};
 use crate::weights::Weights;
@@ -131,29 +131,39 @@ pub(super) fn drawn(
     drawn_as(seed, dim, kinds, Spec::clone)
 }
 
-/// A drawn layer of `MXFP4` experts in two files: with each expert's matrices up and down packed, and in blocks.
-pub(super) fn drawn_packed(seed: u64, dim: usize) -> [&'static ModelFiles; 2] {
+/// A drawn layer of experts in two files: with the matrices of each that `orders` names by their numbers in the bytes
+/// of one drawn by `expert`, and in blocks.
+pub(super) fn drawn_joined(
+    seed: u64,
+    dim: usize,
+    expert: impl Fn([usize; 2], &mut StdRng) -> Vec<u8>,
+    orders: &[(usize, Order)],
+) -> [&'static ModelFiles; 2] {
     let mut rng = StdRng::seed_from_u64(seed);
-    let shape = [HIDDEN, dim];
-    let (settings, tensors) = parts(drawn(seed, dim, |_| [NumberFormat::MXFP4; 3]));
+    let (kind, _) = orders[0].1.of_expert().unwrap();
+    let (settings, tensors) = parts(drawn(seed, dim, |_| [kind; 3]));
     let experts: Vec<Spec> = (0..EXPERTS)
         .map(|e| {
-            let expert = fixture::drawn_packed(shape, &mut rng);
+            let expert = expert([HIDDEN, dim], &mut rng);
             let dims = [expert.len() as u64];
             spec(&format!("{e}"), NumberFormat::I8, &dims, expert)
         })
         .collect();
-    let names = |expert: &str| [1, 2].map(|m| format!("{expert}.{m}"));
-    let in_experts =
-        |tensor: &Spec| (experts.iter()).any(|e| names(&e.name).contains(&tensor.name));
-    let others = tensors.into_iter().filter(|tensor| !in_experts(tensor));
+    let matrices = |expert: &Spec| -> Vec<(String, Order)> {
+        let named = orders
+            .iter()
+            .map(|&(m, order)| (format!("{}.{m}", expert.name), order));
+        named.collect()
+    };
+    let joined: Vec<(String, Order)> = experts.iter().flat_map(matrices).collect();
+    let apart = |tensor: &Spec| joined.iter().all(|(name, _)| *name != tensor.name);
+    let others = tensors.into_iter().filter(apart);
     let mut packed = model(
         &settings,
         &others.chain(experts.clone()).collect::<Vec<_>>(),
     );
     for expert in &experts {
-        let [up, down] = names(&expert.name);
-        list_packed(&mut packed, &expert.name, shape, [&up, &down]);
+        list_expert(&mut packed, &expert.name, &matrices(expert));
     }
     let in_blocks = packed.tensors().map(|(name, tensor)| {
         let dims = tensor.shape.dims();
@@ -210,8 +220,7 @@ pub(super) fn layer_of(gguf: &ModelFiles, used: usize, activation: Activation) -
                 let scales = gguf.tensor(&format!("{name}.scales")).unwrap();
                 Matrix::stq(rate, sides, tiles, scales.mapped().unwrap())
             }
-            (kind, Source::Planar(planes)) => Matrix::planar(kind, dims, planes),
-            (_, Source::Packed(packed, expert)) => Matrix::packed(packed, expert),
+            (kind, Source::Ordered(order, bytes)) => Matrix::ordered(order, kind, dims, bytes),
             (kind, _) => Matrix::new(kind, dims, tensor.mapped().unwrap()),
         };
         Weights::Mapped(matrix.unwrap())

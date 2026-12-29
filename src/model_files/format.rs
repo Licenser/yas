@@ -1,6 +1,6 @@
 //! The number formats that files hold tensors in.
 
-use crate::quant::packed::{Packed, Torn};
+use crate::quant::packed::{Packed, Side, Torn};
 use crate::quant::stq::Rate;
 use crate::quant::weave;
 use serde::{Serialize, Serializer};
@@ -31,6 +31,30 @@ impl Order {
         match self {
             Self::Blocks | Self::Planar => bytes,
             Self::Packed(packed) => packed.unpacked(),
+        }
+    }
+
+    /// The type, rows and columns of a matrix of an expert whose bytes hold the expert's other matrices too.
+    pub(crate) fn of_expert(self) -> Option<(NumberFormat, [usize; 2])> {
+        match self {
+            Self::Blocks | Self::Planar => None,
+            Self::Packed(packed) => Some((NumberFormat::MXFP4, packed.shape())),
+        }
+    }
+
+    /// Whether `bytes` bytes may hold blocks in this order.
+    pub(crate) fn may_take(self, bytes: usize) -> bool {
+        match self {
+            Self::Blocks | Self::Planar => true,
+            Self::Packed(packed) => packed.may_take(bytes),
+        }
+    }
+
+    /// Whether the bytes that hold the blocks count with this matrix: an expert's count with one of its matrices.
+    pub(super) fn counts(self) -> bool {
+        match self {
+            Self::Blocks | Self::Planar => true,
+            Self::Packed(packed) => packed.side() == Side::Up,
         }
     }
 

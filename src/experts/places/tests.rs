@@ -6,7 +6,7 @@ use super::{Blocks, Lending, Places, Prices, Settings};
 use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::fixture::{
-    DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, drawn_packed, layer_in, layer_of,
+    DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, drawn_joined, layer_in, layer_of,
     on, read_dense, step, stq_decoded, wait_for_copies,
 };
 use crate::experts::heat::Heat;
@@ -18,9 +18,11 @@ use crate::experts::{ExpertId, FirstTokens, Moe, Owner, Picked, Picks, PlaceId, 
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
 use crate::matrix::Matrix;
 use crate::model_files::fixture::in_planes;
-use crate::model_files::{ModelFiles, NumberFormat};
+use crate::model_files::{ModelFiles, NumberFormat, Order};
 use crate::pass::family::Runs;
 use crate::pass::length::Lengths;
+use crate::quant::fixture::drawn_packed;
+use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::Rate;
 use crate::sequence::fixture::only;
 use crate::stats::ExpertCount;
@@ -998,7 +1000,10 @@ fn experts_in_planes_run_as_those_in_blocks() {
 /// As those in planes, experts whose matrices up and down a file holds packed together.
 #[test]
 fn packed_experts_run_as_those_in_blocks() {
-    let files = (0..8).map(|seed| drawn_packed(980 + seed, DIM));
+    let shape = [DIM; 2];
+    let order = |side| Order::Packed(Packed::new(side, shape).unwrap());
+    let orders = [(1, order(Side::Up)), (2, order(Side::Down))];
+    let files = (0..8).map(|seed| drawn_joined(980 + seed, DIM, drawn_packed, &orders));
     let (packed, blocks): (Vec<_>, Vec<_>) = files.map(|[packed, blocks]| (packed, blocks)).unzip();
     run_alike(&blocks, &packed);
 }

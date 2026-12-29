@@ -169,11 +169,8 @@ impl<'a> Tensors<'a> {
                 let scales = self.scales(name, cols + rows)?;
                 Matrix::stq(rate, [cols, rows], tiles, scales).map_err(undecodable(name))
             }
-            (kind, Source::Planar(planes)) => {
-                Matrix::planar(kind, tensor.shape.dims(), planes).map_err(undecodable(name))
-            }
-            (_, Source::Packed(packed, expert)) => {
-                Matrix::packed(packed, expert).map_err(undecodable(name))
+            (kind, Source::Ordered(order, bytes)) => {
+                Matrix::ordered(order, kind, tensor.shape.dims(), bytes).map_err(undecodable(name))
             }
             (_, Source::Mapped(_) | Source::Made(_)) => self.matrix(name, cols, rows),
         }
@@ -230,7 +227,7 @@ impl<'a> Tensors<'a> {
     ) -> Result<Weights<'a>, TensorError> {
         let tensor = self.shaped(name, &[cols, rows])?;
         let weights = match tensor.source {
-            Source::Mapped(_) | Source::Planar(_) | Source::Packed(..) => {
+            Source::Mapped(_) | Source::Ordered(..) => {
                 Weights::Mapped(self.to_place(name, cols, rows)?)
             }
             Source::Made(unmade) => {

@@ -12,7 +12,6 @@ use crate::model_files::{NumberFormat, Order};
 use crate::ops::dots;
 use crate::probes;
 use crate::quant::int8::{self, Products, Q8Blocks, Q8Token};
-use crate::quant::packed::Packed;
 use crate::quant::stq::{self, Rate, Stq, StqError};
 use crate::quant::{Decode, TURNED, WeightType, decoder_of};
 use crate::quickest::{Compared, Quickest};
@@ -425,32 +424,27 @@ impl<'a> Matrix<'a> {
         Table::new(kind, dims, bytes).and_then(Self::of)
     }
 
-    /// The matrix whose bytes in a file are `planes`, in [`Order::Planar`], which multiplies once it is
-    /// placed.
+    /// The matrix of `kind` that a file holds in `bytes`, whose blocks lie in `order`: it multiplies once it is placed.
     ///
     /// # Errors
     ///
-    /// As [`Matrix::new`].
-    pub fn planar(kind: NumberFormat, dims: &[u64], planes: &'a [u8]) -> Result<Self, MatrixError> {
-        let matrix = Self::new(kind, dims, planes)?;
-        let order = Order::Planar;
-        Ok(Self { order, ..matrix })
-    }
-
-    /// The matrix `packed` of an expert whose file holds both of its matrices together in the bytes of `expert`,
-    /// which multiplies once it is placed.
-    ///
-    /// # Errors
-    ///
-    /// [`MatrixError::Length`] when no such expert takes as many bytes.
-    pub fn packed(packed: Packed, expert: &'a [u8]) -> Result<Self, MatrixError> {
-        let kind = NumberFormat::MXFP4;
-        let [rows, cols] = packed.shape();
-        if !packed.may_take(expert.len()) {
+    /// As [`Matrix::new`], and [`MatrixError::Length`] when no expert of such matrices takes as many bytes.
+    pub fn ordered(
+        order: Order,
+        kind: NumberFormat,
+        dims: &[u64],
+        bytes: &'a [u8],
+    ) -> Result<Self, MatrixError> {
+        let Some((of, [rows, cols])) = order.of_expert() else {
+            let matrix = Self::new(kind, dims, bytes)?;
+            return Ok(Self { order, ..matrix });
+        };
+        let fits = kind == of && *dims == [cols as u64, rows as u64];
+        if !fits || !order.may_take(bytes.len()) {
             return Err(MatrixError::Length {
                 kind,
-                dims: vec![cols as u64, rows as u64],
-                bytes: expert.len(),
+                dims: dims.to_vec(),
+                bytes: bytes.len(),
             });
         }
         let matrix = Self::of(Table {
@@ -458,11 +452,17 @@ impl<'a> Matrix<'a> {
             decode: decoder_of(kind).ok_or(MatrixError::Unsupported(kind))?,
             rows,
             cols,
-            row_bytes: packed.unpacked() / rows,
-            bytes: expert,
+            row_bytes: order.placed(bytes.len()) / rows,
+            bytes,
         })?;
-        let order = Order::Packed(packed);
         Ok(Self { order, ..matrix })
+    }
+
+    /// The matrix in `order` of the expert whose file holds all its matrices in `bytes`.
+    #[cfg(test)]
+    pub(crate) fn of_expert(order: Order, bytes: &'a [u8]) -> Result<Self, MatrixError> {
+        let (kind, [rows, cols]) = order.of_expert().expect("an expert's order");
+        Self::ordered(order, kind, &[cols as u64, rows as u64], bytes)
     }
 
     /// The matrix of `rows` rows of `cols` weights in STQ whose file holds its `tiles` and, elsewhere, the
