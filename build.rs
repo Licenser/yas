@@ -66,12 +66,12 @@ const ARCHITECTURES: [(&str, &[&str]); 4] = [
             "--threads=0",
         ],
     ),
-    // Machine code for compute capability 12.x from PTX for 9.0, and for 8.6, on which the tests run the kernels.
+    // Machine code and PTX for the family of compute capability 12.x, whose block-scaled products only its own targets
+    // have, and machine code for 8.6, on which the tests run the kernels.
     (
         "blackwell",
         &[
-            // TODO: time PTX for compute capability 12.0 against this on a Blackwell card.
-            "-gencode=arch=compute_90,code=sm_120",
+            "-gencode=arch=compute_120f,code=[sm_120f,compute_120f]",
             // TODO: leave this and Ada's code for 8.6 out of release builds, which run no tests.
             "-gencode=arch=compute_86,code=sm_86",
             "--threads=0",
