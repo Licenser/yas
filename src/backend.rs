@@ -144,6 +144,10 @@ pub(crate) trait Backend: Sync {
     /// The kernels that run in clusters of blocks, where the architecture has them.
     fn clustered(&self) -> Option<Clustered>;
 
+    /// The kernels for a few tokens that copy the rows of a matrix of `kind` into shared memory in bulk, where the
+    /// architecture has them.
+    fn in_bulk(&self, kind: WeightType) -> Option<BulkRows>;
+
     /// Whether its kernels that wait for the kernels queued before them start while those run,
     /// launched as their dependents.
     fn starts_dependents(&self) -> bool;
@@ -1718,6 +1722,26 @@ pub(crate) struct Clustered {
     pub(crate) delta_scan_128_64_3: Entry,
     /// [`Reads`] and [`WriteReads`] in two launches, by shape and type of up projection.
     pub(crate) stream_reads: &'static [(ReadShape, WeightType, ClusterReads)],
+}
+
+/// The kernels that give a type's products with up to 8 tokens as those of [`Int8`] do, from rows that a block copies into
+/// shared memory a tile at a time ahead of their products.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BulkRows<K = Entry> {
+    /// [`Int8::one_row_few`].
+    pub(crate) one_row: K,
+    /// [`Int8::picked_packed`].
+    pub(crate) picked: K,
+}
+
+impl BulkRows {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<BulkRows<L>, E> {
+        Ok(BulkRows {
+            one_row: load(self.one_row)?,
+            picked: load(self.picked)?,
+        })
+    }
 }
 
 /// The kernels that round rows to FP8 and multiply them so.

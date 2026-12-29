@@ -3,10 +3,10 @@
 //! products run on its matrix engine.
 
 use super::{
-    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Clustered, Common, DeepSeek,
-    Delta, DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Index, IndexWide, Many, ManyReads,
-    ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq,
-    Vision, Warps, WriteReads, floats, kib, levels, reads, rotated, write_reads,
+    AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
+    DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Index, IndexWide, Many,
+    ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows,
+    ScoreBlock, Stq, Vision, Warps, WriteReads, floats, kib, levels, reads, rotated, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -255,6 +255,10 @@ macro_rules! opencl_backend {
             }
 
             fn clustered(&self) -> Option<Clustered> {
+                None
+            }
+
+            fn in_bulk(&self, _kind: WeightType) -> Option<BulkRows> {
                 None
             }
 

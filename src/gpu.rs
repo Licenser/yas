@@ -5,6 +5,7 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
+mod bulk;
 mod choices;
 mod clocks;
 #[cfg(feature = "cuda")]
@@ -69,8 +70,8 @@ pub(crate) use fixture::{
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
-    Backend, Common, Few, Floats, Fp8, Grouped, InOrder, Int8, Levels, Many, Product, ROW_FORMS,
-    RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS, TileForm,
+    Backend, BulkRows, Common, Few, Floats, Fp8, Grouped, InOrder, Int8, Levels, Many, Product,
+    ROW_FORMS, RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS, TileForm,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -517,6 +518,8 @@ pub struct Gpu {
     products: Vec<Product<Kernel>>,
     /// What adds a few tokens' products with a matrix of each type to their streams, loaded with its first launch.
     streams: Vec<OnceLock<Kernel>>,
+    /// [`Backend::in_bulk`] of each type, at its place in [`WeightType::ALL`].
+    bulk: Vec<Option<BulkRows<Kernel>>>,
     /// What multiplies a prompt's experts with a few tokens each.
     experts_few: ExpertsFewKernels,
     /// What multiplies matrices in STQ, loaded with the first of them.
@@ -1298,6 +1301,8 @@ struct PickedLaunch<'a> {
     blocks: u32,
     /// What the kernel takes after the arguments of all of them.
     last: Option<i32>,
+    /// Bytes of shared memory a block takes at its launch.
+    shared: u32,
     /// How many picks of one matrix share a read of it.
     sharing: usize,
 }
@@ -1982,6 +1987,13 @@ impl Gpu {
                 })
             })
             .collect::<Result<_, GpuError>>()?;
+        let bulk = (WeightType::ALL.iter())
+            .map(|&kind| {
+                (backend.in_bulk(kind))
+                    .map(|rows| rows.load(|entry| kernels.kernel_sharing(entry, shared)))
+                    .transpose()
+            })
+            .collect::<Result<_, GpuError>>()?;
         let experts_few = ExpertsFewKernels::load(backend, &kernels, shared)?;
         let common = (backend.common()).load(|entry| kernels.function(entry))?;
         // The modules loaded so far are those of the matrix kernels, which read the grids.
@@ -2001,6 +2013,7 @@ impl Gpu {
             api,
             products,
             streams: WeightType::ALL.iter().map(|_| OnceLock::new()).collect(),
+            bulk,
             experts_few,
             stq: OnceLock::new(),
             stq_many_in_half: OnceLock::new(),
@@ -2834,12 +2847,14 @@ impl Gpu {
         };
         let kernels = self.int8_of(first).expect("checked above");
         let spread = (self.one_row_spread(matrices, tokens)).filter(|_| way == Way::Spread);
-        let kernel = match spread {
-            Some((kernel, _)) => kernel,
-            None if tokens == 1 => &kernels.one_row,
-            None => &kernels.one_row_few,
+        let bulk = self.in_bulk(matrices).filter(|_| way == Way::InBulk);
+        let kernel = match (spread, bulk) {
+            (Some((kernel, _)), _) => kernel,
+            (_, Some((kernels, _))) => &kernels.one_row,
+            _ if tokens == 1 => &kernels.one_row,
+            _ => &kernels.one_row_few,
         };
-        // The blocks before each matrix, or where the rows spread, the rows.
+        // The blocks before each matrix, or where the rows spread, the rows, or in bulk the tiles.
         let mut each = 0;
         let mut read = Reads::new(&self.stream);
         let mut held = Vec::with_capacity(matrices.len());
@@ -2850,21 +2865,26 @@ impl Gpu {
             table.out[m] = at;
             table.rows[m] = matrix.rows;
             table.first[m] = i32::try_from(each).expect("blocks and rows fit in i32");
-            each += match spread {
-                Some(_) => matrix.rows.unsigned_abs(),
-                None => single_blocks(kernel, matrix.rows(), cols),
+            each += match (spread, bulk) {
+                (Some(_), _) => matrix.rows.unsigned_abs(),
+                (_, Some((_, tiles))) => tiles.over(matrix.rows()),
+                _ => single_blocks(kernel, matrix.rows(), cols),
             };
             held.push(written);
         }
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
-        let all_rows = i32::try_from(each).expect("blocks and rows fit in i32");
+        let all = i32::try_from(each).expect("blocks and rows fit in i32");
+        let lanes = bulk.map(|(_, tiles)| tiles.lanes.cast_signed());
         let mut launch = self.launcher(&kernel.function);
         launch.arg(&table).arg(rounded).arg(&first.cols);
-        if tokens > 1 || spread.is_some() {
+        if tokens > 1 || spread.is_some() || bulk.is_some() {
             launch.arg(&count);
         }
-        if spread.is_some() {
-            launch.arg(&all_rows);
+        if spread.is_some() || bulk.is_some() {
+            launch.arg(&all);
+        }
+        if let Some(lanes) = &lanes {
+            launch.arg(lanes);
         }
         let bytes = matrices.iter().map(|m| m.at.len()).sum();
         let mut run = |config| {
@@ -2876,11 +2896,16 @@ impl Gpu {
                 Ok(())
             })
         };
-        match spread {
-            Some((_, shared)) => {
+        match (spread, bulk) {
+            (Some((_, shared)), _) => {
                 self.in_one_row_blocks(first, (each as usize, shared), tokens, run)?;
             }
-            None => run(LaunchConfig {
+            (_, Some((_, tiles))) => run(LaunchConfig {
+                grid_dim: (each.min(self.bulk_blocks(tiles)), 1, 1),
+                block_dim: (bulk::THREADS, 1, 1),
+                shared_mem_bytes: tiles.shared,
+            })?,
+            _ => run(LaunchConfig {
                 grid_dim: (each, 1, 1),
                 block_dim: (kernel.threads, 1, 1),
                 shared_mem_bytes: 0,
@@ -3103,6 +3128,8 @@ impl Gpu {
                 by_16_bytes: (self.int8_for(of.kind, cols))
                     .and_then(|int8| int8.picked_by_16_bytes.as_ref())
                     .map(|by| by.begins),
+                bulk_row: (self.bulk[of.kind as usize].as_ref())
+                    .and_then(|_| of.bytes.checked_div(table.rows())),
             };
             let room = self.spread_shared;
             let begun = match picked.begun(kind, room) {
@@ -3178,6 +3205,7 @@ impl Gpu {
                     kernel,
                     blocks: rows.div_ceil(kernel.threads / lanes),
                     last: Some(lanes.cast_signed()),
+                    shared: 0,
                     sharing,
                 }
             }
@@ -3185,8 +3213,21 @@ impl Gpu {
                 kernel: &kernels.picked,
                 blocks: single_blocks(&kernels.picked, rows as usize, cols),
                 last: None,
+                shared: 0,
                 sharing,
             },
+            PickedBy::Bulk(tiles) => {
+                let bulk = self.bulk[of.kind as usize].as_ref();
+                let all = u32::try_from(runs * picks.ids.len()).expect("picks fit in u32");
+                let each = (self.bulk_blocks(tiles) / all).max(1);
+                PickedLaunch {
+                    kernel: &bulk.expect("a type with kernels in bulk").picked,
+                    blocks: tiles.over(rows as usize).min(each),
+                    last: Some(tiles.lanes.cast_signed()),
+                    shared: tiles.shared,
+                    sharing,
+                }
+            }
             PickedBy::Rounds(rounds) => self
                 .picked_in_rounds(of.kind, (rows as usize, cols), rounds)
                 .expect("a type with the kernel of several rounds"),
@@ -3294,6 +3335,7 @@ impl Gpu {
             kernel,
             blocks: single_blocks(kernel, rows, cols).div_ceil(rounds),
             last: Some(rounds.cast_signed()),
+            shared: 0,
             sharing: PickedBy::Rounds(rounds).sharing(),
         })
     }
@@ -3306,6 +3348,7 @@ impl Gpu {
             kernel,
             blocks,
             last,
+            shared,
             sharing,
         }: PickedLaunch<'_>,
         (table, of): (&MatrixTable, &OfKind),
@@ -3322,7 +3365,7 @@ impl Gpu {
                 1,
             ),
             block_dim: (kernel.threads, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: shared,
         };
         let [row_bytes, per_row, count_arg, span] =
             [stride, picks.per_row, count, table.len() / runs]
@@ -6177,6 +6220,9 @@ impl GpuMatrix {
         if way == Way::Spread {
             let (spans, out) = ((&[(0, tokens)][..], 1), &mut out.slice_mut(..));
             return gpu.spread_products(Sums::Single, &[self], spans, |t| t, &|_| rounded, out);
+        }
+        if way == Way::InBulk {
+            return gpu.one_row_products_by(way, &[self], rounded, tokens, &mut [out]);
         }
         let (kernel, blocks) = if tokens == 1 {
             let kernel = &kernels.single;

@@ -19,32 +19,38 @@ const IQ2_S: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::IQ2_S),
     tables: Some(5120),
     by_16_bytes: None,
+    bulk_row: None,
 };
 const IQ3_XXS: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::IQ3_XXS),
     tables: Some(2048),
     by_16_bytes: None,
+    bulk_row: None,
 };
 const IQ4_NL: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::IQ4_NL),
     tables: None,
     by_16_bytes: None,
+    bulk_row: None,
 };
 const Q2_K: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::Q2_K),
     tables: None,
     by_16_bytes: None,
+    bulk_row: None,
 };
 const Q8_0: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::Q8_0),
     tables: None,
     by_16_bytes: None,
+    bulk_row: None,
 };
 
 const S2_E8P: Kind = Kind {
     tokens: PickedTokens::on_a40(WeightType::S2_E8P),
     tables: None,
     by_16_bytes: None,
+    bulk_row: None,
 };
 
 /// One token's ten gates and ten ups of Flash-Next, which its downs wait for.
@@ -205,6 +211,7 @@ fn each_card_takes_its_own_forms() {
             tokens: backend.picked_tokens(kind),
             tables,
             by_16_bytes: levels.int8.picked_by_16_bytes.map(|by| by.begins),
+            bulk_row: None,
         };
         by(picked, kind, ROOM)
     };
@@ -295,9 +302,10 @@ proptest! {
         (tokens, per_token) in (1_usize..9, 1_usize..10),
         (awaited, kind) in (any::<bool>(), select(vec![IQ2_S, IQ3_XXS, IQ4_NL, Q2_K, Q8_0, S2_E8P])),
         by_16_bytes in any::<Option<bool>>(),
+        bulk_row in proptest::option::of(1_usize..5000),
         room in 0_usize..=ROOM,
     ) {
-        let kind = Kind { by_16_bytes, ..kind };
+        let kind = Kind { by_16_bytes, bulk_row, ..kind };
         let picked = Picked { rows, cols, count: tokens * per_token, tokens, awaited, ..FLASH_NEXT_DOWNS };
         prop_assert!(picked.in_way(picked.begun(kind, room), kind, room).is_some());
         let choice = Choice::PickedRows { kind: Rows(WeightType::IQ2_S), rows: 1, columns: 1, picks: 1, runs: 1, awaited };
@@ -311,6 +319,9 @@ proptest! {
                 Some(PickedBy::Spread { narrow, shared, .. }) => {
                     let lanes = if narrow { 4 } else { 8 };
                     prop_assert!(cols.is_multiple_of(64 * lanes) && shared <= room);
+                }
+                Some(PickedBy::Bulk(tiles)) => {
+                    prop_assert!(bulk_row.is_some() && tiles.shared as usize <= room);
                 }
                 Some(PickedBy::Rows | PickedBy::Rounds(_)) | None => {}
             }

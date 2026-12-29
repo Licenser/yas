@@ -3,8 +3,9 @@
 #[cfg(test)]
 mod tests;
 
+use super::bulk::BulkTiles;
 use super::spread::{POSITIVE, Sums, THREADS};
-use super::{Way, idles, packed_lanes, single_lanes};
+use super::{FEW_TOKENS, Way, idles, packed_lanes, single_lanes};
 use crate::backend::{PickedTokens, TWICE_COLS};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -73,6 +74,8 @@ pub(super) struct Kind {
     pub(super) tables: Option<usize>,
     /// Whether packed rows begin with the kernel that loads 16 bytes at a time, if the type has one.
     pub(super) by_16_bytes: Option<bool>,
+    /// Bytes of a row, where the type has kernels that copy rows in bulk.
+    pub(super) bulk_row: Option<usize>,
 }
 
 /// A type's kernel for packed rows: for one token, for several, or for several that loads 16 bytes at a time.
@@ -99,6 +102,8 @@ pub(super) enum PickedBy {
     Rows,
     /// Blocks that each take the rows of as many blocks of [`PickedBy::Rows`] in turn.
     Rounds(u32),
+    /// Blocks of one matrix's rows, copied into shared memory in such tiles.
+    Bulk(BulkTiles),
 }
 
 impl PickedBy {
@@ -107,6 +112,7 @@ impl PickedBy {
         match self {
             Self::Spread { .. } | Self::Packed { .. } => SHARING,
             Self::Rows | Self::Rounds(_) => 1,
+            Self::Bulk(_) => FEW_TOKENS,
         }
     }
 }
@@ -187,6 +193,9 @@ impl Picked {
                 packed(Packing::Several)
             }
             Way::PackedBy16Bytes | Way::PackedTwiceBy16Bytes => packed(Packing::By16Bytes),
+            Way::InBulk => (BulkTiles::of(self.cols, of.bulk_row?, room))
+                .filter(|_| BulkTiles::take(self.rows))
+                .map(PickedBy::Bulk),
             _ => None,
         }
     }

@@ -204,6 +204,8 @@ pub enum Way {
     Spread,
     /// By a cluster of blocks, which see each other's shared memory.
     InCluster,
+    /// By blocks that copy rows into shared memory a tile at a time, ahead of their products.
+    InBulk,
     /// Blocks of up to so many warps.
     #[serde(rename = "up_to_24_warps")]
     UpTo24Warps,
@@ -402,7 +404,7 @@ impl Choice {
     /// The ways that some GPU has kernels for.
     pub(super) const fn ways(&self) -> &'static [Way] {
         match self {
-            Self::FewTokens { .. } => &[Way::WarpARow, Way::Spread],
+            Self::FewTokens { .. } => &[Way::WarpARow, Way::Spread, Way::InBulk],
             Self::SpreadBlocks { .. } | Self::BlocksBeside { .. } => &Way::MOST_WARPS,
             Self::StreamRead { .. } => &[
                 Way::ByRows,
@@ -422,6 +424,7 @@ impl Choice {
                 Way::PackedTwiceAsSeveral,
                 Way::PackedBy16Bytes,
                 Way::PackedTwiceBy16Bytes,
+                Way::InBulk,
             ],
             Self::MixedPicks { .. } => &[Way::Packed, Way::PackedTwice],
             Self::FloatRows { .. } => &[

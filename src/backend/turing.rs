@@ -1,10 +1,10 @@
 //! Compute capability 7.5: int8 tiles of 16 × 16 × 16 on the tensor cores.
 
 use super::{
-    AttendHeld, AttendWide, Attention, AttentionShared, Backend, Clustered, Common, DeepSeek,
-    Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8, Grouped,
-    Index, IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens, Product, Qwen4,
-    ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Vision, Warps, WriteReads,
+    AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
+    DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8,
+    Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, OtherColumns, PickedTokens, Product,
+    Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, Vision, Warps, WriteReads,
     by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order, kib,
     levels, reads, rotated, row_and_tiles, squared, wider, write_reads,
 };
@@ -504,6 +504,10 @@ impl Backend for Turing {
     }
 
     fn clustered(&self) -> Option<Clustered> {
+        None
+    }
+
+    fn in_bulk(&self, _kind: WeightType) -> Option<BulkRows> {
         None
     }
 

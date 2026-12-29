@@ -1,6 +1,7 @@
 // The matrix kernels for Blackwell: those of every architecture, and those on its tensor cores.
 
 #include "../blackwell.cuh"
+#include "../bulk_rows.cuh"
 #include "../in_order.cuh"
 #include "../experts_few.cuh"
 #include "../matrix.cuh"
@@ -45,6 +46,35 @@ INT8_PRODUCTS(Blackwell, s8_k, S8KLevels)
 INT8_PRODUCTS(Blackwell, s6_k, S6KLevels)
 INT8_PRODUCTS(Blackwell, s3_k, S3KLevels)
 INT8_PRODUCTS(Blackwell, s2_e8p, S2E8PLevels)
+
+BULK_ROWS(Blackwell, iq2_xxs, Iq2XxsLevels)
+BULK_ROWS(Blackwell, iq2_xs, Iq2XsLevels)
+BULK_ROWS(Blackwell, iq1_m, Iq1MLevels)
+BULK_ROWS(Blackwell, q2_k, Q2KLevels)
+BULK_ROWS(Blackwell, q3_k, Q3KLevels)
+BULK_ROWS(Blackwell, q4_k, Q4KLevels)
+BULK_ROWS(Blackwell, q5_k, Q5KLevels)
+BULK_ROWS(Blackwell, q6_k, Q6KLevels)
+BULK_ROWS(Blackwell, q8_0, Q8_0Levels)
+BULK_ROWS(Blackwell, q8_f32, Q8F32Levels)
+BULK_ROWS(Blackwell, t4_k, T4KLevels)
+BULK_ROWS(Blackwell, t5_k, T5KLevels)
+BULK_ROWS(Blackwell, mxfp4, Mxfp4Levels)
+BULK_ROWS(Blackwell, iq3_xxs, Iq3XxsLevels)
+BULK_ROWS(Blackwell, iq1_s, Iq1SLevels)
+BULK_ROWS(Blackwell, iq3_s, Iq3SLevels)
+BULK_ROWS(Blackwell, iq2_s, Iq2SLevels)
+BULK_ROWS(Blackwell, iq4_nl, Iq4NlLevels)
+BULK_ROWS(Blackwell, iq4_xs, Iq4XsLevels)
+BULK_ROWS(Blackwell, q4_0, Q4_0Levels)
+BULK_ROWS(Blackwell, q4_1, Q4_1Levels)
+BULK_ROWS(Blackwell, q5_0, Q5_0Levels)
+BULK_ROWS(Blackwell, q5_1, Q5_1Levels)
+BULK_ROWS(Blackwell, q2_0, Q2_0Levels)
+BULK_ROWS(Blackwell, s8_k, S8KLevels)
+BULK_ROWS(Blackwell, s6_k, S6KLevels)
+BULK_ROWS(Blackwell, s3_k, S3KLevels)
+BULK_ROWS(Blackwell, s2_e8p, S2E8PLevels)
 
 INT8_LDMATRIX_TYPES(Blackwell)
 INT8_SQUARED_TYPES(Blackwell)

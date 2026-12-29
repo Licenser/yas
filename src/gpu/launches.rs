@@ -15,11 +15,13 @@ pub enum Launched {
     Together,
 }
 
-/// The choice of a launch that multiplies a few tokens, the way it begins with, and whether it could be spread.
+/// The choice of a launch that multiplies a few tokens, the way it begins with, and whether it could be spread or copy
+/// its rows in bulk.
 pub(super) struct Few {
     pub(super) choice: Choice,
     pub(super) begun: Way,
     spreads: bool,
+    in_bulk: bool,
 }
 
 impl Few {
@@ -49,16 +51,23 @@ impl Few {
                 .sum(),
             columns: first.cols.unsigned_abs(),
         };
+        let in_bulk = gpu.multiplies_one_row(matrices, tokens) && gpu.in_bulk(matrices).is_some();
         Self {
             choice,
             begun,
             spreads,
+            in_bulk,
         }
     }
 
     /// Whether a kernel does it in `way`.
     pub(super) fn runs(&self, way: Way) -> bool {
-        way == Way::WarpARow || (way == Way::Spread && self.spreads)
+        match way {
+            Way::WarpARow => true,
+            Way::Spread => self.spreads,
+            Way::InBulk => self.in_bulk,
+            _ => false,
+        }
     }
 }
 

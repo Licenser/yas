@@ -6,10 +6,10 @@ mod tests;
 
 use super::ampere::{ATTEND_SHARED, DECODED_SHARED};
 use super::{
-    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, Clustered, Common,
-    DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads, ManyRoutes,
-    PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock, Stq,
-    Vision, Warps, WriteReads,
+    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
+    Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads,
+    ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock,
+    Stq, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -172,6 +172,10 @@ impl Backend for Ada {
     }
 
     fn clustered(&self) -> Option<Clustered> {
+        None
+    }
+
+    fn in_bulk(&self, _kind: WeightType) -> Option<BulkRows> {
         None
     }
 

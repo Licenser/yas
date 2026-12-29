@@ -272,6 +272,7 @@ fn spreads(gpu: &Gpu, picked: Picked, kind: WeightType) -> bool {
         tokens: gpu.backend().picked_tokens(kind),
         tables: gpu.spreads_picked(kind).map(|spreads| spreads.tables),
         by_16_bytes: None,
+        bulk_row: None,
     };
     picked.begun(kind, gpu.spread_shared) == Way::Spread
 }

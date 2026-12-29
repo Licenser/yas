@@ -1,8 +1,10 @@
 // The primitives in the instructions of compute capability 12: Ampere's, the conversions of 8-bit floats, products of
-// them that scale, a kernel's start while the kernels queued before it still run, requests to the L2, and clusters.
+// them that scale, a kernel's start while the kernels queued before it still run, requests to the L2, clusters, and
+// bulk copies.
 //
-// The last four derive from Aether's `moe_mxfp8.cu`, `pdl.hpp`, `exl3_kernels.cu` and `sampler_greedy.cuh`, which are
-// Basalt's files, under the MIT licences in `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
+// The last five derive from Aether's `moe_mxfp8.cu`, `pdl.hpp`, `exl3_kernels.cu`, `sampler_greedy.cuh` and
+// `dec_moe_share.cuh`, which are Basalt's files, under the MIT licences in `third_party/aether/LICENSE` and
+// `third_party/basalt/LICENSE`.
 
 #pragma once
 
@@ -10,7 +12,6 @@
 
 // TODO: write the kernels listed in `kernels/ampere/` once for Blackwell too, as `forms!` writes the backend's forms.
 // TODO: time Ampere's rows, stages and chunked levels on a Blackwell card.
-// TODO: copy a tile into shared memory with one bulk copy (`cp.async.bulk`), as Aether's `dec_moe.cuh` does.
 struct Blackwell : Ampere {
     using E4m3 = E4m3InHardware;
 
@@ -132,6 +133,65 @@ struct Blackwell : Ampere {
 #else
         return at;
 #endif
+    }
+
+    // Makes the `count` barriers at `arrived` in shared memory ready to count the bytes of copy_in_bulk, one copy each
+    // at a time. All threads call it.
+    __device__ __forceinline__ static void ready_copies(uint64_t* arrived, int count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (threadIdx.x == 0) {
+#pragma unroll 1
+            for (int i = 0; i < count; ++i) {
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(shared_address(arrived + i)) : "memory");
+            }
+            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        }
+#endif
+        __syncthreads();
+    }
+
+    // Copies `bytes` bytes, a multiple of 16 as both addresses are, from global memory to `to` in shared memory while
+    // the threads go on, and counts them at `arrived`. All threads call it, past a barrier once done with `to`.
+    __device__ __forceinline__ static void copy_in_bulk(uint8_t* to, const uint8_t* from, uint32_t bytes,
+                                                        uint64_t* arrived) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (threadIdx.x == 0) {
+            const uint32_t barrier = shared_address(arrived);
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(barrier), "r"(bytes)
+                         : "memory");
+            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
+                             shared_address(to)),
+                         "l"(from), "r"(bytes), "r"(barrier)
+                         : "memory");
+        }
+#else
+        // Before 9.0, for the tests, each thread copies its share.
+#pragma unroll 1
+        for (uint32_t i = threadIdx.x; i < bytes / 16; i += blockDim.x) {
+            reinterpret_cast<uint4*>(to)[i] = reinterpret_cast<const uint4*>(from)[i];
+        }
+#endif
+    }
+
+    // Waits for the bytes of the `nth` copy counted at `arrived`, from 0 on. All threads call it for each copy in turn.
+    __device__ __forceinline__ static void await_copy(const uint64_t* arrived, int nth) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        uint32_t done;
+        do {
+            asm volatile(
+                "{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
+                : "=r"(done)
+                : "r"(shared_address(arrived)), "r"(nth & 1)
+                : "memory");
+        } while (done == 0);
+#else
+        __syncthreads();
+#endif
+    }
+
+    __device__ __forceinline__ static uint32_t shared_address(const void* at) {
+        return static_cast<uint32_t>(__cvta_generic_to_shared(at));
     }
 };
 
