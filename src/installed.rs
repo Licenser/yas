@@ -6,7 +6,7 @@ mod tests;
 
 use crate::engine::learned::file::replace;
 use crate::lora;
-use crate::model_files::Metadata;
+use crate::model_files::{BitsPerWeight, Metadata};
 use crate::tokens::TokenCount;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
@@ -154,15 +154,19 @@ pub struct About {
     /// The size of its files.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// How far its experts are rounded, or its layers where it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bits_per_weight: Option<BitsPerWeight>,
 }
 
 impl About {
     /// What the files at `paths` tell of a model of `family`, the first of them its own with `metadata`, for up to
-    /// `context` tokens.
+    /// `context` tokens and of `bits_per_weight`.
     pub fn read<'a>(
         family: &Family,
         metadata: &Metadata,
         context: TokenCount,
+        bits_per_weight: Option<BitsPerWeight>,
         paths: impl Iterator<Item = &'a Path>,
     ) -> Self {
         let text = |key| metadata.str(key).ok().map(ToOwned::to_owned);
@@ -176,6 +180,7 @@ impl About {
             license: text("general.license.name").or_else(|| text("general.license")),
             context: Some(context),
             bytes: sizes.sum::<io::Result<u64>>().ok(),
+            bits_per_weight,
         }
     }
 }
@@ -585,7 +590,8 @@ impl Installed {
     }
 
     /// Gives the model `name` the drafter, the image encoder and the family of `entry` where its file has none, and notes
-    /// the bytes `entry` tells of where its file does; the rest of the file stays as it was written.
+    /// the bytes and the bits per weight that `entry` tells where its file tells the bytes; the rest of the file stays as
+    /// it was written.
     ///
     /// # Errors
     ///
@@ -613,9 +619,13 @@ impl Installed {
                 into.insert(key, its.clone());
             }
         }
-        let bytes = |file: &DocumentMut| file.get("about")?.get("bytes").cloned();
-        if let (Some(its), Some(_)) = (bytes(&from), bytes(&into)) {
-            into["about"]["bytes"] = its;
+        let told = |file: &DocumentMut, key| file.get("about")?.get(key).cloned();
+        if told(&into, "bytes").is_some() {
+            for key in ["bytes", "bits-per-weight"] {
+                if let Some(its) = told(&from, key) {
+                    into["about"][key] = its;
+                }
+            }
         }
         replace(&path, into.to_string().as_bytes()).map_err(failed)
     }

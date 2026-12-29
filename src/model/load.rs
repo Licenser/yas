@@ -24,7 +24,8 @@ use crate::host;
 use crate::lookup::remembered::Remembered;
 use crate::lora::{LoraError, Loras};
 use crate::model_files::{
-    Absent, FileError, Metadata, MetadataError, ModelFiles, NumberFormat, Saved, TensorRef,
+    Absent, BitsPerWeight, FileError, Metadata, MetadataError, ModelFiles, NumberFormat, Saved,
+    TensorRef,
 };
 use crate::nemochonk;
 use crate::progress::{LoadProgress, Phase};
@@ -748,6 +749,15 @@ impl Opened {
     pub(crate) fn next_layer(&self) -> Option<String> {
         let layer = self.architecture.next_layer()?;
         Some(format!("blk.{layer}."))
+    }
+
+    /// The bits per weight of its experts, or of its layers where it has none, without the next-token layer, which only
+    /// drafts.
+    #[must_use]
+    pub fn bits_per_weight(&self) -> Option<BitsPerWeight> {
+        let next = self.next_layer();
+        let answers = |name: &str| next.as_ref().is_none_or(|next| !name.starts_with(next));
+        self.files.bits_per_weight(answers)
     }
 
     /// What names the passes in which its kernels are timed: its file, its context, and the options that allow more of

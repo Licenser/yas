@@ -88,8 +88,8 @@ fn a_file_may_ask_for_own_drafts() {
     assert!(!fs::read_to_string(path).unwrap().contains("own-drafts"));
 }
 
-/// A model that gets a drafter and an image encoder keeps the rest of its file as it was written, but for the bytes that
-/// are told there.
+/// A model that gets a drafter and an image encoder keeps the rest of its file as it was written, but for what is told
+/// beside its bytes.
 #[test]
 fn a_file_written_by_hand_stays_so_when_completed() {
     let dir = tempfile::tempdir().unwrap();
@@ -100,7 +100,7 @@ fn a_file_written_by_hand_stays_so_when_completed() {
         ("", ""),
         (
             "[about] # by me\nbytes = 7\n",
-            "[about] # by me\nbytes = 9\n",
+            "[about] # by me\nbytes = 9\nbits-per-weight = 4.25\n",
         ),
         (
             "[about]\nlicense = \"MIT\"\n",
@@ -113,6 +113,7 @@ fn a_file_written_by_hand_stays_so_when_completed() {
         entry.drafter = Some("/d.gguf".into());
         entry.mmproj = Some("/i.gguf".into());
         entry.about.bytes = Some(9);
+        entry.about.bits_per_weight = Some(serde_json::from_str("4.25").unwrap());
         installed.complete(&name("mine"), entry).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         let given = "drafter = \"/d.gguf\"\nmmproj = \"/i.gguf\"\n";

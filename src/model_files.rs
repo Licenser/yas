@@ -1,6 +1,7 @@
 //! A model's files: the settings they state, and their tensors mapped from disk.
 
 mod aether;
+mod bits;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod format;
@@ -16,6 +17,7 @@ mod strata;
 mod tests;
 
 pub use aether::AetherProblem;
+pub use bits::BitsPerWeight;
 pub use format::{Layout, NumberFormat, Order};
 pub use gguf::GgufProblem;
 use listing::{From as Origin, Placed, Recipe, Span};

@@ -338,6 +338,12 @@ fn read(options: &CatalogOptions) -> Result<Catalogs, StartError> {
     Ok(catalogs)
 }
 
+/// What the files of the `opened` model of `family` tell of it.
+fn about(family: &Family, opened: &Opened) -> About {
+    let (context, bits) = (opened.context(), opened.bits_per_weight());
+    About::read(family, opened.metadata(), context, bits, opened.paths())
+}
+
 /// Installs the model of `entry`, `known` to a catalog as that if it is, as `name` and in `family` or that of the
 /// catalog, once its files are found to go together and the family's LoRAs to fit it.
 fn add(
@@ -354,7 +360,7 @@ fn add(
     };
     let family = entry.family(name);
     let (opened, _) = open(entry.clone())?;
-    entry.about = About::read(&family, opened.metadata(), opened.context(), opened.paths());
+    entry.about = about(&family, &opened);
     if let Some(offer) = known {
         offer.tell(&mut entry.about);
     }
@@ -374,7 +380,7 @@ fn add(
 fn complete(installed: &Installed, name: &ModelName, mut entry: Entry) -> Result<(), StartError> {
     let family = entry.family(name);
     let (opened, _) = open(entry.clone())?;
-    entry.about = About::read(&family, opened.metadata(), opened.context(), opened.paths());
+    entry.about = about(&family, &opened);
     Ok(installed.complete(name, entry)?)
 }
 

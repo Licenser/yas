@@ -131,6 +131,7 @@ fn a_model_is_known_by_its_first_file() {
         license: some("MIT"),
         context: None,
         bytes: Some(7),
+        bits_per_weight: None,
     };
     offer.tell(&mut about);
     assert_eq!(about, expected);
