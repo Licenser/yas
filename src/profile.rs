@@ -20,7 +20,7 @@ use crate::gpu::{
 };
 use crate::matrix::{self, HostProduct, Threads};
 use crate::model::asked::{Asked, DraftSource, Drafts};
-use crate::model::load::{LoadError, Opened};
+use crate::model::load::{Cards, LoadError, Opened};
 use crate::model_files::{MetadataError, ModelFiles, NumberFormat};
 use crate::payoff::Chooser;
 use crate::progress::ReadSpeed;
@@ -140,21 +140,12 @@ impl Profile {
         let questions = Question::ALL.map(ask);
         let questions: Vec<_> = questions.into_iter().collect::<Result<_, PromptError>>()?;
         let text = reading::text(opening.tokenizer())?;
-        let (mut opened, _) = Opened::open(path, asked, &Arc::default())?;
-        let (model, drafter) = Weights::apart(opened.files(), opened.next_layer().as_deref())?;
-        let cards = opened.cards()?;
-        let free = cards
-            .0
-            .iter()
-            .map(Gpu::free)
-            .collect::<Result<Vec<_>, _>>()?;
-        // Timed before the weights take the room that the largest launches need.
-        opened.expect(&cards)?;
-        for gpu in &cards.0 {
-            while gpu.time_tiles()? {}
-        }
-        drop(opened);
-        host::time_all();
+        let Prepared {
+            cards,
+            free,
+            model,
+            drafter,
+        } = Prepared::new(path, asked)?;
         let watch = Watch::on(&cards.0);
         let (progress, began) = (opening.progress(), Instant::now());
         let measured = opening.on(&cards, Chooser::default(), |ready| {
@@ -215,6 +206,38 @@ impl Profile {
     pub fn write(&self, path: &Path) -> io::Result<()> {
         let mut file = File::create_new(path)?;
         file.write_all(text::of(serde_json::to_value(self)?).as_bytes())
+    }
+}
+
+/// The GPUs for a model, with the times of every way of their work that needs no pass of it.
+struct Prepared {
+    cards: Cards,
+    /// What was free of each GPU's memory before.
+    free: Vec<Bytes>,
+    model: Weights,
+    drafter: Option<Weights>,
+}
+
+impl Prepared {
+    /// Those for the model at `path` with everything `asked` of it.
+    fn new(path: &Path, asked: Asked) -> Result<Self, ProfileError> {
+        let (mut opened, _) = Opened::open(path, asked, &Arc::default())?;
+        let (model, drafter) = Weights::apart(opened.files(), opened.next_layer().as_deref())?;
+        let cards = opened.cards()?;
+        let free = (cards.0.iter().map(Gpu::free)).collect::<Result<_, _>>()?;
+        // Timed before the weights take the room that the largest launches need.
+        opened.expect(&cards)?;
+        for gpu in &cards.0 {
+            while gpu.time_tiles()? {}
+        }
+        drop(opened);
+        host::time_all();
+        Ok(Self {
+            cards,
+            free,
+            model,
+            drafter,
+        })
     }
 }
 
