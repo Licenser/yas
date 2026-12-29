@@ -47,6 +47,34 @@ struct StqBlockScales {
     __device__ __forceinline__ float of_token(int) const { return 1.0f; }
 };
 
+// A lane's fragments of 32 columns of the tiles from `tile` on, two of 16 rows and what it holds of both columns' tiles in
+// each: values 2 `s` those of row g and 2 `s` + 1 those of row g + 8, in the order that stq_put gives tokens'.
+template <Architecture Arch, int SPANS>
+__device__ __forceinline__ void stq_fp8_fragments(uint32_t (&a)[2][4], const uint32_t* tile, int words,
+                                                  const StqLane<SPANS>& at, const StqCodebook& codebook) {
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            uint32_t codes[4];
+#pragma unroll
+            for (int p = 0; p < SPANS; ++p) {
+                const uint64_t both = static_cast<uint64_t>(tile[at.high[p]]) << 32 | tile[at.low[p]];
+                const uint32_t span = static_cast<uint32_t>(both >> at.down[p]);
+#pragma unroll
+                for (int j = 4 * p / SPANS; j < 4 * (p + 1) / SPANS; ++j) {
+                    const __half2 weights = codebook.stored(at.window(span, j));
+                    codes[j] = Arch::E4m3::codes(__hmul2(weights, __float2half2_rn(STQ_FP8_SCALE)));
+                }
+            }
+            // Row g's columns 2 t and 2 t + 8, then those of row g + 8.
+            a[h][2 * s] = codes[0] | codes[1] << 16;
+            a[h][2 * s + 1] = codes[2] | codes[3] << 16;
+            tile += words;
+        }
+    }
+}
+
 // As stq_sums with `Sums` in f32, for the codes `x` of tokens prepared as stq_put lays them, times `scales`: 32 columns of
 // a lane's fragments are those that it holds of two tiles in f16.
 template <Architecture Arch, int EIGHTS, int SPANS, typename Scales>
@@ -103,29 +131,9 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
         const uint32_t* tile = reinterpret_cast<const uint32_t*>(chunk);
 #pragma unroll
         for (int k = 0; k < STQ_CHUNK / (2 * STQ_SIDE); ++k) {
-            // Of each 16 rows, the fragments of both of the 32 columns' tiles.
             uint32_t a[2][4];
-#pragma unroll
-            for (int s = 0; s < 2; ++s) {
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    uint32_t codes[4];
-#pragma unroll
-                    for (int p = 0; p < SPANS; ++p) {
-                        const uint64_t words = static_cast<uint64_t>(tile[at.high[p]]) << 32 | tile[at.low[p]];
-                        const uint32_t span = static_cast<uint32_t>(words >> at.down[p]);
-#pragma unroll
-                        for (int j = 4 * p / SPANS; j < 4 * (p + 1) / SPANS; ++j) {
-                            const __half2 weights = codebook.stored(at.window(span, j));
-                            codes[j] = Arch::E4m3::codes(__hmul2(weights, __float2half2_rn(STQ_FP8_SCALE)));
-                        }
-                    }
-                    // Row g's columns 2 t and 2 t + 8, then those of row g + 8.
-                    a[h][2 * s] = codes[0] | codes[1] << 16;
-                    a[h][2 * s + 1] = codes[2] | codes[3] << 16;
-                    tile += piece.words;
-                }
-            }
+            stq_fp8_fragments<Arch>(a, tile, piece.words, at, codebook);
+            tile += 4 * piece.words;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
 #pragma unroll
