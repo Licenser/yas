@@ -56,22 +56,18 @@ have and then you can start them by name.
 
 ### Pre Flight Check
 
-You need Linux, an NVIDIA card (RTX 20 or newer), the CUDA toolkit (12.9 or newer) and Rust from
-[rustup](https://rustup.rs). If CUDA is not in `/usr/local/cuda`, set `CUDA_PATH` to where it is.
+You need x86-64 Linux (Ubuntu 22.04, Debian 12 or newer) and an NVIDIA card (RTX 20 or newer).
 
 ```sh
-# check if nvcc is installed (CUDA toolkit), should be 12.9 or higher
-${CUDA_PATH:-/usr/local/cuda}/bin/nvcc --version
-# check if rust is installed, should be 1.101 or higher, otherwise download it from rustup.rs
-rustc --version
+# check your card and its driver, should be 580 or higher
+nvidia-smi --query-gpu=name,driver_version --format=csv
 ```
 
 ### Installation
 
 ```sh
-git clone https://github.com/Licenser/yas
-cd yas
-cargo install --locked --path . --bin yas # takes several minutes
+curl -L https://github.com/Licenser/yas/releases/download/v0.3.8/yas-0.3.8-x86_64-linux.tar.gz | tar -xz
+sudo install yas-0.3.8-x86_64-linux/yas /usr/local/bin/
 ```
 
 ```sh
@@ -89,9 +85,30 @@ yas run qwen4-35b.ud-q4-k-xl # or any other name from the list
 Then open <http://localhost:4242>, or point any OpenAI client at `http://localhost:4242/v1`.
 
 - **More than one card?** yas uses them all. To pick, name them: `--gpu 0` or `--gpu 0,1`.
-- **Update yas?** Run `git pull` in its folder and the `cargo install` line again.
+- **Update yas?** Install the [latest release](https://github.com/Licenser/yas/releases/latest) the same way.
 - **RTX 40 or 50?** yas has kernels made for these cards. They are experimental: if you encounter problems you can back
   out using `--no-ada` (40) or `--no-blackwell` (50), and please [report them](https://github.com/Licenser/yas/issues).
+
+### Build it yourself
+
+The code here is ahead of the 0.3.8 download: pictures, using every card without `--gpu all`, `--no-ada` and
+`--no-blackwell` need a build of your own until the next release.
+
+You need the CUDA toolkit (12.9 or newer) and Rust from [rustup](https://rustup.rs). If CUDA is not in
+`/usr/local/cuda`, set `CUDA_PATH` to where it is.
+
+```sh
+# check if nvcc is installed (CUDA toolkit), should be 12.9 or higher
+${CUDA_PATH:-/usr/local/cuda}/bin/nvcc --version
+# check if rust is installed, should be 1.101 or higher, otherwise download it from rustup.rs
+rustc --version
+
+git clone https://github.com/Licenser/yas
+cd yas
+cargo install --locked --path . --bin yas # takes several minutes
+```
+
+To update, run `git pull` in its folder and the `cargo install` line again.
 
 ### Let an agent do it
 
@@ -102,7 +119,7 @@ Set up yas, an LLM inference server, from https://github.com/Licenser/yas on thi
 Its README is the reference: take the commands from its Getting started section.
 
 1. Run the README's Pre Flight Check, and tell me what is missing before you install anything.
-2. Clone the repository and install yas with the README's cargo install command.
+2. Install yas with the commands under the README's Installation.
 3. Look at the free VRAM, RAM and disk space, recommend one of these and let me choose:
    - qwen4-35b.ud-q4-k-xl, a 39 GB download
    - mistral-5-nano.maya-s, a 42 GB download
