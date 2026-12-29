@@ -66,8 +66,8 @@ nvidia-smi --query-gpu=name,driver_version --format=csv
 ### Installation
 
 ```sh
-curl -L https://github.com/Licenser/yas/releases/download/v0.3.8/yas-0.3.8-x86_64-linux.tar.gz | tar -xz
-sudo install yas-0.3.8-x86_64-linux/yas /usr/local/bin/
+curl -L https://github.com/Licenser/yas/releases/download/v0.3.9/yas-0.3.9-x86_64-linux.tar.gz | tar -xz
+sudo install yas-0.3.9-x86_64-linux/yas /usr/local/bin/
 ```
 
 ```sh
@@ -90,9 +90,6 @@ Then open <http://localhost:4242>, or point any OpenAI client at `http://localho
   out using `--no-ada` (40) or `--no-blackwell` (50), and please [report them](https://github.com/Licenser/yas/issues).
 
 ### Build it yourself
-
-The code here is ahead of the 0.3.8 download: pictures, using every card without `--gpu all`, `--no-ada` and
-`--no-blackwell` need a build of your own until the next release.
 
 You need the CUDA toolkit (12.9 or newer) and Rust from [rustup](https://rustup.rs). If CUDA is not in
 `/usr/local/cuda`, set `CUDA_PATH` to where it is.
