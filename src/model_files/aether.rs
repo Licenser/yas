@@ -13,6 +13,7 @@ use crate::quant::packed::{Packed as PackedExpert, Side};
 use crate::quant::stq::Rate;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Once;
@@ -113,21 +114,42 @@ struct Meta {
     gguf_kv: Map<String, Json>,
     tensors: Map<String, Json>,
     head_i8: Option<Head>,
+    dense_i8: Option<Dense>,
     /// The settings of the release that the model was made from, as it states them.
     params: Option<Json>,
 }
 
-/// The output head as rows of 8-bit levels, from the start of its section on, and a scale for each row.
+/// The output head in [`Levels`], and its section.
 #[derive(Deserialize)]
 struct Head {
     section: String,
+    /// The format of the scales.
+    scale: String,
+    #[serde(flatten)]
+    levels: Levels,
+}
+
+/// Matrices in [`Levels`] by name, and the section of all.
+#[derive(Deserialize)]
+struct Dense {
+    section: String,
+    /// The format of the scales.
+    scale: String,
+    tensors: BTreeMap<String, Levels>,
+}
+
+/// A matrix as rows of 8-bit levels, with a scale for each row.
+#[derive(Deserialize)]
+struct Levels {
     #[serde(rename = "in")]
     cols: u64,
     #[serde(rename = "out")]
     rows: u64,
-    /// Where the scales start in the section, and their format.
+    /// Where the levels start in the section.
+    #[serde(default)]
+    offset: usize,
+    /// Where the scales start in the section.
     scales_offset: usize,
-    scale: String,
 }
 
 /// A tensor of `meta`, its dimensions innermost first.
@@ -184,11 +206,13 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
         }
     }
     if let Some(head) = meta.head_i8 {
-        tensors.push(head.parsed(&sections)?);
+        let lies = (&*head.section, &*head.scale);
+        tensors.push(head.levels.parsed(HEAD.to_owned(), lies, &sections)?);
         read.push(head.section);
     }
     if sections.find("dense.index").is_some() {
-        floats(&sections, &mut tensors)?;
+        floats(&sections, meta.dense_i8.as_ref(), &mut tensors)?;
+        read.extend(meta.dense_i8.map(|dense| dense.section));
     }
     if sections.find("experts.layout").is_some() {
         experts(&sections, &meta.gguf_kv, &mut tensors)?;
@@ -407,15 +431,20 @@ fn tensor(
     })
 }
 
-impl Head {
-    /// The tensor of the head, in blocks that repeat the scale of their row.
-    fn parsed(&self, sections: &Sections) -> Result<Parsed, AetherProblem> {
-        let (name, kind) = (HEAD.to_owned(), NumberFormat::Q8_F32);
-        if self.scale != "fp32" {
-            let format = format!("8-bit rows under scales in {}", self.scale);
+impl Levels {
+    /// The tensor `name` in `section`, its scales in the format `scale`, as blocks that repeat the scale of their row.
+    fn parsed(
+        &self,
+        name: String,
+        (section, scale): (&str, &str),
+        sections: &Sections,
+    ) -> Result<Parsed, AetherProblem> {
+        let kind = NumberFormat::Q8_F32;
+        if scale != "fp32" {
+            let format = format!("8-bit rows under scales in {scale}");
             return Err(AetherProblem::Format { name, format });
         }
-        let Some(within) = sections.find(&self.section) else {
+        let Some(within) = sections.find(section) else {
             return Err(AetherProblem::Elsewhere(name));
         };
         let dims = [self.cols, self.rows];
@@ -423,7 +452,7 @@ impl Head {
             return Err(AetherProblem::Shape(name));
         }
         let held = |start, dims: &[u64], kind| part(&within, start, size(kind, dims)?);
-        let levels = held(0, &dims, NumberFormat::I8);
+        let levels = held(self.offset, &dims, NumberFormat::I8);
         let scales = held(self.scales_offset, &[self.rows], NumberFormat::F32);
         let Some((bytes, scales)) = levels.zip(scales) else {
             return Err(AetherProblem::Truncated(format!("`{name}`")));
@@ -511,8 +540,13 @@ impl Packed {
     }
 }
 
-/// Adds to `tensors` the floats that lie apart from them.
-fn floats(sections: &Sections, tensors: &mut Vec<Parsed>) -> Result<(), AetherProblem> {
+/// Adds to `tensors` the floats that lie apart from them, and of the matrices `dense` those that the index of the floats
+/// says lie elsewhere.
+fn floats(
+    sections: &Sections,
+    dense: Option<&Dense>,
+    tensors: &mut Vec<Parsed>,
+) -> Result<(), AetherProblem> {
     let within = sections.range("dense")?;
     let mut lines = sections.text("dense.index")?.lines();
     let first = lines.next().unwrap_or_default();
@@ -531,7 +565,14 @@ fn floats(sections: &Sections, tensors: &mut Vec<Parsed>) -> Result<(), AetherPr
         let name = name.to_owned();
         let kind = match kind {
             0 if tensors[..listed].iter().any(|tensor| tensor.name == name) => continue,
-            0 => return Err(AetherProblem::Elsewhere(name)),
+            0 => {
+                let found = dense.and_then(|dense| Some((dense, dense.tensors.get(&name)?)));
+                let Some((dense, levels)) = found else {
+                    return Err(AetherProblem::Elsewhere(name));
+                };
+                tensors.push(levels.parsed(name, (&dense.section, &dense.scale), sections)?);
+                continue;
+            }
             2 => NumberFormat::F32,
             4 => NumberFormat::BF16,
             5 => NumberFormat::F16,

@@ -404,6 +404,58 @@ fn a_head_of_8_bit_rows_holds_its_levels_under_their_scales() {
     }
 }
 
+/// Matrices of 8-bit rows in a section hold their own levels times the scales of their rows where the index of the
+/// floats says that they lie elsewhere; one that is also among the floats is read from there.
+#[test]
+fn matrices_of_8_bit_rows_hold_their_levels_under_their_scales() {
+    const TWICE: &str = "blk.0.ffn_gate_inp.weight";
+    let mut rng = StdRng::seed_from_u64(47);
+    let (mut section, mut told) = (Vec::new(), json!({}));
+    let shapes = [
+        ("a.weight", [512, 3]),
+        ("b.weight", [256, 7]),
+        (TWICE, [256, 3]),
+    ];
+    let drawn = shapes.map(|(name, [cols, rows])| {
+        let levels: Vec<u8> = (0..rows * cols).map(|_| rng.random()).collect();
+        let scales: Vec<f32> = (0..rows).map(|_| rng.random_range(0.001..0.1)).collect();
+        let start = section.len();
+        section.extend(&levels);
+        section.resize(section.len().next_multiple_of(1024), 0);
+        told[name] =
+            json!({"offset": start, "in": cols, "out": rows, "scales_offset": section.len()});
+        section.extend(scales.iter().flat_map(|scale| scale.to_le_bytes()));
+        (levels, scales)
+    });
+    let (mut sections, held) = model();
+    let (_, meta) = (sections.iter_mut())
+        .find(|(name, _)| name == "meta")
+        .unwrap();
+    let mut settings: Json = serde_json::from_slice(meta).unwrap();
+    settings["dense_i8"] = json!({"section": "dense_i8", "scale": "fp32", "tensors": told});
+    *meta = settings.to_string().into_bytes();
+    sections.push(("dense_i8".to_owned(), section));
+    let lines = "\na.weight 0 0 0 0 64 0 512 3 8 0 32 0 0 0 0 0 0 0\nb.weight 0 0 0 0 64 0 256 7 8 0 32 0 0 0 0 0 0 0\n";
+    let written = file(&edited(&sections, "dense.index", "\n", lines));
+    assert_eq!(parse(&written).unwrap().tensors.len(), held.len() + 2);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.aether");
+    fs::write(&path, written).unwrap();
+    let model = ModelFiles::open(&path).unwrap();
+    for ((name, [cols, rows]), (levels, scales)) in shapes.into_iter().zip(&drawn).take(2) {
+        let got = model.tensor(name).unwrap();
+        assert_eq!(got.kind, NumberFormat::Q8_F32);
+        assert_eq!(got.shape.dims(), [cols as u64, rows as u64]);
+        let mut values = vec![0.0; rows * cols];
+        dequantize(got.kind, &got.bytes(), &mut values).unwrap();
+        for (at, (value, level)) in values.iter().zip(levels).enumerate() {
+            assert_eq!(*value, f32::from(level.cast_signed()) * scales[at / cols]);
+        }
+    }
+    let float = held.iter().find(|tensor| tensor.name == TWICE).unwrap();
+    assert_eq!(*model.tensor(TWICE).unwrap().bytes(), float.data);
+}
+
 /// The parts of a packed matrix of rows of 512 weights, each as its blocks and as the file holds it, and the entry of
 /// the list of tensors that tells them.
 fn packed() -> ([[Vec<u8>; 2]; 2], Json) {
