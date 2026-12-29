@@ -209,7 +209,7 @@ impl<'k> Persistent<'k> {
     /// Whether the kernel takes a down projection of `rows` rows: by columns the bottleneck's and the injections' alone.
     fn takes(self, rows: usize) -> bool {
         let ReadShape { rank, copies, .. } = self.shape;
-        rows >= rank && (self.sharing != Sharing::Columns || rows <= rank + copies)
+        self.sharing != Sharing::Columns || rows <= rank + copies
     }
 
     /// The tokens it takes at a time, which kernels that multiply int8 rows are told.
@@ -745,17 +745,24 @@ impl<'g> Kernels<'g> {
 
     /// Whether the persistent kernel `read` reads streams through `by`, all its blocks at once.
     fn persists(&self, by: Projections, read: Persistent) -> bool {
-        let (Projections { down, up, inject }, shape) = (by, read.shape);
+        let rows = by.down.rows();
+        !self.gave_up.load(Ordering::Relaxed)
+            && self.multiplies(by, read.shape)
+            && read.takes(rows)
+            && read.blocks(rows) <= self.resident(read)
+    }
+
+    /// Whether the matrices of `by` are as large and of the types that a read of `shape` in few launches multiplies.
+    fn multiplies(&self, by: Projections, shape: ReadShape) -> bool {
+        let Projections { down, up, inject } = by;
         let (width, copies) = (shape.copies * shape.dim, shape.copies);
         let injects = |m: &GpuMatrix| {
             m.kind() == Some(WeightType::BF16) && (m.cols(), m.rows()) == (width, copies)
         };
-        !self.gave_up.load(Ordering::Relaxed)
-            && (shape.floats() || self.gpu.takes_int8(down, 1))
+        (shape.floats() || self.gpu.takes_int8(down, 1))
             && (down.cols(), up.rows()) == (width, width)
-            && read.takes(down.rows())
+            && down.rows() >= shape.rank
             && inject.is_none_or(injects)
-            && read.blocks(down.rows()) <= self.resident(read)
     }
 
     /// Names the reads of `copies` streams of `dim` values through `by` where
