@@ -126,32 +126,32 @@ the error instead of working around it.
 Currently supports Qwen4-35B, Mistral 5 Nano, Qwen3.8-Flash-Next and DS4.1-Flash and outperforms both
 Strata and Maya on my machine (obviously YMMV).
 
-| tok/s on an A40                                                           | read 4K | read 16K | generate | 4 at once |
-| ------------------------------------------------------------------------- | ------: | -------: | -------: | --------: |
-| **DeepSeek** ¹                                                            |         |          |          |           |
-| [yas 0.3.8](https://www.myaibenchmark.com/runs/bvt5m1vdas80)              |   2,132 |    3,021 |       69 |        63 |
-| [Maya 1.2.43](https://www.myaibenchmark.com/runs/3i687npng5xd)            |     517 |    1,675 |       38 |        35 |
-| **Qwen4** ²                                                               |         |          |          |           |
-| [yas 0.3.8](https://www.myaibenchmark.com/runs/1czw6qth7x5y)              |   7,202 |    8,097 |      221 |       201 |
-| [yas 0.3.8](https://www.myaibenchmark.com/runs/g7auhmq2gubz), .aether ⁶   |   6,625 |    7,092 |      181 |       160 |
-| [Strata 0.2.44](https://www.myaibenchmark.com/runs/p9eucq92mbq7)          |   4,919 |    5,548 |      163 |       157 |
-| [Maya 1.2.43](https://www.myaibenchmark.com/runs/5c0y8cpzz61p) ⁴          |   3,927 |    4,295 |      128 |       114 |
-| **Flash-Next** ³                                                          |         |          |          |           |
-| [yas 0.3.8](https://www.myaibenchmark.com/runs/nynqtcygs62t)              |   3,713 |    4,068 |      178 |       151 |
-| [Strata 0.2.44](https://www.myaibenchmark.com/runs/pzfn0g89z2xu)          |   2,639 |    3,284 |      104 |       103 |
-| [Maya 1.2.43](https://www.myaibenchmark.com/runs/nmcahapiteh6)            |   2,168 |    2,643 |       74 |        76 |
-| **Mistral 5 Nano** ⁵                                                      |         |          |          |           |
-| [yas 0.3.8](https://www.myaibenchmark.com/runs/70fk617gas7h), Maya-S      |   4,871 |    5,440 |      158 |       155 |
-| [Maya 1.2.43](https://www.myaibenchmark.com/runs/wz15pg1b8uer), Maya-S ⁴  |   2,992 |    2,934 |       91 |        87 |
-| [yas 0.3.8](https://www.myaibenchmark.com/runs/r9fusx43vndf), Compact     |   4,904 |    5,489 |      153 |       147 |
-| [Strata 0.2.44](https://www.myaibenchmark.com/runs/jsn5f69ftimw), Compact |   3,972 |    4,022 |      153 |       143 |
-| [yas 0.3.8](https://www.myaibenchmark.com/runs/uit2h5ejxtza), .aether     |   5,341 |    5,793 |      155 |       135 |
+| tok/s on an A40                                                                                                        | generate | read 4K | read 16K |
+| ---------------------------------------------------------------------------------------------------------------------- | -------: | ------: | -------: |
+| [**DeepSeek**](https://www.myaibenchmark.com/compare?runs=bvt5m1vdas80,3i687npng5xd) ¹                                 |          |         |          |
+| [yas 0.3.8](https://www.myaibenchmark.com/runs/bvt5m1vdas80)                                                           |       69 |   2,132 |    3,021 |
+| [Maya 1.2.43](https://www.myaibenchmark.com/runs/3i687npng5xd)                                                         |       38 |     517 |    1,675 |
+| [**Qwen4**](https://www.myaibenchmark.com/compare?runs=1czw6qth7x5y,g7auhmq2gubz,p9eucq92mbq7,5c0y8cpzz61p) ²          |          |         |          |
+| [yas 0.3.8](https://www.myaibenchmark.com/runs/1czw6qth7x5y)                                                           |      221 |   7,202 |    8,097 |
+| [yas 0.3.8](https://www.myaibenchmark.com/runs/g7auhmq2gubz), .aether ⁶                                                |      181 |   6,625 |    7,092 |
+| [Strata 0.2.44](https://www.myaibenchmark.com/runs/p9eucq92mbq7)                                                       |      163 |   4,919 |    5,548 |
+| [Maya 1.2.43](https://www.myaibenchmark.com/runs/5c0y8cpzz61p) ⁴                                                       |      128 |   3,927 |    4,295 |
+| [**Flash-Next**](https://www.myaibenchmark.com/compare?runs=nynqtcygs62t,pzfn0g89z2xu,nmcahapiteh6) ³                  |          |         |          |
+| [yas 0.3.8](https://www.myaibenchmark.com/runs/nynqtcygs62t)                                                           |      178 |   3,713 |    4,068 |
+| [Strata 0.2.44](https://www.myaibenchmark.com/runs/pzfn0g89z2xu)                                                       |      104 |   2,639 |    3,284 |
+| [Maya 1.2.43](https://www.myaibenchmark.com/runs/nmcahapiteh6)                                                         |       74 |   2,168 |    2,643 |
+| [**Mistral 5 Nano**](https://www.myaibenchmark.com/compare?runs=70fk617gas7h,wz15pg1b8uer,r9fusx43vndf,jsn5f69ftimw) ⁵ |          |         |          |
+| [yas 0.3.8](https://www.myaibenchmark.com/runs/70fk617gas7h), Maya-S                                                   |      158 |   4,871 |    5,440 |
+| [Maya 1.2.43](https://www.myaibenchmark.com/runs/wz15pg1b8uer), Maya-S ⁴                                               |       91 |   2,992 |    2,934 |
+| [yas 0.3.8](https://www.myaibenchmark.com/runs/r9fusx43vndf), Compact                                                  |      153 |   4,904 |    5,489 |
+| [Strata 0.2.44](https://www.myaibenchmark.com/runs/jsn5f69ftimw), Compact                                              |      153 |   3,972 |    4,022 |
+| [yas 0.3.8](https://www.myaibenchmark.com/runs/uit2h5ejxtza), .aether                                                  |      155 |   5,341 |    5,793 |
 
-| tok/s on an RTX 2080 Ti                                                   | read 4K | read 16K | generate | 4 at once |
-| ------------------------------------------------------------------------- | ------: | -------: | -------: | --------: |
-| **Qwen4**                                                                 |         |          |          |           |
-| [yas 0.3.8](https://www.myaibenchmark.com/runs/wcy0r0uk3t10) ²            |   4,301 |    4,661 |      131 |       110 |
-| [yas 0.3.8](https://www.myaibenchmark.com/runs/ejks80683v1i), .aether ⁶   |   4,660 |    4,657 |      137 |       111 |
+| tok/s on an RTX 2080 Ti                                                           | generate | read 4K | read 16K |
+| --------------------------------------------------------------------------------- | -------: | ------: | -------: |
+| [**Qwen4**](https://www.myaibenchmark.com/compare?runs=wcy0r0uk3t10,ejks80683v1i) |          |         |          |
+| [yas 0.3.8](https://www.myaibenchmark.com/runs/wcy0r0uk3t10) ²                    |      131 |   4,301 |    4,661 |
+| [yas 0.3.8](https://www.myaibenchmark.com/runs/ejks80683v1i), .aether ⁶           |      137 |   4,660 |    4,657 |
 
 ¹ [DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ2_XXS),
 [tables](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main/Maya-XS),
@@ -170,7 +170,7 @@ little memory, with the drafter of ²
 
 Every row is a run of [myaibench](https://www.myaibenchmark.com) and links to it: the model thinks and the engine
 keeps its own settings, Strata with the context of 128K tokens that its setup installs and Maya on Maya-S with 128K
-in place of its 32K. `generate` is 512 tokens, `4 at once` the sum over four requests.
+in place of its 32K. `generate` is 512 tokens. A model's name leads to its runs side by side.
 
 Run on a Threadripper 3960X with 192 GB of DDR4 and an NVIDIA A40 (Ampere, 48 GB @ 696 GB/s)
 or an RTX 2080 Ti (Turing, 11 GB @ 616 GB/s), one card at a time
