@@ -1,0 +1,60 @@
+name: Release binary
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag of the release to attach the binary to; without one, the run keeps it
+
+env:
+  CARGO_TERM_COLOR: always
+  CUDA_PATH: /usr/local/cuda-13.4
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  linux:
+    # The binary needs the C library of the system it is built on, or a newer one: this one's is 2.35.
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        run: |
+          git clone --depth 1 --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git fetch --depth 1 origin "${TAG:+refs/tags/}${TAG:-$GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+      - name: Install the CUDA compiler
+        run: |
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-4 cuda-cudart-dev-13-4 cuda-cuobjdump-13-4
+      - uses: dtolnay/rust-toolchain@1.101.0
+      - run: cargo build --release --locked --bin yas
+      - name: Pack the binary with the licenses of all that is in it
+        run: |
+          name="yas-$(target/release/yas --version | cut -d ' ' -f 2)-x86_64-linux"
+          mkdir "$name"
+          strip -o "$name/yas" target/release/yas
+          cp -r README.md LICENSE-MIT LICENSE-APACHE third_party "$name"
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu |
+            jq -r '.packages[] | select(.source) | "\(.name)-\(.version) \(.manifest_path)"' |
+            while read -r crate manifest; do
+              find "$(dirname "$manifest")" -maxdepth 1 -type f -iregex '.*/\(licen[sc]e\|copying\|notice\|copyright\).*' \
+                -exec install -Dm644 -t "$name/third_party/crates/$crate" {} +
+            done
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Attach it to the release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" yas-*.tar.gz yas-*.tar.gz.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Keep it with the run
+        if: env.TAG == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: yas-x86_64-linux
+          path: yas-*.tar.gz*
