@@ -72,6 +72,8 @@ Then open <http://localhost:4242>, or point any OpenAI client at `http://localho
 
 - **More than one card?** yas uses them all. To pick, name them: `--gpu 0` or `--gpu 0,1`.
 - **Update yas?** Run `git pull` in its folder and the `cargo install` line again.
+- **RTX 40 or 50?** yas has kernels made for these cards. They are experimental: if you encounter problems you can back
+  out using `--no-ada` (40) or `--no-blackwell` (50), and please [report them](https://github.com/Licenser/yas/issues).
 
 ### Let an agent do it
 
@@ -232,8 +234,26 @@ yas add my-lora --lora my-lora.gguf --for "Qwen4 35B"
 yas run qwen4-35b.ud-q4-k-xl --lora my-lora
 ```
 
+### Pictures
+
+Every model in the catalog can be shown pictures. Attach them to a message in the browser, or send them to the API as
+`image_url` with a `data:` URL.
+
+### Settings
+
+Options you always want go into `~/.config/yas/config.toml` under their names, which `yas run --help` lists:
+
+```toml
+port = 8080
+slots = 8
+```
+
 ### Context length
 
 You don't need to cap the context on the server: a conversation takes GPU memory only as it grows, and until then
 experts use it. If you want shorter conversations, set the limit in your harness. `--max-context` is for clients that
 can't do that, or for less than 32K tokens (DeepSeek: 10K).
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.
