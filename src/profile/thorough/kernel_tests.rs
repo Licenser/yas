@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::parts::{Folder, without_paths};
+use super::parts::{Folder, without_paths};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io;

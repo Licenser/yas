@@ -1,5 +1,5 @@
 //! What a card does by itself, in kernels without work of yas's: how fast it reads memory, computes, copies and launches,
-//! for `blackwell-profile` to set beside the times of the kernels that yas runs.
+//! for `yas profile --thorough` to set beside the times of the kernels that yas runs.
 
 #[cfg(test)]
 mod tests;

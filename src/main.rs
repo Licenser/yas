@@ -39,6 +39,8 @@ use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
 use yas::openai::ModelId;
 use yas::payoff::Chooser;
+#[cfg(feature = "cuda")]
+use yas::profile::thorough::{Measuring, Model, ThoroughError};
 use yas::profile::{Profile, ProfileError};
 use yas::progress::LoadProgress;
 use yas::prompt::{Prompter, PrompterError};
@@ -143,6 +145,12 @@ enum StartError {
     Opening(#[from] OpeningError),
     #[error(transparent)]
     Profile(#[from] Box<ProfileError>),
+    #[cfg(feature = "cuda")]
+    #[error(transparent)]
+    Thorough(#[from] Box<ThoroughError>),
+    #[cfg(not(feature = "cuda"))]
+    #[error("--thorough needs an NVIDIA card, and this yas was built without kernels for them")]
+    NoNvidia,
     #[error("cannot write {}: {source}", path.display())]
     Output { path: PathBuf, source: io::Error },
     #[error("the settings do not hold what was timed")]
@@ -219,8 +227,12 @@ fn tune_for(model: &Chosen, kept: Kept) -> Result<(Tuned, Done), OpeningError> {
     Ok((tuned, done))
 }
 
-/// Measures this machine with the model of `profiling`, and writes what it finds to a new file.
+/// Measures this machine with the model of `profiling`, and writes what it finds to a new file, or into a folder where
+/// it is to be thorough.
 fn profile(profiling: &Profiling) -> Result<(), StartError> {
+    if profiling.is_thorough() {
+        return profile_thoroughly(profiling);
+    }
     let path = profiling.output();
     let unwritten = |source| StartError::Output {
         path: path.to_owned(),
@@ -238,6 +250,37 @@ fn profile(profiling: &Profiling) -> Result<(), StartError> {
     println!("wrote {}", path.display());
     println!("  yas sent it nowhere: look through it before you share it");
     Ok(())
+}
+
+/// Measures a card for some hours by itself and with the models of `profiling`, or does the part of that which it
+/// names.
+#[cfg(feature = "cuda")]
+fn profile_thoroughly(profiling: &Profiling) -> Result<(), StartError> {
+    let models = profiling.all_chosen(cli::installed().as_ref())?.into_iter();
+    let models = models.map(|chosen| Model {
+        asked: chosen.options.asked(),
+        template: chosen.options.chat_template().map(Path::to_owned),
+        path: chosen.path,
+    });
+    let measuring = Measuring {
+        models: models.collect(),
+        output: profiling.output().to_owned(),
+        gpu: profiling.gpu()?,
+        tests: profiling.tests().map(Path::to_owned),
+        // Those behind the name of the program and `profile`.
+        arguments: std::env::args_os().skip(2).collect(),
+    };
+    let done = match profiling.part() {
+        Some(part) => measuring.part(part),
+        None => measuring.all(|line| println!("{line}")),
+    };
+    Ok(done.map_err(Box::new)?)
+}
+
+/// Tells that this build has no kernels to measure.
+#[cfg(not(feature = "cuda"))]
+fn profile_thoroughly(_: &Profiling) -> Result<(), StartError> {
+    Err(StartError::NoNvidia)
 }
 
 /// Does what is `asked` with the installed models and LoRAs, with downloads shown on `console`.

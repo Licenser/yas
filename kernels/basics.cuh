@@ -1,5 +1,5 @@
-// What a card does in a second or in a clock of its own, by itself: for `blackwell-profile` to set beside the times of the
-// kernels that yas runs.
+// What a card does in a second or in a clock of its own, by itself: for `yas profile --thorough` to set beside the
+// times of the kernels that yas runs.
 
 #pragma once
 

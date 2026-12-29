@@ -3,7 +3,7 @@
 //! tells: no paths, prompts or answers.
 
 #[cfg(feature = "cuda")]
-pub mod apart;
+mod apart;
 mod clocks;
 mod decoding;
 mod glados;
@@ -13,6 +13,8 @@ mod reading;
 #[cfg(test)]
 mod tests;
 mod text;
+#[cfg(feature = "cuda")]
+pub mod thorough;
 
 use crate::attention::kept::Precision;
 use crate::backend::TileForm;

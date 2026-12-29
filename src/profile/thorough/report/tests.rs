@@ -1,6 +1,6 @@
 use super::{above, against, csv, median, of, settings_told, short, wrong};
-use crate::measured::{Build, Profiled, Timed};
-use crate::parts::Folder;
+use crate::profile::thorough::measured::{Build, Profiled, Timed};
+use crate::profile::thorough::parts::Folder;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -98,7 +98,7 @@ fn settings_are_told_where_they_change_a_speed() {
 #[test]
 fn the_report_tells_all_that_is_there() {
     let place = tempfile::tempdir().unwrap();
-    let folder = Folder::at(&place.path().join("run")).unwrap();
+    let folder = Folder::at(&place.path().join("run"), Vec::new()).unwrap();
     assert!(
         of(&folder, &[])
             .unwrap()
@@ -128,7 +128,7 @@ fn the_report_tells_all_that_is_there() {
 #[test]
 fn a_card_without_kernels_of_its_own_is_told_alone() {
     let place = tempfile::tempdir().unwrap();
-    let folder = Folder::at(&place.path().join("run")).unwrap();
+    let folder = Folder::at(&place.path().join("run"), Vec::new()).unwrap();
     let card = json!({
         "yas": "0", "machine": {}, "connected": {}, "trials": [],
         "gpu": {"name": "A card", "kernels": "Ampere"},

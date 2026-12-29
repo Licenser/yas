@@ -1,5 +1,5 @@
-//! The builds of Blackwell's kernels with other sizes than yas runs, for `blackwell-profile` to time beside those: the
-//! counts of launches that go by such a size.
+//! The builds of Blackwell's kernels with other sizes than yas runs, for `yas profile --thorough` to time beside those:
+//! the counts of launches that go by such a size.
 
 #[cfg(test)]
 mod tests;

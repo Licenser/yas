@@ -2,7 +2,7 @@
 //! yas: an LLM inference server with an OpenAI-compatible API.
 
 #[cfg(feature = "cuda")]
-pub mod alone;
+mod alone;
 pub mod api;
 pub mod aside;
 pub mod attention;

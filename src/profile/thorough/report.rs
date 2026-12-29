@@ -4,12 +4,12 @@
 #[cfg(test)]
 mod tests;
 
-use crate::kernel_tests::{Outcome, Tested};
-use crate::measured::{Build, BuildTimes, Card, Profiled, Speed, Timed, lines, one};
-use crate::parts::{Folder, Part};
+use super::ThoroughError;
+use super::kernel_tests::{Outcome, Tested};
+use super::measured::{Build, BuildTimes, Card, Decoded, Profiled, Speed, Timed, lines, one};
+use super::parts::{Folder, Part};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
 use std::fmt::Write;
 
 /// The largest difference that results of products in the same formats may have, as a part of the largest result.
@@ -51,7 +51,7 @@ const NEVER_ON_BLACKWELL: [&str; 2] = [
     "the kernels' builds for compute capability 9 to 11",
 ];
 
-type Told = Result<String, Box<dyn Error>>;
+type Told = Result<String, ThoroughError>;
 
 /// The report on all that is in `folder`, of the `parts` that were to be measured.
 pub fn of(folder: &Folder, parts: &[Part]) -> Told {
@@ -77,11 +77,6 @@ pub fn of(folder: &Folder, parts: &[Part]) -> Told {
     text += &basics_told(&lines(folder, "basics.jsonl")?);
     text += &open(folder, &card, parts)?;
     Ok(text)
-}
-
-/// The architecture whose kernels `card` runs, empty where it is not told.
-fn architecture(card: &Card) -> &str {
-    (card.gpu.get("kernels").and_then(Value::as_str)).unwrap_or_default()
 }
 
 /// A table with these `heads`, the columns after the first `names` of which hold numbers.
@@ -245,7 +240,7 @@ fn count(n: usize) -> f64 {
 
 impl Runs {
     /// Those of model `n`, none where it has none yet.
-    fn of(folder: &Folder, n: usize) -> Result<Option<Self>, Box<dyn Error>> {
+    fn of(folder: &Folder, n: usize) -> Result<Option<Self>, ThoroughError> {
         let run = |name: &str| one(folder, format!("model-{n}/{name}.json"));
         let (mut shared, mut opt_out) = (None, "");
         for (option, name) in OPT_OUTS {
@@ -295,7 +290,7 @@ impl Runs {
         else {
             return Vec::new();
         };
-        let of = |answer: &crate::measured::Decoded| {
+        let of = |answer: &Decoded| {
             let other = own
                 .decoding
                 .iter()
@@ -854,7 +849,7 @@ fn findings(
             "{wrong} operations failed or gave other results; their times count for nothing."
         ));
     }
-    let architecture = architecture(card);
+    let architecture = card.architecture();
     if ["Turing", "Ampere"].contains(&architecture) {
         all.push(format!(
             "yas has no kernels for {architecture} cards alone, so there are none to compare."
@@ -884,7 +879,7 @@ fn open(folder: &Folder, card: &Card, parts: &[Part]) -> Told {
     if !given("model") {
         text += "- a whole model, and with it every setting of yas's code: none was given\n";
     }
-    let on_blackwell = (NEVER_ON_BLACKWELL.iter()).filter(|_| architecture(card) == "Blackwell");
+    let on_blackwell = (NEVER_ON_BLACKWELL.iter()).filter(|_| card.architecture() == "Blackwell");
     text.extend((NEVER.iter().chain(on_blackwell)).map(|what| format!("- {what}\n")));
     Ok(text)
 }

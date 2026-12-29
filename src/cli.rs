@@ -91,18 +91,46 @@ pub struct Tuning {
     options: ModelOptions,
 }
 
-/// The model to measure a machine with, and where to write what comes of it.
+/// The models to measure a machine with, and where to write what comes of it.
 #[derive(Debug, Args)]
 pub struct Profiling {
     #[command(flatten)]
     settings: Settings,
 
-    /// The name of an installed model, or a model's file.
-    model: PathBuf,
+    /// The name of an installed model, or a model's file. `--thorough` takes several, the most important first, and
+    /// none to time the kernels by themselves alone.
+    #[arg(value_name = "MODEL", required_unless_present = "thorough")]
+    models: Vec<PathBuf>,
 
-    /// The file to write, which must not be there yet.
-    #[arg(long, value_name = "FILE", default_value = "yas-profile.json")]
-    output: PathBuf,
+    /// Measures for some hours instead of minutes: also each of yas's kernels by itself, the card's basic speeds, and
+    /// each model with yas's settings at other values. Writes a report and every single time into a folder, the parts
+    /// that tell the most first. The same command goes on where a run was stopped, and tries again what failed. Needs
+    /// an NVIDIA card, and measures one: the roomiest, or the one that `--gpu` names. What the parts print goes into a
+    /// file beside the folder, which can hold paths.
+    #[arg(
+        long,
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
+    thorough: bool,
+
+    /// Where to write to: a file that is not there yet, `yas-profile.json` when none is given, or with `--thorough` a
+    /// folder, `yas-profile` when none is given.
+    #[arg(long, value_name = "PATH")]
+    output: Option<PathBuf>,
+
+    /// The program of yas's tests for `--thorough` to run on the card, as `cargo test --release --lib --no-run` builds
+    /// it; `yas-tests` in the folder of yas when none is given, if it is there.
+    #[arg(long, value_name = "PROGRAM", hide = true)]
+    tests: Option<PathBuf>,
+
+    /// The part of `--thorough` to do alone, by the name of its file.
+    #[arg(long, value_name = "FILE", hide = true)]
+    part: Option<PathBuf>,
 
     #[command(flatten)]
     options: ModelOptions,
@@ -164,7 +192,7 @@ pub enum Command {
     /// machines like it: hardware, sizes, options, times, the GPUs' clocks, power and temperature, and the answers to
     /// questions of yas's own, but none of your prompts or answers, and no paths or names of users. yas sends the file
     /// nowhere and leaves the settings as they are. Takes the options of `yas run` that change its speed. Best with
-    /// nothing else running.
+    /// nothing else running. With `--thorough` it measures for some hours and takes several models.
     Profile(Box<Profiling>),
     #[command(flatten)]
     Manage(Manage),
@@ -678,6 +706,10 @@ pub enum ChosenError {
     Installed(#[from] InstalledError),
     #[error("--for installs one LoRA, and --lora gives several")]
     OneLora,
+    #[error("`yas profile` measures one model; with --thorough it takes several")]
+    OneModel,
+    #[error("--thorough measures one GPU, and --gpu names several")]
+    OneGpu,
     #[error("{option} needs {needs}")]
     Alone {
         option: &'static str,
@@ -913,19 +945,88 @@ impl Tuning {
 }
 
 impl Profiling {
-    /// The file to write.
+    /// Whether to measure for some hours.
     #[must_use]
-    pub fn output(&self) -> &Path {
-        &self.output
+    pub fn is_thorough(&self) -> bool {
+        self.thorough
     }
 
-    /// The model named.
+    /// The file to write, or the folder of a thorough profile.
+    #[must_use]
+    pub fn output(&self) -> &Path {
+        let usual = if self.thorough {
+            "yas-profile"
+        } else {
+            "yas-profile.json"
+        };
+        self.output.as_deref().unwrap_or(Path::new(usual))
+    }
+
+    /// The program of yas's tests that a thorough profile is to run, if one is named.
+    #[must_use]
+    pub fn tests(&self) -> Option<&Path> {
+        self.tests.as_deref()
+    }
+
+    /// The part of a thorough profile to do alone, if one is named.
+    #[must_use]
+    pub fn part(&self) -> Option<&Path> {
+        self.part.as_deref()
+    }
+
+    /// The model to profile.
     ///
     /// # Errors
     ///
-    /// As [`ModelOptions::choose`].
+    /// As [`ModelOptions::choose`], and [`ChosenError`] for several models or options of a thorough profile.
     pub fn chosen(&self, installed: Option<&Installed>) -> Result<Chosen, ChosenError> {
-        self.options.choose(&self.model, installed)
+        let of_thorough = [
+            (self.tests.is_some(), "--tests"),
+            (self.part.is_some(), "--part"),
+        ];
+        if let Some((_, option)) = of_thorough.into_iter().find(|(given, _)| *given) {
+            return Err(ChosenError::Alone {
+                option,
+                needs: "--thorough",
+            });
+        }
+        match &*self.models {
+            [model] => self.options.choose(model, installed),
+            _ => Err(ChosenError::OneModel),
+        }
+    }
+
+    /// The models of a thorough profile, in their order.
+    ///
+    /// # Errors
+    ///
+    /// As [`ModelOptions::choose`], and [`ChosenError`] when an option that belongs to one model is given for another
+    /// number of them.
+    pub fn all_chosen(&self, installed: Option<&Installed>) -> Result<Vec<Chosen>, ChosenError> {
+        let option = self.options.of_one_model();
+        if let Some(option) = option.filter(|_| self.models.len() != 1) {
+            return Err(ChosenError::Alone {
+                option,
+                needs: "a profile of one model",
+            });
+        }
+        let models = self.models.iter();
+        models
+            .map(|model| self.options.choose(model, installed))
+            .collect()
+    }
+
+    /// The GPU that a thorough profile measures, the roomiest if none.
+    ///
+    /// # Errors
+    ///
+    /// [`ChosenError::OneGpu`] when several are named.
+    pub fn gpu(&self) -> Result<Option<Ordinal>, ChosenError> {
+        match *self.options.gpus {
+            [Named::All] => Ok(None),
+            [Named::One(gpu)] => Ok(Some(gpu)),
+            _ => Err(ChosenError::OneGpu),
+        }
     }
 }
 

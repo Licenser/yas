@@ -375,7 +375,8 @@ fn the_next_model_keeps_what_was_asked_of_the_machine() {
     assert!(next("absent").is_err());
 }
 
-/// A profile goes to the file that `--output` names, by default to one of yas's own name; a plain name is the model.
+/// A profile goes to where `--output` names, by default to a file or a folder of yas's own name; a plain name is a
+/// model.
 #[test]
 fn a_profile_names_its_file_by_an_option() {
     let output = |args: &[&str]| {
@@ -389,8 +390,48 @@ fn a_profile_names_its_file_by_an_option() {
     assert_eq!(output(&["model"]), Ok("yas-profile.json".into()));
     let named = output(&["model", "--output", "file.json"]);
     assert_eq!(named, Ok("file.json".into()));
-    let second = output(&["model", "file.json"]);
-    assert_eq!(second, Err(ErrorKind::UnknownArgument));
+    assert_eq!(output(&["--thorough"]), Ok("yas-profile".into()));
+    assert_eq!(output(&[]), Err(ErrorKind::MissingRequiredArgument));
+}
+
+/// Only a thorough profile takes several models, or none, and an option that belongs to one model only with one. It
+/// measures one GPU.
+#[test]
+fn a_thorough_profile_takes_several_models() {
+    let profiling = |args: &[&str]| {
+        let args = ["yas", "profile"].iter().chain(args);
+        let Command::Profile(profiling) = Cli::parse_from(args).command else {
+            panic!("a command to profile");
+        };
+        profiling
+    };
+    let several = profiling(&["/a.gguf", "/b.gguf"]);
+    assert!(matches!(several.chosen(None), Err(ChosenError::OneModel)));
+    let part = profiling(&["/a.gguf", "--part", "card.json"]);
+    assert!(matches!(part.chosen(None), Err(ChosenError::Alone { .. })));
+
+    let paths = |args: &[&str]| {
+        let chosen = profiling(args).all_chosen(None);
+        chosen.map(|all| all.into_iter().map(|of| of.path).collect::<Vec<_>>())
+    };
+    let both = paths(&["--thorough", "/a.gguf", "/b.gguf"]).unwrap();
+    assert_eq!(both, [Path::new("/a.gguf"), Path::new("/b.gguf")]);
+    assert_eq!(paths(&["--thorough"]).unwrap(), [""; 0].map(PathBuf::from));
+    let drafter = ["--thorough", "/a.gguf", "--drafter", "/d.gguf"];
+    assert_eq!(paths(&drafter).unwrap().len(), 1);
+    let of_both = [&drafter[..], &["/b.gguf"]].concat();
+    assert!(matches!(paths(&of_both), Err(ChosenError::Alone { .. })));
+
+    let gpu = |args: &[&str]| profiling(args).gpu();
+    assert!(matches!(gpu(&["--thorough"]), Ok(None)));
+    assert!(matches!(
+        gpu(&["--thorough", "--gpu", "1"]),
+        Ok(Some(Ordinal(1)))
+    ));
+    assert!(matches!(
+        gpu(&["--thorough", "--gpu", "0,1"]),
+        Err(ChosenError::OneGpu)
+    ));
 }
 
 /// Memory is given in the option's unit; more than can be addressed is turned down.

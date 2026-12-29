@@ -1,12 +1,12 @@
 //! What the parts wrote, as the report reads it.
 
-use crate::parts::Folder;
+use super::ThoroughError;
+use super::parts::Folder;
+use crate::gpu::Ordinal;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use std::error::Error;
 use std::path::Path;
-use yas::gpu::Ordinal;
 
 /// The card and its machine.
 #[derive(Debug, Default, Deserialize)]
@@ -23,6 +23,12 @@ impl Card {
     pub fn ordinal(&self) -> Ordinal {
         let told = self.gpu.get("gpu").and_then(Value::as_u64);
         Ordinal(told.and_then(|n| usize::try_from(n).ok()).unwrap_or(0))
+    }
+
+    /// The architecture whose kernels it runs, empty where it is not told.
+    pub fn architecture(&self) -> &str {
+        let told = self.gpu.get("kernels").and_then(Value::as_str);
+        told.unwrap_or_default()
     }
 }
 
@@ -123,7 +129,7 @@ pub struct BuildTimes {
     pub failed: Option<String>,
 }
 
-/// The kernels of a run, as `yas::alone::Build` names them.
+/// The kernels of a run, as [`crate::alone::Build`] names them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Build {
@@ -176,13 +182,13 @@ impl Timed {
 pub fn one<T: DeserializeOwned>(
     folder: &Folder,
     name: impl AsRef<Path>,
-) -> Result<Option<T>, Box<dyn Error>> {
+) -> Result<Option<T>, ThoroughError> {
     let text = folder.read(name)?;
     Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
 }
 
 /// The whole lines of the file called `name`.
-pub fn lines<T: DeserializeOwned>(folder: &Folder, name: &str) -> Result<Vec<T>, Box<dyn Error>> {
+pub fn lines<T: DeserializeOwned>(folder: &Folder, name: &str) -> Result<Vec<T>, ThoroughError> {
     let text = folder.read(name)?.unwrap_or_default();
     let whole = &text[..text.rfind('\n').unwrap_or(0)];
     let lines = whole.lines().map(serde_json::from_str);

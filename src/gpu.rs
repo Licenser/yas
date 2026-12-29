@@ -6,7 +6,7 @@ pub(crate) mod fixture;
 mod tests;
 
 #[cfg(feature = "cuda")]
-pub mod basics;
+pub(crate) mod basics;
 mod bulk;
 mod choices;
 mod clocks;
@@ -4086,13 +4086,6 @@ impl Gpu {
             // TODO: ask Intel's GPUs through Level Zero's Sysman, once there is a card to test it on.
             OpenCl(_card) { None }
         )
-    }
-
-    /// Whether it runs the kernels for Blackwell.
-    #[cfg(feature = "cuda")]
-    #[must_use]
-    pub fn runs_blackwell(&self) -> bool {
-        self.architecture == Architecture::Blackwell
     }
 
     /// How the GPU is connected, and what else runs on it.

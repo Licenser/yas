@@ -1,10 +1,13 @@
-use super::{Folder, OWN_AGAIN, QUIET, Work, all, last_lines, profiles, with_own, without_paths};
-use crate::Cli;
-use crate::measured::Card;
-use clap::Parser;
+use super::{
+    Folder, OWN_AGAIN, QUIET, With, Work, all, last_lines, profiles, with_own, without_paths,
+};
+use crate::gpu::{Held, OwnKernels};
+use crate::model::asked::tests::nothing;
+use crate::profile::thorough::measured::Card;
+use crate::profile::thorough::{Measuring, Model};
 use proptest::prelude::*;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -30,28 +33,49 @@ fn card(architecture: &str) -> Card {
     }
 }
 
-/// Only cards with kernels of their own are profiled with those that they share, by the option of their architecture, and
-/// every card twice by yas's own.
+/// Only cards with kernels of their own are profiled with those that they share, without those of their architecture
+/// alone, and every card twice by yas's own.
 #[test]
 fn each_card_is_profiled_with_the_kernels_it_has() {
+    let yas = OwnKernels::default();
     for (architecture, shared) in [
         ("Turing", None),
         ("Ampere", None),
-        ("Ada", Some("--no-ada")),
-        ("Blackwell", Some("--no-blackwell")),
+        ("Ada", Some(OwnKernels { ada: false, ..yas })),
+        (
+            "Blackwell",
+            Some(OwnKernels {
+                blackwell: false,
+                ..yas
+            }),
+        ),
     ] {
         let profiles = profiles(&card(architecture));
-        let options: Vec<_> = profiles.iter().filter_map(|(_, option)| *option).collect();
-        assert_eq!(options.first().copied(), shared, "{architecture}");
-        let own = profiles.iter().filter(|(_, option)| option.is_none());
+        let found = profiles.iter().find_map(|(_, with)| match with {
+            With::Shared(kernels) => Some(*kernels),
+            _ => None,
+        });
+        assert_eq!(found, shared, "{architecture}");
+        let own = profiles.iter().filter(|(_, with)| *with == With::Own);
         assert_eq!(own.count(), 2, "{architecture}");
     }
 }
 
-/// Each part has a file of its own, and the steps' arguments are ones that this program takes.
+/// Each part has a file of its own, by which its process finds it, and the settings are held as yas takes them.
 #[test]
-fn parts_are_steps_of_this_program() {
-    let Cli { asked, .. } = Cli::parse_from(["blackwell-profile", "--model", "a", "--model", "b"]);
+fn parts_are_found_by_their_files() {
+    let model = |path: &str| Model {
+        path: path.into(),
+        asked: nothing(),
+        template: None,
+    };
+    let asked = Measuring {
+        models: vec![model("a"), model("b")],
+        output: PathBuf::new(),
+        gpu: None,
+        tests: None,
+        arguments: Vec::new(),
+    };
     let card = Card {
         trials: vec!["index_scores_a_token_at_a_time=off".to_owned()],
         ..card("Blackwell")
@@ -59,15 +83,15 @@ fn parts_are_steps_of_this_program() {
     let parts = all(&asked, &card);
     let files: BTreeSet<_> = parts.iter().map(|part| &part.file).collect();
     assert_eq!(files.len(), parts.len());
-    for part in &parts {
-        if let Work::Once(step) = &part.work {
-            let program = ["blackwell-profile".into()].into_iter();
-            let parsed = Cli::try_parse_from(
-                program.chain(step.arguments(part.file.clone(), Path::new("ways"))),
-            );
-            assert!(parsed.unwrap().step.is_some(), "{}", part.about);
-        }
-    }
+    let held = parts.iter().filter_map(|part| match &part.work {
+        Work::Speeds { model, held } => Some((*model, held.as_ref()?.parse::<Held>())),
+        _ => None,
+    });
+    let held: Vec<_> = held.collect();
+    assert!(
+        matches!(&*held, [(0, Ok(a)), (1, Ok(b))] if a == b),
+        "{held:?}"
+    );
 }
 
 #[test]
@@ -90,7 +114,7 @@ fn paths_are_left_out() {
 #[test]
 fn programs_that_fail_or_hang_are_ended() {
     let place = tempfile::tempdir().unwrap();
-    let folder = Folder::at(&place.path().join("run")).unwrap();
+    let folder = Folder::at(&place.path().join("run"), Vec::new()).unwrap();
     let run = |script: &str, quiet| {
         let mut command = Command::new("sh");
         command.args(["-c", script]);

@@ -1,5 +1,5 @@
-// The sizes that builds of the kernels for `blackwell-profile` change, for a run on a card to time them beside those that
-// yas runs.
+// The sizes that builds of the kernels for `yas profile --thorough` change, for a run on a card to time them beside
+// those that yas runs.
 
 #pragma once
 

@@ -3,11 +3,12 @@
 #[cfg(test)]
 mod tests;
 
-use crate::Measuring;
-use crate::kernel_tests;
-use crate::measured::Card;
-use serde_json::{Value, json};
-use std::error::Error;
+use super::measured::Card;
+use super::{Measuring, ThoroughError, kernel_tests};
+use crate::alone::Operation;
+use crate::gpu::{Ordinal, OwnKernels};
+use crate::model::asked::Asked;
+use serde_json::json;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -15,8 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
-use yas::alone::Operation;
-use yas::gpu::Ordinal;
 
 /// How long a part may tell nothing: those that write a line for each thing they time, and those that load a model.
 const QUIET: Duration = Duration::from_mins(5);
@@ -31,6 +30,9 @@ const OWN_AGAIN: usize = 8;
 /// How many of the last lines that a part printed tell why it failed.
 const LAST_LINES: usize = 5;
 
+/// The file that tells what the card is.
+pub const CARD: &str = "card.json";
+
 /// Something to measure, and the file in the folder that it goes to.
 #[derive(Debug, PartialEq)]
 pub struct Part {
@@ -40,49 +42,61 @@ pub struct Part {
     pub work: Work,
 }
 
-/// How a part is done.
+/// What a part measures. Models go by their places among those asked for.
 #[derive(Debug, PartialEq)]
 pub enum Work {
-    /// The tests of single kernels, by the program given.
+    /// Whether single kernels give what the CPU does, by the program given of yas's tests.
     Tests(PathBuf),
-    /// By this program.
-    Once(Step),
-    /// The operations by themselves, each a line of the file.
-    Operations(Ordinal),
+    /// The card's basic speeds, a line each.
+    Basics,
+    /// The operations by themselves, a line each.
+    Operations,
+    /// All that a quick profile tells of a model.
+    Profile { model: usize, with: With },
+    /// How fast a model answers and reads, with a setting held as `--hold-settings` takes it, or by yas's own.
+    Speeds { model: usize, held: Option<String> },
 }
 
-/// A step of this program that writes a file of its own.
-#[derive(Debug, PartialEq)]
-pub struct Step {
-    name: &'static str,
-    model: Option<PathBuf>,
-    /// The arguments beside the model and the file.
-    options: Vec<OsString>,
-    /// Whether it goes by the ways of work that a step before it timed.
-    knows_ways: bool,
-    quiet: Duration,
+/// The kernels that a model is profiled with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum With {
+    /// Those that yas runs.
+    Own,
+    /// Those that the card shares with the ones before it, by the architectures whose own kernels still run.
+    Shared(OwnKernels),
+    /// yas's with `--fp8-products`.
+    OwnInFp8,
 }
 
-impl Step {
-    /// Its arguments, where it writes to `file` and the ways of work that were timed are in the file `ways`.
-    fn arguments(&self, file: PathBuf, ways: &Path) -> Vec<OsString> {
-        let model = self.model.iter().map(OsString::from);
-        let ways = self.knows_ways.then(|| ["--ways".into(), ways.into()]);
-        let options = self.options.iter().cloned();
-        let name = OsString::from(self.name);
-        [name]
-            .into_iter()
-            .chain(model)
-            .chain(["--output".into(), file.into()])
-            .chain(ways.into_iter().flatten())
-            .chain(options)
-            .collect()
+impl With {
+    /// What is asked of a model that runs these, where `asked` is asked of it else.
+    pub fn of(self, asked: Asked) -> Asked {
+        match self {
+            Self::Own => asked,
+            Self::Shared(own_kernels) => Asked {
+                own_kernels,
+                ..asked
+            },
+            Self::OwnInFp8 => Asked {
+                fp8_products: true,
+                ..asked
+            },
+        }
+    }
+}
+
+impl Work {
+    /// How long it may tell nothing.
+    const fn quiet(&self) -> Duration {
+        match self {
+            Self::Tests(_) | Self::Basics | Self::Operations => QUIET,
+            Self::Profile { .. } | Self::Speeds { .. } => QUIET_WITH_A_MODEL,
+        }
     }
 }
 
 /// What there is to measure as `asked` on `card`, what tells the most first.
 pub fn all(asked: &Measuring, card: &Card) -> Vec<Part> {
-    let gpu = card.ordinal();
     let mut parts = Vec::new();
     if let Some(program) = asked.tests.clone().or_else(tests_beside) {
         parts.push(Part {
@@ -91,68 +105,64 @@ pub fn all(asked: &Measuring, card: &Card) -> Vec<Part> {
             work: Work::Tests(program),
         });
     }
-    let of_model = |name, model: &Path, options: &[&str]| {
-        let mut all: Vec<OsString> = vec!["--gpu".into(), gpu.to_string().into()];
-        all.extend(options.iter().map(OsString::from));
-        all.extend(asked.options.iter().cloned());
-        Work::Once(Step {
-            name,
-            model: Some(model.to_owned()),
-            options: all,
-            knows_ways: name == "speeds",
-            quiet: QUIET_WITH_A_MODEL,
-        })
-    };
     let runs = profiles(card);
-    for (n, model) in (1..).zip(&asked.models) {
-        parts.extend(runs.iter().map(|(name, option)| Part {
+    for model in 0..asked.models.len() {
+        let n = model + 1;
+        parts.extend(runs.iter().map(|&(name, with)| Part {
             about: format!("a profile of model {n}, `{name}`"),
             file: format!("model-{n}/{name}.json").into(),
-            work: of_model("model", model, option.as_slice()),
+            work: Work::Profile { model, with },
         }));
     }
     parts.push(Part {
         about: "the card's basic speeds".to_owned(),
         file: "basics.jsonl".into(),
-        work: Work::Once(Step {
-            name: "basics",
-            model: None,
-            options: vec![gpu.to_string().into()],
-            knows_ways: false,
-            quiet: QUIET,
-        }),
+        work: Work::Basics,
     });
     parts.push(Part {
         about: "the kernels by themselves".to_owned(),
         file: "operations.jsonl".into(),
-        work: Work::Operations(gpu),
+        work: Work::Operations,
     });
-    for (n, model) in (1..).zip(&asked.models) {
-        let runs = with_own(&card.trials);
-        parts.extend(runs.into_iter().enumerate().map(|(at, held)| {
+    for model in 0..asked.models.len() {
+        let n = model + 1;
+        let runs = with_own(&card.trials).into_iter().enumerate();
+        parts.extend(runs.map(|(at, held)| {
             let name = held.unwrap_or("own");
-            let options = held.map(|held| ["--hold-settings", held]);
-            let options = options.as_ref().map_or(&[][..], |options| &options[..]);
             Part {
                 about: format!("model {n} with the setting `{name}`"),
                 file: format!("settings-{n}/{at:03}-{name}.json").into(),
-                work: of_model("speeds", model, options),
+                work: Work::Speeds {
+                    model,
+                    held: held.map(str::to_owned),
+                },
             }
         }));
     }
     parts
 }
 
-/// The profiles of a model on `card`, each with its name and the option that it is taken with: first with the kernels that
-/// it shares with the cards before it where it has its own, and by yas's own twice, to tell how far runs stray.
-fn profiles(card: &Card) -> Vec<(&'static str, Option<&'static str>)> {
-    let shared = match card.gpu.get("kernels").and_then(Value::as_str) {
-        Some("Ada") => ("no-ada", Some("--no-ada")),
-        Some("Blackwell") => ("no-blackwell", Some("--no-blackwell")),
-        _ => return vec![("own", None), ("own-again", None)],
+/// The profiles of a model on `card`, each with its name: first with the kernels that it shares with the cards before
+/// it where it has its own, and by yas's own twice, to tell how far runs stray.
+fn profiles(card: &Card) -> Vec<(&'static str, With)> {
+    let mut shared = OwnKernels::default();
+    let name = match card.architecture() {
+        "Ada" => {
+            shared.ada = false;
+            "no-ada"
+        }
+        "Blackwell" => {
+            shared.blackwell = false;
+            "no-blackwell"
+        }
+        _ => return vec![("own", With::Own), ("own-again", With::Own)],
     };
-    let in_fp8 = ("own-in-fp8", Some("--fp8-products"));
-    vec![shared, ("own", None), in_fp8, ("own-again", None)]
+    vec![
+        (name, With::Shared(shared)),
+        ("own", With::Own),
+        ("own-in-fp8", With::OwnInFp8),
+        ("own-again", With::Own),
+    ]
 }
 
 /// The settings `held` one after another, none for yas's own at both ends and after every [`OWN_AGAIN`].
@@ -167,9 +177,7 @@ fn with_own(held: &[String]) -> Vec<Option<&str>> {
 
 /// The program of yas's tests in this program's folder, if it is there.
 fn tests_beside() -> Option<PathBuf> {
-    let program = env::current_exe()
-        .ok()?
-        .with_file_name("blackwell-profile-tests");
+    let program = env::current_exe().ok()?.with_file_name("yas-tests");
     program.is_file().then_some(program)
 }
 
@@ -188,16 +196,28 @@ pub struct Folder {
     log: PathBuf,
     /// The ways of work that a run by yas's own settings timed, beside the folder too, as it names the models' files.
     ways: PathBuf,
+    /// The arguments of `yas profile` that the process of a part takes too.
+    arguments: Vec<OsString>,
 }
 
 impl Folder {
-    /// The one at `path`, made where it is missing.
-    pub fn at(path: &Path) -> io::Result<Self> {
+    /// The one at `path`, made where it is missing, for what `arguments` ask of `yas profile`.
+    pub fn at(path: &Path, arguments: Vec<OsString>) -> io::Result<Self> {
         fs::create_dir_all(path)?;
         let path = path.canonicalize()?;
         let log = path.with_added_extension("log");
         let ways = path.with_added_extension("ways.toml");
-        Ok(Self { path, log, ways })
+        Ok(Self {
+            path,
+            log,
+            ways,
+            arguments,
+        })
+    }
+
+    /// The file of the ways of work that were timed.
+    pub fn ways(&self) -> &Path {
+        &self.ways
     }
 
     /// The file called `name` in it.
@@ -219,35 +239,32 @@ impl Folder {
         self.read(failed(&part.file))
     }
 
-    /// What the card is, which is asked first: the GPU `asked` for, or else the first Blackwell card.
-    pub fn card(&self, asked: Option<Ordinal>) -> Result<Card, Box<dyn Error>> {
-        if self.read("card.json")?.is_none() {
-            let gpu = asked.map(|gpu| ["--gpu".into(), gpu.to_string().into()]);
-            let step = Step {
-                name: "card",
-                model: None,
-                options: gpu.into_iter().flatten().collect(),
-                knows_ways: false,
-                quiet: QUIET,
-            };
-            self.do_step(&step, Path::new("card.json"))??;
+    /// What the card is, which is asked first: the GPU `asked` for, or else the one that yas picks.
+    pub fn card(&self, asked: Option<Ordinal>) -> Result<Card, ThoroughError> {
+        let name = Path::new(CARD);
+        if self.read(name)?.is_none() {
+            let done = self.process(name, QUIET)?;
+            done.map_err(ThoroughError::Card)?;
         }
-        let text = self.read("card.json")?.ok_or("the card told nothing")?;
-        let card: Card = serde_json::from_str(&text)?;
+        let card = self.told()?;
         let of = card.ordinal();
-        if let Some(asked) = asked.filter(|&asked| asked != of) {
-            return Err(format!(
-                "the folder is of GPU {of} and not of {asked}: --output names another"
-            )
-            .into());
+        match asked.filter(|&asked| asked != of) {
+            Some(asked) => Err(ThoroughError::OtherCard { of, asked }),
+            None => Ok(card),
         }
-        Ok(card)
+    }
+
+    /// The card that the folder tells of.
+    pub fn told(&self) -> Result<Card, ThoroughError> {
+        let text = self.read(CARD)?;
+        let text = text.ok_or_else(|| ThoroughError::Card("it told nothing".to_owned()))?;
+        Ok(serde_json::from_str(&text)?)
     }
 
     /// Does `part` unless it is done, and tells why it failed if it did.
     pub fn run(&self, part: &Part) -> io::Result<Option<String>> {
         let (file, note) = (self.path(&part.file), self.path(failed(&part.file)));
-        let is_whole = !matches!(part.work, Work::Operations(_));
+        let is_whole = part.work != Work::Operations;
         if is_whole && file.exists() && !note.exists() {
             return Ok(None);
         }
@@ -263,8 +280,8 @@ impl Folder {
                 write_whole(&file, &serde_json::to_string_pretty(&told)?)?;
                 Ok(())
             }
-            Work::Once(step) => self.do_step(step, &part.file)?,
-            Work::Operations(gpu) => self.operations(*gpu, &part.file)?,
+            Work::Operations => self.operations(&part.file)?,
+            work => self.process(&part.file, work.quiet())?,
         };
         match done {
             Ok(()) => {
@@ -280,16 +297,21 @@ impl Folder {
         }
     }
 
-    /// Has this program do `step`, which writes the file called `name`, and tells why it failed if it did.
-    fn do_step(&self, step: &Step, name: &Path) -> io::Result<Result<(), String>> {
+    /// Has a process of this program do the part that writes the file called `name`, and tells why it failed if it did:
+    /// one that tells nothing for `quiet` is ended.
+    fn process(&self, name: &Path, quiet: Duration) -> io::Result<Result<(), String>> {
         let mut command = Command::new(env::current_exe()?);
-        command.args(step.arguments(self.path(name), &self.ways));
-        self.watch(&mut command, None, name, step.quiet)
+        command.arg("profile").arg("--part").arg(name);
+        command.args(&self.arguments).env("NO_COLOR", "1");
+        if env::var_os("RUST_LOG").is_none() {
+            command.env("RUST_LOG", "warn");
+        }
+        self.watch(&mut command, None, name, quiet)
     }
 
     /// Times every operation that the file called `name` lacks. One that breaks the card's work is told there as well,
     /// and a new process goes on after it.
-    fn operations(&self, gpu: Ordinal, name: &Path) -> io::Result<Result<(), String>> {
+    fn operations(&self, name: &Path) -> io::Result<Result<(), String>> {
         let (all, mut broken) = (Operation::all(), 0);
         loop {
             let text = self.read(name)?.unwrap_or_default();
@@ -301,14 +323,7 @@ impl Folder {
             if from >= all.len() {
                 return Ok(Ok(()));
             }
-            let step = Step {
-                name: "operations",
-                model: None,
-                options: vec![gpu.to_string().into(), from.to_string().into()],
-                knows_ways: false,
-                quiet: QUIET,
-            };
-            let Err(why) = self.do_step(&step, name)? else {
+            let Err(why) = self.process(name, Work::Operations.quiet())? else {
                 continue;
             };
             let text = self.read(name)?.unwrap_or_default();

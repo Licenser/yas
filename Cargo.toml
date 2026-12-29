@@ -54,16 +54,11 @@ arc = []
 probes = ["dep:probe"]
 # Keeps weights in memory from one run to the next, for repeated tests; see `share-weights --help`.
 share-weights = []
-# Builds Blackwell's kernels with other sizes too, which `blackwell-profile` then times beside yas's own, and lets cards of
-# compute capability 8.6 to 8.9 stand in for Blackwell's with YAS_TEST_BLACKWELL_ON_AMPERE set.
+# Builds Blackwell's kernels with other sizes too, which `yas profile --thorough` then times beside yas's own, and lets
+# cards of compute capability 8.6 to 8.9 stand in for Blackwell's with YAS_TEST_BLACKWELL_ON_AMPERE set.
 resized-kernels = ["cuda"]
 # Writes steps as programs of what GLADOS decided and what came of it; see `src/program.rs`.
 glados-program = ["yas-plan/program"]
-
-[[bin]]
-name = "blackwell-profile"
-path = "src/bin/blackwell-profile/main.rs"
-required-features = ["cuda"]
 
 [[bin]]
 name = "share-weights"

@@ -1,6 +1,6 @@
-//! What a card takes for operations by themselves, on weights and tokens drawn at random, by each build of its kernels and
-//! in each way that yas can run them: for `blackwell-profile`, whose runs tell without a model for each type of weights
-//! which are the sooner ones.
+//! What a card takes for operations by themselves, on weights and tokens drawn at random, by each build of its kernels
+//! and in each way that yas can run them: for `yas profile --thorough`, whose runs tell without a model for each type
+//! of weights which are the sooner ones.
 
 mod operations;
 #[cfg(test)]
@@ -9,9 +9,9 @@ mod tests;
 pub use operations::{Net, Operation};
 
 use crate::backend::TileForm;
-#[cfg(feature = "resized-kernels")]
-use crate::gpu::Sizes;
 use crate::gpu::basics::Holds;
+#[cfg(feature = "resized-kernels")]
+use crate::gpu::{Architecture, Sizes};
 use crate::gpu::{Gpu, GpuError, Lane, Ordinal, OwnKernels, Tiled, TimedChoice, Worked};
 use crate::quickest::Compared;
 use crate::stats::Milliseconds;
@@ -47,7 +47,7 @@ impl Build {
             all.push(Self::Shared);
         }
         #[cfg(feature = "resized-kernels")]
-        if gpu.runs_blackwell() {
+        if gpu.architecture() == Architecture::Blackwell {
             all.extend(Sizes::ALL.map(Self::Resized));
         }
         all

@@ -1,4 +1,4 @@
-//! Parts of a profile by themselves, for `blackwell-profile`: a card without a model, and a model's speeds alone.
+//! Parts of a profile by themselves, for a thorough one: a card without a model, and a model's speeds alone.
 
 use super::decoding::{Decoding, Question};
 use super::machine::Machine;
