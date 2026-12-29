@@ -160,7 +160,8 @@ impl Setting {
             Self::AttendWithEightHeadsAKey
             | Self::AttendInWideTiles
             | Self::ScoreWideIndexKeysInTiles
-            | Self::UpdateGraphsOfCapturedWork => (&[Off], None),
+            | Self::UpdateGraphsOfCapturedWork
+            | Self::RunAllForkedWorkAside => (&[Off], None),
             Self::MultiplyFloatTilesInF16WhereAllowed
             | Self::MultiplyInFp8WhereAllowed
             | Self::MultiplyFloatTilesInFp8WhereAllowed

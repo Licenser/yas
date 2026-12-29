@@ -201,6 +201,13 @@ pub enum Choice {
     IndexKeys { rows: u32, columns: u32 },
     /// The steps of a few tokens through a delta net's `heads` matrices.
     DeltaSteps { rows: u32, columns: u32, heads: u32 },
+    /// How much of what a few tokens' layer with this router forks outside a capture runs aside.
+    ForkedWork {
+        #[serde(rename = "type")]
+        kind: Kind,
+        rows: u32,
+        columns: u32,
+    },
     /// Many tokens' routes by a router.
     ManyRoutes {
         #[serde(rename = "type")]
@@ -337,6 +344,9 @@ pub enum Way {
     /// The weights loaded before a stream's squares are summed, or after.
     WeightsFirst,
     WeightsAfter,
+    /// One stretch of forked work aside at a time, or each.
+    OneAside,
+    AllAside,
     /// From logits in f16, those near the limit worked out again, or from f32.
     FromF16,
     FromF32,
@@ -436,6 +446,15 @@ impl Choice {
         }
     }
 
+    /// Of the work that a few tokens' layer with `router` forks.
+    pub(crate) fn forked_work(router: &GpuMatrix) -> Self {
+        Self::ForkedWork {
+            kind: router.kind,
+            rows: router.rows.unsigned_abs(),
+            columns: router.cols.unsigned_abs(),
+        }
+    }
+
     /// Of many tokens' routes by `router`.
     pub(crate) fn many_routes(router: &GpuMatrix) -> Self {
         Self::ManyRoutes {
@@ -520,6 +539,7 @@ impl Choice {
             | Self::PickedKeys { .. }
             | Self::IndexKeys { .. }
             | Self::DeltaSteps { .. } => &[Way::Spread, Way::InCluster],
+            Self::ForkedWork { .. } => &[Way::OneAside, Way::AllAside],
             Self::ManyRoutes { .. } => &[Way::FromF16, Way::FromF32],
         }
     }

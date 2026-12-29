@@ -1021,6 +1021,10 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         self.reaches[self.model.trunk.blocks[block].mixed.number - self.first]
     }
 
+    fn within_a_fork(&self) -> bool {
+        false
+    }
+
     fn ready(&mut self, _: usize, _: &mut LookedUp) -> Result<(), GpuError> {
         Ok(())
     }

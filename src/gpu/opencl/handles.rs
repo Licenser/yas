@@ -631,6 +631,10 @@ impl<T: DeviceRepr + ValidAsZeroBits> Host<T> {
     }
 }
 
+/// A stretch of a queue's work that runs aside: uninhabited, as CUDA alone runs any.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Stretch {}
+
 /// Work a capture took from a queue: uninhabited, as CUDA alone captures.
 pub(crate) enum Captured {}
 

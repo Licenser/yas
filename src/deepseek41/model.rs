@@ -1328,6 +1328,11 @@ impl<'a> Layers<'a> for Pass<'_, 'a, '_> {
         self.reaches[layer]
     }
 
+    /// Each sublayer runs beside the mix of its streams.
+    fn within_a_fork(&self) -> bool {
+        true
+    }
+
     /// Leaves out the tokens that do not run through `layer`, and takes its taps and its engram's
     /// step on the streams of the others.
     fn ready(&mut self, layer: usize, looked_up: &mut LookedUp) -> Result<(), GpuError> {

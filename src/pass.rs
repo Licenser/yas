@@ -7,7 +7,7 @@ pub mod reach;
 use crate::experts::Moe;
 use crate::experts::limits::STEP_TOKENS;
 use crate::experts::places::Held;
-use crate::gpu::{Gpu, GpuError, Graph};
+use crate::gpu::{Choice, Gpu, GpuError, Graph};
 use crate::lookup::LookedUp;
 use crate::pass::reach::Reach;
 #[cfg(feature = "glados-program")]
@@ -27,6 +27,9 @@ pub trait Layers<'a> {
 
     /// How many of the pass's last tokens run through `layer`.
     fn reach(&self, layer: usize) -> Reach;
+
+    /// Whether a fork lasts through most of each layer, so that all others there run in turn while one runs aside at a time.
+    fn within_a_fork(&self) -> bool;
 
     /// Queues what comes before `layer` once the one before it is queued whole, on the rows it looked
     /// up where it has a table.
@@ -145,13 +148,15 @@ pub fn run<'a, L: Layers<'a>>(
         if reach.experts == 0 {
             return layers.keep(layer);
         }
-        let started = match captured.take() {
+        let started = if let Some((started, graph)) = captured.take() {
             // TODO: launch it early, behind a word the host sets: 0.2 ms less of a drafted DeepSeek pass of 30 (A40, calculated).
-            Some((started, graph)) => {
-                held.launch(layers.moe(layer), reach.experts, graph)?;
-                started
-            }
-            None => layers.start(layer, None, held)?,
+            held.launch(layers.moe(layer), reach.experts, graph)?;
+            started
+        } else {
+            let router = layers.moe(layer).router().matrix_on(gpu);
+            let (choice, within) = (router.map(Choice::forked_work), layers.within_a_fork());
+            let start = || layers.start(layer, None, held);
+            gpu.forking(choice, reach.tokens, within, start)?
         };
         #[cfg(feature = "glados-program")]
         program::queued(gpu);

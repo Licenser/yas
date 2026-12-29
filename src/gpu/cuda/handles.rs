@@ -1,6 +1,8 @@
 //! A CUDA GPU's memory, queues, events and kernels, as `gpu::handles` hands them out.
 
 use crate::gpu::handles::Waits;
+pub(crate) use crate::gpu::handles::aside::Stretch;
+use crate::gpu::handles::aside::{Lane, Lanes};
 use crate::gpu::{DeviceRepr, GpuError, LaunchConfig, ValidAsZeroBits};
 use cudarc::driver::sys::{self, CU_MEMHOSTALLOC_PORTABLE, CUevent_flags};
 use cudarc::driver::{
@@ -11,7 +13,6 @@ use std::ffi::c_void;
 use std::mem::{self, ManuallyDrop};
 use std::ops::RangeBounds;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{ptr, slice};
 
 /// Orders a queue's later work after a use of memory by its address, once dropped.
@@ -175,20 +176,27 @@ impl<T> ViewMut<'_, T> {
     }
 }
 
-/// A stream, which runs its work in order but for what a second one takes aside.
+/// A stream, which runs its work in order but for the stretches that others take aside.
 #[derive(Clone, Debug)]
-pub(crate) struct Queue(pub(super) Arc<CudaStream>, Option<Arc<Side>>);
+pub(crate) struct Queue(pub(super) Arc<CudaStream>, Option<Arc<Streams>>);
 
-/// A queue's second stream, which runs a stretch of the queue's work beside the work after it.
+/// How many streams run a queue's work at once: its own, and one for each stretch the models fork at once.
+pub(super) const STREAMS: usize = 5;
+
+/// A queue's streams, its own first, each with what is recorded on it when another is to wait for it.
 #[derive(Debug)]
-struct Side {
-    stream: Arc<CudaStream>,
-    /// Recorded on one of the two streams each time the other is to wait for it.
-    passed: CudaEvent,
-    /// Whether the work queued now goes there.
-    open: AtomicBool,
-    /// Whether it took work that the queue has yet to wait for.
-    apart: AtomicBool,
+struct Streams {
+    all: [(Arc<CudaStream>, CudaEvent); STREAMS],
+    lanes: Lanes<STREAMS>,
+}
+
+impl Streams {
+    /// Has the later work of `lane` wait for the work so far of `earlier`.
+    fn wait(&self, lane: Lane, earlier: Lane) -> Result<(), DriverError> {
+        let (stream, passed) = &self.all[earlier.index()];
+        passed.record(stream)?;
+        self.all[lane.index()].0.wait(passed)
+    }
 }
 
 impl Queue {
@@ -196,78 +204,88 @@ impl Queue {
         Self(stream, None)
     }
 
-    /// The queue of `stream` that can run work beside other work on `second`.
-    pub(crate) fn with_side(
-        stream: Arc<CudaStream>,
-        second: Arc<CudaStream>,
-    ) -> Result<Self, DriverError> {
-        let side = Side {
-            passed: stream.context().new_event(None)?,
-            stream: second,
-            open: AtomicBool::new(false),
-            apart: AtomicBool::new(false),
+    /// The queue of the first of `streams` that can run work beside other work on the others: one stretch forked at a
+    /// time until [`Queue::fork_all`].
+    pub(crate) fn with_asides(streams: [Arc<CudaStream>; STREAMS]) -> Result<Self, DriverError> {
+        let own = Arc::clone(&streams[0]);
+        let mut with_events = Vec::with_capacity(STREAMS);
+        for stream in streams {
+            let passed = stream.context().new_event(None)?;
+            with_events.push((stream, passed));
+        }
+        let streams = Streams {
+            all: with_events.try_into().expect("an event for each stream"),
+            lanes: Lanes::new(false),
         };
-        Ok(Self(stream, Some(Arc::new(side))))
+        Ok(Self(own, Some(Arc::new(streams))))
     }
 
     /// The stream that takes the work queued now.
     fn now(&self) -> &Arc<CudaStream> {
-        match &self.1 {
-            Some(side) if side.open.load(Ordering::Relaxed) => &side.stream,
-            _ => &self.0,
-        }
+        let streams = self.1.as_deref();
+        streams.map_or(&self.0, |streams| {
+            &streams.all[streams.lanes.now().index()].0
+        })
     }
 
-    /// The side whose work the queue has yet to wait for.
-    fn apart(&self) -> Option<&Side> {
-        (self.1.as_deref()).filter(|side| side.apart.load(Ordering::Relaxed))
+    /// The streams aside whose work the queue has yet to wait for.
+    fn apart(&self) -> impl Iterator<Item = &Arc<CudaStream>> {
+        let streams = self.1.iter();
+        streams.flat_map(|streams| {
+            (streams.lanes.apart()).map(move |lane| &streams.all[lane.index()].0)
+        })
     }
 
-    /// Has the work queued from now on run aside, after the work queued so far, unless the queue has
-    /// yet to wait for work aside; whether it does.
-    // TODO: time a third stream for work forked beside work aside, which runs in turn.
-    pub(crate) fn step_aside(&self) -> Result<bool, DriverError> {
-        let Some(side) = self.1.as_deref().filter(|_| self.apart().is_none()) else {
-            return Ok(false);
-        };
-        side.passed.record(&self.0)?;
-        side.stream.wait(&side.passed)?;
-        side.apart.store(true, Ordering::Relaxed);
-        side.open.store(true, Ordering::Relaxed);
-        Ok(true)
+    /// Has the work queued from now on run aside, after the work queued so far, unless each stream aside
+    /// runs work the queue has yet to wait for; the stretch that does.
+    pub(crate) fn step_aside(&self) -> Result<Option<Stretch>, DriverError> {
+        let streams = self.1.as_deref();
+        streams.map_or(Ok(None), |streams| {
+            (streams.lanes).step_aside(|lane, earlier| streams.wait(lane, earlier))
+        })
+    }
+
+    /// Has each stretch of work forked from now on run aside where `all`, or one at a time; gives whether each did.
+    pub(crate) fn fork_all(&self, all: bool) -> bool {
+        (self.1.as_ref()).is_some_and(|streams| streams.lanes.take_all(all))
     }
 
     /// As [`Queue::step_aside`], waiting for none of the work queued so far.
-    pub(crate) fn step_beside(&self) -> bool {
-        let side = self.1.as_deref().filter(|_| self.apart().is_none());
-        if let Some(side) = side {
-            side.apart.store(true, Ordering::Relaxed);
-            side.open.store(true, Ordering::Relaxed);
-        }
-        side.is_some()
+    pub(crate) fn step_beside(&self) -> Option<Stretch> {
+        self.1.as_deref()?.lanes.step_beside()
     }
 
-    /// Has the queue's own stream take the work queued from now on, beside the work aside.
+    /// Has the work queued from now on go where it went before `stretch`, beside it.
+    pub(crate) fn end(&self, stretch: Stretch) {
+        if let Some(streams) = &self.1 {
+            streams.lanes.end(stretch);
+        }
+    }
+
+    /// Has the queue's own stream take the work queued from now on, beside all work aside.
     pub(crate) fn step_back(&self) {
-        if let Some(side) = &self.1 {
-            side.open.store(false, Ordering::Relaxed);
+        if let Some(streams) = &self.1 {
+            streams.lanes.step_back();
         }
     }
 
     /// Whether the work queued now runs aside.
     pub(crate) fn is_aside(&self) -> bool {
-        (self.1.as_ref()).is_some_and(|side| side.open.load(Ordering::Relaxed))
+        (self.1.as_ref()).is_some_and(|streams| streams.lanes.now() != Lane::OWN)
     }
 
-    /// Makes the work queued from now on wait for the work aside, once that is all queued.
+    /// Makes the work queued from now on wait for `stretch`, once that is all queued.
+    pub(crate) fn rejoin_stretch(&self, stretch: Stretch) -> Result<(), DriverError> {
+        self.1.as_deref().map_or(Ok(()), |streams| {
+            (streams.lanes).rejoin_stretch(stretch, |lane, earlier| streams.wait(lane, earlier))
+        })
+    }
+
+    /// Makes the work queued from now on wait for all work aside.
     pub(crate) fn rejoin(&self) -> Result<(), DriverError> {
-        let Some(side) = self.apart().filter(|_| !self.is_aside()) else {
-            return Ok(());
-        };
-        side.passed.record(&side.stream)?;
-        self.0.wait(&side.passed)?;
-        side.apart.store(false, Ordering::Relaxed);
-        Ok(())
+        self.1.as_deref().map_or(Ok(()), |streams| {
+            (streams.lanes).rejoin(|lane, earlier| streams.wait(lane, earlier))
+        })
     }
 
     #[cfg(test)]
@@ -401,9 +419,7 @@ impl Queue {
 
     /// Waits until the queue's work is done.
     pub(crate) fn synchronize(&self) -> Result<(), DriverError> {
-        if let Some(side) = self.apart() {
-            side.stream.synchronize()?;
-        }
+        self.apart().try_for_each(|stream| stream.synchronize())?;
         self.0.synchronize()
     }
 
@@ -419,9 +435,7 @@ impl Queue {
 
     /// Makes the work queued from now on wait for the work queued on `other` so far.
     pub(crate) fn join(&self, other: &Self) -> Result<(), DriverError> {
-        if let Some(side) = other.apart() {
-            self.now().join(&side.stream)?;
-        }
+        (other.apart()).try_for_each(|stream| self.now().join(stream))?;
         self.now().join(&other.0)
     }
 

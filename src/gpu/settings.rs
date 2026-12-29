@@ -128,6 +128,8 @@ pub enum Setting {
     RoundManyTokensStreamsAsTheyAreRead,
     /// Many tokens' streams are written and read all at once, in place of so many tokens after another.
     ReadAllTokensStreamsAtOnce,
+    /// All work that drafting layers, and layers within a fork, fork runs aside, in place of one stretch at a time.
+    RunAllForkedWorkAside,
     /// Many tokens are routed from logits in f16, those near the limit worked out again in f32.
     RouteManyTokensFromF16Logits,
     /// Keys and tokens of a block that scores an index.
@@ -623,6 +625,10 @@ fn routes(backend: &dyn Backend) -> Vec<Values> {
     };
     let wide = matches!(backend.index_wide(), IndexWide::Tiles { .. });
     vec![
+        (
+            Setting::RunAllForkedWorkAside,
+            used(backend.forks_all_aside()),
+        ),
         (Setting::RouteManyTokensFromF16Logits, used(near)),
         (Setting::ScoreWideIndexKeysInTiles, used(wide)),
         (

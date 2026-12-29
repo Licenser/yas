@@ -163,6 +163,10 @@ pub(crate) trait Backend: Sync {
         true
     }
 
+    /// Whether all work forked outside a capture runs aside, in place of one stretch at a time: in drafting layers, and in
+    /// layers within a fork until a GPU has timed its own.
+    fn forks_all_aside(&self) -> bool;
+
     /// The routes of many tokens by a router of floats.
     fn many_routes(&self) -> ManyRoutes;
 

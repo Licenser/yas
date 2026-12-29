@@ -266,6 +266,10 @@ macro_rules! opencl_backend {
                 false
             }
 
+            fn forks_all_aside(&self) -> bool {
+                false
+            }
+
             fn many_routes(&self) -> ManyRoutes {
                 // TODO: route many tokens from f16 logits, as CUDA's `route_near` does.
                 ManyRoutes::Full

@@ -513,6 +513,10 @@ impl Backend for Turing {
         false
     }
 
+    fn forks_all_aside(&self) -> bool {
+        false
+    }
+
     fn many_routes(&self) -> ManyRoutes {
         ManyRoutes::Near {
             norms: rows::ROW_NORMS,

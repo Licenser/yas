@@ -570,16 +570,19 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
     /// Outside a capture, work forked off, also inside other such work and while other such work runs, gives the
-    /// bytes it gives in turn, and so does the work beside it, whatever memory each frees and takes meanwhile.
+    /// bytes it gives in turn, and so does the work beside it, whatever memory each frees and takes meanwhile, and
+    /// whether each stretch runs aside or one at a time.
     #[test]
     fn work_aside_gives_the_bytes_of_work_in_turn(
         on in 0..ASIDE.len(),
         rounds in prop::collection::vec([stretches(), stretches(), stretches(), stretches()], 1..4),
         tokens in 1_usize..4,
         leaves in any::<bool>(),
+        all in any::<bool>(),
     ) {
         const COLS: usize = 256;
         let gpu = &ASIDE[on];
+        gpu.stream.fork_all(all);
         let bytes = tokens * int8_row_bytes(COLS);
         let run = |stretch: Stretch| {
             let mut all = gpu.zeroed::<u8>(stretch.times * bytes)?;

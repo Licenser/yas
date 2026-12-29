@@ -272,6 +272,10 @@ impl Backend for Blackwell {
         self.forms().starts_dependents()
     }
 
+    fn forks_all_aside(&self) -> bool {
+        self.forms().forks_all_aside()
+    }
+
     fn many_routes(&self) -> ManyRoutes {
         self.forms().many_routes()
     }

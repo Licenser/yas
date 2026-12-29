@@ -183,6 +183,10 @@ impl Backend for Ada {
         Ampere.starts_dependents()
     }
 
+    fn forks_all_aside(&self) -> bool {
+        Ampere.forks_all_aside()
+    }
+
     fn many_routes(&self) -> ManyRoutes {
         Ampere.many_routes()
     }

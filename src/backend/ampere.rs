@@ -507,6 +507,10 @@ macro_rules! forms {
                 $dependents
             }
 
+            fn forks_all_aside(&self) -> bool {
+                true
+            }
+
             fn many_routes(&self) -> ManyRoutes {
                 use crate::kernels::$kernels::rows;
                 ManyRoutes::Near {

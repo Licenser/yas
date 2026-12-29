@@ -10,6 +10,9 @@
 )]
 
 #[cfg(feature = "cuda")]
+pub(super) mod aside;
+
+#[cfg(feature = "cuda")]
 use super::cuda;
 use super::graph::{After, Node};
 #[cfg(feature = "arc")]
@@ -122,6 +125,12 @@ pub struct Queue(QueueOf);
 
 held!(#[derive(Clone, Debug)] QueueOf: Queue);
 
+/// A stretch of a queue's work that runs aside.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Stretch(StretchOf);
+
+held!(#[derive(Clone, Copy, Debug)] StretchOf: Stretch);
+
 impl Queue {
     /// The CUDA queue, of a queue of a CUDA GPU.
     #[cfg(feature = "cuda")]
@@ -192,22 +201,41 @@ impl Queue {
         )
     }
 
-    /// Has the work queued from now on run aside, after the work queued so far, unless the queue has
-    /// yet to wait for work aside or runs none; whether it does.
-    pub(super) fn step_aside(&self) -> Result<bool, GpuError> {
+    /// Has the work queued from now on run aside, after the work queued so far, unless each stream the
+    /// queue has for that runs work the queue has yet to wait for; the stretch that does.
+    pub(super) fn step_aside(&self) -> Result<Option<Stretch>, GpuError> {
         on_api!(QueueOf = &self.0 =>
-            Cuda(queue) { Ok(queue.step_aside()?) }
+            Cuda(queue) { Ok(queue.step_aside()?.map(Stretch::from)) }
             // TODO: a second queue of the card, once one of Intel's shows that it runs both at once.
-            OpenCl(_) { Ok(false) }
+            OpenCl(_) { Ok(None) }
         )
     }
 
     /// As [`Queue::step_aside`], waiting for none of the work queued so far.
-    pub(super) fn step_beside(&self) -> bool {
-        on_api!(QueueOf = &self.0 => Cuda(queue) { queue.step_beside() } OpenCl(_) { false })
+    pub(super) fn step_beside(&self) -> Option<Stretch> {
+        on_api!(QueueOf = &self.0 =>
+            Cuda(queue) { queue.step_beside().map(Stretch::from) }
+            OpenCl(_) { None }
+        )
     }
 
-    /// Has the work queued from now on run beside the work aside.
+    /// Has each stretch of work forked from now on run aside where `all`, or one at a time; gives whether each did.
+    pub(super) fn fork_all(&self, all: bool) -> bool {
+        on_api!(QueueOf = &self.0 =>
+            Cuda(queue) { queue.fork_all(all) }
+            OpenCl(_) { let _ = all; false }
+        )
+    }
+
+    /// Has the work queued from now on go where it went before `stretch`, beside it.
+    pub(super) fn end(&self, stretch: Stretch) {
+        on_api!(QueueOf = &self.0, StretchOf = stretch.0 =>
+            Cuda(queue, stretch) { queue.end(stretch) }
+            OpenCl(_, stretch) { match stretch {} }
+        );
+    }
+
+    /// Has the work queued from now on run beside all work aside.
     pub(super) fn step_back(&self) {
         on_api!(QueueOf = &self.0 => Cuda(queue) { queue.step_back() } OpenCl(_) {});
     }
@@ -217,7 +245,15 @@ impl Queue {
         on_api!(QueueOf = &self.0 => Cuda(queue) { queue.is_aside() } OpenCl(_) { false })
     }
 
-    /// Makes the work queued from now on wait for the work aside.
+    /// Makes the work queued from now on wait for `stretch`.
+    pub(super) fn rejoin_stretch(&self, stretch: Stretch) -> Result<(), GpuError> {
+        on_api!(QueueOf = &self.0, StretchOf = stretch.0 =>
+            Cuda(queue, stretch) { Ok(queue.rejoin_stretch(stretch)?) }
+            OpenCl(_, stretch) { match stretch {} }
+        )
+    }
+
+    /// Makes the work queued from now on wait for all work aside.
     pub(super) fn rejoin(&self) -> Result<(), GpuError> {
         on_api!(QueueOf = &self.0 => Cuda(queue) { Ok(queue.rejoin()?) } OpenCl(_) { Ok(()) })
     }

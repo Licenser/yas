@@ -2009,6 +2009,7 @@ impl Gpu {
         // The modules loaded so far are those of the matrix kernels, which read the grids.
         #[cfg(feature = "cuda")]
         kernels.upload_grids(&stream)?;
+        stream.fork_all(backend.forks_all_aside());
         Ok(Self {
             ordinal,
             spare: Arc::new(Mutex::new(Spare::new(stream.clone()))),

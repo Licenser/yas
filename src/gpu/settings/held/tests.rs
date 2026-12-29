@@ -5,7 +5,7 @@ use crate::gpu::settings::{Fixed, Setting, of};
 use proptest::prelude::*;
 
 /// The settings that yas leaves to a run on each card.
-const TRIED: [Setting; 18] = [
+const TRIED: [Setting; 19] = [
     Setting::DecodeAMatrixToF16Once,
     Setting::MultiplyFloatsInTiles,
     Setting::TilesOfFloatsAMultiprocessor,
@@ -24,6 +24,7 @@ const TRIED: [Setting; 18] = [
     Setting::ScoreWideIndexKeysInTiles,
     Setting::StartKernelsBesideThoseBefore,
     Setting::UpdateGraphsOfCapturedWork,
+    Setting::RunAllForkedWorkAside,
 ];
 
 /// The settings whose values follow that of `setting`.

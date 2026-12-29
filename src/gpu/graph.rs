@@ -4,8 +4,8 @@
 #[cfg(all(test, feature = "cuda"))]
 mod tests;
 
-use crate::gpu::handles::{Captured, Exec};
-use crate::gpu::{Event, Freed, Gpu, GpuError, INLINE_PIECE, LANDED, Queue, Spare};
+use crate::gpu::handles::{Captured, Exec, Stretch};
+use crate::gpu::{Choice, Event, Freed, Gpu, GpuError, INLINE_PIECE, LANDED, Queue, Spare, Way};
 use std::ffi::c_void;
 use std::ops::Range;
 #[cfg(test)]
@@ -159,6 +159,8 @@ pub struct Beside<'g, T> {
     gpu: Option<&'g Gpu>,
     /// The work's last nodes, in a capture.
     end: Option<Vec<Node>>,
+    /// The work, where it runs aside outside a capture.
+    stretch: Option<Stretch>,
     value: Option<T>,
 }
 
@@ -175,7 +177,9 @@ impl<T> Beside<'_, T> {
                 end.retain(|node| !after.contains(node));
                 gpu.stream.depend_on(end, After::TheseToo)?;
             }
-            (Some(gpu), None) => gpu.stream.rejoin()?,
+            (Some(gpu), None) => {
+                (self.stretch).map_or(Ok(()), |stretch| gpu.stream.rejoin_stretch(stretch))?;
+            }
             (None, _) => {}
         }
         Ok(self.value.take().expect("the value of work that ran"))
@@ -199,7 +203,9 @@ impl<T> Drop for Beside<'_, T> {
         let Some(gpu) = self.gpu else {
             return;
         };
-        if self.end.is_none() && gpu.stream.rejoin().is_err() {
+        if let Some(stretch) = self.stretch
+            && gpu.stream.rejoin_stretch(stretch).is_err()
+        {
             gpu.stream.synchronize().ok();
         }
         gpu.spare().kept.rejoin();
@@ -216,7 +222,8 @@ pub(crate) struct Running<'g> {
 
 impl Running<'_> {
     /// Runs `work`, whose work on the GPU waits for none of the graph's where that still runs and a second queue takes
-    /// it, so it reads of what the graph writes only what the host knows is there. Work queued later waits for both.
+    /// it, so it reads of what the graph writes only what the host knows is there and joins no fork from before. Work
+    /// queued later waits for both.
     ///
     /// # Errors
     ///
@@ -227,18 +234,24 @@ impl Running<'_> {
     ) -> Result<T, GpuError> {
         let gpu = self.gpu;
         // Two queues that wait for each other cost more than a graph already done.
-        if self.end.is_complete()? || !(gpu.runs_aside() && gpu.stream.step_beside()) {
+        let stretch = if self.end.is_complete()? || !gpu.runs_aside() {
+            None
+        } else {
+            gpu.stream.step_beside()
+        };
+        let Some(stretch) = stretch else {
             drop(self);
             return work();
-        }
+        };
         gpu.spare().kept.set_aside();
         let mut beside = Beside {
             gpu: Some(gpu),
             end: None,
+            stretch: Some(stretch),
             value: None,
         };
         let value = work();
-        gpu.stream.step_back();
+        gpu.stream.end(stretch);
         beside.value = Some(value?);
         beside.join()
     }
@@ -382,7 +395,7 @@ impl Gpu {
 
     /// Runs `work`; in a capture and in an untracked pass of a CUDA GPU, the work it queues runs beside the
     /// work queued from now on, both after the work queued before, until [`Beside::join`] or
-    /// [`Beside::leave`]. Outside a capture one stretch of work at a time does.
+    /// [`Beside::leave`]. Outside a capture, work forked while every stream aside is taken runs in turn.
     ///
     /// # Errors
     ///
@@ -392,10 +405,15 @@ impl Gpu {
         work: impl FnOnce() -> Result<T, GpuError>,
     ) -> Result<Beside<'_, T>, GpuError> {
         let start = self.stream.dependencies()?;
-        let stepped = start.is_none() && self.runs_aside() && self.stream.step_aside()?;
+        let stretch = if start.is_none() && self.runs_aside() {
+            self.stream.step_aside()?
+        } else {
+            None
+        };
         let mut beside = Beside {
-            gpu: (start.is_some() || stepped).then_some(self),
+            gpu: (start.is_some() || stretch.is_some()).then_some(self),
             end: start.is_some().then(Vec::new),
+            stretch,
             value: None,
         };
         if beside.gpu.is_some() {
@@ -405,8 +423,8 @@ impl Gpu {
         let within = self.set_aside(true);
         let value = work();
         self.set_aside(within);
-        if stepped {
-            self.stream.step_back();
+        if let Some(stretch) = stretch {
+            self.stream.end(stretch);
         }
         beside.value = Some(value?);
         if let Some(start) = start {
@@ -414,6 +432,43 @@ impl Gpu {
             self.stream.depend_on(&start, After::These)?;
         }
         Ok(beside)
+    }
+
+    /// Runs `work`, which queues a layer of a few `tokens`; where [`Gpu::fork`] runs its work aside outside a capture,
+    /// with as much of it aside as is timed as the soonest for `choice`. Until then one stretch at a time runs aside, or
+    /// all where the architecture gains by it and the layer is `within` a fork.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot time it in a trial, and `work`'s own errors.
+    // TODO: choose for the drafting layers too, once the passes between answers draft: they go by the architecture's rule,
+    // and all aside takes three drafts 5 us less with Qwen4-35B but 16 more with Mistral 5 Nano (RTX 2080 Ti).
+    pub(crate) fn forking<T>(
+        &self,
+        choice: Option<Choice>,
+        tokens: usize,
+        within: bool,
+        work: impl FnOnce() -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        if !self.runs_aside() || self.is_capturing() {
+            return work();
+        }
+        let with = |way| {
+            let before = self.stream.fork_all(way == Way::AllAside);
+            let done = work();
+            self.stream.fork_all(before);
+            done
+        };
+        // A layer's own time promises more than passes gain, and only a way unlike the first is timed by whole passes.
+        let begun = if within && self.backend().forks_all_aside() {
+            Way::AllAside
+        } else {
+            Way::OneAside
+        };
+        match choice {
+            Some(choice) => self.choose(choice, tokens, begun, |_| true, with),
+            None => with(begun),
+        }
     }
 
     /// The point after the work captured so far.
@@ -447,6 +502,7 @@ impl Gpu {
             return Ok(Beside {
                 gpu: None,
                 end: None,
+                stretch: None,
                 value: Some(work()?),
             });
         };
@@ -454,6 +510,7 @@ impl Gpu {
         let mut beside = Beside {
             gpu: Some(self),
             end: Some(Vec::new()),
+            stretch: None,
             value: None,
         };
         let since = self.stream.dependencies()?.unwrap_or_default();

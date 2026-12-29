@@ -179,6 +179,10 @@ impl Backend for Holding {
         self.of.updates_graphs() && !self.is_off(Setting::UpdateGraphsOfCapturedWork)
     }
 
+    fn forks_all_aside(&self) -> bool {
+        self.of.forks_all_aside() && !self.is_off(Setting::RunAllForkedWorkAside)
+    }
+
     as_before! {
         fn common() -> Common;
         fn kept_tokens() -> usize;

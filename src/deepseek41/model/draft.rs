@@ -1081,6 +1081,11 @@ impl<'a> Layers<'a> for Staged<'_, 'a> {
         }
     }
 
+    /// Each sublayer runs beside the mix of its streams.
+    fn within_a_fork(&self) -> bool {
+        true
+    }
+
     fn ready(&mut self, _: usize, _: &mut LookedUp) -> Result<(), GpuError> {
         Ok(())
     }

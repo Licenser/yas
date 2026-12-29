@@ -9,7 +9,10 @@ mod tests;
 
 pub(crate) use cudarc::driver::DriverError;
 pub(super) use graph::{Captured, Exec};
-pub(super) use handles::{Access, Event, Function, Host, Launch, Queue, Slice, View, ViewMut};
+use handles::STREAMS;
+pub(super) use handles::{
+    Access, Event, Function, Host, Launch, Queue, Slice, Stretch, View, ViewMut,
+};
 pub(crate) use loader::Loader;
 
 use super::{Api, Architecture, Described, Finder, GpuError, Opened, Ordinal};
@@ -175,9 +178,15 @@ fn open(
     let architecture = of(capability)?;
     let stream = first_stream(&context)?;
     let more = || context.new_stream();
-    let streams = [stream, more()?, more()?, more()?];
-    let [work, side, copies, allocating] = streams.clone();
-    let work = Queue::with_side(work, side)?;
+    let [copies, allocating] = [more()?, more()?];
+    let mut work = vec![stream];
+    while work.len() < STREAMS {
+        work.push(more()?);
+    }
+    let streams = work.iter().chain([&copies, &allocating]);
+    let streams = streams.map(Arc::clone).collect();
+    let work = work.try_into().expect("as many streams");
+    let work = Queue::with_asides(work)?;
     let [copies, allocating] = [copies, allocating].map(|stream| Queue::of(stream).into());
     let shared = context
         .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
@@ -206,7 +215,7 @@ pub(super) struct Device {
     /// The memory of buffers that outlast passes.
     pub(super) lasting: Pool,
     /// The streams of the GPU's queues, on which its buffers are freed.
-    streams: [Arc<CudaStream>; 4],
+    streams: Vec<Arc<CudaStream>>,
 }
 
 /// Hands back the memory the passes' pool kept, as the pool is the device's and outlasts the context.

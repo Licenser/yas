@@ -2402,6 +2402,10 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         self.reaches[layer]
     }
 
+    fn within_a_fork(&self) -> bool {
+        false
+    }
+
     /// Adds the per-layer embedding ahead of its layer.
     fn ready(&mut self, layer: usize, looked_up: &mut LookedUp) -> Result<(), GpuError> {
         match looked_up.take(layer) {
