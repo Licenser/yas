@@ -34,6 +34,73 @@ The drafter is probably the most interesting part, it learns as tokens are gener
 so it adapts to how well the drafting model can predict your **current** prompt instead
 of forcing you to select those values upfront.
 
+## Getting started
+
+### Pre Flight Check
+
+You need Linux, an NVIDIA card (RTX 20 or newer), the CUDA toolkit (12.9 or newer) and Rust from
+[rustup](https://rustup.rs). If CUDA is not in `/usr/local/cuda`, set `CUDA_PATH` to where it is.
+
+```sh
+# check if nvcc is installed (CUDA toolkit), should be 12.9 or higher
+${CUDA_PATH:-/usr/local/cuda}/bin/nvcc --version
+# check if rust is installed, should be 1.101 or higher, otherwise download it from rustup.rs
+rustc --version
+```
+
+### Installation
+
+```sh
+git clone https://github.com/Licenser/yas
+cd yas
+cargo install --locked --path . --bin yas # takes several minutes
+```
+
+```sh
+# yas can use many model formats, you can let it discover what you already have
+yas discover <your model folder>
+
+# or download one of the tested models
+yas catalog
+yas install qwen4-35b.ud-q4-k-xl # for example, 39 GB
+
+yas models # list the available models
+yas run qwen4-35b.ud-q4-k-xl # or any other name from the list
+```
+
+Then open <http://localhost:4242>, or point any OpenAI client at `http://localhost:4242/v1`.
+
+- **More than one card?** yas uses them all. To pick, name them: `--gpu 0` or `--gpu 0,1`.
+- **Update yas?** Run `git pull` in its folder and the `cargo install` line again.
+
+### Let an agent do it
+
+Paste this into your coding agent (Claude Code, Codex, OpenCode, ...):
+
+```text
+Set up yas, an LLM inference server, from https://github.com/Licenser/yas on this machine.
+Its README is the reference: take the commands from its Getting started section.
+
+1. Run the README's Pre Flight Check, and tell me what is missing before you install anything.
+2. Clone the repository and install yas with the README's cargo install command.
+3. Look at the free VRAM, RAM and disk space, recommend one of these and let me choose:
+   - qwen4-35b.ud-q4-k-xl, a 39 GB download
+   - mistral-5-nano.maya-s, a 42 GB download
+   - qwen38-flash-next.ud-iq2-xs, an 81 GB download
+   - deepseek-v41-flash-1214.gsq-rco-iq2-xxs, a 309 GB download, best on an NVMe drive
+   The weights should fit in VRAM and RAM together; what does not fit is read from disk, which is
+   slow. 161 GB of the DeepSeek model are lookup tables that may stay on disk.
+4. Download it with `yas install <name>` and start it with `yas run <name>`. Add no
+   options for speed, yas tunes itself. It listens on this machine only: if I want to reach it from
+   others, add --host 0.0.0.0 and --api-key.
+5. Wait until http://localhost:4242/v1/models lists the model, then send a short question to
+   http://localhost:4242/v1/chat/completions and show me the answer.
+6. Tell me the command that starts yas again, and how to stop it.
+
+Ask me before you use sudo, download a model or stop a running program. If a step fails, show me
+the error instead of working around it.
+```
+
 ## Speeeed
 
 Currently supports Qwen4-35B, Mistral 5 Nano, Qwen3.8-Flash-Next and DS4.1-Flash and outperforms both
@@ -116,76 +183,34 @@ yas shows it at work in the browser, here writing an answer with DS4.1-Flash on 
 
 ![GLADOS's live view: experts move from disk and RAM to two graphics cards while a model answers](docs/glados.gif)
 
-## Installation
+## Using yas
 
-You need Linux, an NVIDIA card (RTX 20 or newer), the CUDA toolkit and Rust from [rustup](https://rustup.rs), as the
-one your distribution packages may be too old (Debian 13's is).
+### Models
 
-```sh
-git clone https://github.com/Licenser/yas
-cd yas
-cargo build --release
-```
-
-### Let an agent do it
-
-Paste this into your coding agent (Claude Code, Codex, OpenCode, ...):
-
-```text
-Set up yas, an LLM inference server, from https://github.com/Licenser/yas on this machine.
-Its README is the reference: take the download and start commands from its Installation section.
-
-1. Check the machine, and tell me what is missing before you install anything:
-   - Linux and an NVIDIA card, RTX 20 or newer (nvidia-smi)
-   - the CUDA toolkit: nvcc in /usr/local/cuda/bin, or CUDA_PATH set to where the toolkit is
-   - a current stable Rust from rustup (https://rustup.rs), not the distribution's package
-2. Clone the repository and run: cargo build --release
-3. Look at the free VRAM, RAM and disk space, recommend one of these and let me choose:
-   - qwen4-35b.ud-q4-k-xl, a 38 GB download
-   - mistral-5-nano.maya-s, a 39 GB download
-   - qwen38-flash-next.ud-iq2-xs, an 80 GB download
-   - deepseek-v41-flash-1214.gsq-rco-iq2-xxs, a 308 GB download, best on an NVMe drive
-   The weights should fit in VRAM and RAM together; what does not fit is read from disk, which is
-   slow. 160 GB of the DeepSeek model are lookup tables that may stay on disk.
-4. Download it with `target/release/yas install <name>` and start it with
-   `target/release/yas run <name>`. Add no options for speed, yas tunes itself. It listens on
-   this machine only: if I want to reach it from others, add --host 0.0.0.0 and --api-key.
-5. Wait until http://localhost:4242/v1/models lists the model, then send a short question to
-   http://localhost:4242/v1/chat/completions and show me the answer.
-6. Tell me the command that starts yas again, and how to stop it.
-
-Ask me before you use sudo, download a model or stop a running program. If a step fails, show me
-the error instead of working around it.
-```
-
-### Install a model
-
-yas has a [catalog](catalog.toml) of models that were tested with it. Pick one, and yas downloads it with its
-drafter and everything else it needs:
-
-```sh
-target/release/yas catalog
-target/release/yas install qwen4-35b.ud-q4-k-xl
-target/release/yas run qwen4-35b.ud-q4-k-xl
-```
-
-Then open <http://localhost:4242>, or point any OpenAI client at `http://localhost:4242/v1`.
+yas has a [catalog](catalog.toml) of models that were tested with it. `yas install` downloads one
+with its drafter and everything else it needs.
 
 You can also do it all in the browser: start yas without a model, open <http://localhost:4242/#catalog> and press
 Download. The Models page then loads it, and switches between the models you have.
 
 ```sh
-target/release/yas run
+yas run
 ```
 
 Downloads go to Hugging Face's cache, so what is already there is not downloaded again, and one that was
 interrupted goes on where it stopped.
 
-### Context length
+`yas models` lists the models and LoRAs you have, and `yas remove <name>` forgets one without deleting its files.
 
-You don't need to cap the context on the server: a conversation takes GPU memory only as it grows, and until then
-experts use it. If you want shorter conversations, set the limit in your harness. `--max-context` is for clients that
-can't do that, or for less than 32K tokens (DeepSeek: 10K).
+### Use your own files
+
+`yas discover` finds the models in a folder, each with the drafter and tables there that go with it. You can also name
+the files yourself, in the format of GGUF, Strata or Aether:
+
+```sh
+yas add my-model --model my-model.gguf --drafter my-drafter.gguf
+yas run my-model
+```
 
 ### Add a LoRA
 
@@ -193,8 +218,8 @@ A LoRA adapts a model to one kind of work. The catalog has Hugging Face's adapte
 OpenCode and Hermes, which are meant to solve the same tasks with fewer tokens:
 
 ```sh
-target/release/yas install qwen4-35b.pi
-target/release/yas run qwen4-35b.ud-q4-k-xl --lora qwen4-35b.pi
+yas install qwen4-35b.pi
+yas run qwen4-35b.ud-q4-k-xl --lora qwen4-35b.pi
 ```
 
 In the browser they have a tab of their own in the catalog, and are switched on and off on the Models page.
@@ -203,29 +228,12 @@ Your own LoRA works too, as a GGUF file. `--for` names the family of models it w
 it:
 
 ```sh
-target/release/yas add my-lora --lora my-lora.gguf --for "Qwen4 35B"
-target/release/yas run qwen4-35b.ud-q4-k-xl --lora my-lora
+yas add my-lora --lora my-lora.gguf --for "Qwen4 35B"
+yas run qwen4-35b.ud-q4-k-xl --lora my-lora
 ```
 
-### Use your own files
+### Context length
 
-yas also takes a model's files themselves, here Strata's version of Mistral 5 Nano and its drafter:
-
-```sh
-hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata --include "*Compact.strata" --include "*DMTP5.strata" --include "tokenizer/*" --local-dir models/nano-strata
-
-target/release/yas run models/nano-strata/NemoChonk-Nano-95B-A7B-Compact.strata \
-  --drafter models/nano-strata/NemoChonk-Nano-95B-A7B-DMTP5.strata
-```
-
-`yas add` remembers them under a name, so you give them only once:
-
-```sh
-target/release/yas add nano \
-  --model models/nano-strata/NemoChonk-Nano-95B-A7B-Compact.strata \
-  --drafter models/nano-strata/NemoChonk-Nano-95B-A7B-DMTP5.strata
-
-target/release/yas run nano
-```
-
-`yas models` lists the models and LoRAs you have, and `yas remove nano` forgets one without deleting its files.
+You don't need to cap the context on the server: a conversation takes GPU memory only as it grows, and until then
+experts use it. If you want shorter conversations, set the limit in your harness. `--max-context` is for clients that
+can't do that, or for less than 32K tokens (DeepSeek: 10K).
