@@ -19,8 +19,10 @@ Strata, plus in Rust because I might as well enjoy it.
 
 ## Core philosophy
 
+Usability and speed.
+
 The most important part of the design is that the engine is built from the ground up
-to be self-tuning.
+to be self-tuning. This accomplishes both at the same time.
 
 The whole 'select the right drafter, memory share ...' and 200 CLI options really
 is tiring to me, especially since you got to pick the numbers AFTER running benchmarks
@@ -30,9 +32,25 @@ like. This is how [GLADOS](#glados) was born.
 So yas does tune itself, it moves experts, it adjusts drafting, it can update its
 initial placement.
 
-The drafter is probably the most interesting part, it learns as tokens are generated
-so it adapts to how well the drafting model can predict your **current** prompt instead
-of forcing you to select those values upfront.
+Usability is the second part, no manual tuning, no new weight format, no downloading
+the same weights for the n-th time. `yas` reads weights in most formats, `.strata`,
+`.aether`, good old `.gguf` and with `yas discover` it picks up what it can
+re-use instead of re-downloading.
+
+Do you want MTP/drafting? No need to choose, if you have a drafter in the weights
+`yas` picks it up and figures out if and how to best use it. You can still provide
+your own if you're fancy.
+
+Vision? Same story, if you have a vision encoder in the weights `yas` primes it
+but leaves it on disk until it's needed so it doesn't take away from your VRAM, then
+gracefully loads it and demotes it when unused.
+
+If you have no local models `yas catalog` gives you a starting point to pick from
+but you are not limited to them, any other version of these models works too: download
+it and use `discover` to add it.
+
+You don't need to remember the path either, `yas models` shows you the models you
+have and then you can start them by name.
 
 ## Getting started
 
