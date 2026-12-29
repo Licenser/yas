@@ -1,9 +1,10 @@
 use super::{
-    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, ordinals,
+    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, opened,
+    ordinals,
 };
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
-use crate::gpu::{Ordinal, OwnKernels};
+use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::tokens::TokenCount;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -52,6 +53,26 @@ fn gpus_are_named_by_number_or_all() {
     for wrong in ["", "-1", "one", "All"] {
         assert_eq!(wrong.parse::<Named>(), Err(NoGpuName), "{wrong}");
     }
+}
+
+/// A GPU that another program filled keeps no model from the rest, unless it was named or is the only one.
+#[test]
+fn full_gpus_are_left_out_unless_named() {
+    let open = |Ordinal(gpu)| match gpu {
+        1 => Err("full"),
+        2 => Ok((Bytes(1), gpu)),
+        _ => Ok((Bytes(9), gpu)),
+    };
+    let of = |gpus: &[usize], named: &[usize]| {
+        let gpus = gpus.iter().copied().map(Ordinal);
+        opened(gpus, |Ordinal(gpu)| named.contains(&gpu), open, Bytes(1))
+    };
+    assert_eq!(of(&[0, 1, 2, 3], &[]), Ok(vec![0, 3]));
+    assert_eq!(of(&[1, 2, 3], &[]), Ok(vec![3]));
+    assert_eq!(of(&[0, 1, 2, 3], &[2]), Ok(vec![0, 2, 3]));
+    assert_eq!(of(&[0, 1, 2, 3], &[1]), Err("full"));
+    assert_eq!(of(&[2], &[]), Ok(vec![2]));
+    assert_eq!(of(&[1], &[]), Err("full"));
 }
 
 proptest! {

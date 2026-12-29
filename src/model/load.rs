@@ -9,7 +9,7 @@ pub(crate) mod tests;
 pub use lack::{Kind, Lack};
 
 use super::Model;
-use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Note};
+use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, Note};
 use crate::attention::kept::Precision;
 use crate::config::TimedModel;
 use crate::deepseek41;
@@ -818,11 +818,11 @@ impl Opened {
     }
 
     /// Opens the GPUs on this thread, where their contexts are then current, and says which of what was asked one
-    /// cannot do.
+    /// cannot do. Those that `all` stands for are left out where other programs filled them.
     ///
     /// # Errors
     ///
-    /// [`LoadError::Gpu`] when one cannot be opened.
+    /// [`LoadError::Gpu`] when one that was named cannot be opened, or none.
     pub fn cards(&self) -> Result<Cards, LoadError> {
         let Asked {
             f16_products: allowed,
@@ -848,9 +848,12 @@ impl Opened {
                     "--f16-products does nothing on GPU {ordinal}: yas multiplies f16 and BF16 matrices in f32 there"
                 );
             }
-            Ok::<_, GpuError>(card)
+            Ok::<_, GpuError>((card.free()?, card))
         };
-        let cards = self.ordinals().map(open).collect::<Result<Vec<_>, _>>()?;
+        let drafts_on = self.asked.drafts.as_ref().and_then(|drafts| drafts.card);
+        let named =
+            |ordinal| self.asked.cards.contains(&Named::One(ordinal)) || drafts_on == Some(ordinal);
+        let cards = asked::opened(self.ordinals(), named, open, SPARE)?;
         if allowed && cards.is_empty() {
             tracing::warn!(
                 "--f16-products does nothing without a GPU: the CPU multiplies f16 and BF16 matrices in f32"

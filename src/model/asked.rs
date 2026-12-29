@@ -61,6 +61,44 @@ pub(super) fn ordinals<E>(
     Ok(ordinals)
 }
 
+/// The GPUs among `ordinals` that `open` opens, each told with its free memory. One that is not `named` is left out where
+/// it cannot be opened or has no more than `spare` free, unless none would be left.
+///
+/// # Errors
+///
+/// Those of `open` for a GPU that is `named`, or for the first where none can be used.
+pub(super) fn opened<T, E: fmt::Display>(
+    ordinals: impl Iterator<Item = Ordinal>,
+    named: impl Fn(Ordinal) -> bool,
+    open: impl Fn(Ordinal) -> Result<(Bytes, T), E>,
+    spare: Bytes,
+) -> Result<Vec<T>, E> {
+    let (mut gpus, mut left_out) = (Vec::new(), Vec::new());
+    for ordinal in ordinals {
+        match open(ordinal) {
+            Ok((free, gpu)) if named(ordinal) || free.0 > spare.0 => gpus.push(gpu),
+            Err(err) if named(ordinal) => return Err(err),
+            other => left_out.push((ordinal, other)),
+        }
+    }
+    if gpus.is_empty() {
+        let first = left_out.into_iter().next();
+        return first.map(|(_, first)| Ok(first?.1)).into_iter().collect();
+    }
+    for (ordinal, why) in left_out {
+        match why {
+            Ok((free, _)) => {
+                let [free, spare] = [free, spare].map(|Bytes(bytes)| bytes >> 20);
+                tracing::warn!(
+                    "leaving out GPU {ordinal}: {free} MiB are free there, yas needs more than {spare}"
+                );
+            }
+            Err(err) => tracing::warn!("leaving out GPU {ordinal}: {err}"),
+        }
+    }
+    Ok(gpus)
+}
+
 /// The most tokens that a conversation may hold, prompt and answer together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaxContext(pub NonZeroU32);
