@@ -33,6 +33,8 @@ pub enum Build {
     /// Its own built with other sizes, with the same options as `OwnInFp8`.
     #[cfg(feature = "resized-kernels")]
     Resized(Sizes),
+    /// The same as `Own` once more: what the two differ by is chance.
+    OwnAgain,
 }
 
 impl Build {
@@ -50,13 +52,16 @@ impl Build {
         if gpu.architecture() == Architecture::Blackwell {
             all.extend(Sizes::ALL.map(Self::Resized));
         }
+        if all.len() > 1 {
+            all.push(Self::OwnAgain);
+        }
         all
     }
 
     /// The build whose results it is to give.
     const fn like(self) -> Self {
         match self {
-            Self::Own | Self::OwnInFp8 | Self::Shared => Self::Own,
+            Self::Own | Self::OwnInFp8 | Self::Shared | Self::OwnAgain => Self::Own,
             #[cfg(feature = "resized-kernels")]
             Self::Resized(_) => Self::OwnInFp8,
         }
@@ -70,7 +75,7 @@ impl Build {
             blackwell: false,
         };
         let gpu = match self {
-            Self::Own | Self::OwnInFp8 => Gpu::running(ordinal, yas, &[]),
+            Self::Own | Self::OwnInFp8 | Self::OwnAgain => Gpu::running(ordinal, yas, &[]),
             Self::Shared => Gpu::running(ordinal, shared, &[]),
             #[cfg(feature = "resized-kernels")]
             Self::Resized(sizes) => Gpu::resized(ordinal, sizes),

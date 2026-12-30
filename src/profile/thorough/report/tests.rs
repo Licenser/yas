@@ -1,4 +1,4 @@
-use super::{above, against, csv, median, of, settings_told, short, wrong};
+use super::{Strays, above, against, csv, median, of, settings_told, short, wrong};
 use crate::profile::thorough::measured::{Build, Profiled, Timed};
 use crate::profile::thorough::parts::{Folder, Part, With, Work};
 use proptest::collection::vec;
@@ -21,6 +21,21 @@ proptest! {
     fn times_that_overlap_tell_nothing(a in vec(0.0..10.0_f64, 1..8), b in vec(0.0..10.0_f64, 1..8)) {
         prop_assert!(!(above(&a, &b) && above(&b, &a)));
         prop_assert!(!above(&a, &a));
+    }
+
+    /// What equal builds differ by covers 19 of 20 operations, and is taken from those of about the same length.
+    #[test]
+    fn equal_builds_tell_how_far_times_stray(
+        shares in vec(0.0..0.1_f64, 1..200),
+        longer in 0.0..0.1_f64,
+    ) {
+        let short = || (0..).zip(&shares).map(|(n, &share)| (1.0 + 1e-4 * f64::from(n), share));
+        let far = Strays(short().chain([(1e3, longer); Strays::ALIKE]).collect());
+        prop_assert!((far.at(2e3) - longer).abs() < f64::EPSILON);
+        let strays = Strays(short().collect());
+        let within = shares.iter().filter(|share| **share <= strays.at(1.0)).count();
+        prop_assert!(shares.len() > Strays::ALIKE || within * 20 >= shares.len() * 19);
+        prop_assert!(Strays(Vec::new()).at(1.0).abs() < f64::EPSILON);
     }
 }
 
@@ -64,7 +79,7 @@ fn operations_are_compared_case_by_case() {
         .into_iter()
         .map(|of| serde_json::from_value(of).unwrap())
         .collect();
-    let compared = against(&all, Build::Own, Build::Shared);
+    let compared = against(&all, Build::Own, Build::Shared, &Strays::of(&all));
     let [((operation, weights), of)] = &compared[..] else {
         panic!("one kind of operation")
     };
@@ -72,6 +87,32 @@ fn operations_are_compared_case_by_case() {
     assert_eq!((of.cases, of.sooner, of.later), (3, 1, 1));
     // Three failures of the build with other sizes, and one result that is no number.
     assert_eq!(wrong(&all).len(), 4);
+}
+
+/// Where yas's own build differs from itself by a tenth, as much against the shared kernels is no difference.
+#[test]
+fn only_more_than_equal_builds_differ_by_is_sooner_or_later() {
+    let took = |ms: f64| json!({"ways": [], "milliseconds": [ms, ms * 1.001], "differs": 0.0});
+    let timed = |own: f64, again: f64, shared: f64| {
+        let builds = [("own", own), ("own_again", again), ("shared", shared)];
+        let builds = builds.map(|(build, ms)| json!({"build": build, "took": took(ms)}));
+        let what = json!({"operation": "product", "type": "Q4_K", "builds": builds});
+        serde_json::from_value::<Timed>(what).unwrap()
+    };
+    let all = [
+        timed(1.0, 1.1, 1.09),
+        timed(1.0, 1.0, 1.5),
+        timed(1.0, 1.0, 0.92),
+    ];
+    let of = |build, reference| {
+        let compared = against(&all, build, reference, &Strays::of(&all));
+        let [(_, of)] = &compared[..] else {
+            panic!("one kind of operation")
+        };
+        (of.cases, of.sooner, of.later)
+    };
+    assert_eq!(of(Build::Own, Build::Shared), (3, 1, 0));
+    assert_eq!(of(Build::OwnAgain, Build::Own), (3, 0, 0));
 }
 
 /// Only values outside the range of yas's own runs are listed.

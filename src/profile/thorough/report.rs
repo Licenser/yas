@@ -512,6 +512,60 @@ fn settings_told(runs: &[(String, Profiled)]) -> String {
     )
 }
 
+/// How far apart equal builds are: the milliseconds of each operation that yas's own build ran twice, the shortest
+/// first, and the share by which its two times differ.
+struct Strays(Vec<(f64, f64)>);
+
+impl Strays {
+    /// How many operations of about the same length tell how far one strays: short ones stray more than long ones.
+    const ALIKE: usize = 60;
+
+    fn of(operations: &[Timed]) -> Self {
+        let both = operations.iter().filter_map(|timed| {
+            let [own, again] = [Build::Own, Build::OwnAgain].map(|build| timed.by(build));
+            let (own, again) = (median(&own?.milliseconds)?, median(&again?.milliseconds)?);
+            Some((own, (again / own - 1.0).abs()))
+        });
+        let mut all: Vec<_> = both.collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self(all)
+    }
+
+    /// The share that 19 of 20 operations of about `milliseconds` differ by at most, none where no build ran twice.
+    fn at(&self, milliseconds: f64) -> f64 {
+        let at = self.0.partition_point(|(of, _)| *of < milliseconds);
+        let last = self.0.len().saturating_sub(Self::ALIKE);
+        let first = at.saturating_sub(Self::ALIKE / 2).min(last);
+        let mut near: Vec<f64> = (self.0[first..].iter())
+            .take(Self::ALIKE)
+            .map(|(_, share)| *share)
+            .collect();
+        near.sort_by(f64::total_cmp);
+        let within = (near.len() * 19).div_ceil(20);
+        within.checked_sub(1).map_or(0.0, |at| near[at])
+    }
+
+    /// Whether `times` are below `others` by more than equal builds differ.
+    fn sooner(&self, times: &[f64], others: &[f64]) -> bool {
+        let Some((time, other)) = median(times).zip(median(others)) else {
+            return false;
+        };
+        above(others, times) && (time / other - 1.0).abs() > self.at(other)
+    }
+
+    /// What it says of the shortest and the longest operations.
+    fn told(&self) -> String {
+        let (Some((shortest, _)), Some((longest, _))) = (self.0.first(), self.0.last()) else {
+            return String::new();
+        };
+        let [short, long] = [*shortest, *longest].map(|ms| self.at(ms) * 100.0);
+        format!(
+            "yas's own build ran twice in each turn: in 19 of 20 operations the two differ by at most {short:.1}% among \
+             the shortest ones and {long:.1}% among the longest. "
+        )
+    }
+}
+
 /// How an operation by one build compares with the same by another.
 #[derive(Default)]
 struct Against {
@@ -526,6 +580,7 @@ fn against(
     operations: &[Timed],
     build: Build,
     reference: Build,
+    strays: &Strays,
 ) -> Vec<((String, String), Against)> {
     let mut all: Vec<((String, String), Against)> = Vec::new();
     for timed in operations {
@@ -546,8 +601,8 @@ fn against(
             });
         let against = &mut all[at].1;
         against.cases += 1;
-        against.sooner += usize::from(above(&theirs.milliseconds, &ours.milliseconds));
-        against.later += usize::from(above(&ours.milliseconds, &theirs.milliseconds));
+        against.sooner += usize::from(strays.sooner(&ours.milliseconds, &theirs.milliseconds));
+        against.later += usize::from(strays.sooner(&theirs.milliseconds, &ours.milliseconds));
         against.changes.push(one / other - 1.0);
     }
     all
@@ -599,13 +654,16 @@ fn operations_told(operations: &[Timed]) -> String {
          in `operations.csv`, and each single one with the ways it was run in in `operations.jsonl`.\n\n",
         operations.len()
     );
-    let own = against(operations, Build::Own, Build::Shared);
+    let strays = Strays::of(operations);
+    let own = against(operations, Build::Own, Build::Shared, &strays);
     if !own.is_empty() {
-        text += "A case is *sooner* or *later* where all 6 times are below or above all of the reference's. Less time \
-                 is better.\n\n### Own kernels against the shared ones\n\n";
+        text += &strays.told();
+        text += "A case is *sooner* or *later* where all 6 times are below or above all of the reference's, by more than \
+                 the equal builds differ in operations that take about as long. Less time is better.\n\n\
+                 ### Own kernels against the shared ones\n\n";
         text += &against_told(&own);
     }
-    let in_fp8 = against(operations, Build::OwnInFp8, Build::Shared);
+    let in_fp8 = against(operations, Build::OwnInFp8, Build::Shared, &strays);
     if !in_fp8.is_empty() {
         text += "### The same with `--fp8-products`, which rounds weights and tokens, against the shared kernels\n\n";
         text += &against_told(&in_fp8);
@@ -670,8 +728,9 @@ fn sizes_told(operations: &[Timed]) -> String {
                     builds ran with it too. Only the operations are listed that a build ran sooner in more cases than \
                     later.\n\n"
         .to_owned();
+    let strays = Strays::of(operations);
     for (n, changes) in SIZES {
-        let mut better = against(operations, Build::Resized(n), Build::OwnInFp8);
+        let mut better = against(operations, Build::Resized(n), Build::OwnInFp8, &strays);
         better.retain(|(_, of)| of.sooner > of.later);
         let _ = writeln!(text, "### Build {n}: {changes}\n");
         text += &if better.is_empty() {
@@ -832,16 +891,27 @@ fn findings(
             .count();
         all.push(format!("{passed} of {ran} tests of single kernels passed."));
     }
-    let own = against(operations, Build::Own, Build::Shared);
-    if !own.is_empty() {
-        let sum =
-            |of: fn(&Against) -> usize| own.iter().map(|(_, against)| of(against)).sum::<usize>();
-        all.push(format!(
-            "By themselves, yas's own kernels were sooner than the shared ones in {} of {} operations and later in {}.",
-            sum(|of| of.sooner),
-            sum(|of| of.cases),
-            sum(|of| of.later),
-        ));
+    let strays = Strays::of(operations);
+    let sums = |build, reference| {
+        let all = against(operations, build, reference, &strays);
+        let all = all.iter().map(|(_, of)| [of.sooner, of.cases, of.later]);
+        all.fold([0; 3], |sums, of| [0, 1, 2].map(|at| sums[at] + of[at]))
+    };
+    let [sooner, cases, later] = sums(Build::Own, Build::Shared);
+    if cases > 0 {
+        let mut told = format!(
+            "By themselves, yas's own kernels were sooner than the shared ones in {sooner} of {cases} operations and \
+             later in {later}, by more than equal builds differ."
+        );
+        let [sooner, cases, later] = sums(Build::OwnAgain, Build::Own);
+        if cases > 0 {
+            let _ = write!(
+                told,
+                " Chance alone gives {sooner} sooner and {later} later of {cases}: that many had yas's own build timed \
+                 against itself."
+            );
+        }
+        all.push(told);
     }
     let wrong = wrong(operations).len();
     if wrong > 0 {
@@ -902,6 +972,7 @@ pub fn csv(folder: &Folder) -> Told {
     let builds = [
         (Build::Shared, "shared"),
         (Build::Own, "own"),
+        (Build::OwnAgain, "own_again"),
         (Build::OwnInFp8, "own_in_fp8"),
         (Build::Resized(1), "sizes_1"),
         (Build::Resized(2), "sizes_2"),

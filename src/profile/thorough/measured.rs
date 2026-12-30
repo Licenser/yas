@@ -137,6 +137,7 @@ pub enum Build {
     OwnInFp8,
     Shared,
     Resized(u8),
+    OwnAgain,
 }
 
 #[derive(Debug, Deserialize)]
