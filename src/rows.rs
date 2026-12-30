@@ -933,6 +933,95 @@ impl<'g> RowKernels<'g> {
         })
     }
 
+    /// Each row of `x` convolved with the row before it by the convolution `which` of the two in `base`
+    /// and `gates`, into `out`, or added to it where `adds`: a value times its weight, plus the one of
+    /// the row before, which the first row lacks, times its own, each weight with the gate of the
+    /// value's group added. A convolution has a row of weights for the row and one for the row before
+    /// it in `base`, and a gate for each `group` values of the two in each row of `gates`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole rows of a quarter of `base`, `out` is not as long, the gates are not a row
+    /// for each of `x`, or a group is not whole fours that divide a row.
+    pub fn convolve_rows(
+        &self,
+        x: &Slice<f32>,
+        (base, gates): (&Slice<f32>, &Slice<f32>),
+        which: usize,
+        group: usize,
+        out: &mut Slice<f32>,
+        adds: bool,
+    ) -> Result<(), GpuError> {
+        let dim = base.len() / 4;
+        let rows = x.len() / dim;
+        assert!(x.len() == rows * dim && out.len() == x.len(), "whole rows");
+        assert!(
+            group.is_multiple_of(NEIGHBOURS) && dim.is_multiple_of(group),
+            "whole groups"
+        );
+        let stride = 4 * (dim / group);
+        assert_eq!(gates.len(), rows * stride, "a gate for each group");
+        let base = base.slice(2 * which * dim..2 * (which + 1) * dim);
+        let gates = gates.slice(which * stride / 2..);
+        let threads = dim / NEIGHBOURS;
+        let config = blocks((rows, threads.div_ceil(THREADS as usize)));
+        let [dim, group, stride] = [dim, group, stride].map(int);
+        let adds = i32::from(adds);
+        let mut launch = self.gpu.launcher(&self.functions.convolve_rows);
+        launch.arg(x).arg(&base).arg(&gates).arg(out);
+        launch.arg(&dim).arg(&group).arg(&stride).arg(&adds);
+        self.gpu.timed(c"convolve_rows", 0, || {
+            // SAFETY: a thread reads its values of a row and of the one before it, their weights and
+            // gates, and writes those of the row in `out`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// The mean of each token's streams of `dim` floats, `copies` a token, at the start of the token's
+    /// row of `out`, rows of `stride` floats of which the last may end early.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the streams are not whole tokens, or `out` lacks a place for one.
+    pub fn mean_streams(
+        &self,
+        streams: &View<f32>,
+        copies: usize,
+        dim: usize,
+        out: &mut ViewMut<f32>,
+        stride: usize,
+    ) -> Result<(), GpuError> {
+        let tokens = streams.len() / (copies * dim);
+        assert_eq!(streams.len(), tokens * copies * dim, "whole tokens");
+        assert!(dim <= stride, "rows apart");
+        assert!(
+            tokens == 0 || out.len() >= (tokens - 1) * stride + dim,
+            "a place for each"
+        );
+        if tokens == 0 {
+            return Ok(());
+        }
+        let config = parts_of_rows(self.parts(tokens, dim), tokens);
+        let [copies, dim, stride] = [copies, dim, stride].map(int);
+        let mut launch = self.gpu.launcher(&self.functions.mean_streams);
+        launch.arg(streams).arg(out);
+        launch.arg(&copies).arg(&dim).arg(&stride);
+        self.gpu.timed(c"mean_streams", 0, || {
+            // SAFETY: a thread reads its floats of each of a token's streams and writes the token's.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
     /// The rows of `from`, `width` values each, that `rows` names, in its order.
     ///
     /// # Errors

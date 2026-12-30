@@ -857,3 +857,40 @@ KERNEL void next_rows(__global const float* restrict embedded, __global const fl
         }
     }
 }
+
+// Block (row, 1,024 values), a thread four neighbours: each of the `dim` values of a row of `x` times its weight in the
+// first row of `base` plus its group's gate, and that of the row before, which the first has none of, times those of the
+// second; into `out`, or added to it where `adds`. A row's gates, `dim / group` for each of the two, lie `stride` apart.
+KERNEL void convolve_rows(__global const float* restrict x, __global const float* restrict base,
+                          __global const float* restrict gates, __global float* restrict out, int dim, int group,
+                          int stride, int adds) {
+    const size_t row = blockIdx_x;
+    const int at = (blockIdx_y * blockDim_x + threadIdx_x) * NEIGHBOURS;
+    if (at >= dim) {
+        return;
+    }
+    __global const float* gate = gates + row * stride + at / group;
+    __global float* to = out + row * dim;
+    float4 sums = adds ? load_neighbours(to, dim, at) : (float4)(0.0f);
+    for (int back = 0; back < 2 && back <= (int)row; ++back) {
+        const float4 values = load_neighbours(x + (row - back) * dim, dim, at);
+        const float4 weights = load_neighbours(base + back * dim, dim, at);
+        sums = fma(weights + gate[back * (dim / group)], values, sums);
+    }
+    vstore4(sums, 0, to + at);
+}
+
+// Block (part, token): the mean of a token's `copies` streams of `dim` values, at the start of its row of `out`, rows of
+// `stride` values.
+KERNEL void mean_streams(__global const float* restrict streams, __global float* restrict out, int copies, int dim,
+                         int stride) {
+    const size_t token = blockIdx_y;
+    __global const float* from = streams + token * copies * dim;
+    for (int i = blockIdx_x * blockDim_x + threadIdx_x; i < dim; i += gridDim_x * blockDim_x) {
+        float sum = from[i];
+        for (int copy = 1; copy < copies; ++copy) {
+            sum = fadd_rn(sum, from[copy * dim + i]);
+        }
+        out[token * stride + i] = fdiv_rn(sum, (float)copies);
+    }
+}

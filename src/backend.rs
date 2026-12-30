@@ -620,6 +620,8 @@ group! {
         likeliest_candidate,
         ngram_gate,
         next_rows,
+        convolve_rows,
+        mean_streams,
     }
 }
 

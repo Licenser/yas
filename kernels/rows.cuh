@@ -988,3 +988,49 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         }
     }
 }
+
+// Block (row, 1,024 values), a thread four neighbours: each of the `dim` values of a row of `x` times its weight in the
+// first row of `base` plus its group's gate, and that of the row before, which the first has none of, times those of the
+// second; into `out`, or added to it where `adds`. A row's gates, `dim / group` for each of the two, lie `stride` apart.
+extern "C" __global__ void __launch_bounds__(256)
+    convolve_rows(const float* __restrict__ x, const float* __restrict__ base, const float* __restrict__ gates,
+                  float* __restrict__ out, int dim, int group, int stride, int adds) {
+    const size_t row = blockIdx.x;
+    const int at = (blockIdx.y * blockDim.x + threadIdx.x) * NEIGHBOURS;
+    if (at >= dim) {
+        return;
+    }
+    const float* gate = gates + row * stride + at / group;
+    float sums[NEIGHBOURS] = {};
+    float* to = out + row * dim;
+    if (adds) {
+        load_neighbours(to, dim, at, sums);
+    }
+    for (int back = 0; back < 2 && back <= static_cast<int>(row); ++back) {
+        float values[NEIGHBOURS], weights[NEIGHBOURS];
+        load_neighbours(x + (row - back) * dim, dim, at, values);
+        load_neighbours(base + back * dim, dim, at, weights);
+        const float gated = gate[back * (dim / group)];
+#pragma unroll
+        for (int k = 0; k < NEIGHBOURS; ++k) {
+            sums[k] = fmaf(__fadd_rn(weights[k], gated), values[k], sums[k]);
+        }
+    }
+    *reinterpret_cast<float4*>(to + at) = {sums[0], sums[1], sums[2], sums[3]};
+}
+
+// Block (part, token): the mean of a token's `copies` streams of `dim` values, at the start of its row of `out`, rows of
+// `stride` values.
+extern "C" __global__ void __launch_bounds__(256) mean_streams(const float* __restrict__ streams,
+                                                               float* __restrict__ out, int copies, int dim,
+                                                               int stride) {
+    const size_t token = blockIdx.y;
+    const float* from = streams + token * copies * dim;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < dim; i += gridDim.x * blockDim.x) {
+        float sum = from[i];
+        for (int copy = 1; copy < copies; ++copy) {
+            sum = __fadd_rn(sum, from[copy * dim + i]);
+        }
+        out[token * stride + i] = __fdiv_rn(sum, static_cast<float>(copies));
+    }
+}

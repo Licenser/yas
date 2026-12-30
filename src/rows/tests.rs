@@ -589,6 +589,66 @@ proptest! {
         prop_assert_eq!(gpu.download(got.rounded.as_ref().unwrap()).unwrap(), gpu.download(&after).unwrap());
     }
 
+    /// A convolved row is its values and the row before's, each times its weight and its group's gate
+    /// together; the first row stands alone. It goes into the output or onto what that holds.
+    #[test]
+    fn rows_convolve_with_the_row_before(
+        architecture in architecture(),
+        (rows, group, groups) in (1_usize..10, 1_usize..9, 1_usize..80),
+        which in 0_usize..2,
+        adds in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let kernels = kernels_of(architecture);
+        let (gpu, group) = (kernels.gpu, 4 * group);
+        let (dim, stride) = (group * groups, 4 * groups);
+        let x = values(seed, rows * dim, 2.0);
+        let base = values(seed ^ 1, 4 * dim, 1.0);
+        let gates = values(seed ^ 2, rows * stride, 1.0);
+        let held = values(seed ^ 3, rows * dim, 3.0);
+        let mut want = if adds { held.clone() } else { vec![0.0; rows * dim] };
+        for row in 0..rows {
+            for back in 0..=row.min(1) {
+                for i in 0..dim {
+                    let gate = gates[row * stride + (2 * which + back) * groups + i / group];
+                    let weight = base[(2 * which + back) * dim + i] + gate;
+                    want[row * dim + i] = weight.mul_add(x[(row - back) * dim + i], want[row * dim + i]);
+                }
+            }
+        }
+        let [x, base, gates] = [x, base, gates].map(|v| gpu.upload(&v).unwrap());
+        let mut out = gpu.upload(&held).unwrap();
+        kernels.convolve_rows(&x, (&base, &gates), which, group, &mut out, adds).unwrap();
+        assert_close(&gpu.download(&out).unwrap(), &want, 1e-6, "convolved rows");
+    }
+
+    /// A token's mean is that of its streams, in its row beside what the row holds besides.
+    #[test]
+    fn a_tokens_mean_goes_beside_what_its_row_holds(
+        architecture in architecture(),
+        (tokens, copies, dim) in (1_usize..6, 1_usize..5, 1_usize..600),
+        (before, after) in (0_usize..40, 0_usize..40),
+        seed in any::<u64>(),
+    ) {
+        let kernels = kernels_of(architecture);
+        let (gpu, stride) = (kernels.gpu, before + dim + after);
+        let streams = values(seed, tokens * copies * dim, 2.0);
+        let mut want = values(seed ^ 1, tokens * stride, 1.0);
+        let mut out = gpu.upload(&want).unwrap();
+        for (token, row) in streams.chunks_exact(copies * dim).zip(want.chunks_exact_mut(stride)) {
+            for (i, mean) in row[before..before + dim].iter_mut().enumerate() {
+                let sum = (1..copies).fold(token[i], |sum, copy| sum + token[copy * dim + i]);
+                *mean = sum / f32::from(u8::try_from(copies).unwrap());
+            }
+        }
+        let streams = gpu.upload(&streams).unwrap();
+        {
+            let mut to = out.slice_mut(before..);
+            kernels.mean_streams(&streams.slice(..), copies, dim, &mut to, stride).unwrap();
+        }
+        assert_close(&gpu.download(&out).unwrap(), &want, 1e-6, "means");
+    }
+
     /// Gathered rows are the rows the list names in its order, a row named twice copied twice; the
     /// list may be part of a longer one.
     #[test]

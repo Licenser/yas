@@ -93,6 +93,7 @@ qwen4::kernels::tests::moe_parts_write_as_their_sum
 qwen4::kernels::tests::streams_norm_as_on_the_host
 rows::tests::a_cluster_picks_as_spread_blocks_do
 rows::tests::a_cluster_writes_and_reads_streams_as_a_block_does
+rows::tests::a_tokens_mean_goes_beside_what_its_row_holds
 rows::tests::activations_write_the_form_that_is_read
 rows::tests::candidates_bring_their_rows_and_the_likeliest_wins_by_its_exact_logit
 rows::tests::gates_activate_as_on_the_host
@@ -103,6 +104,7 @@ rows::tests::routes_pick_the_highest_lower_index_first
 rows::tests::routes_write_each_tokens_picks
 rows::tests::rows_add_to_the_rows_they_name
 rows::tests::rows_come_to_the_host_as_far_as_they_are_needed
+rows::tests::rows_convolve_with_the_row_before
 rows::tests::rows_gather_in_the_lists_order
 rows::tests::rows_normalize_by_the_weights_parts_in_turn
 rows::tests::rows_take_their_bias_and_give_their_likeliest_tokens
