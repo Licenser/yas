@@ -319,12 +319,15 @@ fn holds(soonest: &Soonest, counts: &[(TileCount, Vec<TileForm>)]) -> bool {
     soonest.is_ordered() && counts.iter().all(timed)
 }
 
-/// The mark of the kernels of `backend` that forms are timed of.
+/// How forms and ways are timed, by a number that goes up with each change that makes times taken before it wrong.
+const TIMED_BY: u32 = 2;
+
+/// The mark of the kernels of `backend` that forms are timed of, and of how they are timed.
 pub(super) fn build_of(backend: &dyn Backend) -> String {
     let build = backend.product(WeightType::Q8_0).build();
     match backend.fp8() {
-        Some(fp8) => format!("{build} {}", fp8.stq_many.module.build()),
-        None => build.to_owned(),
+        Some(fp8) => format!("{TIMED_BY} {build} {}", fp8.stq_many.module.build()),
+        None => format!("{TIMED_BY} {build}"),
     }
 }
 

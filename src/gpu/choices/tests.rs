@@ -300,13 +300,20 @@ fn a_choice_within_another_is_timed_first() {
     };
     assert_eq!(disturbed(false), [true, false]);
     assert_eq!(disturbed(true), [false, false]);
-    while choices.trial.as_ref().unwrap().races[inner].way().is_some() {
-        choices.time(inner, 1, Duration::from_micros(1));
+    let mut now = |choice, begun| choices.now(of(choice, 2), begun, |_| true);
+    assert_eq!(now(READ, Way::Apart).1, Some(outer));
+    assert_eq!(now(FEW, Way::Spread).1, Some(inner));
+    while let Some(way) = choices.trial.as_ref().unwrap().races[inner].way() {
+        let took = if way == Way::Spread { 2 } else { 1 };
+        choices.time(inner, 1, Duration::from_micros(took));
     }
-    let trial = choices.trial.as_mut().unwrap();
-    trial.open(outer);
-    trial.open(inner);
-    assert!(!trial.races[outer].disturbed);
+    // Launches of a choice that is timed take the soonest way, and no events of theirs count for those around them.
+    let (way, race) = choices.now(of(FEW, 2), Way::Spread, |_| true);
+    assert!(way != Way::Spread && race.is_none());
+    assert_eq!(
+        choices.now(of(READ, 2), Way::Apart, |_| true).1,
+        Some(outer)
+    );
 }
 
 /// A launch that spreads rows takes the blocks that the work around it chooses, with the same bits in each, and is not

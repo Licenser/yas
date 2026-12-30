@@ -625,7 +625,7 @@ struct Race {
     /// The way that launches take without a time first.
     ways: Vec<Way>,
     turns: Turns,
-    /// Its launches in the latest pass.
+    /// Its launches in the latest pass that timed them.
     launches: u32,
     /// Whether launches of a choice still under way ran within its own in this pass.
     disturbed: bool,
@@ -722,6 +722,21 @@ impl Choices {
             disturbed: false,
         });
         Some(at)
+    }
+
+    /// The way that launches of `of` take now, and their race while its ways are still to be timed.
+    fn now(
+        &mut self,
+        of: ChoiceFor,
+        begun: Way,
+        runs: impl Fn(Way) -> bool,
+    ) -> (Way, Option<usize>) {
+        let raced = self.race(of, begun, &runs);
+        let race = raced.and_then(|at| Some((at, self.trial.as_ref()?.races.get(at)?)));
+        match race {
+            Some((at, race)) => (race.taken(), race.way().map(|_| at)),
+            None => (self.way(of, begun, runs), None),
+        }
     }
 
     /// Takes what was timed before of `choice`.
@@ -853,10 +868,8 @@ impl Trial {
 
     /// Begins launches of the race at `at`; those that they are part of are timed once this race is done.
     fn open(&mut self, at: usize) {
-        if self.races[at].way().is_some() {
-            for &outer in &self.open {
-                self.races[outer].disturbed = true;
-            }
+        for &outer in &self.open {
+            self.races[outer].disturbed = true;
         }
         self.open.push(at);
     }
@@ -906,14 +919,7 @@ impl Gpu {
             choice,
             tokens: TokenCount::of(tokens),
         };
-        let mut choices = self.choices();
-        match choices.race(of, begun, &runs) {
-            Some(at) => choices
-                .trial
-                .as_ref()
-                .map_or(begun, |trial| trial.races[at].taken()),
-            None => choices.way(of, begun, runs),
-        }
+        self.choices().now(of, begun, runs).0
     }
 
     /// Whether the ways of `choice` were timed for `tokens` tokens or more than half as many, or may be in the pass under
@@ -947,13 +953,12 @@ impl Gpu {
             tokens: TokenCount::of(tokens),
         };
         let mut choices = self.choices();
-        let raced = choices.race(of, begun, &runs);
-        let Some(at) = raced else {
-            let way = choices.way(of, begun, runs);
+        // Events take time of the launches around them, so only launches whose ways are yet to be timed queue any.
+        let (way, race) = choices.now(of, begun, runs);
+        let Some(at) = race else {
             return Ok(Begun { way, timed: None });
         };
         let trial = choices.trial.as_mut().expect("a race in a trial");
-        let way = trial.races[at].taken();
         trial.open(at);
         let start = trial.event(|| self.stream.event(TIMED))?;
         drop(choices);
