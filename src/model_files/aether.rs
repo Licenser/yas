@@ -83,9 +83,6 @@ const READ: [&str; 6] = [
 /// The section of the bytes of each packed expert, a `u32` for each of a layer and layer after layer.
 const LENGTHS: &str = "experts.packed";
 
-/// The first line of a layout that tells no version and leaves the number of experts to the settings.
-const BARE: &str = "# layer gu_type d_type offset blob_bytes";
-
 /// The section of the hyper-connections' copies in 8 bits: what it starts with, the version of its table that yas
 /// reads, the bytes of the table's header and of an entry, and those of an entry's name.
 const COPIES: &str = "hc8";
@@ -204,8 +201,9 @@ struct Connection {
 /// A tensor of `meta`, its dimensions innermost first.
 #[derive(Deserialize)]
 struct Listed {
+    /// The name of its format, which goes before the id.
     #[serde(rename = "type")]
-    format: String,
+    format: Option<String>,
     /// Aether's id of the format, which tells a table's rate in STQ.
     type_id: Option<usize>,
     shape: Vec<u64>,
@@ -293,7 +291,7 @@ pub(super) fn parse(files: &[&[u8]]) -> Result<Header, AetherProblem> {
     let mut read = READ.map(str::to_owned).to_vec();
     for (name, listed) in meta.tensors {
         let listed: Listed = serde_json::from_value(listed).map_err(wrong)?;
-        if listed.format == PACKED {
+        if listed.format.as_deref() == Some(PACKED) {
             tensors.extend(listed.parts(&name, &sections)?);
         } else {
             tensors.push(listed.parsed(name, &sections)?);
@@ -692,17 +690,20 @@ impl Listed {
         let own = OWN.iter().map(|(_, kind)| *kind);
         let table = (self.type_id.and_then(rate_of)).map(NumberFormat::PAIR1);
         let mut known = IDS.iter().map(|(_, kind)| *kind).chain(own).chain(table);
-        let known = match self.format.as_str() {
-            RAW => {
+        let known = match self.format.as_deref() {
+            Some(RAW) => {
                 let fits = |kind: &NumberFormat| size(*kind, &self.shape) == Some(self.bytes);
                 [NumberFormat::F8_E4M3, NumberFormat::E8M0_E4M3]
                     .into_iter()
                     .find(fits)
             }
-            format => known.find(|kind| kind.name() == format),
+            Some(format) => known.find(|kind| kind.name() == format),
+            None => self.type_id.and_then(format_of),
         };
         let Some(kind) = known else {
-            let format = self.format.clone();
+            let id = || self.type_id.map(|id| format!("type {id}"));
+            let format = self.format.clone().or_else(id);
+            let format = format.unwrap_or_else(|| "no format".to_owned());
             return Err(AetherProblem::Format { name, format });
         };
         let within = sections.find(&self.section);
@@ -940,7 +941,8 @@ fn experts(
     };
     let text = sections.text("experts.layout")?;
     let count = || {
-        usize::try_from(length("expert_count")?).map_err(|_| AetherProblem::Layout(BARE.to_owned()))
+        usize::try_from(length("expert_count")?)
+            .map_err(|_| AetherProblem::Shape("the experts".into()))
     };
     let (layers, count) = layout(text, count)?;
     let hidden = length("expert_feed_forward_length")?;
@@ -1122,22 +1124,26 @@ fn layout(
     text: &str,
     count: impl Fn() -> Result<usize, AetherProblem>,
 ) -> Result<(Vec<Layer>, usize), AetherProblem> {
-    let mut lines = text.lines();
-    let first = lines.next().unwrap_or_default();
-    let count = if first == BARE {
-        count()?
-    } else {
-        told(first)?
-    };
+    let mut said = None;
+    for line in text.lines().filter(|line| line.starts_with('#')) {
+        said = told(line)?.or(said);
+    }
+    let count = said.map_or_else(count, Ok)?;
     let mut layers: Vec<Layer> = Vec::new();
+    let lines = text
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty());
     for line in lines {
         let unread = || AetherProblem::Layout(line.to_owned());
+        // An up matrix without a format of its own.
+        let line = line.strip_suffix(" -1").unwrap_or(line);
         let own = line.strip_prefix("e ");
         let numbers = numbers::<usize>(own.unwrap_or(line).split(' ')).ok_or_else(unread)?;
         match (own, &numbers[..]) {
             (Some(_), &[layer, number, gate, down, up, bytes]) => {
-                let of = layers.last_mut();
-                let of = of.filter(|of| of.number == layer && of.own.len() == number);
+                // Mostly the last, where each layer's experts follow it.
+                let of = layers.iter_mut().rfind(|of| of.number == layer);
+                let of = of.filter(|of| of.own.len() == number);
                 let formats = (formats(layer, [gate, up, down])?, bytes);
                 of.ok_or_else(unread)?.own.push(formats);
             }
@@ -1163,20 +1169,27 @@ fn layout(
     }
 }
 
-/// How many experts a layer has by the `first` line of a layout, which is of a version that yas reads.
-fn told(first: &str) -> Result<usize, AetherProblem> {
-    let (version, rest) = first.split_once(':').unwrap_or((first, ""));
-    let number = version
-        .strip_prefix("# experts v")
-        .and_then(|number| number.parse().ok());
-    if number.is_none_or(|number: u32| number > LAYOUT) {
-        return Err(AetherProblem::Layout(version.to_owned()));
+/// How many experts a layer has by the comment `line` of a layout, if it says so; one that tells a version is to tell
+/// one that yas reads.
+fn told(line: &str) -> Result<Option<usize>, AetherProblem> {
+    if let Some(told) = line.strip_prefix("# experts v") {
+        let (version, _) = told.split_once(':').unwrap_or((told, ""));
+        if version
+            .parse()
+            .map_or(true, |version: u32| version > LAYOUT)
+        {
+            return Err(AetherProblem::Layout(format!("# experts v{version}")));
+        }
     }
-    let count = rest
-        .split_once("(n_expert ")
-        .and_then(|(_, rest)| rest.split(',').next());
-    let count = count.and_then(|count| count.parse().ok());
-    count.ok_or_else(|| AetherProblem::Layout(first.to_owned()))
+    let Some((_, count)) = line.split_once("(n_expert ") else {
+        return Ok(None);
+    };
+    let count = count
+        .split([',', ')'])
+        .next()
+        .and_then(|count| count.parse().ok());
+    let count = count.ok_or_else(|| AetherProblem::Layout(line.to_owned()))?;
+    Ok(Some(count))
 }
 
 /// The formats that a layout gives the `ids` of for an expert of layer `layer`.

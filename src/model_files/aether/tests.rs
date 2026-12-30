@@ -62,6 +62,7 @@ fn model() -> (Vec<(String, Vec<u8>)>, Vec<Spec>) {
     let settings = json!({
         "general.architecture": "made",
         "made.embedding_length": WIDTH,
+        "made.expert_count": 3,
         "made.expert_feed_forward_length": HIDDEN,
         "made.epsilon": 1e-20,
         "made.lowest": -3,
@@ -670,6 +671,49 @@ fn matrices_of_8_bit_rows_hold_their_levels_under_their_scales() {
     }
     let float = held.iter().find(|tensor| tensor.name == TWICE).unwrap();
     assert_eq!(*model.tensor(TWICE).unwrap().bytes(), float.data);
+}
+
+/// A list that names no format but gives its id, and a layout that tells less, gives an up matrix no format of its own
+/// or lists all layers before their experts, are read as those that say it all.
+#[test]
+fn lists_that_say_less_are_read_alike() {
+    let (sections, _) = model();
+    let read = |sections: &[(String, Vec<u8>)]| {
+        let tensors = parse(&[&file(sections)]).unwrap().tensors;
+        let told = tensors.into_iter();
+        told.map(|tensor| (tensor.name, tensor.kind, tensor.shape, tensor.bytes))
+            .collect::<Vec<_>>()
+    };
+    let whole = read(&sections);
+    let named = "\"type\":\"BF16\",\"type_id\":30";
+    let numbered = edited(&sections, "meta", named, "\"type_id\":30");
+    assert_eq!(read(&numbered), whole);
+    let unknown = edited(&sections, "meta", named, "\"type_id\":300");
+    assert!(matches!(why(&unknown), AetherProblem::Format { format, .. } if format == "type 300"));
+    let (_, layout) = (sections.iter().find(|(name, _)| name == "experts.layout")).unwrap();
+    let text = str::from_utf8(layout).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    let up = |line: &str| match line.split(' ').count() {
+        5 => format!("{line} -1\n"),
+        _ => format!("{line}\n"),
+    };
+    let ups: String = rest.lines().map(up).collect();
+    let (own, all): (Vec<_>, Vec<_>) = rest.lines().partition(|line| line.starts_with("e "));
+    for text in [
+        rest.to_owned(),
+        [&[first][..], &all, &own].concat().join("\n"),
+        format!("# experts v8\n{rest}"),
+        format!("\n# a word\n{first}\n\n{rest}"),
+        format!("{first}\n{ups}"),
+    ] {
+        let mut sections = sections.clone();
+        let (_, layout) = (sections
+            .iter_mut()
+            .find(|(name, _)| name == "experts.layout"))
+        .unwrap();
+        *layout = text.into_bytes();
+        assert_eq!(read(&sections), whole);
+    }
 }
 
 /// Floats that Basalt is to round while loading are read as the file holds them.
