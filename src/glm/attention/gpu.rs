@@ -5,6 +5,7 @@ use crate::attention::at::At;
 use crate::attention::latent::{LATENT, LatentKernels, LatentKeys, LatentQueries, OwnKeys, TURNED};
 use crate::attention::per_head::{HeadOrder, HeadProducts};
 use crate::attention::{AttentionKernels, HeadsIn, HeadsOut, Pairs, Picks, Prepare};
+use crate::glm::memory::LayerRows;
 use crate::gpu::{Buffer, Forms, Gpu, GpuError, Slice, Tokens};
 use crate::index::{Best, Exact, IndexHeads, IndexKernels, Seen};
 use crate::products;
@@ -49,12 +50,7 @@ impl Lists {
     }
 }
 
-/// The index key of each token, and what it asks for rows with where it sees more than it may attend over.
-struct Asked {
-    key: Buffer<f32>,
-    asking: Option<Asking>,
-}
-
+/// What tokens that see more rows than they may attend over ask for some with.
 struct Asking {
     heads: Buffer<f32>,
     weights: Buffer<f32>,
@@ -105,6 +101,18 @@ impl Attention<'_> {
             reading.extend(asks.then_some(&indexer.weigh));
         }
         reading
+    }
+
+    /// The matrices that make what a run keeps of its tokens for later ones.
+    fn keeping(&self, again: bool) -> Vec<&Weights<'_>> {
+        let indexer = self.picking(again, 0).map(|(indexer, _)| &indexer.key);
+        [&self.weights.key].into_iter().chain(indexer).collect()
+    }
+
+    /// The forms in which [`Attention::keep_on_gpu`] reads `tokens` tokens.
+    #[must_use]
+    pub(in crate::glm) fn keep_reads(&self, gpu: &Gpu, again: bool, tokens: usize) -> Forms {
+        products::forms(gpu, &self.keeping(again), tokens)
     }
 
     /// The forms in which it reads the `tokens` tokens from position `start` on, in a run that is the layer's second in
@@ -172,23 +180,15 @@ impl Attention<'_> {
                 heads,
                 weights: product(),
             });
-            let lists = self.list(kernels, norms, Asked { key, asking }, start, index)?;
-            picks.0[picked_by] = lists;
+            self.put_index(kernels, norms, &key, start, index)?;
+            let asking = asking.map(|asking| self.list(kernels, asking, start, tokens, index));
+            picks.0[picked_by] = asking.transpose()?;
         }
         // The keys are queued beside the queries, which take longer.
         let mut own = None;
         if again {
             let window = rows.again.as_ref().expect("a layer that runs again");
-            let ring = window.slots();
-            // SAFETY: the copy writes the ring, and the pass its keys after it, before the attention reads them.
-            let mut keys = unsafe { gpu.unwritten::<f16>((ring + tokens) * s.key()) }?;
-            // TODO: keep room for a step's keys behind the ring, in place of two copies a layer.
-            gpu.copy_into(
-                &window.on_gpu().slice(..),
-                &mut keys.slice_mut(..ring * s.key()),
-            )?;
-            self.put_keys(kernels, norms, &key, start, &mut keys, ring)?;
-            own = Some((keys, ring));
+            own = Some(self.after_ring(kernels, norms, &key, start, window)?);
         } else {
             self.put_keys(kernels, norms, &key, start, rows.keys.on_gpu_mut(), first)?;
         }
@@ -215,6 +215,61 @@ impl Attention<'_> {
             store(gpu, keys, *ring, window, first, tokens)?;
         }
         Ok(out)
+    }
+
+    /// Leaves in `rows` what [`Attention::forward_on_gpu`] does of the tokens `x` for later ones, where nothing reads its
+    /// output.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`Attention::forward`].
+    pub fn keep_on_gpu(
+        &self,
+        kernels: &Kernels,
+        norms: &Norms,
+        x: Tokens,
+        start: Position,
+        again: bool,
+        rows: &mut LayerRows,
+    ) -> Result<(), GpuError> {
+        let (gpu, first) = (kernels.rows.gpu, start.0 as usize);
+        let tokens = x.len() / self.weights.key.cols();
+        let mut products = products::of_all(gpu, &self.keeping(again), x)?.into_iter();
+        let key = products.next().expect("the keys");
+        if again {
+            let window = rows.again.as_mut().expect("a layer that runs again");
+            let (keys, ring) = self.after_ring(kernels, norms, &key, start, window)?;
+            return store(gpu, &keys, ring, window, first, tokens);
+        }
+        self.put_keys(kernels, norms, &key, start, rows.keys.on_gpu_mut(), first)?;
+        if let Some((key, index)) = products.next().zip(rows.index.as_mut()) {
+            self.put_index(kernels, norms, &key, start, index)?;
+        }
+        Ok(())
+    }
+
+    /// The keys that `window` holds and behind them those of tokens from `start` on, made of their products `new`; and
+    /// how many the window has slots for.
+    fn after_ring(
+        &self,
+        kernels: &Kernels,
+        norms: &Norms,
+        new: &Slice<f32>,
+        start: Position,
+        window: &Part<f16>,
+    ) -> Result<(Buffer<f16>, usize), GpuError> {
+        let (gpu, ring, held) = (kernels.rows.gpu, window.slots(), window.on_gpu());
+        let before = ring * self.sizes.key();
+        // SAFETY: the copy writes the ring, and the pass its keys after it, before anything reads them.
+        let mut keys = unsafe { gpu.unwritten::<f16>(before + new.len()) }?;
+        // TODO: keep room for a step's keys behind the ring, in place of two copies a layer.
+        gpu.copy_into(&held.slice(..), &mut keys.slice_mut(..before))?;
+        self.put_keys(kernels, norms, new, start, &mut keys, ring)?;
+        Ok((keys, ring))
     }
 
     /// Writes the keys of tokens from `start` on, made of their products `new`, into `to` from row `first` on.
@@ -322,41 +377,49 @@ impl Attention<'_> {
         w.out.apply_on_gpu(gpu, &*rows)
     }
 
-    /// Takes the index keys of tokens from `start` on into `index`, and gives the rows that each attends over where they
-    /// ask for some.
-    fn list(
+    /// Takes the index keys of tokens from `start` on, made of their products `new`, into `index`.
+    fn put_index(
         &self,
         kernels: &Kernels,
         norms: &Norms,
-        asked: Asked,
+        new: &Slice<f32>,
         start: Position,
         index: &mut Part<f32>,
-    ) -> Result<Option<Buffer<u32>>, GpuError> {
+    ) -> Result<(), GpuError> {
         let (gpu, i) = (kernels.rows.gpu, self.indexer);
         let [weight, bias] = norms.index.as_ref().expect("a layer that picks rows");
-        let (first, tokens) = (start.0 as usize, asked.key.len() / i.head_dim);
+        let (first, tokens) = (start.0 as usize, new.len() / i.head_dim);
         // SAFETY: the norm writes every key.
-        let mut normed = unsafe { gpu.unwritten::<f32>(asked.key.len()) }?;
+        let mut normed = unsafe { gpu.unwritten::<f32>(new.len()) }?;
         let norm = LayerNorm {
             weight,
             bias,
             eps: i.eps,
         };
-        (kernels.rows).layer_norm(&asked.key, &norm, &mut normed.slice_mut(..), None)?;
+        (kernels.rows).layer_norm(new, &norm, &mut normed.slice_mut(..), None)?;
         let (one, packed) = (HeadsIn::packed(1, i.head_dim), HeadsOut::packed(i.head_dim));
-        let (k, turned) = (&kernels.attention, self.turned(start));
-        k.prepare_heads_f32(
+        (kernels.attention).prepare_heads_f32(
             &normed,
             one,
-            turned,
+            self.turned(start),
             index.on_gpu_mut(),
             packed,
             first,
             tokens,
-        )?;
-        let Some(Asking { heads, weights }) = asked.asking else {
-            return Ok(None);
-        };
+        )
+    }
+
+    /// The rows that each of `tokens` tokens from `start` on attends over, of those whose keys `index` holds.
+    fn list(
+        &self,
+        kernels: &Kernels,
+        Asking { heads, weights }: Asking,
+        start: Position,
+        tokens: usize,
+        index: &Part<f32>,
+    ) -> Result<Buffer<u32>, GpuError> {
+        let (gpu, i) = (kernels.rows.gpu, self.indexer);
+        let (first, turned) = (start.0 as usize, self.turned(start));
         // SAFETY: preparing writes every head, and the picks each token's count and its slots, all that is read.
         let (mut queries, mut picks, mut counts) = unsafe {
             (
@@ -365,8 +428,19 @@ impl Attention<'_> {
                 gpu.unwritten::<i32>(tokens)?,
             )
         };
-        let each = HeadsIn::packed(i.heads, i.head_dim);
-        k.prepare_heads_f32(&heads, each, turned, &mut queries, packed, 0, tokens)?;
+        let (each, packed) = (
+            HeadsIn::packed(i.heads, i.head_dim),
+            HeadsOut::packed(i.head_dim),
+        );
+        (kernels.attention).prepare_heads_f32(
+            &heads,
+            each,
+            turned,
+            &mut queries,
+            packed,
+            0,
+            tokens,
+        )?;
         let shape = IndexHeads {
             count: i.heads,
             dim: i.head_dim,
@@ -385,7 +459,7 @@ impl Attention<'_> {
             counts: &mut counts,
         };
         (kernels.index).best(&queries, &weights, index.on_gpu(), shape, seen, best)?;
-        Ok(Some(picks))
+        Ok(picks)
     }
 }
 

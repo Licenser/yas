@@ -565,7 +565,16 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
     }
 
     fn keep(&mut self, row: usize) -> Result<(), GpuError> {
-        // TODO: make the keys alone.
-        self.attend(self.dense + row).map(drop)
+        let LayerRun { layer, again } = self.order[self.dense + row];
+        let (kernels, on_gpu) = (&self.on_gpu.kernels, &self.on_gpu.layers[layer]);
+        let attention = &self.model.layers[layer].attention;
+        let tokens = self.streams.tokens();
+        probes::mixer_start(c"attention", layer, tokens);
+        let forms = attention.keep_reads(self.on_gpu.gpu, again, tokens);
+        let x = self.streams.read(&kernels.rows, &on_gpu.attention, forms)?;
+        let (norms, rows) = (&on_gpu.norms, &mut self.rows[layer]);
+        attention.keep_on_gpu(kernels, norms, x.tokens(), self.start, again, rows)?;
+        probes::mixer_done(layer);
+        Ok(())
     }
 }
