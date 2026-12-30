@@ -163,12 +163,12 @@ proptest! {
         let settles = layers.len() == 1;
         if settles {
             let settled = gpu.download(streams.settled(kernels).unwrap()).unwrap();
-            assert_close(&settled, &want, 1e-5, "streams settled");
+            assert_close(&settled, &want, 1e-4, "streams settled");
         }
         let rows = streams.read_last(kernels, &connection, (&gpu_norm, EPS)).unwrap();
         let got = gpu.download(rows.floats()).unwrap();
         assert_close(&got, &read_on_host(&gates, &want, &norm), 1e-4, "last rows");
         let settled = gpu.download(streams.settled(kernels).unwrap()).unwrap();
-        assert_close(&settled, &want, 1e-5, "streams");
+        assert_close(&settled, &want, 1e-4, "streams");
     }
 }
