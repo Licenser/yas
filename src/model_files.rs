@@ -30,6 +30,7 @@ pub use strata::StrataProblem;
 use crate::gpu::Bytes;
 use crate::progress::LoadProgress;
 use crate::quant::Interleaved;
+use crate::quant::basalt::Planes;
 #[cfg(feature = "share-weights")]
 use crate::shared::Share;
 use memmap2::{Advice, Mmap};
@@ -925,6 +926,8 @@ enum Held {
     },
     /// The FP8 codes of its rows, which are read in BF16, each row under one of `scales`.
     Fp8 { scales: Range<usize> },
+    /// The codes of all its weights and then their scales.
+    Planes(Planes),
     /// The words of its blocks, those of many rows in turn.
     Interleaved(Interleaved),
     /// The first part of each of its rows, whose other parts are in `others`, one after another.
@@ -949,6 +952,7 @@ impl Parsed {
                 codes: bytes,
                 scales: span(scales),
             }),
+            Held::Planes(of) => Origin::Made(Recipe::Planes { of, held: bytes }),
             Held::Interleaved(of) => Origin::Made(Recipe::Interleaved {
                 rows: iter::once(0..of.shape()[0]).collect(),
                 of: Arc::new(of),

@@ -1,6 +1,7 @@
 //! The tensors of a model by name, each where a file holds it or put together from others.
 
 use super::{Mapped, NumberFormat, Order, Shape};
+use crate::quant::basalt::Planes;
 use crate::quant::{Interleaved, decoder_of};
 use half::bf16;
 use std::borrow::Cow;
@@ -55,6 +56,8 @@ pub(super) enum Recipe {
     },
     /// The BF16 values of rows of FP8 `codes`, each row under one of the BF16 `scales`.
     Fp8 { codes: Span, scales: Span },
+    /// The blocks of the matrix `of`, whose codes and scales lie apart in `held`.
+    Planes { of: Planes, held: Span },
     /// The values of the rows in `held`, of `value` bytes each and `each` of them for one input of a patch after another,
     /// put patch after patch.
     Regrouped {
@@ -89,6 +92,7 @@ impl fmt::Debug for Recipe {
                 f.debug_tuple("Scaled").field(levels).field(scales).finish()
             }
             Self::Fp8 { codes, scales } => f.debug_tuple("Fp8").field(codes).field(scales).finish(),
+            Self::Planes { of, held } => f.debug_tuple("Planes").field(of).field(held).finish(),
             Self::Regrouped { held, .. } => f.debug_tuple("Regrouped").field(held).finish(),
             Self::Interleaved { held, rows, .. } => {
                 (f.debug_tuple("Interleaved").field(held).field(rows)).finish()
@@ -197,6 +201,7 @@ impl Unmade<'_> {
                 row,
             } => scaled(*kind, at(levels), at(scales), *row),
             Recipe::Fp8 { codes, scales } => halved(at(codes), at(scales)),
+            Recipe::Planes { of, held } => of.blocks(at(held)),
             Recipe::Regrouped {
                 held,
                 row,
@@ -298,7 +303,11 @@ impl From {
                 levels.file += files;
                 scales.file += files;
             }
-            Self::Made(Recipe::Regrouped { held, .. } | Recipe::Interleaved { held, .. }) => {
+            Self::Made(
+                Recipe::Regrouped { held, .. }
+                | Recipe::Interleaved { held, .. }
+                | Recipe::Planes { held, .. },
+            ) => {
                 held.file += files;
             }
             Self::Made(Recipe::Beside { of, .. }) => {
@@ -322,7 +331,11 @@ impl From {
                     scales,
                 },
             ) => vec![levels, scales],
-            Self::Made(Recipe::Regrouped { held, .. } | Recipe::Interleaved { held, .. }) => {
+            Self::Made(
+                Recipe::Regrouped { held, .. }
+                | Recipe::Interleaved { held, .. }
+                | Recipe::Planes { held, .. },
+            ) => {
                 vec![held]
             }
             Self::Made(Recipe::Beside { of, .. }) => of.iter().collect(),

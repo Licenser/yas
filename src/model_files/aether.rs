@@ -10,7 +10,7 @@ use super::gguf::{self, IDS};
 use super::{Header, Held, Mapped, NumberFormat, Order, Parsed, Problem, RowScales, Shape, Value};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::Interleaved;
-use crate::quant::basalt::{Form, Part};
+use crate::quant::basalt::{Form, Part, Planes};
 use crate::quant::packed::{Packed as PackedExpert, Side};
 use crate::quant::stq::Rate;
 use serde::Deserialize;
@@ -64,6 +64,9 @@ const PACKED: &str = "PACKED_DENSE";
 
 /// The format of tables in FP8 (E4M3), with a power of two before each 32 codes or without.
 const RAW: &str = "F8_E4M3_RAW";
+
+/// The format of matrices in [`Planes`].
+const PLANES: &str = "NVFP4_PLANES";
 
 /// The output head, whose rows of 8-bit levels `meta` tells of apart from its tensors.
 const HEAD: &str = "output.weight";
@@ -214,6 +217,8 @@ struct Listed {
     bytes: usize,
     #[serde(default = "gguf")]
     section: String,
+    /// What each weight of a matrix in [`PLANES`] counts for.
+    scale: Option<f32>,
     /// The parts of a tensor in [`PACKED`].
     #[serde(default)]
     packed: Vec<Packed>,
@@ -728,6 +733,9 @@ impl Connection {
 impl Listed {
     /// The tensor under its `name`.
     fn parsed(&self, name: String, sections: &Sections) -> Result<Parsed, AetherProblem> {
+        if self.format.as_deref() == Some(PLANES) {
+            return self.in_planes(name, sections);
+        }
         let own = OWN.iter().map(|(_, kind)| *kind);
         let table = (self.type_id.and_then(rate_of)).map(NumberFormat::PAIR1);
         let mut known = IDS.iter().map(|(_, kind)| *kind).chain(own).chain(table);
@@ -753,6 +761,34 @@ impl Listed {
             return Err(AetherProblem::Shape(name));
         }
         tensor(name, kind, &self.shape, (&within, self.offset))
+    }
+
+    /// The matrix `name` in [`PLANES`].
+    fn in_planes(&self, name: String, sections: &Sections) -> Result<Parsed, AetherProblem> {
+        let within = sections.find(&self.section);
+        let within = within.ok_or_else(|| AetherProblem::Elsewhere(name.clone()))?;
+        let dim = |at: usize| {
+            self.shape
+                .get(at)
+                .and_then(|&dim| usize::try_from(dim).ok())
+        };
+        let shape = (dim(1).zip(dim(0))).filter(|_| self.shape.len() == 2);
+        let of = shape.zip(self.scale);
+        let of = of.and_then(|((rows, cols), scale)| Planes::new([rows, cols], scale));
+        let of = of.filter(|of| of.held() == Some(self.bytes));
+        let Some(of) = of else {
+            return Err(AetherProblem::Shape(name));
+        };
+        let Some(bytes) = part(&within, self.offset, self.bytes) else {
+            return Err(AetherProblem::Truncated(format!("`{name}`")));
+        };
+        Ok(Parsed {
+            name,
+            kind: NumberFormat::NVFP4,
+            shape: Shape::from(self.shape.clone()),
+            bytes,
+            held: Held::Planes(of),
+        })
     }
 
     /// The parts of the tensor `name` in [`PACKED`], one below another: under its name where there is one alone, else

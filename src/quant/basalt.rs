@@ -9,6 +9,8 @@
 //!
 //! One in `Q2_0` holds the codes of all its blocks and then all their scales, both row after row: those of gate and up
 //! in turn, then those of down.
+//!
+//! A matrix of a drafter lies in [`Planes`].
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +34,86 @@ const BLOCK_HELD: usize = WEIGHTS / HELD * HELD_BYTES;
 /// The bytes of the scale and of the codes of a `Q2_0` block.
 const Q2_SCALE: usize = 2;
 const Q2_CODES: usize = 16;
+
+/// The rows and columns whose scales a tile of [`Planes`] holds.
+const TILE: [usize; 2] = [128, 64];
+
+/// A matrix in `NVFP4` that holds the codes of all its weights and then the UE4M3 scales of each 16.
+///
+/// The codes lie row after row, two neighbouring weights in a byte. The scales lie in tiles of 128 rows by 64 columns,
+/// those of rows 32 apart beside each other. One f32 scale counts for the whole matrix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Planes {
+    rows: usize,
+    cols: usize,
+    scale: f32,
+}
+
+impl Planes {
+    /// The matrix of `rows` by `cols` weights under `scale`; `None` where it is not whole tiles and blocks.
+    #[must_use]
+    pub fn new([rows, cols]: [usize; 2], scale: f32) -> Option<Self> {
+        let whole = |n: usize, of: usize| n > 0 && n.is_multiple_of(of);
+        (whole(rows, TILE[0]) && whole(cols, WEIGHTS)).then_some(Self { rows, cols, scale })
+    }
+
+    /// The bytes that hold it; `None` where memory cannot address them.
+    #[must_use]
+    pub fn held(self) -> Option<usize> {
+        (self.rows.checked_mul(self.cols / HELD)?).checked_mul(HELD_BYTES)
+    }
+
+    /// The blocks of the matrix that `held` holds.
+    ///
+    /// # Panics
+    ///
+    /// When `held` is not as long as [`Planes::held`] tells.
+    #[must_use]
+    pub fn blocks(self, held: &[u8]) -> Vec<u8> {
+        assert_eq!(Some(held.len()), self.held(), "the bytes of a matrix");
+        let (codes, scales) = held.split_at(self.rows * self.cols / 2);
+        let mut out = vec![0; self.rows * self.cols / WEIGHTS * NVFP4_BLOCK];
+        let rows = out.chunks_exact_mut(self.cols / WEIGHTS * NVFP4_BLOCK);
+        for (row, (blocks, codes)) in rows.zip(codes.chunks_exact(self.cols / 2)).enumerate() {
+            let held = codes.as_chunks::<{ WEIGHTS / 2 }>().0;
+            let blocks = blocks.as_chunks_mut::<NVFP4_BLOCK>().0;
+            for (number, (block, held)) in blocks.iter_mut().zip(held).enumerate() {
+                let (front, codes) = block.split_at_mut(size_of::<f32>() + WEIGHTS / 16);
+                let (matrix, own) = front.split_at_mut(size_of::<f32>());
+                matrix.copy_from_slice(&self.scale.to_le_bytes());
+                for (run, scale) in own.iter_mut().enumerate() {
+                    *scale = finite(scales[self.scale_at(row, number * WEIGHTS / 16 + run)]);
+                }
+                let runs = codes.as_chunks_mut::<16>().0.iter_mut();
+                for (to, held) in runs.zip(held.as_chunks::<16>().0) {
+                    let (first, last) = held.split_at(8);
+                    let pairs = to.as_chunks_mut::<2>().0.iter_mut();
+                    for ([even, odd], (first, last)) in pairs.zip(first.iter().zip(last)) {
+                        *even = first & 0x0F | last << 4;
+                        *odd = first >> 4 | last & 0xF0;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Where among the scales that of the weights `16 * run..` of `row` lies.
+    fn scale_at(self, row: usize, run: usize) -> usize {
+        let runs = TILE[1] / 16;
+        let tile = row / TILE[0] * (self.cols / TILE[1]) + run / runs;
+        let within = row % 32 * 16 + row % TILE[0] / 32 * runs + run % runs;
+        tile * (TILE[0] * runs) + within
+    }
+}
+
+/// The UE4M3 scale that yas reads as `scale`, whose top bit counts for nothing and whose NaN stands for zero.
+fn finite(scale: u8) -> u8 {
+    match scale & 0x7F {
+        0x7F => 0,
+        scale => scale,
+    }
+}
 
 /// The format of an expert's weights, which tells how its bytes hold them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,11 +261,7 @@ fn lay_block(scale: [u8; 4], held: &[u8; BLOCK_HELD], block: &mut [u8; NVFP4_BLO
     let to = scales.iter_mut().zip(codes);
     for (held, (scales, codes)) in halves.zip(to) {
         for (to, &scale) in scales.iter_mut().zip(held) {
-            // The top bit counts for nothing, and all ones below it stand for zero.
-            *to = match scale & 0x7F {
-                0x7F => 0,
-                scale => scale,
-            };
+            *to = finite(scale);
         }
         let (held, _) = held[SCALES..].as_chunks::<8>();
         for ([first, last], to) in held

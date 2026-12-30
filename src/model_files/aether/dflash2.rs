@@ -152,7 +152,10 @@ impl Drafter {
         for (name, listed) in self.tensors {
             let mut shape = listed.shape;
             shape.reverse();
+            // A list that names no formats is one of BF16 throughout.
+            let unnamed = listed.format.is_none() && listed.type_id.is_none();
             let listed = Listed {
+                format: (listed.format).or_else(|| unnamed.then(|| "BF16".to_owned())),
                 section: self.section.clone(),
                 shape,
                 ..listed

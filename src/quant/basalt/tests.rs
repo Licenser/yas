@@ -1,11 +1,11 @@
-use super::{Form, Part};
+use super::{Form, Part, Planes};
 use crate::model_files::NumberFormat;
 use crate::quant::dequantize;
 use crate::quant::fixture::{drawn_joint_q2, drawn_nvfp4};
 use half::f16;
 use proptest::prelude::*;
-use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 /// The levels of the codes: a sign over the FP4 (E2M1) values.
 const LEVELS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -31,7 +31,39 @@ fn weight(expert: &[u8], weights: usize, number: usize, at: usize) -> f32 {
     level * (scale(held[run]) * f32::from_le_bytes(*whole))
 }
 
+/// The weight in row `row` and column `col` of a matrix of `shape` in planes, read by itself.
+fn weight_in_planes(
+    held: &[u8],
+    [rows, cols]: [usize; 2],
+    whole: f32,
+    [row, col]: [usize; 2],
+) -> f32 {
+    let code = held[row * (cols / 2) + col / 2] >> (col % 2 * 4) & 0xF;
+    let level = LEVELS[usize::from(code & 7)] * if code > 7 { -1.0 } else { 1.0 };
+    let run = col / 16;
+    let tile = (row / 128 * (cols / 64) + run / 4) * 512;
+    let own = tile + row % 32 * 16 + row % 128 / 32 * 4 + run % 4;
+    level * (scale(held[rows * cols / 2 + own]) * whole)
+}
+
 proptest! {
+    /// The blocks of a matrix in planes decode to the weights that its bytes hold.
+    #[test]
+    fn blocks_hold_the_weights_of_a_matrix_in_planes(
+        shape in [1_usize..4, 1_usize..4].prop_map(|runs| runs.map(|n| 128 * n)),
+        whole in -1.0_f32..1.0,
+        seed in any::<u64>(),
+    ) {
+        let planes = Planes::new(shape, whole).unwrap();
+        let mut held = vec![0; planes.held().unwrap()];
+        StdRng::seed_from_u64(seed).fill(&mut held[..]);
+        let mut values = vec![0.0; shape[0] * shape[1]];
+        dequantize(NumberFormat::NVFP4, &planes.blocks(&held), &mut values).unwrap();
+        let places = (0..values.len()).map(|at| [at / shape[1], at % shape[1]]);
+        let want: Vec<f32> = places.map(|at| weight_in_planes(&held, shape, whole, at)).collect();
+        prop_assert_eq!(values, want);
+    }
+
     /// The blocks of each matrix of an expert in `NVFP4` decode to the weights that its bytes hold.
     #[test]
     fn blocks_hold_the_weights_of_an_expert_in_nvfp4(

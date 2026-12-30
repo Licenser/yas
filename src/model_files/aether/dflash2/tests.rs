@@ -2,6 +2,7 @@ use super::{NAMES, OF_LAYER, OLDER, OLDER_OF_LAYER};
 use crate::drafting::dflash2::Settings;
 use crate::model_files::aether::fixture::{file, sections};
 use crate::model_files::{ModelFiles, NumberFormat};
+use crate::quant::basalt::Planes;
 use crate::tokens::TokenId;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -158,6 +159,47 @@ fn an_older_form_reads_alike() {
     );
     let read = Settings::from_metadata(held.metadata(), [6, WIDTH]).unwrap();
     assert_eq!((read.block, read.window, read.candidates), (8, 2048, 16));
+}
+
+/// The tensors of a list that names no formats are in BF16.
+#[test]
+fn a_list_without_formats_is_in_bf16() {
+    let (mut settings, tensors, section) = drafter();
+    for entry in settings["tensors"].as_object_mut().unwrap().values_mut() {
+        entry.as_object_mut().unwrap().remove("type");
+    }
+    let held = opened(&settings, section).take_drafter().unwrap();
+    for (name, bytes) in &tensors {
+        let got = held.tensor(name).unwrap();
+        assert_eq!(got.kind, NumberFormat::BF16, "{name}");
+        assert_eq!(*got.bytes(), *bytes, "{name}");
+    }
+}
+
+/// A matrix in planes reads as `NVFP4` under the scale that its entry states, and one without a scale is refused.
+#[test]
+fn a_matrix_in_planes_reads_in_blocks() {
+    let (mut settings, _, mut section) = drafter();
+    let (shape, scale) = ([128, 256], 0.375_f32);
+    let planes = Planes::new(shape, scale).unwrap();
+    let mut held = vec![0; planes.held().unwrap()];
+    StdRng::seed_from_u64(84).fill(&mut held[..]);
+    let entry = json!({
+        "shape": shape, "offset": section.len(), "bytes": held.len(), "type": "NVFP4_PLANES", "scale": scale,
+    });
+    settings["tensors"]["fc.weight"] = entry;
+    section.extend(&held);
+    let read = opened(&settings, section.clone()).take_drafter().unwrap();
+    let got = read.tensor("fc.weight").unwrap();
+    assert_eq!(
+        (got.kind, got.shape.dims()),
+        (NumberFormat::NVFP4, &[256, 128][..])
+    );
+    assert_eq!(*got.bytes(), *planes.blocks(&held));
+
+    let entry = settings["tensors"]["fc.weight"].as_object_mut().unwrap();
+    entry.remove("scale");
+    assert!(opened(&settings, section).take_drafter().is_none());
 }
 
 /// A drafter that yas cannot read leaves the model without one.
