@@ -10,7 +10,7 @@ mod tests;
 
 use crate::drafting::DraftTook;
 use crate::experts::places::Places;
-use crate::experts::{ExpertId, Lanes, PickedIn, PlaceId, Planning};
+use crate::experts::{Contents, ExpertId, Lanes, PickedIn, PlaceId, Planning};
 use crate::generate::{Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use crate::openai::FinishReason;
@@ -380,8 +380,8 @@ pub struct Placement {
     cards: Vec<Ordinal>,
     /// The fastest place that holds each of a layer's experts.
     places: Vec<Vec<PlaceId>>,
-    /// The bytes each expert takes, in the same order as `places`. Empty in a test that does not care.
-    sizes: Vec<Vec<Bytes>>,
+    /// What each place holds, the disk as the last.
+    contents: Vec<Contents>,
     /// Each layer's experts' shares of its picks by the profile that places them, with one.
     profile: Option<Vec<Vec<f64>>>,
     /// Each layer's experts' shares of its picks since the model was loaded.
@@ -409,7 +409,9 @@ pub struct Section {
     kind: Kind,
     name: String,
     experts: ExpertCount,
-    /// The bytes those experts take. Not the card's or the process's memory: cache and runtime are elsewhere.
+    /// The experts there that a faster place holds too.
+    copies: ExpertCount,
+    /// The bytes of its experts and copies.
     bytes: Bytes,
     /// The share of a layer's picks that its experts take, over the layers with picks.
     #[serde(rename = "share_ppm")]
@@ -454,7 +456,7 @@ impl Placement {
         Self {
             cards: all.cards(),
             places,
-            sizes: all.expert_bytes(),
+            contents: all.contents(),
             profile: all.shares(),
             session: all.picked(),
             steps: all.picked_in(PickedIn::Steps),
@@ -474,14 +476,12 @@ impl Placement {
         let places = self.cards.len() + 2;
         let mut counts = vec![0; places];
         let mut sums = vec![0.0; places];
-        let mut bytes = vec![Bytes(0); places];
         // The layers with picks, whose experts' shares sum to one.
         let mut picked = 0.0;
-        let mut layer = |((row, lie), shares): ((usize, &Vec<PlaceId>), &Vec<f64>)| -> Vec<Row> {
+        let mut layer = |(lie, shares): (&Vec<PlaceId>, &Vec<f64>)| -> Vec<Row> {
             let mut held: Vec<Vec<(ExpertId, f64)>> = vec![Vec::new(); places];
             for (id, (place, share)) in lie.iter().zip(shares).enumerate() {
                 held[place.0].push((ExpertId(id), *share));
-                bytes[place.0].0 += self.byte_at(row, id);
             }
             if shares.iter().any(|share| *share > 0.0) {
                 picked += 1.0;
@@ -504,27 +504,20 @@ impl Placement {
             };
             held.into_iter().enumerate().map(row).collect()
         };
-        let layers = self
-            .places
-            .iter()
-            .enumerate()
-            .zip(shares)
-            .map(&mut layer)
-            .collect();
+        let layers = self.places.iter().zip(shares).map(&mut layer).collect();
         let cards = (self.cards.iter()).map(|gpu| (Kind::Card, format!("GPU {gpu}")));
         let named = cards.chain([
             (Kind::Memory, "Host".to_owned()),
             (Kind::Disk, "Disk".to_owned()),
         ]);
         let told =
-            |((((kind, name), experts), sum), bytes): ((((Kind, String), usize), f64), Bytes)| {
-                Section {
-                    kind,
-                    name,
-                    experts: ExpertCount(experts),
-                    bytes,
-                    share: PartsPerMillion::of(if picked > 0.0 { sum / picked } else { 0.0 }),
-                }
+            |((((kind, name), held), experts), sum): (((_, &Contents), usize), f64)| Section {
+                kind,
+                name,
+                experts: ExpertCount(experts),
+                copies: held.copies,
+                bytes: held.bytes,
+                share: PartsPerMillion::of(if picked > 0.0 { sum / picked } else { 0.0 }),
             };
         Experts {
             version,
@@ -533,56 +526,42 @@ impl Placement {
                 .chain([Heat::Session, Heat::Steps, Heat::Passes])
                 .collect(),
             scale: scale::NAMES,
-            places: named.zip(counts).zip(sums).zip(bytes).map(told).collect(),
+            places: (named.zip(&self.contents).zip(counts).zip(sums))
+                .map(told)
+                .collect(),
             layers,
         }
     }
 
-    /// The bytes of expert `id` in layer `row`, or none when a test did not record sizes.
-    fn byte_at(&self, row: usize, id: usize) -> usize {
-        self.sizes
-            .get(row)
-            .and_then(|sizes| sizes.get(id))
-            .map(|bytes| bytes.0)
-            .unwrap_or(0)
-    }
-
-    /// Experts and bytes in each place, for a caller that does not want every layer.
+    /// Experts, copies and bytes in each place, for a caller that does not want every layer.
     fn spread(&self) -> Spread {
         let cards = self.cards.len();
         let mut experts = vec![0; cards + 2];
-        let mut bytes = vec![Bytes(0); cards + 2];
-        for (row, places) in self.places.iter().enumerate() {
-            for (id, place) in places.iter().enumerate() {
-                let at = place.0.min(cards + 1);
-                experts[at] += 1;
-                bytes[at].0 += self.byte_at(row, id);
-            }
+        for place in self.places.iter().flatten() {
+            experts[place.0] += 1;
         }
+        let tier = |at: usize| Tier {
+            experts: ExpertCount(experts[at]),
+            copies: self.contents[at].copies,
+            bytes: self.contents[at].bytes,
+        };
+        let gpu = |(at, ordinal): (usize, &Ordinal)| GpuTier {
+            ordinal: *ordinal,
+            tier: tier(at),
+        };
         Spread {
-            gpus: (self.cards.iter().enumerate())
-                .map(|(at, ordinal)| GpuTier {
-                    ordinal: *ordinal,
-                    experts: ExpertCount(experts[at]),
-                    bytes: bytes[at],
-                })
-                .collect(),
-            memory: Tier {
-                experts: ExpertCount(experts[cards]),
-                bytes: bytes[cards],
-            },
-            disk: Tier {
-                experts: ExpertCount(experts[cards + 1]),
-                bytes: bytes[cards + 1],
-            },
+            gpus: self.cards.iter().enumerate().map(gpu).collect(),
+            memory: tier(cards),
+            disk: tier(cards + 1),
         }
     }
 }
 
-/// How many experts a place holds, and the bytes they take.
+/// How many experts a place holds that no faster one does, its copies of others, and the bytes of both.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct Tier {
     experts: ExpertCount,
+    copies: ExpertCount,
     bytes: Bytes,
 }
 
@@ -590,8 +569,8 @@ struct Tier {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct GpuTier {
     ordinal: Ordinal,
-    experts: ExpertCount,
-    bytes: Bytes,
+    #[serde(flatten)]
+    tier: Tier,
 }
 
 /// Where the model's experts lie: on the GPUs, in host memory, or still in the model files.

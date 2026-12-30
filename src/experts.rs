@@ -56,7 +56,7 @@ use crate::weights::Weights;
 pub use costs::Lanes;
 use half::f16;
 pub(crate) use limits::{DECODED, STEP_TOKENS};
-pub use places::Planning;
+pub use places::{Contents, Planning};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};

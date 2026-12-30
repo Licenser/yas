@@ -2,7 +2,7 @@
 mod shared;
 
 use super::unused::{Unused, blank};
-use super::{Blocks, Lending, Places, Prices, Settings};
+use super::{Blocks, Contents, Lending, Places, Prices, Settings};
 use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::fixture::{
@@ -1003,6 +1003,11 @@ fn experts_on_disk_lie_behind_those_in_memory() {
     };
     let there = behind();
     assert_eq!(there.len(), files.len() * EXPERTS / 2);
+    let half = Contents {
+        copies: ExpertCount(0),
+        bytes: Bytes(there.len() * bytes(files[0])),
+    };
+    assert_eq!(places.contents(), [half; 2]);
     let x = tokens(3, &mut StdRng::seed_from_u64(23));
     for (row, layer) in layers.iter().enumerate() {
         run(&places, row, layer, &x);

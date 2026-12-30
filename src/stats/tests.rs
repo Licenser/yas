@@ -6,7 +6,7 @@ use super::{
     Wanted, field,
 };
 use crate::drafting::DraftTook;
-use crate::experts::{ExpertId, Lanes, PlaceId, Planning};
+use crate::experts::{Contents, ExpertId, Lanes, PlaceId, Planning};
 use crate::gpu::{Bytes, Ordinal};
 use crate::openai::FinishReason;
 use crate::progress::ReadSpeed;
@@ -399,8 +399,8 @@ fn the_host_tells_the_memory_the_process_holds() {
 
 /// The experts of each layer lie in the section of the fastest place that holds them, the hottest by
 /// the placing profile first: the cards, in their order, and the host's memory.
-/// A section tells its place's kind and name, its experts and the share of a layer's picks they
-/// take; the page reads all of it under these names.
+/// A section tells its place's kind and name, its experts, the copies beside them, the bytes of both and
+/// the share of a layer's picks the experts take, all under these names.
 #[test]
 fn experts_lie_in_their_places_sections_hottest_first() {
     let told = placement().experts(Telling(7), None);
@@ -410,10 +410,10 @@ fn experts_lie_in_their_places_sections_hottest_first() {
         "heats": ["profile", "session", "steps", "passes"],
         "scale": NAMES,
         "places": [
-            {"kind": "card", "name": "GPU 3", "experts": 4, "bytes": 0, "share_ppm": 325_000},
-            {"kind": "card", "name": "GPU 0", "experts": 1, "bytes": 0, "share_ppm": 200_000},
-            {"kind": "memory", "name": "Host", "experts": 3, "bytes": 0, "share_ppm": 475_000},
-            {"kind": "disk", "name": "Disk", "experts": 0, "bytes": 0, "share_ppm": 0},
+            {"kind": "card", "name": "GPU 3", "experts": 4, "copies": 0, "bytes": 40, "share_ppm": 325_000},
+            {"kind": "card", "name": "GPU 0", "experts": 1, "copies": 0, "bytes": 10, "share_ppm": 200_000},
+            {"kind": "memory", "name": "Host", "experts": 3, "copies": 2, "bytes": 50, "share_ppm": 475_000},
+            {"kind": "disk", "name": "Disk", "experts": 0, "copies": 0, "bytes": 0, "share_ppm": 0},
         ],
         "layers": [
             [
@@ -476,7 +476,13 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
     let bare = Placement {
         cards: Vec::new(),
         places: vec![vec![PlaceId(0); 3]],
-        sizes: vec![vec![Bytes(10), Bytes(20), Bytes(30)]],
+        contents: vec![
+            Contents {
+                bytes: Bytes(60),
+                ..Contents::default()
+            },
+            Contents::default(),
+        ],
         profile: None,
         session: vec![vec![0.5, 0.0, 0.5]],
         steps: vec![vec![0.0; 3]],
@@ -491,8 +497,8 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
             "{asked:?}"
         );
         let host = json!([
-            {"kind": "memory", "name": "Host", "experts": 3, "bytes": 60, "share_ppm": 1_000_000},
-            {"kind": "disk", "name": "Disk", "experts": 0, "bytes": 0, "share_ppm": 0},
+            {"kind": "memory", "name": "Host", "experts": 3, "copies": 0, "bytes": 60, "share_ppm": 1_000_000},
+            {"kind": "disk", "name": "Disk", "experts": 0, "copies": 0, "bytes": 0, "share_ppm": 0},
         ]);
         assert_eq!(told["places"], host, "{asked:?}");
         assert_eq!(
@@ -508,10 +514,8 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
 fn experts_on_disk_are_not_counted_as_host_memory() {
     let mut placed = placement();
     placed.places[0][1] = PlaceId(3);
-    placed.sizes = vec![
-        vec![Bytes(4), Bytes(8), Bytes(1), Bytes(2)],
-        vec![Bytes(3); 4],
-    ];
+    placed.contents[2].bytes = Bytes(40);
+    placed.contents[3].bytes = Bytes(8);
     let told = serde_json::to_value(placed.experts(Telling(1), None)).unwrap();
     let disk = &told["places"][3];
     assert_eq!(disk["kind"], "disk");
@@ -521,9 +525,18 @@ fn experts_on_disk_are_not_counted_as_host_memory() {
     let board = Board::new();
     board.placement(placed);
     let summary = said(&board)["placement"].clone();
-    assert_eq!(summary["disk"], json!({"experts": 1, "bytes": 8}));
-    assert_eq!(summary["memory"]["experts"], 2);
-    assert_eq!(summary["gpus"][0]["ordinal"], 3);
+    assert_eq!(
+        summary["disk"],
+        json!({"experts": 1, "copies": 0, "bytes": 8})
+    );
+    assert_eq!(
+        summary["memory"],
+        json!({"experts": 2, "copies": 2, "bytes": 40})
+    );
+    assert_eq!(
+        summary["gpus"][0],
+        json!({"ordinal": 3, "experts": 4, "copies": 0, "bytes": 40})
+    );
 }
 
 /// The board gives the experts it was told last, and counts its tellings for the stats, by
@@ -579,7 +592,7 @@ fn placements() -> impl Strategy<Value = Placement> {
             places: (layers.iter())
                 .map(|layer| layer.iter().map(|expert| expert.0).collect())
                 .collect(),
-            sizes: Vec::new(),
+            contents: vec![Contents::default(); cards + 2],
             profile: Some(layers.iter().map(|layer| shares(layer, |e| e.1)).collect()),
             session: layers.iter().map(|layer| shares(layer, |e| e.2)).collect(),
             steps: layers.iter().map(|layer| shares(layer, |e| e.3)).collect(),

@@ -3,6 +3,7 @@
 //! moves one back.
 
 pub mod basis;
+mod contents;
 pub(super) mod disk;
 #[cfg(test)]
 mod fixture;
@@ -33,6 +34,8 @@ use crate::experts::placement::{
     Buffers, Room, Seat, beside_copies, locked_per_table_byte, longest_pass, making_way,
     seats_within, tell_less,
 };
+pub use crate::experts::places::contents::Contents;
+use crate::experts::places::contents::contents;
 use crate::experts::places::disk::{Disk, Fetch, READERS, gives};
 use crate::experts::places::foretold::{Map, Read, Scoring};
 use crate::experts::places::lent::{Change, LONG, Lent, Memory};
@@ -1020,14 +1023,17 @@ impl<'a> Places<'a> {
         })
     }
 
-    /// The bytes each expert takes of a place in memory, by the row of its layer.
+    /// What each place holds of the experts by [`PlaceId`], the disk what it alone holds.
     #[must_use]
-    pub fn expert_bytes(&self) -> Vec<Vec<Bytes>> {
-        self.state().by_row(|_, layer| {
-            (0..layer.routed.count())
-                .map(|id| layer.needs(ExpertId(id)))
-                .collect()
-        })
+    pub fn contents(&self) -> Vec<Contents> {
+        let state = self.state();
+        let experts = state.experts().map(|(row, id)| {
+            let layer = state.layer(row);
+            let on_cards = state.cards.iter().map(move |card| card.holds((row, id)));
+            let in_memory = state.backed((row, id)) == Backed::Yes;
+            (layer.needs(id), on_cards.chain([in_memory]))
+        });
+        contents(state.cards.len() + 1, experts)
     }
 
     /// Each expert's share of its layer's picks by the profile the places started from, by rows.
