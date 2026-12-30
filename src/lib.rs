@@ -24,6 +24,7 @@ pub mod engram;
 pub mod experts;
 #[cfg(test)]
 pub(crate) mod fixture;
+pub mod gated_streams;
 pub mod generate;
 pub mod glm;
 pub mod gpu;

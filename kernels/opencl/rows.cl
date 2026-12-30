@@ -4,6 +4,7 @@
 #include "common.h"
 #include "given.h"
 #include "route.h"
+#include "stream_parts.h"
 
 // A work-item's sum of the squares of its share of the `n` floats at `from`, each once, in order.
 inline float own_squares(__global const float* from, int n) {
@@ -957,4 +958,129 @@ KERNEL void mean_streams(__global const float* restrict streams, __global float*
         }
         out[token * stride + i] = fdiv_rn(sum, (float)copies);
     }
+}
+
+// A connection's gates: COPIES that read, then COPIES that write.
+#define GATES (2 * COPIES)
+
+// The sums a part of a token's columns gives: the products of each stream with itself, then with each one after it, then
+// of the streams with each row of the projection.
+#define STREAM_PRODUCTS (COPIES * (COPIES + 1) / 2)
+#define GATE_SUMS (STREAM_PRODUCTS + GATES)
+
+// What turns a connection's projected values into its gates: a scale for those that read and those that write, a base
+// for each, the most that a stream takes of an output, and what is added to each gate.
+typedef struct {
+    float scale[2];
+    float base[GATES];
+    float magnitude, least;
+} StreamGates;
+
+// For the `run` tokens from token blockIdx.y * run on, up to `tokens`, a column a thread from column blockIdx.x *
+// blockDim.x on: adds each token's row of `f`, unless null, to its streams `x` by its COPIES gates of `writes`, and
+// leaves their GATE_SUMS sums in `parts` for gate_streams, by the `rows` rows of `project`: GATES, or COPIES where
+// nothing is written; without `project` it only writes the streams. A token's sums are the same bits whatever run of
+// tokens its block takes.
+KERNEL void gate_parts(__global const float* restrict f, __global float* restrict x,
+                       __global const float* restrict writes, __global const float* restrict project, int rows,
+                       __global float* restrict parts, int n, int tokens, int run) {
+    __local float partial[STREAM_WARPS][32];
+    const int begin = blockIdx_y * run, end = min(tokens, begin + run);
+    const int j = blockIdx_x * blockDim_x + threadIdx_x;
+    const bool on = j < n;
+    const int at = on ? j : 0;
+    float w[GATES][COPIES];
+    for (int i = 0; i < GATES; ++i) {
+        for (int s = 0; s < COPIES; ++s) {
+            w[i][s] = project != 0 && i < rows ? project[((size_t)i * COPIES + s) * n + at] : 0.0f;
+        }
+    }
+    const int warp = threadIdx_x / 32, lane = LANE;
+    for (int token = begin; token < end; ++token) {
+        float r[COPIES];
+        for (int s = 0; s < COPIES; ++s) {
+            __global float* stream = x + ((size_t)token * COPIES + s) * n;
+            r[s] = on ? stream[j] : 0.0f;
+            if (on && f != 0) {
+                r[s] = fma(writes[(size_t)token * COPIES + s], f[(size_t)token * n + j], r[s]);
+                stream[j] = r[s];
+            }
+        }
+        if (project == 0) {
+            continue;
+        }
+        float v[32];
+        int product = COPIES;
+        for (int a = 0; a < COPIES; ++a) {
+            v[a] = r[a] * r[a];
+            for (int b = a + 1; b < COPIES; ++b) {
+                v[product++] = r[a] * r[b];
+            }
+        }
+        for (int i = 0; i < 32 - STREAM_PRODUCTS; ++i) {
+            float sum = 0.0f;
+            for (int s = 0; s < COPIES && i < GATES; ++s) {
+                sum += w[i][s] * r[s];
+            }
+            v[STREAM_PRODUCTS + i] = sum;
+        }
+        partial[warp][lane] = warp_sums(v);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (warp == 0 && lane < GATE_SUMS) {
+            float total = 0.0f;
+            for (int from = 0; from < STREAM_WARPS; ++from) {
+                total += partial[from][lane];
+            }
+            parts[((size_t)token * gridDim_x + blockIdx_x) * GATE_SUMS + lane] = total;
+        }
+        // The next token's sums may overwrite these only once they are added up.
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+// Block (stretch, token) of 256 threads, a thread four neighbours of the row: turns the token's `count` parts in `parts`
+// into its connection's gates, sums its streams of `n` floats in `x` by those that read, and norms the sum by the `n`
+// floats of `norm` as norm_rows does; the row goes where write_row writes it, the gates that write into `writes`, unless
+// null. The sum's squares follow from the streams' products, so that a block needs no other's.
+KERNEL void gate_streams(__global const float* restrict parts, int count, __global const float* restrict x,
+                         StreamGates by, float streams_eps, __global const float* restrict norm, float eps, int n,
+                         __global float* restrict writes, __global float* floats, __global ushort* halves,
+                         __global uchar* plain, __global uchar* rotated) {
+    __local float sums[GATE_SUMS], gates[GATES];
+    const size_t token = blockIdx_y;
+    const int j = (blockIdx_x * blockDim_x + threadIdx_x) * NEIGHBOURS;
+    const float total = parts_sum(parts + token * count * GATE_SUMS, count, GATE_SUMS, GATE_SUMS);
+    if (threadIdx_x < 8 * GATE_SUMS && threadIdx_x % 8 == 0) {
+        sums[threadIdx_x / 8] = total;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (threadIdx_x < GATES) {
+        const int i = threadIdx_x, kind = i / COPIES;
+        const float all = sums[0] + sums[1] + sums[2] + sums[3];
+        const float factor = rsqrt(all / (float)(COPIES * n) + streams_eps);
+        const float open = sigmoid(sums[STREAM_PRODUCTS + i] * factor * by.scale[kind] + by.base[i]);
+        gates[i] = (kind == 0 ? open : by.magnitude * open) + by.least;
+        if (writes != 0 && kind == 1 && blockIdx_x == 0) {
+            writes[token * COPIES + i - COPIES] = gates[i];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float reads[COPIES], squares = 0.0f;
+    int product = COPIES;
+    for (int s = 0; s < COPIES; ++s) {
+        reads[s] = gates[s];
+        squares = fma(reads[s] * reads[s], sums[s], squares);
+    }
+    for (int a = 0; a < COPIES; ++a) {
+        for (int b = a + 1; b < COPIES; ++b) {
+            squares = fma(2.0f * reads[a] * reads[b], sums[product++], squares);
+        }
+    }
+    const float factor = rsqrt(fmax(squares, 0.0f) / n + eps);
+    float4 values = (float4)(0.0f);
+    if (j < n) {
+        values = stream_sums(x + token * COPIES * n, reads, COPIES, n, j);
+        values = fmul4_rn(fmul4_rn(values, factor), vload4(0, norm + j));
+    }
+    write_row(values, token, j, n, floats, halves, plain, rotated, 0);
 }

@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub(crate) const THREADS: u32 = 256;
 
 /// Floats of a stream that a thread of `read_streams` takes at once.
-const READ_AT_ONCE: usize = 4;
+pub(crate) const READ_AT_ONCE: usize = 4;
 /// The most streams that `read_few_streams_3` and its siblings take.
 const FEW_STREAMS: usize = 3;
 /// The floats of a stream that a block of `read_few_streams_3` keeps, in three steps.
@@ -337,7 +337,7 @@ fn likeliest_of(keys: &[u64], most: usize) -> Logits {
 #[derive(Debug)]
 pub struct RowKernels<'g> {
     pub(crate) gpu: &'g Gpu,
-    functions: Rows<Function>,
+    pub(crate) functions: Rows<Function>,
     likeliest_in_cluster: Option<Function>,
     likeliest_candidate_in_cluster: Option<Function>,
     write_and_read_in_cluster: Option<Function>,

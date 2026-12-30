@@ -629,6 +629,8 @@ group! {
         next_rows,
         convolve_rows,
         mean_streams,
+        gate_parts,
+        gate_streams,
     }
 }
 

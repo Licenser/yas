@@ -5,6 +5,7 @@
 // `third_party/basalt/LICENSE`.
 
 #include "../blackwell.cuh"
+#include "../gated_streams.cuh"
 #include "../rows.cuh"
 
 // Threads of a block of the picks in a cluster and their warps, those of the groups that sum a part each, and the most
