@@ -321,6 +321,7 @@ impl Options {
             held,
             fp8_products,
             rounded_connections,
+            roundings: _,
             mmproj,
             #[cfg(feature = "share-weights")]
                 shared_weights: _,

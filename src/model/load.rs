@@ -9,7 +9,9 @@ pub(crate) mod tests;
 pub use lack::{Kind, Lack};
 
 use super::Model;
-use super::asked::{self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, Note};
+use super::asked::{
+    self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, Note, Roundings,
+};
 use crate::attention::kept::Precision;
 use crate::config::TimedModel;
 use crate::deepseek41;
@@ -579,7 +581,7 @@ fn drafting_itself(has: bool, mmproj: Answer, [halves, fp8]: [Answer; 2]) -> Ans
         cache_precision: Answer::Acts,
         f16_products: halves,
         no_ada: Answer::Cannot(
-            "without --fp8-products only DeepSeek-V4.1 runs kernels written for Ada cards alone",
+            "without --with-scissors=fp8 only DeepSeek-V4.1 runs kernels written for Ada cards alone",
         ),
         fp8_products: fp8,
         mmproj,
@@ -595,11 +597,11 @@ const fn shown(names: bool) -> Answer {
     }
 }
 
-/// Says in the log what `--rounded-connections` did, which found `taken` matrices.
+/// Says in the log what `--with-scissors=connections` did, which found `taken` matrices.
 fn tell_taken(taken: usize) {
     if taken == 0 {
         let note = Note {
-            option: "--rounded-connections",
+            option: "--with-scissors=connections",
             why: "the file holds no copies of its hyper-connections in 8 bits",
         };
         tracing::warn!("{note}");
@@ -662,7 +664,7 @@ impl Opened {
     /// [`LoadError`] when a file cannot be read, or the model is not one yas runs as asked.
     pub fn open(
         path: &Path,
-        asked: Asked,
+        mut asked: Asked,
         progress: &Arc<LoadProgress>,
     ) -> Result<(Self, Option<Learned>), LoadError> {
         let mut files = ModelFiles::open(path)?.telling(Arc::clone(progress));
@@ -673,11 +675,15 @@ impl Opened {
             files.add(tables)?;
         }
         if asked.rounded_connections {
-            tell_taken(files.take_rounded());
+            let taken = files.take_rounded();
+            asked.rounded_connections = taken > 0;
+            if taken > 0 || asked.roundings == Roundings::Listed {
+                tell_taken(taken);
+            }
         } else if files.holds_rounded() {
             tracing::info!(
                 "the file also holds its hyper-connections rounded to 8 bits; \
-                 --rounded-connections runs those, which answers faster"
+                 --with-scissors=connections runs those, which answers faster"
             );
         }
         let mut architecture = Architecture::of(files.metadata())?.held_by(&files);
@@ -842,24 +848,26 @@ impl Opened {
             f16_products: allowed,
             own_kernels,
             fp8_products: in_fp8,
+            roundings,
             ..
         } = self.asked;
+        let any = roundings == Roundings::Any;
         let held = &self.asked.held;
         let open = |ordinal| {
             let card = Gpu::running(ordinal, own_kernels, held)?
                 .with_f16_products(allowed)
                 .with_fp8_products(in_fp8);
-            if let Some(why) = card.without_fp8().filter(|_| in_fp8) {
-                tracing::warn!("--fp8-products does nothing on GPU {ordinal}: {why}");
+            if let Some(why) = card.without_fp8().filter(|_| in_fp8 && !any) {
+                tracing::warn!("--with-scissors=fp8 does nothing on GPU {ordinal}: {why}");
             }
             for held in held.iter().filter(|held| !card.goes_by(held.setting)) {
                 tracing::warn!(
                     "--hold-settings {held} does nothing on GPU {ordinal}: its kernels do not go by it"
                 );
             }
-            if allowed && !card.backend().leaves_tiles() {
+            if allowed && !any && !card.backend().leaves_tiles() {
                 tracing::warn!(
-                    "--f16-products does nothing on GPU {ordinal}: yas multiplies f16 and BF16 matrices in f32 there"
+                    "--with-scissors=f16 does nothing on GPU {ordinal}: yas multiplies f16 and BF16 matrices in f32 there"
                 );
             }
             Ok::<_, GpuError>((card.free()?, card))
@@ -868,13 +876,16 @@ impl Opened {
         let named =
             |ordinal| self.asked.cards.contains(&Named::One(ordinal)) || drafts_on == Some(ordinal);
         let cards = asked::opened(self.ordinals(), named, open, SPARE)?;
-        if allowed && cards.is_empty() {
+        if any && cards.is_empty() {
+            tracing::warn!("--with-scissors changes no products without a GPU");
+        }
+        if allowed && !any && cards.is_empty() {
             tracing::warn!(
-                "--f16-products does nothing without a GPU: the CPU multiplies f16 and BF16 matrices in f32"
+                "--with-scissors=f16 does nothing without a GPU: the CPU multiplies f16 and BF16 matrices in f32"
             );
         }
-        if in_fp8 && cards.is_empty() {
-            tracing::warn!("--fp8-products does nothing without a GPU");
+        if in_fp8 && !any && cards.is_empty() {
+            tracing::warn!("--with-scissors=fp8 does nothing without a GPU");
         }
         if !held.is_empty() && cards.is_empty() {
             tracing::warn!("--hold-settings does nothing without a GPU");

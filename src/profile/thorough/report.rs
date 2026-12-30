@@ -363,7 +363,7 @@ impl Runs {
             (true, "own"),
             (compared, "own against shared"),
             (true, "own, least to most"),
-            (in_fp8, "own with `--fp8-products`"),
+            (in_fp8, "own with `--with-scissors=fp8`"),
             (compared && in_fp8, "that against shared"),
         ];
         let told = |cells: [String; 7]| {
@@ -406,7 +406,10 @@ impl Runs {
                 ),
             };
         }
-        for (run, with) in [(&self.own, ""), (&self.in_fp8, " with `--fp8-products`")] {
+        for (run, with) in [
+            (&self.own, ""),
+            (&self.in_fp8, " with `--with-scissors=fp8`"),
+        ] {
             let ways = run.as_ref().map_or_default(Profiled::newer_ways);
             if ways.is_empty() {
                 continue;
@@ -721,7 +724,7 @@ fn operations_told(operations: &[Timed]) -> String {
     }
     let in_fp8 = against(operations, Build::OwnInFp8, Build::Shared, &strays);
     if !in_fp8.is_empty() {
-        text += "### The same with `--fp8-products`, which rounds weights and tokens, against the shared kernels\n\n";
+        text += "### The same with `--with-scissors=fp8`, which rounds weights and tokens, against the shared kernels\n\n";
         text += &against_told(BY_WEIGHTS, &in_fp8);
     }
     let wrong = wrong(operations);
@@ -780,7 +783,7 @@ fn sizes_told(operations: &[Timed]) -> String {
     if !(operations.iter()).any(|timed| timed.builds.iter().any(resized)) {
         return String::new();
     }
-    let mut text = "## Kernels built with other sizes\n\nAgainst yas's own sizes with `--fp8-products`, as these \
+    let mut text = "## Kernels built with other sizes\n\nAgainst yas's own sizes with `--with-scissors=fp8`, as these \
                     builds ran with it too. Only the operations are listed that a build ran sooner in more cases than \
                     later.\n\n"
         .to_owned();

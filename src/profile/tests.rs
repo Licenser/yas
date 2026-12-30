@@ -10,7 +10,7 @@ use crate::experts::Lanes;
 use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::lora::Source;
 use crate::model::asked::tests::nothing;
-use crate::model::asked::{Asked, DraftSource, Drafts};
+use crate::model::asked::{Asked, DraftSource, Drafts, Roundings};
 use crate::model::load::Opened;
 use crate::model::load::tests::split;
 use crate::model_files;
@@ -132,6 +132,7 @@ fn options_tell_no_paths() {
         held: vec!["split_a_matrix_by_columns=off".parse().unwrap()],
         fp8_products: true,
         rounded_connections: false,
+        roundings: Roundings::Listed,
         mmproj: Some(secret.into()),
         #[cfg(feature = "share-weights")]
         shared_weights: Some(secret.into()),

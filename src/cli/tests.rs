@@ -5,10 +5,11 @@ use crate::attention::kept::Precision;
 use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::installed::{Entry, Installed};
 use crate::lora::Source;
-use crate::model::asked::{DraftSource, Drafts, Named};
+use crate::model::asked::{DraftSource, Drafts, Named, Roundings};
 use crate::tokens::TokenCount;
 use clap::Parser;
 use clap::error::ErrorKind;
+use proptest::prelude::*;
 use std::path::{Path, PathBuf};
 
 /// How `cli` serves.
@@ -88,7 +89,7 @@ fn tuning_is_for_one_model_or_all_installed() {
     };
     let [one, two] = ["one", "two"].map(|name| Some(name.to_owned()));
     assert_eq!(
-        chosen(&["--f16-products"]).unwrap(),
+        chosen(&["--with-scissors=f16"]).unwrap(),
         [
             (one.clone(), DraftSource::Own, true),
             (two, DraftSource::File(drafter.clone()), true)
@@ -465,16 +466,50 @@ fn memory_is_given_in_units() {
     }
 }
 
-/// The cards multiply in f16 from fewer tokens only where that is asked for.
+/// Which ways to round `args` allow, in f16, in FP8 and in the hyper-connections, and whether all at once.
+fn roundings(args: &[&str]) -> [bool; 4] {
+    let args = ["yas", "run"].iter().chain(args);
+    let asked = options(Cli::try_parse_from(args).unwrap()).asked();
+    [
+        asked.f16_products,
+        asked.fp8_products,
+        asked.rounded_connections,
+        asked.roundings == Roundings::Any,
+    ]
+}
+
+/// yas rounds only where it is asked to: in every way by the option alone, and in one by that way's own option.
 #[test]
-fn f16_products_are_asked_for() {
-    let asked = |args: &[&str]| {
-        options(Cli::try_parse_from(args).unwrap())
-            .asked()
-            .f16_products
-    };
-    assert!(!asked(&["yas", "run"]));
-    assert!(asked(&["yas", "run", "--f16-products"]));
+fn roundings_are_asked_for() {
+    assert_eq!(roundings(&[]), [false; 4]);
+    assert_eq!(roundings(&["--with-scissors=none"]), [false; 4]);
+    for all in ["--with-scissors", "--with-scissors=all"] {
+        assert_eq!(roundings(&[all]), [true; 4]);
+    }
+    assert_eq!(roundings(&["--with-scissors", "model"]), [true; 4]);
+    assert_eq!(roundings(&["--f16-products"]), [true, false, false, false]);
+    assert_eq!(roundings(&["--fp8-products"]), [false, true, false, false]);
+    assert_eq!(
+        roundings(&["--rounded-connections"]),
+        [false, false, true, false]
+    );
+    let wrong = Cli::try_parse_from(["yas", "run", "--with-scissors=f32"]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::InvalidValue);
+}
+
+proptest! {
+    /// The ways that `--with-scissors` lists are allowed, in any order, and no others.
+    #[test]
+    fn the_roundings_listed_are_allowed(
+        listed in prop::sample::subsequence(vec![(0, "f16"), (1, "fp8"), (2, "connections")], 1..=3).prop_shuffle(),
+    ) {
+        let names: Vec<_> = listed.iter().map(|(_, name)| *name).collect();
+        let mut allowed = [false; 4];
+        for (way, _) in listed {
+            allowed[way] = true;
+        }
+        prop_assert_eq!(roundings(&[&format!("--with-scissors={}", names.join(","))]), allowed);
+    }
 }
 
 /// The kernels written for one architecture alone run unless they are turned off, and multiply in FP8 only where that is
@@ -490,7 +525,7 @@ fn own_kernels_run_unless_turned_off() {
     assert_eq!(asked(&[]), [true, true, false]);
     assert_eq!(asked(&["--no-ada"]), [false, true, false]);
     assert_eq!(asked(&["--no-blackwell"]), [true, false, false]);
-    assert_eq!(asked(&["--fp8-products"]), [true, true, true]);
+    assert_eq!(asked(&["--with-scissors=fp8"]), [true, true, true]);
 }
 
 /// Keys and values are kept as the model does by default unless a precision is named.

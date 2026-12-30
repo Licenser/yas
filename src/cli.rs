@@ -13,8 +13,8 @@ use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Held, Ordinal, OwnKernels};
 use crate::installed::{Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
-use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named};
-use clap::{ArgAction, Args, Parser, Subcommand};
+use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named, Roundings};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
@@ -344,7 +344,7 @@ fn args(loras: Vec<lora::Source>) -> Vec<LoraArg> {
 struct NewerCardsOptions {
     /// Turns off the kernels written for NVIDIA's Ada cards alone (the 40 series), which then run those that they
     /// share with the 30 series. They are untested on such a card: should DeepSeek-V4.1, or any model with
-    /// --fp8-products, answer wrongly or fail to load on one, try this option and please report it.
+    /// --with-scissors=fp8, answer wrongly or fail to load on one, try this option and please report it.
     // TODO: drop the option once the tests and `yas profile` have run on an Ada card.
     #[arg(
         long,
@@ -373,23 +373,6 @@ struct NewerCardsOptions {
         value_name = "BOOL"
     )]
     no_blackwell: bool,
-
-    /// Rounds matrices and tokens to 8-bit floats (FP8) where yas would multiply them in f16, on an Ada or Blackwell
-    /// card: for passes of 1,024 tokens and more, and with --f16-products from 96 on. So do the experts of an Aether file
-    /// for prompts, where yas times that sooner, and on a Blackwell card those in MXFP8 and MXFP4. The products change by
-    /// about 4% of their usual size on an Ada card, 3% where the file holds FP8 (MXFP8), against 0.03% in f16, which can
-    /// change the answer.
-    #[arg(
-        long,
-        env = "YAS_FP8_PRODUCTS",
-        action = ArgAction::Set,
-        num_args = 0..=1,
-        require_equals = true,
-        default_value_t = false,
-        default_missing_value = "true",
-        value_name = "BOOL"
-    )]
-    fp8_products: bool,
 }
 
 impl NewerCardsOptions {
@@ -399,6 +382,89 @@ impl NewerCardsOptions {
             ada: !self.no_ada,
             blackwell: !self.no_blackwell,
         }
+    }
+}
+
+/// A way to answer faster by rounding, which can change the answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Scissors {
+    /// Every way below.
+    All,
+    /// No way, whatever the settings or the environment allow.
+    None,
+    /// Multiplies passes of 96 to 1,023 tokens with f16 and BF16 matrices in f16 where that is faster than f32, as longer
+    /// passes always do (from 512 tokens on NVIDIA's 20 series). Prompts of that length are read a few percent sooner;
+    /// the products change by up to about 0.2% of their mean size. Long prompts through an Aether file's experts add up
+    /// in f16 too, on a card that yas times sooner so. The CPU and OpenCL's GPUs keep f32.
+    F16,
+    /// Rounds matrices and tokens to 8-bit floats (FP8) where yas would multiply them in f16, on an Ada or Blackwell card:
+    /// for passes of 1,024 tokens and more, and with `f16` from 96 on. So do the experts of an Aether file for prompts,
+    /// where yas times that sooner, and on a Blackwell card those in MXFP8 and MXFP4. The products change by about 4% of
+    /// their usual size on an Ada card, 3% where the file holds FP8 (MXFP8), against 0.03% in f16.
+    Fp8,
+    /// Runs the hyper-connections of an Aether file in the copies rounded to 8 bits that it holds, instead of its own
+    /// BF16.
+    Connections,
+}
+
+/// Options that each allow one way of `--with-scissors`.
+// TODO: drop them in the version after the next.
+#[derive(Clone, Copy, Debug, Args)]
+struct SingleScissors {
+    /// `--with-scissors=f16`.
+    #[arg(
+        long,
+        env = "YAS_F16_PRODUCTS",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        hide = true
+    )]
+    f16_products: bool,
+
+    /// `--with-scissors=fp8`.
+    #[arg(
+        long,
+        env = "YAS_FP8_PRODUCTS",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        hide = true
+    )]
+    fp8_products: bool,
+
+    /// `--with-scissors=connections`.
+    #[arg(
+        long,
+        env = "YAS_ROUNDED_CONNECTIONS",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        hide = true
+    )]
+    rounded_connections: bool,
+}
+
+impl SingleScissors {
+    /// Whether each of these is given, what the start then says, and the way that it allows.
+    fn ways(self) -> [(bool, &'static str, Scissors); 3] {
+        let f16 = "--f16-products is now --with-scissors=f16";
+        let fp8 = "--fp8-products is now --with-scissors=fp8";
+        let connections = "--rounded-connections is now --with-scissors=connections";
+        [
+            (self.f16_products, f16, Scissors::F16),
+            (self.fp8_products, fp8, Scissors::Fp8),
+            (self.rounded_connections, connections, Scissors::Connections),
+        ]
     }
 }
 
@@ -473,22 +539,23 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_CACHE_PRECISION", value_enum)]
     cache_precision: Option<Precision>,
 
-    /// Multiplies passes of 96 to 1,023 tokens with f16 and BF16 matrices in f16 where that is faster than f32, as
-    /// longer passes always do (from 512 tokens on NVIDIA's 20 series). Prompts of that length are read a few
-    /// percent sooner, but these products change by up to about 0.2% of their mean size, which can change the
-    /// answer. Long prompts through an Aether file's experts add up in f16 too, on a card that yas times sooner so.
-    /// The CPU and OpenCL's GPUs keep f32.
+    /// Lets yas round weights and products further than the model's file does where that is faster. The answers can then
+    /// differ from those without it. Alone it allows every way below that the model and the GPU have, and with a list,
+    /// such as `--with-scissors=f16,connections`, those that it names.
     #[arg(
         long,
-        env = "YAS_F16_PRODUCTS",
-        action = ArgAction::Set,
+        env = "YAS_WITH_SCISSORS",
+        value_enum,
         num_args = 0..=1,
         require_equals = true,
-        default_value_t = false,
-        default_missing_value = "true",
-        value_name = "BOOL"
+        value_delimiter = ',',
+        default_missing_value = "all",
+        value_name = "WAY"
     )]
-    f16_products: bool,
+    with_scissors: Vec<Scissors>,
+
+    #[command(flatten)]
+    single: SingleScissors,
 
     #[command(flatten)]
     newer_cards: NewerCardsOptions,
@@ -503,20 +570,6 @@ pub struct ModelOptions {
         hide = true
     )]
     held: Vec<Held>,
-
-    /// Runs the hyper-connections of an Aether file in the copies rounded to 8 bits that it holds, instead of its
-    /// own BF16: that answers faster and changes the answers slightly.
-    #[arg(
-        long,
-        env = "YAS_ROUNDED_CONNECTIONS",
-        action = ArgAction::Set,
-        num_args = 0..=1,
-        require_equals = true,
-        default_value_t = false,
-        default_missing_value = "true",
-        value_name = "BOOL"
-    )]
-    rounded_connections: bool,
 
     /// The most host memory, in GiB, for experts that are on a GPU as well, the coldest first. With
     /// any, the GPUs' experts follow the text of the answers, trading places with hotter ones in host
@@ -662,6 +715,7 @@ impl Parts {
             held: Vec::new(),
             fp8_products: false,
             rounded_connections: false,
+            roundings: Roundings::Listed,
             mmproj: self.mmproj.clone(),
             #[cfg(feature = "share-weights")]
             shared_weights: None,
@@ -804,11 +858,21 @@ impl ModelOptions {
                 needs: "--drafter",
             });
         }
+        for (_, renamed, _) in options.single.ways().iter().filter(|(given, ..)| *given) {
+            tracing::warn!("{renamed}, and a later version drops the old name");
+        }
         Ok(Chosen {
             name,
             path,
             options,
         })
+    }
+
+    /// Whether yas may round in this `way`.
+    fn may(&self, way: Scissors) -> bool {
+        let listed = |given: &Scissors| [way, Scissors::All].contains(given);
+        let single = |(given, _, allows)| given && allows == way;
+        self.with_scissors.iter().any(listed) || self.single.ways().into_iter().any(single)
     }
 
     /// Everything asked of the model.
@@ -828,11 +892,16 @@ impl ModelOptions {
             max_context: self.max_context.map(MaxContext),
             cache_ram: self.cache_ram.map(|ram| ram.0),
             cache_precision: self.cache_precision,
-            f16_products: self.f16_products,
+            f16_products: self.may(Scissors::F16),
             own_kernels: self.newer_cards.own_kernels(),
             held: self.held.clone(),
-            fp8_products: self.newer_cards.fp8_products,
-            rounded_connections: self.rounded_connections,
+            fp8_products: self.may(Scissors::Fp8),
+            rounded_connections: self.may(Scissors::Connections),
+            roundings: if self.with_scissors.contains(&Scissors::All) {
+                Roundings::Any
+            } else {
+                Roundings::Listed
+            },
             mmproj: self.parts.mmproj.clone(),
             #[cfg(feature = "share-weights")]
             shared_weights: self.shared_weights.clone(),

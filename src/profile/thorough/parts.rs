@@ -64,7 +64,7 @@ pub enum With {
     Own,
     /// Those that the card shares with the ones before it, by the architectures whose own kernels still run.
     Shared(OwnKernels),
-    /// yas's with `--fp8-products`.
+    /// yas's with `--with-scissors=fp8`.
     OwnInFp8,
 }
 

@@ -28,7 +28,7 @@ use std::{iter, mem};
 pub enum Build {
     /// Those that yas runs, in the formats that no option allows.
     Own,
-    /// The same with `--fp8-products` and `--f16-products`.
+    /// The same with `--with-scissors=f16,fp8`.
     OwnInFp8,
     /// Those of the cards before it, as with `--no-ada` or `--no-blackwell`.
     Shared,

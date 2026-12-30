@@ -150,11 +150,23 @@ pub struct Asked {
     pub fp8_products: bool,
     /// Whether the hyper-connections run in the copies rounded to 8 bits that the file holds.
     pub rounded_connections: bool,
+    /// How the ways to round that are allowed were named.
+    pub roundings: Roundings,
     /// The file of the image encoder that the model is shown pictures by.
     pub mmproj: Option<PathBuf>,
     /// The memory of a running `share-weights` that keeps the weights.
     #[cfg(feature = "share-weights")]
     pub shared_weights: Option<PathBuf>,
+}
+
+/// How the ways to round that a model may take were named, which decides what the start says of those without effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Roundings {
+    /// One by one: each without effect is told.
+    #[default]
+    Listed,
+    /// All at once: only that none has an effect is told.
+    Any,
 }
 
 /// The drafts a model decodes with.
@@ -247,16 +259,20 @@ impl Asked {
             Some(Drafts { card, ..drafts })
         });
         let precision = answers.cache_precision;
-        let products = (answers.f16_products).keep(
-            "--f16-products",
-            self.f16_products.then_some(()),
-            &mut notes,
-        );
-        let fp8_products = (answers.fp8_products).keep(
-            "--fp8-products",
-            self.fp8_products.then_some(()),
-            &mut notes,
-        );
+        let mut untold = Vec::new();
+        let any = self.roundings == Roundings::Any;
+        let told = if any { &mut untold } else { &mut notes };
+        let f16 = self.f16_products.then_some(());
+        let products = (answers.f16_products).keep("--with-scissors=f16", f16, told);
+        let fp8 = self.fp8_products.then_some(());
+        let fp8_products = (answers.fp8_products).keep("--with-scissors=fp8", fp8, told);
+        let rounds = products.or(fp8_products).is_some() || self.rounded_connections;
+        if any && !rounds {
+            notes.push(Note {
+                option: "--with-scissors",
+                why: "yas has no faster way that rounds for the model's matrices",
+            });
+        }
         let turned_off = fp8_products.map_or(answers.no_ada, |()| Answer::Acts);
         let no_ada = (!self.own_kernels.ada).then_some(());
         let no_ada = turned_off.keep("--no-ada", no_ada, &mut notes);

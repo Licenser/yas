@@ -1,6 +1,6 @@
 use super::{
-    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, opened,
-    ordinals,
+    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, Roundings,
+    opened, ordinals,
 };
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
@@ -36,6 +36,7 @@ pub fn nothing() -> Asked {
         held: Vec::new(),
         fp8_products: false,
         rounded_connections: false,
+        roundings: Roundings::Listed,
         mmproj: None,
         #[cfg(feature = "share-weights")]
         shared_weights: None,
@@ -96,9 +97,15 @@ proptest! {
     }
 
     /// What a model cannot act on of what is asked is left out and told once by the option's name, and
-    /// what it acts on is kept as given. No option asks for the model's own layer, only for its precision.
+    /// what it acts on is kept as given. No option asks for the model's own layer, only for its precision, and ways to
+    /// round that were allowed all at once are told only where none applies.
     #[test]
-    fn each_option_is_acted_on_or_told(acts in any::<[bool; 8]>(), own in any::<bool>(), full in any::<bool>()) {
+    fn each_option_is_acted_on_or_told(
+        acts in any::<[bool; 8]>(),
+        own in any::<bool>(),
+        full in any::<bool>(),
+        any_rounding in any::<bool>(),
+    ) {
         let from = if own { DraftSource::Own } else { DraftSource::File("drafter".into()) };
         let asked = Asked {
             drafts: Some(Drafts { from, full_precision: full, card: Some(Ordinal(2)) }),
@@ -106,6 +113,7 @@ proptest! {
             f16_products: true,
             own_kernels: OwnKernels { ada: false, blackwell: false },
             fp8_products: true,
+            roundings: if any_rounding { Roundings::Any } else { Roundings::Listed },
             mmproj: Some("encoder".into()),
             ..nothing()
         };
@@ -140,8 +148,9 @@ proptest! {
         let options = [
             (drafting || (own && !full), source),
             (card || !drafting, "--draft-card"),
-            (products, "--f16-products"),
-            (fp8, "--fp8-products"),
+            (products || any_rounding, "--with-scissors=f16"),
+            (fp8 || any_rounding, "--with-scissors=fp8"),
+            (products || fp8 || !any_rounding, "--with-scissors"),
             (no_ada, "--no-ada"),
             (precision, "--cache-precision"),
             (encoder, "--mmproj"),

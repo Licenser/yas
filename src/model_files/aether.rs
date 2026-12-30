@@ -506,7 +506,7 @@ impl Levels {
 
 impl Connection {
     /// The tensor `name` in `section`, its scales in the format `scale`: read in BF16, which rounds each value once.
-    // TODO: multiply the rows in FP8 as they lie where `--fp8-products` allows it, as Basalt does on Ada's cards and
+    // TODO: multiply the rows in FP8 as they lie where `--with-scissors=fp8` allows it, as Basalt does on Ada's cards and
     // later; that is lossy, as it rounds the tokens to FP8 too.
     fn parsed(
         &self,
