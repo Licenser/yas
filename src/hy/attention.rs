@@ -6,11 +6,13 @@ pub mod gpu;
 
 use super::config::{AttentionSizes, Config, IndexerSizes, Over};
 use super::memory::{Index, LayerRows};
+use crate::attention::at::Stands;
 use crate::attention::latent;
 use crate::attention::per_head::HeadMatrices;
 use crate::deepseek41::rope::{Rope, Rotation};
 use crate::gpu::{Gpu, GpuError};
 use crate::index;
+use crate::lookup::given::Places;
 use crate::ops::{pool, rms_norm, sigmoid};
 use crate::sequence::Part;
 use crate::tensors::{TensorError, Tensors};
@@ -190,15 +192,24 @@ impl<'a> Attention<'a> {
         self.weights.from_latent.ready_on(gpu)
     }
 
-    /// What the tokens of `x`, which stand from `start` on, attend with.
-    fn asking_in_memory(&self, x: &[f32], start: Position) -> Asking {
+    /// How the heads of `count` tokens turn that stand as `places` says, `apart` positions after each other.
+    fn turns(&self, places: &Places, count: usize, apart: usize) -> Vec<Rotation> {
+        match places {
+            Places::Line(first) => (0..count)
+                .map(|n| self.rope.at(Position::after(first + n * apart)))
+                .collect(),
+            Places::Each(places) => (places.iter())
+                .map(|&place| self.rope.among(place, self.sizes.in_turn))
+                .collect(),
+        }
+    }
+
+    /// What the tokens of `x`, which stand as `stands` says, attend with.
+    fn asking_in_memory(&self, x: &[f32], stands: &Stands) -> Asking {
         let (w, s) = (&self.weights, self.sizes);
         let tokens = x.len() / w.q_a.cols();
         assert_eq!(x.len(), tokens * w.q_a.cols(), "whole tokens");
-        let rotations: Vec<Rotation> = (start.0..)
-            .take(tokens)
-            .map(|at| self.rope.at(Position(at)))
-            .collect();
+        let rotations = self.turns(&stands.tokens, tokens, 1);
         let mut low_rank = applied(&w.q_a, x);
         self.norm(&mut low_rank, &w.q_norm);
         let mut keys = applied(&w.key, x);
@@ -217,7 +228,7 @@ impl<'a> Attention<'a> {
         }
     }
 
-    /// Writes what each token of `x`, which stand from `start` on, attends to into `out`; `rows` take in the tokens'
+    /// Writes what each token of `x`, which stand as `stands` says, attends to into `out`; `rows` take in the tokens'
     /// own. Gives the rows that each token attended over where the layer picks them.
     ///
     /// # Panics
@@ -226,7 +237,7 @@ impl<'a> Attention<'a> {
     pub fn forward(
         &self,
         x: &[f32],
-        start: Position,
+        stands: &Stands,
         rows: &mut LayerRows,
         out: &mut [f32],
     ) -> Vec<Vec<Range<usize>>> {
@@ -236,14 +247,14 @@ impl<'a> Attention<'a> {
             rotations,
             keys,
             queries,
-        } = self.asking_in_memory(x, start);
-        let first = start.0 as usize;
+        } = self.asking_in_memory(x, stands);
+        let first = stands.start.0 as usize;
         let mut latents = vec![0.0; rotations.len() * self.heads * s.latent];
         let mut picks = Vec::new();
         match (rows, &w.indexer) {
             (LayerRows::Picked { keys: held, index }, Some(indexer)) => {
                 held.put_on_host(first, &keys);
-                picks = self.pick(indexer, x, &low_rank, &rotations, index, start);
+                picks = self.pick(indexer, x, &low_rank, &rotations, index, stands);
                 self.attend(&queries, &mut latents, |t, seen| {
                     for rows in &picks[t] {
                         read(held, held.span(rows.start, rows.len() * s.key()), seen);
@@ -271,13 +282,13 @@ impl<'a> Attention<'a> {
     /// # Panics
     ///
     /// As [`Attention::forward`], and when the layer keeps a window.
-    pub fn forward_over(&self, x: &[f32], start: Position, picked: Picked, out: &mut [f32]) {
+    pub fn forward_over(&self, x: &[f32], stands: &Stands, picked: Picked, out: &mut [f32]) {
         let Picked { rows, picks } = picked;
         let LayerRows::Picked { keys: held, .. } = rows else {
             panic!("the rows of a layer that picks");
         };
-        let (s, first) = (self.sizes, start.0 as usize);
-        let asking = self.asking_in_memory(x, start);
+        let (s, first) = (self.sizes, stands.start.0 as usize);
+        let asking = self.asking_in_memory(x, stands);
         held.put_on_host(first, &asking.keys);
         let mut latents = vec![0.0; asking.rotations.len() * self.heads * s.latent];
         self.attend(&asking.queries, &mut latents, |t, seen| {
@@ -347,7 +358,7 @@ impl<'a> Attention<'a> {
         }
     }
 
-    /// The rows that each token of `x`, which stand from `start` on, attends over: those of the groups that `indexer`
+    /// The rows that each token of `x`, which stand as `stands` says, attends over: those of the groups that `indexer`
     /// picks among the whole ones before its own, and those of its own up to itself. `index` takes in the tokens' groups.
     fn pick(
         &self,
@@ -356,12 +367,12 @@ impl<'a> Attention<'a> {
         low_rank: &[f32],
         rotations: &[Rotation],
         index: &mut Index,
-        start: Position,
+        stands: &Stands,
     ) -> Vec<Vec<Range<usize>>> {
         let i = self.indexer;
         let turned = i.head_dim - self.sizes.turned;
-        self.index(indexer, x, index, start);
-        let first = start.0 as usize;
+        self.index(indexer, x, index, stands);
+        let first = stands.start.0 as usize;
         let seen = first..first + rotations.len();
         if seen.end <= i.top_k {
             return seen.map(|last| once(0..last + 1).collect()).collect();
@@ -389,9 +400,9 @@ impl<'a> Attention<'a> {
         picks.collect()
     }
 
-    /// Takes the tokens of `x`, which stand from `start` on, into `index`, with a key for each group they complete.
-    fn index(&self, indexer: &IndexerWeights, x: &[f32], index: &mut Index, start: Position) {
-        let i = self.indexer;
+    /// Takes the tokens of `x`, which stand as `stands` says, into `index`, with a key for each group they complete.
+    fn index(&self, indexer: &IndexerWeights, x: &[f32], index: &mut Index, stands: &Stands) {
+        let (i, start) = (self.indexer, stands.start);
         let mut keys = applied(&indexer.key, x);
         self.norm(&mut keys, &indexer.key_norm);
         let tokens = keys.len() / i.head_dim;
@@ -408,13 +419,18 @@ impl<'a> Attention<'a> {
         let group = i.ratio * i.head_dim;
         let first = start.0 as usize / i.ratio;
         let each = parts.chunks_exact(group).zip(scores.chunks_exact(group));
-        for (at, (parts, scores)) in (first..).zip(each) {
+        let turns = self.turns(
+            &stands.groups,
+            (start.0 as usize + tokens) / i.ratio - first,
+            i.ratio,
+        );
+        for ((at, turn), (parts, scores)) in (first..).zip(turns).zip(each) {
             let placed = scores.iter().zip(&indexer.places);
             let scores: Vec<f32> = placed.map(|(score, place)| score + place).collect();
             let mut key = pool(parts, &scores, i.head_dim);
             self.norm(&mut key, &indexer.group_norm);
             let turned = &mut key[i.head_dim - self.sizes.turned..];
-            self.rope.at(Position::after(at * i.ratio)).apply(turned);
+            turn.apply(turned);
             index.groups.put_on_host(at, &key);
         }
         let end = Position::after(start.0 as usize + tokens);

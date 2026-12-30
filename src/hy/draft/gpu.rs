@@ -120,7 +120,8 @@ impl<'a> Drafter<'a> {
     ) -> Result<Draft, GpuError> {
         let (w, config) = (&self.weights, &self.settings.stages);
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.gpu());
-        let (rows, dim, eps, start) = (&kernels.rows, config.dim, config.norm_eps, sequence.next());
+        let (rows, dim, eps) = (&kernels.rows, config.dim, config.norm_eps);
+        let stands = self.stands(sequence).on(gpu, config.attention.in_turn)?;
         let (Handout::Gpu { rows: heads, lists }, row) = (&*handed.out, handed.row) else {
             unreachable!("a model on a GPU hands out rows there");
         };
@@ -149,7 +150,7 @@ impl<'a> Drafter<'a> {
                 kernels,
                 &on_gpu.constants,
                 read.tokens(),
-                start,
+                &stands,
                 kept,
                 list,
             )?;

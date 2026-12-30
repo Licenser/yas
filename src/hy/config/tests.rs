@@ -1,4 +1,5 @@
-use super::{Config, ConfigError, Feed, Over};
+use super::{Config, ConfigError, Feed, Over, PICTURE};
+use crate::attention::at::InTurn;
 use crate::model_files::{Metadata, Value};
 use crate::tokens::{TokenCount, TokenId};
 
@@ -39,6 +40,11 @@ fn lists(drafts: u32) -> [(&'static str, Option<Value>); 6] {
     ]
 }
 
+/// How many pairs of a head turn by a picture's time, rows and columns.
+fn sections(pairs: &[u32]) -> Value {
+    Value::Array(pairs.iter().map(|&pairs| Value::U32(pairs)).collect())
+}
+
 /// Hy4.1 Flash's metadata as its GGUFs carry it, with `changes` applied; `None` removes.
 fn flash(changes: Changes) -> Metadata {
     let layers = HASHING.map(|l| Value::U32(u32::try_from(l).unwrap()));
@@ -59,6 +65,7 @@ fn flash(changes: Changes) -> Metadata {
         ("attention.indexer.head_count", Value::U32(16)),
         ("attention.indexer.key_length", Value::U32(128)),
         ("attention.indexer.top_k", Value::U32(2048)),
+        ("rope.dimension_sections", sections(&[12, 10, 10, 0])),
         ("attention.indexer.kpool", Value::U32(4)),
         ("attention.indexer.kpool_select_tail", Value::Bool(true)),
         ("rope.dimension_count", Value::U32(64)),
@@ -85,7 +92,11 @@ fn flash(changes: Changes) -> Metadata {
     .map(|(k, v)| (format!("hy_v4_flash.{k}"), v))
     .into();
     for (key, value) in lists(0).iter().chain(changes) {
-        let key = format!("hy_v4_flash.{key}");
+        let key = if key.starts_with("tokenizer.") {
+            (*key).to_owned()
+        } else {
+            format!("hy_v4_flash.{key}")
+        };
         pairs.retain(|(k, _)| *k != key);
         if let Some(value) = value {
             pairs.push((key, value.clone()));
@@ -116,6 +127,24 @@ fn the_models_metadata_reads_as_its_shape() {
     assert_eq!((engram.width(), engram.pad), (1536, TokenId(120_002)));
     let unread = metadata.unread("hy_v4_flash.");
     assert_eq!(unread, ["hy_v4_flash.vocab_size"]);
+}
+
+/// The model sees pictures where its vocabulary has their token and its file tells how heads turn by them.
+#[test]
+fn pictures_need_their_token_and_how_heads_turn() {
+    let told = Some(sections(&[12, 10, 10, 0]));
+    let read = |token: &str, sections: Option<Value>| {
+        let texts = ["a", token].map(|text| Value::String(text.into()));
+        let changes = [
+            ("tokenizer.ggml.tokens", Some(Value::Array(texts.into()))),
+            ("rope.dimension_sections", sections),
+        ];
+        let config = Config::from_metadata(&flash(&changes)).unwrap();
+        (config.picture, config.attention.in_turn)
+    };
+    assert_eq!(read(PICTURE, told.clone()), (Some(TokenId(1)), InTurn(30)));
+    assert_eq!(read("b", told), (None, InTurn(30)));
+    assert_eq!(read(PICTURE, None), (None, InTurn(0)));
 }
 
 /// Each layer attends as the lists say, over picks with the far base or in the window with the near one;
@@ -162,6 +191,7 @@ fn settings_outside_what_runs_are_named() {
         ("attention.key_length", Some(Value::U32(512))),
         ("attention.value_length", Some(Value::U32(256))),
         ("attention.indexer.top_k", Some(Value::U32(2047))),
+        ("rope.dimension_sections", Some(sections(&[11, 10, 11, 0]))),
         (
             "attention.indexer.kpool_select_tail",
             Some(Value::Bool(false)),

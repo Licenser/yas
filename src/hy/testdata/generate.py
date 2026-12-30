@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Writes a tiny Hy4.1 Flash with random weights and the logits that Transformers gives for it, and a tiny drafter with the
-drafts it makes, for the tests to match.
+"""Writes a tiny Hy4.1 Flash with random weights and the logits that Transformers gives for it, with and without a picture
+among the tokens, and a tiny drafter with the drafts it makes, for the tests to match.
 
     python -I generate.py
 
@@ -8,7 +8,9 @@ It takes a Transformers with the model `hy_v4_flash`. The keys go through f16 on
 them, and the n-gram rows lie in the table as the model rounds them after a lookup.
 """
 
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from gguf import GGUFValueType, GGUFWriter
@@ -22,6 +24,12 @@ TOKENS = 40
 PAD = 2
 # Where the pad token stands among the tokens: it looks up no n-grams.
 PADDED = 17
+# The token of a picture's rows, where the picture stands, and its rows and columns, the end of each line one of them.
+PICTURE = 1
+PICTURED = 9
+GRID = (3, 5)
+# Rows with which no two groups score nothing at once.
+ROWS_SEED = 34
 SEED = 1
 # How near a pick may come to the one it wins against, where the rounding of floats decides.
 MARGIN = 1e-4
@@ -325,6 +333,33 @@ print("a token at a time off by", (torch.stack(alone) - logits).abs().max().item
 
 write(HERE / "tiny.gguf", tensors(model), settings)
 write(HERE / "logits.gguf", [("tokens", tokens[0].int()), ("logits", logits)])
+
+# The same tokens with a picture among them, whose rows are random.
+shown = tokens.clone()
+among = slice(PICTURED, PICTURED + GRID[0] * GRID[1])
+shown[0, among] = PICTURE
+rows = torch.randn(GRID[0] * GRID[1], config.hidden_size, generator=torch.Generator().manual_seed(ROWS_SEED))
+embeds = model.model.embed_tokens(shown)
+embeds[0, among] = rows
+whole = reference.HYV4FlashModel
+asked = SimpleNamespace(
+    config=SimpleNamespace(vision_config=SimpleNamespace(spatial_merge_size=2)),
+    get_vision_position_ids=partial(whole.get_vision_position_ids, None),
+)
+grid = torch.tensor([[1, 2 * GRID[0], 2 * (GRID[1] - 1)]])
+places, _ = whole.get_rope_index(asked, shown, (shown == PICTURE).int(), image_grid_thw=grid)
+closest.clear()
+logits = model(
+    None,
+    Halves(config=config),
+    inputs_embeds=embeds,
+    position_ids=places,
+    ple_input_ids=model.model.build_ngram_tokens(shown, places),
+    ple_mask=(shown != PICTURE) & (shown != PAD),
+)
+print("nearest picks with a picture", closest)
+assert len(closest) == 2 and min(closest.values()) > MARGIN, "a pick that rounding could change"
+write(HERE / "pictured.gguf", [("tokens", shown[0].int()), ("rows", rows), ("logits", logits)])
 
 
 # The drafter: SGLang's `hunyuan_v4_dfly.py` (Apache-2.0) in plain matrices, its attention over the keys that the model

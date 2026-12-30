@@ -372,7 +372,7 @@ impl Architecture {
                     hy::draft::DraftSettings::from_metadata(files.metadata(), config)
                         .map_err(|err| LoadError::weights("drafter", files, err))?;
                 }
-                let mmproj = Answer::Cannot("yas shows Hy4.1 Flash no pictures yet");
+                let mmproj = shown(config.picture.is_some());
                 Answers {
                     drafter: Answer::Acts,
                     draft_card: Answer::Cannot("the draft stages read keys on the model's GPU"),
@@ -402,7 +402,7 @@ impl Architecture {
             Self::NemoChonk(config) => (config.dim, config.picture),
             // TODO: show it pictures, whose encoder comes in a file of its own.
             Self::Glm(config) => (config.dim, None),
-            Self::Hy(config) => (config.dim, None),
+            Self::Hy(config) => (config.dim, config.picture.map(alone)),
         };
         let Some(tokens) = tokens else {
             return Ok(None);

@@ -1,5 +1,6 @@
 //! The settings that a model's files state.
 
+use crate::tokens::TokenId;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -152,6 +153,15 @@ impl Metadata {
             Value::Array(v) => Ok(v),
             _ => Err(wrong(key, "an array")),
         }
+    }
+
+    /// The token of the text `text`, where the vocabulary has one.
+    #[must_use]
+    pub fn token_of(&self, text: &str) -> Option<TokenId> {
+        let texts = self.array("tokenizer.ggml.tokens").ok()?;
+        let is_it = |token: &Value| matches!(token, Value::String(token) if token == text);
+        let id = texts.iter().position(is_it)?;
+        u32::try_from(id).ok().map(TokenId)
     }
 
     /// An array of integers of any width or sign, when none is negative.

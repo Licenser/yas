@@ -2,6 +2,7 @@
 
 use super::{Feed, Handout, Layer, Model, Sublayer};
 use crate::attention::AttentionKernels;
+use crate::attention::at::{Standing, Stands};
 use crate::attention::latent::LatentKernels;
 use crate::experts::limits::LENT_AHEAD;
 use crate::experts::places::{Blocks, Held, Lending};
@@ -196,6 +197,8 @@ impl<'a> Model<'a> {
         let _untracked = few.then(|| unsafe { gpu.untracked() });
         sequence.begin(Some(gpu), tokens, rows == Rows::Each)?;
         let start = sequence.next();
+        let stands = Stands::of(sequence.given(), start, count, self.config.indexer.ratio);
+        let stands = stands.on(gpu, self.config.attention.in_turn)?;
         let hashes = (self.ngrams).hash(tokens, &mut sequence.parts_mut().lookback);
         let embedding = self.embedding.matrix();
         let entering = sequence.entering(tokens);
@@ -203,7 +206,7 @@ impl<'a> Model<'a> {
         // Uploaded before a graph captures the work that reads them.
         kernels.ones(count)?;
         let apart = hashes.apart().map(|apart| gpu.upload(&apart)).transpose()?;
-        let captures = few && gpu.captures();
+        let captures = few && gpu.captures() && stands.in_line();
         let mut graphs = captures.then(|| on_gpu.graphs.of(count));
         let dense = self.config.dense();
         let mut pass = Pass {
@@ -211,7 +214,7 @@ impl<'a> Model<'a> {
             on_gpu,
             dense,
             reaches: reaches(&self.config.keeps(), rows, count, ahead),
-            start,
+            stands,
             hashes: &hashes,
             apart,
             rows: &mut sequence.parts_mut().layers,
@@ -285,8 +288,8 @@ struct Pass<'p, 'a> {
     dense: usize,
     /// By layer, how many tokens run through it.
     reaches: Vec<Reach>,
-    /// Where it starts.
-    start: Position,
+    /// Where its tokens stand.
+    stands: Stands<Standing>,
     /// The rows that the tokens' n-grams look up, and a one for each token that has none.
     hashes: &'p Hashes,
     apart: Option<Buffer<u8>>,
@@ -321,7 +324,7 @@ impl<'a> Pass<'_, 'a> {
         let layer = &self.model.layers[l];
         let (tokens, eps) = (self.streams.tokens(), self.model.config.norm_eps);
         probes::mixer_start(c"attention", l, tokens);
-        let forms = (layer.attention).reads(self.on_gpu.gpu, self.start, tokens);
+        let forms = (layer.attention).reads(self.on_gpu.gpu, self.stands.start, tokens);
         let connection = &layer.around_attention.connection;
         let by = (&*on_gpu.attention.before, eps);
         let (x, gates) = (self.streams).read(&kernels.rows, connection, by, forms)?;
@@ -330,7 +333,7 @@ impl<'a> Pass<'_, 'a> {
             kernels,
             &on_gpu.constants,
             x.tokens(),
-            self.start,
+            &self.stands,
             rows,
         )?;
         if self.targets.contains(&l) {

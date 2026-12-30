@@ -10,9 +10,10 @@ mod tests;
 
 use self::gpu::OnGpu;
 use super::attention::{Attention, AttentionWeights, Picked};
-use super::config::{Config, Feed, Layer, Over};
+use super::config::{AttentionSizes, Config, Feed, Layer, Over};
 use super::memory::{Remembered, Sequence};
 use super::model::{Handed, Handout, Model, norm};
+use crate::attention::at::Stands;
 use crate::drafting::{Drafts, Made};
 use crate::experts::Expert;
 use crate::experts::activation::Activation;
@@ -169,7 +170,10 @@ impl DraftSettings {
             confidence,
             stages: Config {
                 norm_eps: read.float("attention.layer_norm_rms_epsilon")?,
-                attention,
+                attention: AttentionSizes {
+                    in_turn: model.attention.in_turn,
+                    ..attention
+                },
                 layers: vec![layer; stages],
                 next: false,
                 ..model.clone()
@@ -442,6 +446,17 @@ impl<'a> Drafter<'a> {
         }
     }
 
+    /// Where the tokens of a block after those of `sequence` stand.
+    fn stands(&self, sequence: &Sequence) -> Stands {
+        let ratio = self.settings.stages.indexer.ratio;
+        Stands::of(
+            sequence.given(),
+            sequence.next(),
+            self.settings.drafts,
+            ratio,
+        )
+    }
+
     /// [`Drafter::draft_from`] in memory.
     fn draft_in_memory(
         &self,
@@ -452,7 +467,7 @@ impl<'a> Drafter<'a> {
         plan: &Payoff,
     ) -> Draft {
         let (w, config) = (&self.weights, &self.settings.stages);
-        let (dim, eps, start) = (config.dim, config.norm_eps, sequence.next());
+        let (dim, eps, stands) = (config.dim, config.norm_eps, self.stands(sequence));
         let mut x = model.embedded(&self.block(anchor));
         let (Handout::Host { rows, picks }, row) = (&*handed.out, handed.row) else {
             unreachable!("a model in memory hands out rows there");
@@ -464,7 +479,7 @@ impl<'a> Drafter<'a> {
                 rows: &mut layers[self.settings.targets[s]],
                 picks: &picks[s][row],
             };
-            stage.run(&mut x, start, picked, eps);
+            stage.run(&mut x, &stands, picked, eps);
         }
         let read = normed(&x, &w.norm, eps);
         let logits = model.head_logits(&read);
@@ -574,11 +589,11 @@ impl Correction<'_> {
 }
 
 impl Stage<'_> {
-    /// Runs the rows `x` of a block, which stand from `start` on, through the stage, over what the model `picked`.
-    fn run(&self, x: &mut [f32], start: Position, picked: Picked, eps: f32) {
+    /// Runs the rows `x` of a block, which stand as `stands` says, through the stage, over what the model `picked`.
+    fn run(&self, x: &mut [f32], stands: &Stands, picked: Picked, eps: f32) {
         let mut out = vec![0.0; x.len()];
         let read = normed(x, &self.before, eps);
-        self.attention.forward_over(&read, start, picked, &mut out);
+        self.attention.forward_over(&read, stands, picked, &mut out);
         add(x, &normed(&out, &self.after, eps));
         let read = normed(x, &self.feed_norm, eps);
         let ones = vec![1.0; x.len() / self.before.len()];

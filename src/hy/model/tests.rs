@@ -1,8 +1,10 @@
 use super::Model;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
-use crate::hy::fixture::{LOGITS, TINY};
+use crate::hy::config::Config;
+use crate::hy::fixture::{LOGITS, PICTURED, TINY};
 use crate::logits::{Logits, Needs};
+use crate::lookup::given::Given;
 use crate::tokens::{Position, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -18,9 +20,28 @@ static MODEL: LazyLock<Model<'static>> = LazyLock::new(|| {
     Model::load_among(files, None, config.clone(), places).unwrap()
 });
 
-/// The logits after each of `tokens`, fed in runs of `lengths` tokens, the last of them again until none are left.
+/// The same, whose n-grams know the token of a picture.
+static SHOWN: LazyLock<Model<'static>> = LazyLock::new(|| {
+    let (files, config) = &*TINY;
+    let places = Places::new(&[], Settings::default()).unwrap();
+    let picture = Some(PICTURED.picture);
+    let config = Config {
+        picture,
+        ..config.clone()
+    };
+    Model::load_among(files, None, config, places).unwrap()
+});
+
+/// The logits of the model without pictures after each of `tokens`, fed as [`each_of`] does.
 fn each(tokens: &[TokenId], lengths: &[usize]) -> Vec<f32> {
-    let mut sequence = MODEL.sequence();
+    each_of(&MODEL, (tokens, Given::default()), lengths)
+}
+
+/// The logits of `model` after each of `tokens`, some of which enter as rows `given`, fed in runs of `lengths` tokens, the
+/// last of them again until none are left.
+fn each_of(model: &Model, (tokens, given): (&[TokenId], Given), lengths: &[usize]) -> Vec<f32> {
+    let mut sequence = model.sequence();
+    sequence.give(given);
     let mut logits = Vec::new();
     let mut rest = tokens;
     let last = *lengths.last().unwrap();
@@ -29,7 +50,7 @@ fn each(tokens: &[TokenId], lengths: &[usize]) -> Vec<f32> {
             break;
         }
         let (run, after) = rest.split_at(length.min(rest.len()));
-        let each = MODEL.forward_each(run, &mut sequence, Needs::All).unwrap();
+        let each = model.forward_each(run, &mut sequence, Needs::All).unwrap();
         logits.extend(each.into_iter().flat_map(Logits::into_all));
         rest = after;
     }
@@ -53,6 +74,15 @@ fn logits_match_the_reference() {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// A picture's rows, which begin and end within groups, and the tokens after it give the logits that Transformers
+    /// gives, however they are split into passes.
+    #[test]
+    fn a_picture_gives_the_logits_of_the_reference(lengths in vec(1_usize..40, 1..5)) {
+        let shown = &*PICTURED;
+        let got = each_of(&SHOWN, (&shown.tokens, shown.given.clone()), &lengths);
+        assert_close(&got, &shown.logits, TOLERANCE, &format!("in runs of {lengths:?}"));
+    }
 
     /// Tokens give the same logits however they are split into passes.
     #[test]

@@ -1,9 +1,10 @@
 //! The tiny model of `testdata/generate.py` and its drafter, and what their references made of them.
 
 use super::config::Config;
+use crate::lookup::given::{Breaks, Given, Grid};
 use crate::model_files::ModelFiles;
 use crate::tensors::Tensors;
-use crate::tokens::TokenId;
+use crate::tokens::{Position, TokenId};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -17,21 +18,55 @@ pub static TINY: LazyLock<(ModelFiles, Config)> = LazyLock::new(|| {
 /// The tokens that Transformers read, and the logits it gave after each, one token's after another's.
 pub static LOGITS: LazyLock<(Vec<TokenId>, Vec<f32>)> = LazyLock::new(|| {
     let files = open("logits.gguf");
-    let tensors = Tensors::new(&files);
-    let shape = |name| {
-        let dims = files.tensor(name).unwrap().shape.dims().iter();
-        dims.map(|&n| usize::try_from(n).unwrap())
-            .collect::<Vec<_>>()
-    };
-    let ids = tensors.integers("tokens", &shape("tokens")).unwrap();
-    let ids = ids
-        .into_iter()
-        .map(|id| TokenId(u32::try_from(id).unwrap()));
-    (
-        ids.collect(),
-        tensors.floats("logits", &shape("logits")).unwrap(),
-    )
+    (tokens(&files), floats(&files, "logits"))
 });
+
+/// What Transformers made of the same tokens with a picture among them.
+pub struct Pictured {
+    pub tokens: Vec<TokenId>,
+    /// The token of its rows, and what they enter as.
+    pub picture: TokenId,
+    pub given: Given,
+    pub logits: Vec<f32>,
+}
+
+pub static PICTURED: LazyLock<Pictured> = LazyLock::new(|| {
+    let files = open("pictured.gguf");
+    let (tokens, picture) = (tokens(&files), TokenId(1));
+    let start = tokens.iter().position(|&token| token == picture).unwrap();
+    let grid = Grid {
+        rows: 3,
+        columns: 5,
+        breaks: Breaks::None,
+    };
+    let mut given = Given::default();
+    let at = [start, start + grid.tokens()].map(Position::after);
+    given.give_in(grid, at[0]..at[1], floats(&files, "rows").into());
+    Pictured {
+        tokens,
+        picture,
+        given,
+        logits: floats(&files, "logits"),
+    }
+});
+
+/// The tokens that `files` hold.
+fn tokens(files: &ModelFiles) -> Vec<TokenId> {
+    let ids = Tensors::new(files).integers("tokens", &shape(files, "tokens"));
+    let ids = ids.unwrap().into_iter();
+    ids.map(|id| TokenId(u32::try_from(id).unwrap())).collect()
+}
+
+/// The values of the tensor `name` of `files`.
+fn floats(files: &ModelFiles, name: &str) -> Vec<f32> {
+    let tensors = Tensors::new(files);
+    tensors.floats(name, &shape(files, name)).unwrap()
+}
+
+fn shape(files: &ModelFiles, name: &str) -> Vec<usize> {
+    let dims = files.tensor(name).unwrap().shape.dims().iter();
+    dims.map(|&n| usize::try_from(n).unwrap()).collect()
+}
 
 /// The drafter's file.
 pub static DRAFTER: LazyLock<ModelFiles> = LazyLock::new(|| open("dfly.gguf"));

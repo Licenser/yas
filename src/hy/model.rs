@@ -10,6 +10,7 @@ use super::attention::Attention;
 use super::config::Config;
 use super::load::Reader;
 use super::memory::{self, LayerRows, Remembered, Saved, Sequence};
+use crate::attention::at::Stands;
 use crate::engram::{self, Engram};
 use crate::experts::placement::{Cut, plan_weights};
 use crate::experts::places::{Held, Lending, Places};
@@ -246,12 +247,12 @@ impl<'a> Layer<'a> {
             .chain(self.feed.weights_mut())
     }
 
-    /// Runs the tokens of `streams`, which stand from `start` on, as far as `reach` says; gives the keys that each attended
+    /// Runs the tokens of `streams`, which stand as `stands` says, as far as `reach` says; gives the keys that each attended
     /// over where the layer picks them.
     fn forward(
         &self,
         streams: &mut [f32],
-        (hashes, start): (&Hashes, Position),
+        (hashes, stands): (&Hashes, &Stands),
         rows: &mut LayerRows,
         reach: Reach,
         eps: f32,
@@ -262,7 +263,7 @@ impl<'a> Layer<'a> {
         }
         let mut picks = Vec::new();
         (self.around_attention).apply(streams, eps, |x, out| {
-            picks = self.attention.forward(x, start, rows, out);
+            picks = self.attention.forward(x, stands, rows, out);
             Ok(())
         })?;
         if reach.experts > 0 {
@@ -298,8 +299,10 @@ impl<'a> Model<'a> {
         let read = &Settings::new(files.metadata(), super::config::ARCHITECTURE, &[]);
         let engrams = config.layers.iter().filter(|layer| layer.engram).count();
         let tables = engram::load::hash_tables(read, &config.engram, engrams, embedding.rows())?;
-        // TODO: name the token of a picture here too, once the model is shown some.
-        let silent = vec![config.engram.pad];
+        let silent = [config.engram.pad]
+            .into_iter()
+            .chain(config.picture)
+            .collect();
         let ngrams = engram::load::ngram_hash(tables, &config.engram, None, silent);
         let reader = Reader {
             tensors,
@@ -640,6 +643,12 @@ impl<'a> Model<'a> {
     ) -> Result<(Vec<f32>, AttendedOver), GpuError> {
         sequence.begin(None, tokens, rows == Rows::Each)?;
         let start = sequence.next();
+        let stands = Stands::of(
+            sequence.given(),
+            start,
+            tokens.len(),
+            self.config.indexer.ratio,
+        );
         let hashes = (self.ngrams).hash(tokens, &mut sequence.parts_mut().lookback);
         let x = lookup::embeddings(&self.embedding.matrix(), sequence.entering(tokens));
         let copies = self.config.hyper.copies;
@@ -652,8 +661,14 @@ impl<'a> Model<'a> {
         for ((l, layer), reach) in self.layers.iter().enumerate().zip(reaches) {
             let rows = &mut sequence.parts_mut().layers[l];
             let eps = self.config.norm_eps;
-            let taken =
-                layer.forward(&mut streams, (&hashes, start), rows, reach, eps, &mut held)?;
+            let taken = layer.forward(
+                &mut streams,
+                (&hashes, &stands),
+                rows,
+                reach,
+                eps,
+                &mut held,
+            )?;
             if targets.contains(&l) {
                 picks.push(taken);
             }

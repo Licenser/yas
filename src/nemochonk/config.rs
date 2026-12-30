@@ -7,11 +7,11 @@ use crate::attention::kept::{Form, KeepsRows, KeptHeads, KeptRows, Precision};
 use crate::attention::{GROUP_DIM, Heads};
 use crate::delta::{DeltaRules, DeltaSizes, OutputGate};
 use crate::gpu::Bytes;
-use crate::model_files::{Metadata, Value};
+use crate::model_files::Metadata;
 use crate::rows::{Biased, Score};
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;
-use crate::tokens::{LineEnds, PictureTokens, TokenId};
+use crate::tokens::{LineEnds, PictureTokens};
 
 /// The `general.architecture` of Mistral 5's GGUFs, which prefixes its settings.
 pub const ARCHITECTURE: &str = "nemochonk";
@@ -199,12 +199,7 @@ impl KeepsRows for Config {
 
 /// The tokens of a picture, by their names in the vocabulary that `metadata` holds.
 fn picture(metadata: &Metadata) -> Option<PictureTokens> {
-    let texts = metadata.array("tokenizer.ggml.tokens").ok()?;
-    let named = |name: &str| {
-        let is_named = |text: &Value| matches!(text, Value::String(text) if text == name);
-        let id = texts.iter().position(is_named)?;
-        u32::try_from(id).ok().map(TokenId)
-    };
+    let named = |name| metadata.token_of(name);
     let ends = LineEnds {
         line: named("[IMG_BREAK]")?,
         picture: named("[IMG_END]")?,

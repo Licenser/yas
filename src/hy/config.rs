@@ -3,16 +3,23 @@
 #[cfg(test)]
 mod tests;
 
+use crate::attention::at::InTurn;
 use crate::engram::{self, EngramSizes};
 use crate::gated_streams::GateSizes;
 use crate::model_files::Metadata;
 use crate::rows::{Biased, Score};
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;
-use crate::tokens::TokenCount;
+use crate::tokens::{TokenCount, TokenId};
 
 /// The `general.architecture` of Hy4.1 Flash's GGUFs, which prefixes its settings.
 pub const ARCHITECTURE: &str = "hy_v4_flash";
+
+/// The setting that tells which pairs of a head turn by a picture's time, rows and columns.
+const SECTIONS: &str = "rope.dimension_sections";
+
+/// The text of the token that stands for each row of a picture.
+const PICTURE: &str = "<｜hy_image▁pad:opensource｜>";
 
 /// The shape and settings of a Hy4.1 Flash model.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +43,8 @@ pub struct Config {
     /// GPU memory that a token's product takes beside its input and output with the widest matrix of the file's layers
     /// in STQ or EXL3 but the experts', 0 without one.
     pub dense_in_tiles: usize,
+    /// The token of each row of a picture, where the vocabulary has it and the file tells how heads turn by one.
+    pub picture: Option<TokenId>,
 }
 
 /// The attention of a layer's heads over the row that they share for each token: a latent and a turned part.
@@ -51,6 +60,8 @@ pub struct AttentionSizes {
     pub query: usize,
     /// Width of a head's output.
     pub output: usize,
+    /// Which pairs of the turned values turn by a picture's rows and columns.
+    pub in_turn: InTurn,
 }
 
 /// The indexer that picks the rows a token attends over once there are many.
@@ -179,6 +190,7 @@ impl Config {
             dense_in_tiles: 0,
             layers,
             next,
+            picture: (metadata.token_of(PICTURE)).filter(|_| read.has(SECTIONS)),
         })
     }
 }
@@ -201,6 +213,7 @@ pub(super) fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> 
         turned: read.size("rope.dimension_count")?,
         query: read.size("attention.key_length_mla")?,
         output: read.size("attention.value_length_mla")?,
+        in_turn: InTurn(0),
     };
     read.check(
         "rope.dimension_count",
@@ -213,7 +226,12 @@ pub(super) fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> 
     read.honoured("attention.value_length", Settings::size, |value| {
         value == sizes.latent
     })?;
-    Ok(sizes)
+    let Some(sections) = read.optional(SECTIONS, Settings::sizes)? else {
+        return Ok(sizes);
+    };
+    let in_turn = InTurn::of(&sections, sizes.turned / 2);
+    let in_turn = in_turn.ok_or_else(|| read.invalid(SECTIONS, "is unsupported"))?;
+    Ok(AttentionSizes { in_turn, ..sizes })
 }
 
 fn indexer(read: &Settings) -> Result<IndexerSizes, ConfigError> {

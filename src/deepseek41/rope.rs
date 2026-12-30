@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::attention::at::InTurn;
 use crate::deepseek41::config::Yarn;
 use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::tokens::Position;
@@ -64,12 +65,22 @@ impl Rope {
     /// The rotation at `position`.
     #[must_use]
     pub fn at(&self, position: Position) -> Rotation {
+        self.among([position.0; 3], InTurn(0))
+    }
+
+    /// The rotation of a token at the time, the row and the column of `place`, by which the pairs turn as `in_turn` says.
+    #[must_use]
+    pub fn among(&self, place: [u32; 3], InTurn(in_turn): InTurn) -> Rotation {
         #[expect(
             clippy::cast_precision_loss,
             reason = "the reference multiplies in f32"
         )]
-        let p = position.0 as f32;
-        let (sin, cos) = self.freqs.iter().map(|freq| (p * freq).sin_cos()).unzip();
+        let place = place.map(|at| at as f32);
+        let turned = |(pair, freq): (usize, &f32)| {
+            let side = if pair < in_turn { pair % 3 } else { 0 };
+            (place[side] * freq).sin_cos()
+        };
+        let (sin, cos) = self.freqs.iter().enumerate().map(turned).unzip();
         Rotation { cos, sin }
     }
 }
