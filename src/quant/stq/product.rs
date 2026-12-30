@@ -2,7 +2,7 @@
 
 use super::{CODEBOOKS, Rate, SIDE, SUMMED, TURNED, UNITS, tile, units};
 #[cfg(target_arch = "x86_64")]
-use super::{avx2, avx512};
+use super::{avx2, avx512, sse41};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
@@ -95,6 +95,10 @@ pub(super) fn rounding_in(on: Runnable) -> Option<Rounding> {
         InstructionSet::Portable => rounded,
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            X86::Sse41 => |run, values| {
+                // SAFETY: the CPU has SSE4.1.
+                unsafe { sse41::rounded(run, values) }
+            },
             X86::Avx2 => |run, values| {
                 // SAFETY: the CPU has AVX2.
                 unsafe { avx2::rounded(run, values) }
@@ -103,8 +107,7 @@ pub(super) fn rounding_in(on: Runnable) -> Option<Rounding> {
                 // SAFETY: the CPU has AVX-512.
                 unsafe { avx512::rounded(run, values) }
             },
-            // TODO: compile it for SSE4.1.
-            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
         },
     })
 }
@@ -209,10 +212,10 @@ pub(super) fn kernels(on: Runnable) -> &'static [(Windows, Kernel)] {
         InstructionSet::Portable => &[(Windows::One, portable)],
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            X86::Sse41 => &sse41::KERNELS,
             X86::Avx2 => &avx2::KERNELS,
             // TODO: sum the products of words in one step in vectors of 32 bytes.
-            // TODO: compile it for SSE4.1.
-            X86::Sse41 | X86::AvxVnni | X86::Avx512Vbmi => &[],
+            X86::AvxVnni | X86::Avx512Vbmi => &[],
             X86::Avx512 => &avx512::PLAIN,
             X86::Avx512Vnni => &avx512::VNNI,
         },

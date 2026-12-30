@@ -13,7 +13,7 @@ use std::arch::x86_64::{
 };
 
 /// Groups of 16 windows in a tile, each those of a row of the upper half and of the row eight below it.
-const GROUPS: usize = SIDE / 2;
+pub(in crate::quant::stq) const GROUPS: usize = SIDE / 2;
 
 /// The window of its group at each even place of a vector, the row's before the lower row's. The odd places hold the
 /// windows eight further on.
@@ -26,16 +26,16 @@ type Vectors<T> = [[T; 2 * GROUPS]; ACROSS];
 /// and 16 for its others.
 /// Its vectors come first and from a cache line on, so that none crosses one.
 #[repr(C, align(64))]
-struct Windows {
+pub(in crate::quant::stq) struct Windows {
     /// The two bytes at which each window begins, and the third above an empty byte.
-    begins: [[[u8; 32]; 2]; GROUPS],
-    ends: [[[u8; 32]; 2]; GROUPS],
+    pub(in crate::quant::stq) begins: [[[u8; 32]; 2]; GROUPS],
+    pub(in crate::quant::stq) ends: [[[u8; 32]; 2]; GROUPS],
     /// What moves each window to the top of its first two bytes: two to the power of the bits before it.
-    lifts: [[u16; 16]; GROUPS],
+    pub(in crate::quant::stq) lifts: [[u16; 16]; GROUPS],
     /// The byte that they start at; the first group's are the tile's last four and its first twelve.
-    starts: [[usize; 2]; GROUPS],
+    pub(in crate::quant::stq) starts: [[usize; 2]; GROUPS],
     /// Whether 16 bytes hold a whole group's.
-    whole: bool,
+    pub(in crate::quant::stq) whole: bool,
 }
 
 impl Windows {
@@ -95,7 +95,7 @@ impl Windows {
 }
 
 /// The windows of each rate, from the fewest words on.
-static WINDOWS: [Windows; CODEBOOKS.len()] = {
+pub(in crate::quant::stq) static WINDOWS: [Windows; CODEBOOKS.len()] = {
     let mut windows = [const { Windows::of(Rate::FEWEST as usize) }; CODEBOOKS.len()];
     let mut rate = 1;
     while rate < CODEBOOKS.len() {

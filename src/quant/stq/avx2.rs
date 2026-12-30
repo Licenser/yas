@@ -1,7 +1,7 @@
 //! The products in AVX2 vectors, in two forms.
 
 mod eight;
-mod sixteen;
+pub(super) mod sixteen;
 
 use super::product::{Kernel, LARGEST, Windows, inverse};
 use super::{SIDE, TURNED};

@@ -15,6 +15,8 @@
 mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
+#[cfg(target_arch = "x86_64")]
+mod sse41;
 #[cfg(test)]
 mod tests;
 
@@ -280,6 +282,14 @@ impl Kernels {
             },
             #[cfg(target_arch = "x86_64")]
             InstructionSet::X86(set) => match set {
+                X86::Sse41 => Self {
+                    // SAFETY: the CPU has SSE4.1.
+                    row: |run, scales, blocks| unsafe { sse41::write_row(run, scales, blocks) },
+                    // SAFETY: as above.
+                    columns: |runs, scales, out, width| unsafe {
+                        sse41::write_columns(runs, scales, out, width);
+                    },
+                },
                 X86::Avx2 => Self {
                     // SAFETY: the CPU has AVX2.
                     row: |run, scales, blocks| unsafe { avx2::write_row(run, scales, blocks) },
@@ -296,8 +306,7 @@ impl Kernels {
                         avx512::write_columns(runs, scales, out, width);
                     },
                 },
-                // TODO: compile it for SSE4.1.
-                X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+                X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
             },
         })
     }
