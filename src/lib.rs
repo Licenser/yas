@@ -31,6 +31,7 @@ pub mod gpu;
 pub mod grammar;
 pub mod gui;
 mod host;
+pub mod hy;
 pub mod index;
 pub mod installed;
 mod instructions;

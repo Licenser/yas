@@ -148,6 +148,14 @@ fn split(tokenizer: &Tokenizer, text: &str) -> Vec<String> {
     splits.iter().map(of).collect()
 }
 
+/// Hy4.1 splits as DeepSeek does: numbers in threes from their start, and scripts without spaces as runs of their own.
+#[test]
+fn hy_splits_numbers_from_their_start() {
+    let hy = named("hy_v4", |_| {});
+    let pieces = ["In", " ", "202", "6", "年に说", " don", "'t", "!\n"];
+    assert_eq!(split(&hy, &pieces.concat()), pieces);
+}
+
 /// GLM splits a number in threes from its start, an accent written apart from its letter, and what an
 /// apostrophe shortens, and keeps line ends with the marks in front of them.
 #[test]

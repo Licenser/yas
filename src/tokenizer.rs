@@ -12,7 +12,8 @@ use tokenizers::pre_tokenizers::PreTokenizerWrapper;
 use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 
-/// The splits DeepSeek-V4.1's `tokenizer.json` makes before BPE, which GGUF names `joyai-llm`.
+/// The splits that the `tokenizer.json` of DeepSeek-V4.1 and of Hy4.1 Flash make before BPE, which GGUF names
+/// `joyai-llm` and `hy_v4`.
 const JOYAI_LLM: [&str; 3] = [
     r"\p{N}{1,3}",
     "[一-龥぀-ゟ゠-ヿ]+",
@@ -55,7 +56,7 @@ impl Before {
             whole: false,
         };
         Some(match name {
-            "joyai-llm" => splits(&JOYAI_LLM),
+            "joyai-llm" | "hy_v4" => splits(&JOYAI_LLM),
             "qwen4" => splits(&QWEN),
             "qwen35" => Self {
                 composes: true,
