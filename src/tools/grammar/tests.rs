@@ -64,7 +64,7 @@ fn answer(syntax: Syntax, calls: &[(&str, Value)]) -> String {
             Syntax::Mistral => {
                 format!("[TOOL_CALLS]{name}[ARGS]{}", Value::from(arguments.clone()))
             }
-            Syntax::Glm => {
+            Syntax::Glm | Syntax::Hy => {
                 let arguments = arguments.iter().map(|(key, value)| {
                     let value = bare(value);
                     format!("<arg_key>{key}</arg_key><arg_value>{value}</arg_value>")
@@ -81,6 +81,7 @@ fn answer(syntax: Syntax, calls: &[(&str, Value)]) -> String {
         Syntax::Qwen => calls.join("\n"),
         Syntax::DeepSeek => format!("<｜DSML｜ calls>\n{}\n</｜DSML｜ calls>", calls.join("\n")),
         Syntax::Mistral | Syntax::Glm => calls.concat(),
+        Syntax::Hy => format!("<tool_calls>{}</tool_calls>", calls.concat()),
     }
 }
 
@@ -206,7 +207,7 @@ fn what_a_syntax_cannot_enforce_is_refused_by_name() {
         (pattern.clone(), "`pattern`"),
     ] {
         let tools = [tool("f", &parameters, true)];
-        for syntax in [Syntax::Qwen, Syntax::DeepSeek, Syntax::Glm] {
+        for syntax in [Syntax::Qwen, Syntax::DeepSeek, Syntax::Glm, Syntax::Hy] {
             let refused = calling(syntax, &tools, false);
             if syntax == Syntax::DeepSeek && name == "`pattern`" {
                 continue;

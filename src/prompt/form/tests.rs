@@ -194,6 +194,61 @@ fn a_template_that_refuses_one_setting_is_probed_by_the_other() {
     assert_eq!(read.1.ends, [tokenizer.eos()]);
 }
 
+/// The marks of a vocabulary may end in a suffix of its own, as Hy4.1's do: an answer shows them without, and the calls
+/// and the reasoning are found by them.
+#[test]
+fn marks_are_read_without_the_suffix_of_their_vocabulary() {
+    let template = "{%- for m in messages -%}\
+        {%- if m.role == 'assistant' -%}\
+        {{- '<bot:own><think:own>' + (m.reasoning_content or '') + '</think:own>' + (m.content or '') -}}\
+        {%- if m.tool_calls -%}{{- '<tool_calls:own>' -}}\
+        {%- for call in m.tool_calls -%}{{- '<tool_call:own>' + call.function.name -}}\
+        {%- for key, value in call.function.arguments.items() -%}\
+        {{- '<arg_key:own>' + key + '</arg_key:own><arg_value:own>' + value + '</arg_value:own>' -}}\
+        {%- endfor -%}{{- '</tool_call:own>' -}}{%- endfor -%}\
+        {{- '</tool_calls:own>' -}}{%- endif -%}{{- '<end:own>' -}}\
+        {%- else -%}{{- '<user:own>' + m.content -}}{%- endif -%}\
+        {%- endfor -%}\
+        {%- if add_generation_prompt -%}{{- '<bot:own><think:own>' -}}{%- endif -%}";
+    let names = ["think", "tool_calls", "tool_call", "arg_key", "arg_value"];
+    let marks = names
+        .iter()
+        .flat_map(|name| ["", "/"].map(|end| format!("<{end}{name}:own>")));
+    let turns = ["bot", "user", "end"].map(|name| format!("<{name}:own>"));
+    let mut tokens = VOCABULARY.tokens.clone();
+    let first = u32::try_from(tokens.len()).unwrap();
+    tokens.extend(marks.chain(turns));
+    let types = |i: usize| Value::I32(VOCABULARY.types.get(i).copied().unwrap_or(3));
+    let vocabulary = metadata(|pairs| {
+        for (key, value) in pairs {
+            match *key {
+                "tokenizer.ggml.tokens" => *value = strings(&tokens),
+                "tokenizer.ggml.token_type" => {
+                    *value = Value::Array((0..tokens.len()).map(types).collect());
+                }
+                _ => {}
+            }
+        }
+    });
+    let tokenizer = Arc::new(Tokenizer::from_metadata(&vocabulary).unwrap());
+    let read = form(template, &tokenizer);
+    let shown = super::shown(
+        "<bot:own><think:own>a</think:own><tool_calls:own>",
+        &tokenizer,
+    );
+    assert_eq!(shown.unwrap(), "<think>a</think><tool_calls>");
+    assert_eq!(read.1.calls(), Some(Syntax::Hy));
+    let marks = Marks {
+        open: TokenId(first),
+        close: TokenId(first + 1),
+    };
+    assert_eq!(read.1.reasoning(), Some(marks));
+    assert_eq!(read.1.opening, [TokenId(first + 10)]);
+    assert_eq!(read.1.ends, [tokenizer.eos(), TokenId(first + 12)]);
+    let start = started(&read, &tokenizer, &[asks("Hi")], Thinking::On);
+    assert_eq!(start, Stage::Reasoning);
+}
+
 /// A model may have marks of its own, open its reasoning itself, and end an answer with what
 /// opens the next turn.
 #[test]

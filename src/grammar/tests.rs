@@ -1,11 +1,13 @@
 use super::fixture::{END, WORDS, wandered, written};
-use super::{Grammar, GrammarError, literal, value_of};
-use crate::tokenizer::fixture::TOKENIZER;
+use super::{Grammar, GrammarError, Vocabulary, literal, value_of};
+use crate::tokenizer::Tokenizer;
+use crate::tokenizer::fixture::{TOKENIZER, VOCABULARY, metadata, strings};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::subsequence;
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
 /// The grammar of one value of `schema`.
 fn of(schema: &Value) -> Result<Grammar, GrammarError> {
@@ -122,6 +124,27 @@ fn the_tokens_that_must_follow_are_told() {
             .forced(),
         []
     );
+}
+
+/// A mark that must follow is the token the vocabulary has for it, also where that is written with a suffix.
+#[test]
+fn a_mark_that_must_follow_is_its_own_token() {
+    let (open, close) = (TokenId(738), TokenId(739));
+    for suffix in ["", ":own"] {
+        let mut tokens = VOCABULARY.tokens.clone();
+        tokens[open.0 as usize] = format!("<tool_call{suffix}>");
+        tokens[close.0 as usize] = format!("</tool_call{suffix}>");
+        let vocabulary = metadata(|pairs| {
+            let named = |pair: &&mut (&str, _)| pair.0 == "tokenizer.ggml.tokens";
+            pairs.iter_mut().find(named).unwrap().1 = strings(&tokens);
+        });
+        let tokenizer = Tokenizer::from_metadata(&vocabulary).unwrap();
+        let words = Vocabulary::new(Arc::new(tokenizer), &[END]).unwrap();
+        let source = r#"start: "<tool_call>the house</tool_call>""#;
+        let forced = words.grammar(source.to_owned()).unwrap().forced();
+        assert_eq!((forced[0], forced.last()), (open, Some(&close)), "{suffix}");
+        assert!(forced.len() > 2);
+    }
 }
 
 /// Of tokens that would come one after another those in front of the first that is not allowed may follow, and

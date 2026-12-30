@@ -89,6 +89,14 @@ fn glm(answer: &str) -> Vec<Part> {
     read(Syntax::Glm, &TOOLS, [answer])
 }
 
+fn hy(answer: &str) -> Vec<Part> {
+    read(Syntax::Hy, &TOOLS, [answer])
+}
+
+const HY_TWO: &str = "I'll read both files at once.<tool_calls><tool_call>read_file<arg_key>path</arg_key>\
+    <arg_value>a.txt</arg_value><arg_key>limit</arg_key><arg_value>20</arg_value></tool_call>\
+    <tool_call>read_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call></tool_calls>";
+
 const GLM_TWO: &str = "I'll read both files at once.<tool_call>read_file<arg_key>path</arg_key>\
 <arg_value>a.txt</arg_value><arg_key>limit</arg_key><arg_value>20</arg_value></tool_call>\
 <tool_call>read_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>";
@@ -181,6 +189,26 @@ fn glms_calls_are_read_as_it_writes_them() {
     assert_eq!(glm(&write), [call("write_file", &written)]);
     let bare = "<tool_call>now</tool_call>";
     assert_eq!(glm(bare), [call("now", &json!({}))]);
+}
+
+/// Hy4.1's block holds one or more calls, a call without arguments in front of one with some too, and
+/// is text where it holds none or something else.
+#[test]
+fn hys_calls_are_read_as_it_writes_them() {
+    let two = [
+        text("I'll read both files at once."),
+        call("read_file", &json!({"path": "a.txt", "limit": 20})),
+        call("read_file", &json!({"path": "b.txt"})),
+    ];
+    assert_eq!(hy(HY_TWO), two);
+    assert_eq!(hy(&HY_TWO.replace("><", ">\n<")), two);
+    let mixed = "<tool_calls><tool_call>now</tool_call><tool_call>read_file<arg_key>path</arg_key>\
+                 <arg_value></tool_calls></arg_value></tool_call></tool_calls>";
+    let read = call("read_file", &json!({"path": "</tool_calls>"}));
+    assert_eq!(hy(mixed), [call("now", &json!({})), read]);
+    for none in ["<tool_calls></tool_calls>", "<tool_calls>now</tool_calls>"] {
+        assert_eq!(hy(none), [text(none)]);
+    }
 }
 
 /// V4 writes the tags without the space and names the block `tool_calls`.
@@ -434,6 +462,21 @@ fn answer(syntax: Syntax) -> impl Strategy<Value = String> {
             " ",
             "é",
         ],
+        Syntax::Hy => &[
+            HY_TWO,
+            "<tool_calls>",
+            "</tool_calls>",
+            "<tool_call>",
+            "</tool_call>",
+            "now",
+            "<tool_c",
+            "<arg_key>",
+            "</arg_key>",
+            "<arg_value>",
+            "</arg_value>",
+            "\n",
+            "é",
+        ],
         Syntax::Mistral => &[
             MISTRAL_TWO,
             "[TOOL_CALLS]",
@@ -458,6 +501,7 @@ fn written() -> impl Strategy<Value = (Syntax, String)> {
         answer(Syntax::DeepSeek).prop_map(|answer| (Syntax::DeepSeek, answer)),
         answer(Syntax::Mistral).prop_map(|answer| (Syntax::Mistral, answer)),
         answer(Syntax::Glm).prop_map(|answer| (Syntax::Glm, answer)),
+        answer(Syntax::Hy).prop_map(|answer| (Syntax::Hy, answer)),
     ]
 }
 
@@ -493,6 +537,17 @@ proptest! {
     fn glms_template_and_the_reader_agree(call in function_call()) {
         let parts = read(Syntax::Glm, &[declaring(&call)], [as_glm_writes(&call).as_str()]);
         prop_assert_eq!(parts, [Part::Call(call)]);
+    }
+
+    /// What Hy4.1's chat template writes for calls reads as those calls, given their tools.
+    #[test]
+    fn hys_template_and_the_reader_agree(calls in vec(function_call(), 1..4)) {
+        let written: String = calls.iter().map(as_glm_writes).collect();
+        // Of tools with one name, the first declares what its calls take.
+        prop_assume!(calls.iter().enumerate().all(|(i, call)| calls[..i].iter().all(|c| c.name != call.name)));
+        let tools: Vec<Tool> = calls.iter().map(declaring).collect();
+        let parts = read(Syntax::Hy, &tools, [format!("<tool_calls>{written}</tool_calls>").as_str()]);
+        prop_assert_eq!(parts, calls.into_iter().map(Part::Call).collect::<Vec<_>>());
     }
 
     /// What Mistral 5's chat template writes for calls reads as those calls.

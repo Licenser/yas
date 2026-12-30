@@ -118,6 +118,30 @@ fn templates_see_the_name_of_a_messages_author() {
     assert_eq!(prompt.unwrap(), "ada nobody ");
 }
 
+/// A template that takes `no_think` as an effort, and refuses all but it and `high`, as Hy4.1's does.
+const EFFORTS: &str = "{% set effort = reasoning_effort | default('high') %}\
+    {% if effort not in ['no_think', 'high'] %}{{ raise_exception('refused') }}{% endif %}{{ effort }}";
+
+/// Thinking is turned off by the effort of that name where the template has one, whichever effort is asked for.
+#[test]
+fn no_think_is_an_effort_of_some_templates() {
+    let messages = [Message::User {
+        name: None,
+        content: Content::Text("hi".into()),
+    }];
+    let template = ChatTemplate::new(EFFORTS.to_owned(), BOS, EOS).unwrap();
+    for (thinking, effort, written) in [
+        (None, None, "high"),
+        (Some(Thinking::On), Some(ReasoningEffort::Low), "high"),
+        (Some(Thinking::Off), None, "no_think"),
+    ] {
+        let reasoning = Reasoning { thinking, effort };
+        let prompt = template.render(&messages, &[], true, reasoning);
+        assert_eq!(prompt.unwrap(), written, "{thinking:?}, {effort:?}");
+    }
+    assert_eq!(template.levels(), []);
+}
+
 /// A template can tell an effort from none asked for, where `DeepSeek`'s takes its own default.
 #[test]
 fn templates_see_the_effort_that_is_asked_for() {
@@ -233,6 +257,7 @@ fn a_template_tells_what_it_does_by_itself() {
         (DEEPSEEK, high),
         (QWEN4, high),
         (MISTRAL5, high),
+        (EFFORTS, high),
         (&switched("true"), high),
         (&switched("false"), none),
         ("{{ reasoning_effort | default('high') }}", high),
@@ -261,6 +286,7 @@ fn a_template_that_ignores_the_switch_cannot_turn_thinking_off() {
         (DEEPSEEK, true),
         (QWEN4, true),
         (MISTRAL5, false),
+        (EFFORTS, true),
         ("{{ reasoning_effort | default('high') }}", false),
         ("{{ messages[0].content }}", false),
     ] {

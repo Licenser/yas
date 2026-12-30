@@ -3,6 +3,7 @@
 use crate::model_files::{Metadata, MetadataError, Value};
 use crate::tokens::{TokenCount, TokenId};
 use crate::tools::Syntax;
+use std::borrow::Cow;
 use tokenizers::AddedToken;
 use tokenizers::SplitDelimiterBehavior;
 use tokenizers::decoders::byte_level::ByteLevel;
@@ -124,6 +125,8 @@ pub struct Tokenizer {
     ends: Vec<TokenId>,
     /// Whether each token is a control token, by its id.
     control: Vec<bool>,
+    /// The marks whose tokens the vocabulary writes with a suffix, each with its token.
+    suffixed: Vec<(&'static str, String)>,
 }
 
 impl Tokenizer {
@@ -202,8 +205,10 @@ impl Tokenizer {
         let mut offsets = Vec::with_capacity(tokens.len() + 1);
         offsets.push(0);
         for (&token, &kind) in tokens.iter().zip(&types) {
-            if kind != CONTROL {
-                push_bytes(&mut text, token, &alphabet);
+            match kind {
+                CONTROL => {}
+                USER_DEFINED => push_bytes(&mut text, mark(token).unwrap_or(token), &alphabet),
+                _ => push_bytes(&mut text, token, &alphabet),
             }
             offsets.push(text.len());
         }
@@ -228,6 +233,7 @@ impl Tokenizer {
             eos,
             ends,
             control,
+            suffixed: suffixed(&tokens, &types),
             encoder,
             text,
             offsets,
@@ -245,6 +251,21 @@ impl Tokenizer {
             .encode_fast(text, false)
             .map_err(TokenizerError::Library)?;
         Ok(encoding.get_ids().iter().copied().map(TokenId).collect())
+    }
+
+    /// The tokens of `text` as an answer shows it, each mark in it read as the token the vocabulary has for it.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerError::Library`] if the BPE model cannot encode the text.
+    pub fn encode_shown(&self, text: &str) -> Result<Vec<TokenId>, TokenizerError> {
+        let mut text = Cow::Borrowed(text);
+        for (mark, token) in &self.suffixed {
+            if text.contains(mark) {
+                text = Cow::Owned(text.replace(mark, token));
+            }
+        }
+        self.encode(&text)
     }
 
     /// A decoder for one stream of generated tokens.
@@ -310,6 +331,29 @@ impl Tokenizer {
     }
 }
 
+/// The mark of an answer's reasoning or calls that `token` is, without the suffix that its vocabulary may give it, as
+/// in `<think:opensource>`; none for other tokens.
+fn mark(token: &str) -> Option<&'static str> {
+    let calls = Syntax::ALL.iter().flat_map(|syntax| syntax.marks());
+    let mut marks = calls.chain(REASONING.iter().flatten()).copied();
+    let named = token
+        .strip_suffix('>')
+        .and_then(|open| open.split_once(':'));
+    marks.find(|mark| {
+        let suffixed = named.is_some_and(|(name, _)| mark.strip_suffix('>') == Some(name));
+        *mark == token || suffixed
+    })
+}
+
+/// The marks that `tokens` of these `types` write with a suffix, each with its token.
+fn suffixed(tokens: &[&str], types: &[u64]) -> Vec<(&'static str, String)> {
+    let marks = (tokens.iter().zip(types)).filter(|&(_, &kind)| kind == USER_DEFINED);
+    marks
+        .filter_map(|(&token, _)| Some((mark(token)?, token.to_owned())))
+        .filter(|(mark, token)| mark != token)
+        .collect()
+}
+
 /// The type of each of `tokens`, those that mark parts of an answer's text as text of their own.
 fn types(metadata: &Metadata, tokens: &[&str]) -> Result<Vec<u64>, TokenizerError> {
     let mut types = metadata.u64s("tokenizer.ggml.token_type")?;
@@ -319,12 +363,8 @@ fn types(metadata: &Metadata, tokens: &[&str]) -> Result<Vec<u64>, TokenizerErro
             types: types.len(),
         });
     }
-    let marks: Vec<&str> = (Syntax::ALL.iter().flat_map(|syntax| syntax.marks()))
-        .chain(REASONING.iter().flatten())
-        .copied()
-        .collect();
     for (token, kind) in tokens.iter().zip(&mut types) {
-        if *kind == CONTROL && marks.contains(token) {
+        if *kind == CONTROL && mark(token).is_some() {
             *kind = USER_DEFINED;
         }
     }

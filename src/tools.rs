@@ -22,6 +22,8 @@ pub enum Syntax {
     Mistral,
     /// `<tool_call>` around a name, and an `<arg_key>` and an `<arg_value>` a value, as GLM writes.
     Glm,
+    /// `<tool_calls>` around calls that are each as GLM's, as Hy4.1 writes.
+    Hy,
 }
 
 /// What an answer holds, in the order the model wrote it.
@@ -34,8 +36,14 @@ pub enum Part {
 }
 
 impl Syntax {
-    /// Every syntax there is.
-    pub const ALL: [Self; 4] = [Self::Qwen, Self::DeepSeek, Self::Mistral, Self::Glm];
+    /// Every syntax there is, one whose blocks hold another's calls before that one.
+    pub const ALL: [Self; 5] = [
+        Self::Qwen,
+        Self::DeepSeek,
+        Self::Mistral,
+        Self::Hy,
+        Self::Glm,
+    ];
 
     /// The texts of the syntax that a vocabulary may hold as tokens of their own.
     #[must_use]
@@ -50,6 +58,7 @@ impl Syntax {
                 VALUE[0],
                 VALUE[1],
             ],
+            Self::Hy => &CALLS,
             Self::DeepSeek => &[DSML],
             Self::Mistral => &[NAMED, GIVEN],
         }
@@ -62,6 +71,7 @@ impl Syntax {
             Self::Qwen | Self::Glm => "<tool_call>",
             Self::DeepSeek => "<｜DSML｜",
             Self::Mistral => NAMED,
+            Self::Hy => CALLS[0],
         }
     }
 
@@ -76,6 +86,7 @@ impl Syntax {
                 "</｜DSML｜invoke>",
             ],
             Self::Mistral => &["}"],
+            Self::Hy => &CALLS[1..],
         }
     }
 
@@ -85,6 +96,7 @@ impl Syntax {
             Self::Qwen | Self::Glm => "</tool_call>",
             Self::DeepSeek => "</｜DSML｜ calls>",
             Self::Mistral => "",
+            Self::Hy => CALLS[1],
         }
     }
 
@@ -94,7 +106,11 @@ impl Syntax {
             Self::Qwen => qwen_calls(block, tools),
             Self::DeepSeek => deepseek_calls(block),
             Self::Mistral => Some(vec![mistral_call(block)?]),
-            Self::Glm => Some(vec![glm_call(block, tools)?]),
+            Self::Glm => match glm_call(block, tools)? {
+                (call, "") => Some(vec![call]),
+                _ => None,
+            },
+            Self::Hy => hy_calls(block, tools),
         }
     }
 }
@@ -391,32 +407,55 @@ fn mistral_call(block: &str) -> Option<FunctionCall> {
 const KEY: [&str; 2] = ["<arg_key>", "</arg_key>"];
 const VALUE: [&str; 2] = ["<arg_value>", "</arg_value>"];
 
-/// The call of a `<tool_call>` block of GLM's, its values read by the schemas of `tools`.
-fn glm_call(block: &str, tools: &[Tool]) -> Option<FunctionCall> {
+/// The call that `text` begins with in GLM's `<tool_call>`, its values read by the schemas of `tools`, and what follows it.
+fn glm_call<'t>(text: &'t str, tools: &[Tool]) -> Option<(FunctionCall, &'t str)> {
     const END: &str = "</tool_call>";
-    let body = block.strip_prefix("<tool_call>")?;
-    let (name, mut rest) = body.split_at(body.find(KEY[0]).or_else(|| body.find(END))?);
+    let body = text.strip_prefix("<tool_call>")?;
+    let named = [KEY[0], END]
+        .iter()
+        .filter_map(|mark| body.find(mark))
+        .min();
+    let (name, mut rest) = body.split_at(named?);
     let name = name.trim();
     if name.is_empty() || name.contains(|c: char| c.is_whitespace() || "<>{}".contains(c)) {
         return None;
     }
     let schema = parameters(tools, name);
     let mut arguments = Map::new();
-    while rest != END {
+    let after = loop {
+        if let Some(after) = rest.strip_prefix(END) {
+            break after;
+        }
         let (key, body) = rest.strip_prefix(KEY[0])?.split_once(KEY[1])?;
         let body = body.trim_start().strip_prefix(VALUE[0])?;
         // A value may hold the closing tag; its own has a tag of the call after it.
         let (end, after) = body.match_indices(VALUE[1]).find_map(|(at, tag)| {
             let after = body[at + tag.len()..].trim_start();
-            let tagged = after.starts_with(KEY[0]) || after == END;
+            let tagged = after.starts_with(KEY[0]) || after.starts_with(END);
             tagged.then_some((at, after))
         })?;
         let key = key.trim();
         arguments.insert(key.to_owned(), untyped_value(&body[..end], key, schema));
         rest = after;
-    }
-    Some(FunctionCall {
+    };
+    let call = FunctionCall {
         name: name.to_owned(),
         arguments: Arguments(arguments),
-    })
+    };
+    Some((call, after))
+}
+
+/// The tokens around Hy4.1's calls.
+const CALLS: [&str; 2] = ["<tool_calls>", "</tool_calls>"];
+
+/// The calls of a `<tool_calls>` block, at least one, each written as GLM's.
+fn hy_calls(block: &str, tools: &[Tool]) -> Option<Vec<FunctionCall>> {
+    let mut rest = block.strip_prefix(CALLS[0])?.trim_start();
+    let mut calls = Vec::new();
+    while rest != CALLS[1] {
+        let (call, after) = glm_call(rest, tools)?;
+        calls.push(call);
+        rest = after.trim_start();
+    }
+    (!calls.is_empty()).then_some(calls)
 }

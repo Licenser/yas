@@ -229,7 +229,7 @@ impl Tokens {
 
     /// The tokens the model reads `text` as, or others of the same text where it reads a control token in it.
     fn encode(&self, text: &str) -> Vec<u32> {
-        let tokens = self.tokenizer.encode(text).unwrap_or_default();
+        let tokens = self.tokenizer.encode_shown(text).unwrap_or_default();
         let bytes = tokens
             .iter()
             .filter_map(|&token| self.tokenizer.bytes(token).ok());

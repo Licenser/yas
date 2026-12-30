@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{DSML, GIVEN, KEY, STEPS, Syntax, VALUE, referred, takes};
+use super::{CALLS, DSML, GIVEN, KEY, STEPS, Syntax, VALUE, referred, takes};
 use crate::grammar::{GrammarError, literal, value_of};
 use crate::openai::Tool;
 use serde_json::{Map, Value, json};
@@ -74,7 +74,7 @@ impl Syntax {
                         |name| format!("<parameter={name}>\n"),
                         QWEN_END,
                     ),
-                    Self::Glm => {
+                    Self::Glm | Self::Hy => {
                         let tag = |name: &str| format!("{}{name}{}{}", KEY[0], KEY[1], VALUE[0]);
                         rules.tagged(index, tool, tag, VALUE[1])
                     }
@@ -96,7 +96,7 @@ impl Syntax {
                     format!(r#"open {tag} {arguments} "\n"? close "invoke>""#)
                 }
                 Self::Mistral => format!("{} {arguments}", literal(&format!("{name}{GIVEN}"))),
-                Self::Glm => format!("{} {arguments}", literal(name)),
+                Self::Glm | Self::Hy => format!("{} {arguments}", literal(name)),
             };
             rules.add(&rule_of(index), &call);
         }
@@ -149,6 +149,13 @@ impl Rules {
                 self.add("block", r#"call "</tool_call>""#);
                 Some("")
             }
+            Syntax::Hy => {
+                let more = if once { "" } else { "+" };
+                let end = literal(CALLS[1]);
+                let block = format!(r#"( "<tool_call>" call "</tool_call>" ){more} {end}"#);
+                self.add("block", &block);
+                None
+            }
         };
         let opener = literal(syntax.opener());
         let more = between.filter(|_| !once);
@@ -173,7 +180,7 @@ impl Rules {
                 self.add("free", &format!(r#"( open {name} ( {written} ) "\n" )*"#));
             }
             Syntax::Mistral => self.add("free", &value_of(&json!({"type": "object"}))),
-            Syntax::Glm => {
+            Syntax::Glm | Syntax::Hy => {
                 self.add("free_value[lazy]", &format!("{ANY} {}", literal(VALUE[1])));
                 let (begin, end) = (literal(KEY[0]), literal(&[KEY[1], VALUE[0]].concat()));
                 self.add(
@@ -184,8 +191,8 @@ impl Rules {
         }
     }
 
-    /// Adds the rules for the arguments of `tool`, at `index`, as Qwen4 and GLM write them, and gives what they make
-    /// together: after the `tag` of its name a text as it is, any other value as JSON, and `end`.
+    /// Adds the rules for the arguments of `tool`, at `index`, as Qwen4, GLM and Hy4.1 write them, and gives what they
+    /// make together: after the `tag` of its name a text as it is, any other value as JSON, and `end`.
     fn tagged(
         &mut self,
         index: usize,

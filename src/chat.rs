@@ -23,9 +23,14 @@ pub(crate) const MISTRAL5: &str = include_str!("chat/mistral5.jinja");
 #[error(transparent)]
 pub struct TemplateError(#[from] Error);
 
+/// What some templates take as the `reasoning_effort` that turns thinking off, in place of `enable_thinking`.
+const NO_THINK: &str = "no_think";
+
 /// A compiled chat template, with the model's sequence tokens.
 pub struct ChatTemplate {
     env: Environment<'static>,
+    /// The `reasoning_effort` that turns thinking off, where `enable_thinking` does not.
+    off: Option<&'static str>,
 }
 
 impl ChatTemplate {
@@ -47,8 +52,13 @@ impl ChatTemplate {
         env.add_function("raise_exception", raise_exception);
         env.add_global("bos_token", bos_token);
         env.add_global("eos_token", eos_token);
+        let named = source.contains(NO_THINK);
         env.add_template_owned(NAME, with_generation_as_if(source))?;
-        Ok(Self { env })
+        let mut template = Self { env, off: None };
+        if named && !template.turns_off() {
+            template.off = Some(NO_THINK);
+        }
+        Ok(template)
     }
 
     /// The prompt for `messages` and the `tools` the model may call, ending with the start of the
@@ -150,13 +160,15 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         Reasoning { thinking, effort }: Reasoning,
     ) -> Result<String, Error> {
+        let off = self.off.filter(|_| thinking == Some(Thinking::Off));
+        let effort = effort.map(|effort| Value::from(Serde(effort)));
         self.env.get_template(NAME)?.render(context! {
             messages => Serde(messages),
             tools => (!tools.is_empty()).then(|| Value::from(Serde(tools))),
             documents => (),
             add_generation_prompt,
             enable_thinking => thinking.map_or(Value::UNDEFINED, |t| (t == Thinking::On).into()),
-            reasoning_effort => effort.map_or(Value::UNDEFINED, |e| Value::from(Serde(e))),
+            reasoning_effort => off.map(Value::from).or(effort).unwrap_or(Value::UNDEFINED),
         })
     }
 }

@@ -98,7 +98,8 @@ impl Form {
         let called = [None, Some(answered)].into_iter().find_map(|content| {
             let text = written(&[asks(asked), calls(content)], &[tool()], Thinking::Off)?;
             let from = text.rfind(asked).map_or(0, |at| at + asked.len());
-            let syntax = (Syntax::ALL.into_iter()).find(|syntax| reads(*syntax, &text[from..]))?;
+            let answer = shown(&text[from..], &tokenizer)?;
+            let syntax = (Syntax::ALL.into_iter()).find(|syntax| reads(*syntax, &answer))?;
             Some((syntax, text))
         });
         let mut ends = tokenizer.ends().to_vec();
@@ -278,6 +279,16 @@ fn control_after(text: &str, probe: &str, tokenizer: &Tokenizer) -> Option<Token
     tokens
         .into_iter()
         .find(|token| tokenizer.is_control(*token))
+}
+
+/// What an answer of the tokens of `text` shows.
+fn shown(text: &str, tokenizer: &Tokenizer) -> Option<String> {
+    let mut decoder = tokenizer.decoder();
+    let tokens = tokenizer.encode(text).ok()?;
+    tokens
+        .into_iter()
+        .map(|token| decoder.push(token).ok())
+        .collect()
 }
 
 /// Whether `syntax` finds the probe's call, and no other, in `written`.
