@@ -86,6 +86,7 @@ impl Backend for Holding {
         let blocks = self.count(Setting::BlocksOfPicksBesideLongerWork, 1);
         Counts {
             tiled_from: sized(Setting::MultiplyFloatsInTiles, u32::MAX, own.tiled_from),
+            // TODO: try more than 48 once passes count the memory of more parts: 48 still gained on 24 (A40).
             split_blocks: (self.count(Setting::SplitAMatrixByColumns, 1))
                 .unwrap_or(own.split_blocks),
             least_warps: warps.map_or(own.least_warps, Warps),

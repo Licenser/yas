@@ -29,7 +29,7 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
-    /// The products of a matrix with tokens.
+    /// The products of a matrix with tokens, its columns split as a model's are.
     Product {
         #[serde(rename = "type")]
         kind: NumberFormat,
@@ -60,11 +60,12 @@ pub enum Operation {
     },
     /// The likeliest of so many tokens after each token.
     LikeliestToken { vocabulary: usize, tokens: usize },
-    /// The scores of an index's keys by tokens' heads.
+    /// The scores of an index's keys by tokens' heads, on the tensor cores where f16 holds them and there is a kernel.
     IndexScores {
         heads: usize,
         columns: usize,
         keys: usize,
+        in_f16: bool,
         tokens: usize,
     },
     /// The best `picks` of those that each token sees.
@@ -239,16 +240,24 @@ impl Operation {
                 }));
             }
         }
+        all.extend([true, false].map(|in_f16| Self::IndexScores {
+            heads: 4,
+            columns: 128,
+            keys: 300,
+            in_f16,
+            tokens: 40,
+        }));
         all.extend([
+            // Few rows, so that its columns are split.
+            Self::Product {
+                kind: NumberFormat::Q4_K,
+                rows: 64,
+                columns: 8192,
+                tokens: 40,
+            },
             Self::LikeliestToken {
                 vocabulary: 50_000,
                 tokens: 2,
-            },
-            Self::IndexScores {
-                heads: 4,
-                columns: 128,
-                keys: 300,
-                tokens: 40,
             },
             Self::IndexPicks {
                 keys: 3000,
@@ -308,12 +317,15 @@ impl Operation {
             }));
         }
         for keys in [4096, 32_768] {
-            all.extend([1, 4, 32, 256].map(|tokens| Self::IndexScores {
-                heads: 64,
-                columns: 128,
-                keys,
-                tokens,
-            }));
+            for in_f16 in [true, false] {
+                all.extend([1, 4, 32, 256].map(|tokens| Self::IndexScores {
+                    heads: 64,
+                    columns: 128,
+                    keys,
+                    in_f16,
+                    tokens,
+                }));
+            }
             all.extend([1, 4, 32, 256].map(|tokens| Self::IndexPicks {
                 keys,
                 picks: 2048,
@@ -327,8 +339,8 @@ impl Operation {
     /// streams, and of as many rows as a vocabulary has.
     fn products_in(kind: NumberFormat) -> impl Iterator<Item = Self> {
         let shapes: [(usize, usize, &[usize]); 3] = [
-            (2048, 2048, &[1, 2, 4, 8, 32, 128, 512, 2048]),
-            (256, 8192, &[1, 2, 4, 8, 32, 128, 512, 2048]),
+            (2048, 2048, &[1, 2, 4, 8, 12, 16, 24, 32, 128, 512, 2048]),
+            (256, 8192, &[1, 2, 4, 8, 12, 16, 24, 32, 128, 512, 2048]),
             (16_384, 2048, &[1, 2, 4, 8]),
         ];
         shapes.into_iter().flat_map(move |(rows, columns, tokens)| {
@@ -407,6 +419,7 @@ impl Operation {
                 columns,
                 keys,
                 tokens,
+                ..
             } => {
                 let halves = |len, rng: &mut StdRng| -> Vec<f32> {
                     let of_64 = repeat_with(|| f32::from(rng.random_range(-128_i16..128)) / 64.0);
@@ -620,6 +633,7 @@ impl Drawn {
                 heads,
                 columns,
                 keys,
+                in_f16,
                 tokens,
             } => {
                 let kernels = IndexKernels::new(gpu)?;
@@ -627,7 +641,7 @@ impl Drawn {
                     count: heads,
                     dim: columns,
                     scale: 0.5,
-                    exact: Exact::InF16,
+                    exact: if in_f16 { Exact::InF16 } else { Exact::InF32 },
                 };
                 Ok(Placed::of(move |results| {
                     let [queries, weights, rows] = &on[..] else {
@@ -698,7 +712,9 @@ impl Drawn {
         x: Buffer<f32>,
         tokens: usize,
     ) -> Result<Placed<'g>, GpuError> {
-        let matrix = Rc::new(self.matrices(gpu, 1)?.remove(0));
+        let mut matrix = self.matrices(gpu, 1)?.remove(0);
+        matrix.split_columns(gpu);
+        let matrix = Rc::new(matrix);
         let tiled = (tokens > FEW_TOKENS).then(|| (Launched::Alone, Rc::clone(&matrix)));
         let mut out = gpu.zeros(tokens * matrix.rows())?;
         let run = move |results: Option<&mut Vec<f32>>| {

@@ -6471,6 +6471,7 @@ impl GpuMatrix {
         let count = u32::try_from(tokens).map_err(|_| too_large())?;
         let rows_of_x = x.int8_rows(gpu, cols, self.row_type().rounding())?;
         let rounded = &*rows_of_x;
+        // TODO: race two rounds of 8 for 9 to 16 tokens: 16 of Q8_0, 2048 x 2048, 23 us for 31, Q4_K 20 for 19 (A40).
         if tokens <= FEW_TOKENS {
             let few = gpu.few_alone(self, tokens);
             let runs = |way| few.runs(way);
