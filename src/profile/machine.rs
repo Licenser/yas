@@ -13,8 +13,9 @@ use std::path::Path;
 const LONGEST: usize = 64;
 
 /// What the instruction sets are called, of x86 and then of Arm, that products are written for or may be.
-const SETS: [&str; 18] = [
+const SETS: [&str; 19] = [
     "sse4_1",
+    "avx",
     "avx2",
     "fma",
     "f16c",

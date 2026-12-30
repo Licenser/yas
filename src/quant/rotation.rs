@@ -2,11 +2,13 @@
 //! normalised Walsh-Hadamard matrix, which spreads an outlier over its run.
 
 #[cfg(target_arch = "x86_64")]
-mod avx2;
-#[cfg(target_arch = "x86_64")]
 mod avx512;
+#[cfg(target_arch = "x86_64")]
+mod sse41;
 #[cfg(test)]
 mod tests;
+#[cfg(target_arch = "x86_64")]
+mod wide;
 
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
@@ -65,15 +67,25 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
         InstructionSet::Portable => portable,
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            X86::Sse41 => |runs| {
+                // SAFETY: the CPU has SSE4.1.
+                unsafe { sse41::rotate(runs) }
+            },
+            X86::Avx => |runs| {
+                // SAFETY: the CPU has AVX.
+                unsafe { wide::avx::rotate(runs) }
+            },
             X86::Avx2 => |runs| {
                 // SAFETY: the CPU has AVX2.
-                unsafe { avx2::rotate(runs) }
+                unsafe { wide::avx2::rotate(runs) }
             },
             X86::Avx512 => |runs| {
                 // SAFETY: the CPU has AVX-512.
                 unsafe { avx512::rotate(runs) }
             },
-            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::AvxF16c | X86::AvxFma | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => {
+                return None;
+            }
         },
     })
 }

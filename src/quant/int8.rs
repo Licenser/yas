@@ -102,7 +102,12 @@ fn quantize_in(on: Runnable) -> Option<Quantize> {
             X86::Avx2 => |x, minimums| unsafe { avx2::quantize(x, minimums) },
             // SAFETY: the CPU has AVX-512.
             X86::Avx512 => |x, minimums| unsafe { avx512::quantize(x, minimums) },
-            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Avx
+            | X86::AvxF16c
+            | X86::AvxFma
+            | X86::AvxVnni
+            | X86::Avx512Vnni
+            | X86::Avx512Vbmi => return None,
         },
     })
 }

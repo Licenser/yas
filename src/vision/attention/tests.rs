@@ -1,6 +1,7 @@
-use super::{Head, Kernel, QUERIES, kernel_in};
+use super::{Head, Kernel, LANES, QUERIES, kernel_in, products, widened};
 use crate::fixture::values;
 use crate::instructions::Runnable;
+use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// What `count` queries take from the values of a head, step by step in double precision.
@@ -28,7 +29,27 @@ fn slowly(rows: &[f32], [dim, width, number]: [usize; 3], count: usize) -> Vec<f
     (0..count).flat_map(|patch| taken(part(patch, 0))).collect()
 }
 
+/// Factors of few bits, whose products with each other often lie halfway between two f32 when they are added.
+fn coarse() -> impl Strategy<Value = f32> {
+    let bit = (0_i32..24).prop_map(|power| 2.0_f32.powi(-power));
+    let sign = prop_oneof![Just(1.0_f32), Just(-1.0)];
+    (bit.clone(), bit, sign, 0_i32..3)
+        .prop_map(|(a, b, sign, scale)| (a + sign * b) * 2.0_f32.powi(-8 * scale))
+}
+
 proptest! {
+    /// Sums made in f64 have the bits of a fused multiply-add wherever they are given.
+    #[test]
+    fn sums_in_f64_are_rounded_once(
+        rows in vec(coarse(), 2 * 6),
+        lines in vec(vec(coarse(), LANES), 6),
+    ) {
+        let panel: Vec<[f32; LANES]> = lines.iter().map(|line| *line.as_array().unwrap()).collect();
+        let bits = |sums: [[f32; LANES]; 2]| sums.map(|sums| sums.map(f32::to_bits));
+        let want = bits(products::<2, true>(&rows, &panel));
+        prop_assert_eq!(bits(products::<2, false>(&rows, &panel)), want);
+    }
+
     /// Every form gives the same bits, near what attention is, whatever is left over of a vector and of the queries.
     #[test]
     fn every_form_is_attention(
@@ -79,4 +100,15 @@ proptest! {
             }
         }
     }
+}
+
+/// Added to one and an f32's last bit, a product just short of half of that bit leaves them as they are; in f64 it is
+/// first rounded to half, and then up.
+#[test]
+fn a_sum_that_would_be_rounded_twice_is_made_anew() {
+    let step = 2.0_f32.powi(-20);
+    let rows = [1.0, 2.0_f32.powi(-24) * (1.0 + step)];
+    let panel = [[1.0 + f32::EPSILON; LANES], [1.0 - step; LANES]];
+    assert_eq!(widened([&rows], &panel), None);
+    assert_eq!(products::<1, false>(&rows, &panel), [panel[0]]);
 }

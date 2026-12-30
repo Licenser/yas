@@ -65,6 +65,14 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
         },
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            X86::Sse41 => |x, others, out| {
+                // SAFETY: the CPU has SSE4.1, and SSE2 with it.
+                unsafe { sse2::dots(x, others, out) }
+            },
+            X86::Avx => |x, others, out| {
+                // SAFETY: the CPU has AVX.
+                unsafe { avx::dots(x, others, out) }
+            },
             X86::Avx2 => |x, others, out| {
                 // SAFETY: the CPU has AVX2.
                 unsafe { avx2::dots(x, others, out) }
@@ -73,7 +81,9 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
                 // SAFETY: the CPU has AVX-512.
                 unsafe { avx512::dots(x, others, out) }
             },
-            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::AvxF16c | X86::AvxFma | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => {
+                return None;
+            }
         },
     })
 }
@@ -135,7 +145,27 @@ macro_rules! dots {
     };
 }
 
+/// Three at once, whose sums take 12 of the 16 registers.
+#[cfg(target_arch = "x86_64")]
+mod sse2 {
+    dots!(
+        #[target_feature(enable = "sse2")]
+        __m128: _mm_setzero_ps _mm_loadu_ps _mm_storeu_ps _mm_add_ps _mm_mul_ps,
+        3 at once, then 1 2
+    );
+}
+
 /// Four at once, whose sums take eight of the 16 registers.
+#[cfg(target_arch = "x86_64")]
+mod avx {
+    dots!(
+        #[target_feature(enable = "avx")]
+        __m256: _mm256_setzero_ps _mm256_loadu_ps _mm256_storeu_ps _mm256_add_ps _mm256_mul_ps,
+        4 at once, then 1 2 3
+    );
+}
+
+/// As [`avx`].
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     dots!(

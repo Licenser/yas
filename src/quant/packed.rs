@@ -306,7 +306,12 @@ impl Kernels {
                         avx512::write_columns(runs, scales, out, width);
                     },
                 },
-                X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+                X86::Avx
+                | X86::AvxF16c
+                | X86::AvxFma
+                | X86::AvxVnni
+                | X86::Avx512Vnni
+                | X86::Avx512Vbmi => return None,
             },
         })
     }

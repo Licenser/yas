@@ -3,13 +3,13 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Decode, WeightType, each};
+use super::{Decode, WeightType};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
 use crate::quickest;
 use crate::quickest::host::HostKernel;
-use half::{bf16, f16};
+use half::bf16;
 use std::hint::black_box;
 use std::sync::OnceLock;
 
@@ -48,9 +48,13 @@ fn decoder_in(on: Runnable, of: Half) -> Option<Decode> {
         },
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match (set, of) {
-            (X86::Avx2, Half::F16) => |bytes, out| {
-                // SAFETY: the CPU has AVX2 and F16C.
-                unsafe { vectors::f16_avx2(bytes, out) }
+            (X86::AvxF16c | X86::Avx2, Half::F16) => |bytes, out| {
+                // SAFETY: the CPU has AVX and F16C.
+                unsafe { vectors::f16_f16c(bytes, out) }
+            },
+            (X86::Avx, Half::BF16) => |bytes, out| {
+                // SAFETY: the CPU has AVX.
+                unsafe { vectors::bf16_avx(bytes, out) }
             },
             (X86::Avx2, Half::BF16) => |bytes, out| {
                 // SAFETY: the CPU has AVX2.
@@ -64,15 +68,38 @@ fn decoder_in(on: Runnable, of: Half) -> Option<Decode> {
                 // SAFETY: the CPU has AVX-512.
                 unsafe { vectors::bf16_avx512(bytes, out) }
             },
-            (X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi, _) => return None,
+            (X86::Avx, Half::F16)
+            | (X86::AvxF16c, Half::BF16)
+            | (X86::Sse41 | X86::AvxFma | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi, _) => {
+                return None;
+            }
         },
     })
 }
 
+/// In steps without a branch, which a compiler makes vectors of.
 fn f16s(bytes: &[u8], out: &mut [f32]) {
-    each(bytes, out, |bytes: &[u8; 2], value: &mut [f32; 1]| {
-        value[0] = f16::from_le_bytes(*bytes).to_f32();
-    });
+    for (bytes, value) in bytes.as_chunks().0.iter().zip(out) {
+        *value = f16_value(u16::from_le_bytes(*bytes));
+    }
+}
+
+/// The value of an f16 of these bits, a NaN as a quiet one.
+#[inline]
+fn f16_value(bits: u16) -> f32 {
+    /// What an f32's exponent is above an f16's, in its place.
+    const ABOVE: i32 = (127 - 15) << 23;
+    /// The bits of an infinite f16, and those of the least that is not subnormal.
+    const INFINITE: i32 = 0x7C00;
+    const NORMAL: i32 = 0x0400;
+    let size = i32::from(bits & 0x7FFF);
+    let beyond = if size >= INFINITE { ABOVE } else { 0 };
+    let quiet = if size > INFINITE { 1 << 22 } else { 0 };
+    let normal = ((size << 13) + ABOVE + beyond) | quiet;
+    #[expect(clippy::cast_precision_loss, reason = "a size has 15 bits")]
+    let subnormal = (size as f32 * 2.0_f32.powi(-24)).to_bits().cast_signed();
+    let size = if size < NORMAL { subnormal } else { normal };
+    f32::from_bits(size.cast_unsigned() | u32::from(bits & 0x8000) << 16)
 }
 
 #[expect(
@@ -94,8 +121,8 @@ mod vectors {
         _mm512_storeu_ps,
     };
 
-    #[target_feature(enable = "avx2,f16c")]
-    pub(super) fn f16_avx2(bytes: &[u8], out: &mut [f32]) {
+    #[target_feature(enable = "avx,f16c")]
+    pub(super) fn f16_f16c(bytes: &[u8], out: &mut [f32]) {
         let (vectors, bytes) = bytes.as_chunks::<16>();
         let (values, out) = out.as_chunks_mut::<8>();
         for (bytes, values) in vectors.iter().zip(values) {
@@ -120,6 +147,11 @@ mod vectors {
             }
         }
         f16s(bytes, out);
+    }
+
+    #[target_feature(enable = "avx")]
+    pub(super) fn bf16_avx(bytes: &[u8], out: &mut [f32]) {
+        bf16s(bytes, out);
     }
 
     #[target_feature(enable = "avx2")]

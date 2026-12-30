@@ -23,6 +23,9 @@ const QUERIES: usize = 12;
 /// The rows that a kernel multiplies at once where fewer than its form takes are left.
 const FEW: usize = 4;
 
+/// Whether portable code adds a product in one instruction, which on x86 takes FMA.
+const PORTABLE_FUSES: bool = cfg!(not(target_arch = "x86_64"));
+
 /// A line of a panel of [`Panels`].
 type Line = [f32; LANES];
 
@@ -143,9 +146,17 @@ pub(crate) fn time_kernels() {
 /// The kernel compiled for a set of this CPU, unless that of an earlier set serves it too.
 fn kernel_in(on: Runnable) -> Option<Kernel> {
     Some(match on.set() {
-        InstructionSet::Portable => take::<3>,
+        InstructionSet::Portable => take::<3, PORTABLE_FUSES>,
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            // SAFETY: the CPU has AVX.
+            X86::Avx => |head, queries, scores, out| unsafe {
+                vectors::avx(head, queries, scores, out);
+            },
+            // SAFETY: the CPU has AVX and FMA.
+            X86::AvxFma => |head, queries, scores, out| unsafe {
+                vectors::fma(head, queries, scores, out);
+            },
             // SAFETY: the CPU has AVX2 and FMA.
             X86::Avx2 => |head, queries, scores, out| unsafe {
                 vectors::avx2(head, queries, scores, out);
@@ -154,7 +165,9 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
             X86::Avx512 => |head, queries, scores, out| unsafe {
                 vectors::avx512(head, queries, scores, out);
             },
-            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Sse41 | X86::AvxF16c | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => {
+                return None;
+            }
         },
     })
 }
@@ -164,26 +177,42 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
 mod vectors {
     use super::{Head, take};
 
+    #[target_feature(enable = "avx")]
+    pub(super) fn avx(head: &Head, queries: &[f32], scores: &mut [f32], out: &mut [f32]) {
+        take::<3, false>(head, queries, scores, out);
+    }
+
+    #[target_feature(enable = "avx,fma")]
+    pub(super) fn fma(head: &Head, queries: &[f32], scores: &mut [f32], out: &mut [f32]) {
+        take::<6, true>(head, queries, scores, out);
+    }
+
     #[target_feature(enable = "avx2,fma")]
     pub(super) fn avx2(head: &Head, queries: &[f32], scores: &mut [f32], out: &mut [f32]) {
-        take::<6>(head, queries, scores, out);
+        take::<6, true>(head, queries, scores, out);
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
     pub(super) fn avx512(head: &Head, queries: &[f32], scores: &mut [f32], out: &mut [f32]) {
-        take::<12>(head, queries, scores, out);
+        take::<12, true>(head, queries, scores, out);
     }
 }
 
-/// Fills `out` with what each of `queries` takes from the values of `head`, `ROWS` rows multiplied at once.
+/// Fills `out` with what each of `queries` takes from the values of `head`, `ROWS` rows multiplied at once, on a CPU
+/// that `FUSES` a product with a sum.
 #[expect(
     clippy::inline_always,
     reason = "compiled in the vectors of its caller"
 )]
 #[inline(always)]
-fn take<const ROWS: usize>(head: &Head, queries: &[f32], scores: &mut [f32], out: &mut [f32]) {
+fn take<const ROWS: usize, const FUSES: bool>(
+    head: &Head,
+    queries: &[f32],
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
     let scores = &mut scores[..queries.len() / head.width * head.patches];
-    multiply::<ROWS>(queries, &head.keys, scores, head.patches);
+    multiply::<ROWS, FUSES>(queries, &head.keys, scores, head.patches);
     #[expect(
         clippy::cast_precision_loss,
         reason = "a head is far less than 2^23 wide"
@@ -192,7 +221,7 @@ fn take<const ROWS: usize>(head: &Head, queries: &[f32], scores: &mut [f32], out
     for scores in scores.chunks_exact_mut(head.patches) {
         share(scores, scale);
     }
-    multiply::<ROWS>(scores, &head.values, out, head.width);
+    multiply::<ROWS, FUSES>(scores, &head.values, out, head.width);
 }
 
 /// Fills `out`, rows of `width` values, with the products of `rows` with the first `width` columns of `panels`.
@@ -201,7 +230,12 @@ fn take<const ROWS: usize>(head: &Head, queries: &[f32], scores: &mut [f32], out
     reason = "compiled in the vectors of its caller"
 )]
 #[inline(always)]
-fn multiply<const ROWS: usize>(rows: &[f32], panels: &Panels, out: &mut [f32], width: usize) {
+fn multiply<const ROWS: usize, const FUSES: bool>(
+    rows: &[f32],
+    panels: &Panels,
+    out: &mut [f32],
+    width: usize,
+) {
     let depth = panels.depth;
     let count = rows.len() / depth;
     let starts = (0..width).step_by(LANES);
@@ -209,32 +243,35 @@ fn multiply<const ROWS: usize>(rows: &[f32], panels: &Panels, out: &mut [f32], w
         let columns = start..width.min(start + LANES);
         let mut first = 0;
         while first + ROWS <= count {
-            let sums = products::<ROWS>(&rows[first * depth..], panel);
+            let sums = products::<ROWS, FUSES>(&rows[first * depth..], panel);
             put(&sums, &mut out[first * width..], width, columns.clone());
             first += ROWS;
         }
         while first + FEW <= count {
-            let sums = products::<FEW>(&rows[first * depth..], panel);
+            let sums = products::<FEW, FUSES>(&rows[first * depth..], panel);
             put(&sums, &mut out[first * width..], width, columns.clone());
             first += FEW;
         }
         while first < count {
-            let sums = products::<1>(&rows[first * depth..], panel);
+            let sums = products::<1, FUSES>(&rows[first * depth..], panel);
             put(&sums, &mut out[first * width..], width, columns.clone());
             first += 1;
         }
     }
 }
 
-/// The products of the first `ROWS` of `rows` with `panel`.
+/// The products of the first `ROWS` of `rows` with `panel`, each added in one rounding.
 #[expect(
     clippy::inline_always,
     reason = "compiled in the vectors of its caller"
 )]
 #[inline(always)]
-fn products<const ROWS: usize>(rows: &[f32], panel: &[Line]) -> [Line; ROWS] {
+fn products<const ROWS: usize, const FUSES: bool>(rows: &[f32], panel: &[Line]) -> [Line; ROWS] {
     let depth = panel.len();
     let rows: [&[f32]; ROWS] = std::array::from_fn(|row| &rows[row * depth..][..depth]);
+    if !FUSES && let Some(sums) = widened(rows, panel) {
+        return sums;
+    }
     let mut sums = [[0.0; LANES]; ROWS];
     for (at, line) in panel.iter().enumerate() {
         for (sums, row) in sums.iter_mut().zip(&rows) {
@@ -245,6 +282,39 @@ fn products<const ROWS: usize>(rows: &[f32], panel: &[Line]) -> [Line; ROWS] {
         }
     }
     sums
+}
+
+/// The [`products`] on a CPU without FMA: sums in f64, which holds a product exactly, each rounded to f32. None where
+/// one may be rounded twice, which is told of all but sums below the normal numbers.
+#[inline(always)]
+#[expect(clippy::cast_possible_truncation, reason = "the sums are rounded")]
+fn widened<const ROWS: usize>(rows: [&[f32]; ROWS], panel: &[Line]) -> Option<[Line; ROWS]> {
+    /// Sums that share a vector, or two.
+    const TOGETHER: usize = 4;
+    /// The bits that an f64 has beyond an f32's, and those of one halfway between two f32.
+    const BEYOND: u64 = (1 << 29) - 1;
+    const HALFWAY: u64 = 1 << 28;
+    /// Turns the bits beyond into a number that is one for those halfway, else more.
+    const ONE: u64 = 1.0_f64.to_bits() | HALFWAY;
+    let mut sums = [[0.0; LANES]; ROWS];
+    let mut least = [2.0; TOGETHER];
+    for (at, line) in panel.iter().enumerate() {
+        for (sums, row) in sums.iter_mut().zip(rows) {
+            let factor = f64::from(row[at]);
+            let values = line.as_chunks::<TOGETHER>().0.iter();
+            for (sums, values) in sums.as_chunks_mut::<TOGETHER>().0.iter_mut().zip(values) {
+                let exact: [f64; TOGETHER] =
+                    std::array::from_fn(|lane| factor * f64::from(values[lane]) + sums[lane]);
+                let beyond = exact.map(|sum| f64::from_bits((sum.to_bits() & BEYOND) ^ ONE));
+                for (least, beyond) in least.iter_mut().zip(beyond) {
+                    *least = if beyond < *least { beyond } else { *least };
+                }
+                *sums = exact.map(|sum| f64::from(sum as f32));
+            }
+        }
+    }
+    let twice = least.contains(&1.0);
+    (!twice).then(|| sums.map(|sums| sums.map(|sum| sum as f32)))
 }
 
 /// Copies `sums` to the `columns` of as many rows of `out`, `width` values each.

@@ -22,7 +22,13 @@ pub enum InstructionSet {
 pub enum X86 {
     /// SSSE3 and SSE4.1: sums of the products of bytes, and lookups of bytes, in vectors of 16 bytes.
     Sse41,
-    /// AVX2, FMA and F16C.
+    /// [`X86::Sse41`] and AVX: vectors of 32 bytes of floats.
+    Avx,
+    /// [`X86::Avx`] and F16C, which turns f16 into f32.
+    AvxF16c,
+    /// [`X86::AvxF16c`] and FMA: a product added in one rounding.
+    AvxFma,
+    /// [`X86::AvxFma`] and AVX2: vectors of 32 bytes of integers.
     Avx2,
     /// [`X86::Avx2`] and sums of the products of bytes and words in one step, in vectors of 32 bytes.
     AvxVnni,
@@ -41,6 +47,12 @@ impl InstructionSet {
         Self::Portable,
         #[cfg(target_arch = "x86_64")]
         Self::X86(X86::Sse41),
+        #[cfg(target_arch = "x86_64")]
+        Self::X86(X86::Avx),
+        #[cfg(target_arch = "x86_64")]
+        Self::X86(X86::AvxF16c),
+        #[cfg(target_arch = "x86_64")]
+        Self::X86(X86::AvxFma),
         #[cfg(target_arch = "x86_64")]
         Self::X86(X86::Avx2),
         #[cfg(target_arch = "x86_64")]
@@ -83,7 +95,10 @@ impl X86 {
         use std::arch::is_x86_feature_detected as has;
         match self {
             Self::Sse41 => has!("ssse3") && has!("sse4.1"),
-            Self::Avx2 => has!("avx2") && has!("fma") && has!("f16c"),
+            Self::Avx => Self::Sse41.runs() && has!("avx"),
+            Self::AvxF16c => Self::Avx.runs() && has!("f16c"),
+            Self::AvxFma => Self::AvxF16c.runs() && has!("fma"),
+            Self::Avx2 => Self::AvxFma.runs() && has!("avx2"),
             Self::AvxVnni => Self::Avx2.runs() && has!("avxvnni"),
             Self::Avx512 => {
                 let parts = has!("avx512f") && has!("avx512bw") && has!("avx512dq");
@@ -102,6 +117,9 @@ impl fmt::Display for InstructionSet {
             #[cfg(target_arch = "x86_64")]
             Self::X86(set) => match set {
                 X86::Sse41 => "SSE4.1",
+                X86::Avx => "AVX",
+                X86::AvxF16c => "AVX with F16C",
+                X86::AvxFma => "AVX with F16C and FMA",
                 X86::Avx2 => "AVX2",
                 X86::AvxVnni => "AVX-VNNI",
                 X86::Avx512 => "AVX-512",
@@ -152,8 +170,10 @@ impl Runnable {
             InstructionSet::Portable => Duration::ZERO,
             #[cfg(target_arch = "x86_64")]
             InstructionSet::X86(set) => match set {
-                X86::Sse41 | X86::Avx2 | X86::AvxVnni => Duration::ZERO,
                 X86::Avx512 | X86::Avx512Vnni | X86::Avx512Vbmi => Duration::from_millis(1),
+                X86::Sse41 | X86::Avx | X86::AvxF16c | X86::AvxFma | X86::Avx2 | X86::AvxVnni => {
+                    Duration::ZERO
+                }
             },
         }
     }

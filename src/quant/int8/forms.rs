@@ -103,6 +103,7 @@ pub(super) fn forms(on: Runnable, kind: WeightType, count: usize) -> impl Iterat
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
             X86::Sse41 => few(sse41::product(kind)),
+            X86::Avx | X86::AvxF16c | X86::AvxFma => few(None),
             X86::Avx2 => few(avx2::product(kind)),
             // TODO: offer these on CPUs with AVX-512 and VNNI too, whose clock may stay higher with them.
             X86::AvxVnni => few(avx_vnni::product(kind)),

@@ -43,6 +43,12 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
         InstructionSet::Portable => each,
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            X86::AvxFma => |candidates, max, temperature| {
+                let (runs, rest) = candidates.as_chunks_mut();
+                // SAFETY: the CPU has AVX and FMA.
+                unsafe { vectors::fma(runs, max, temperature) };
+                each(rest, max, temperature);
+            },
             X86::Avx2 => |candidates, max, temperature| {
                 let (runs, rest) = candidates.as_chunks_mut();
                 // SAFETY: the CPU has AVX2 and FMA.
@@ -55,7 +61,12 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
                 unsafe { vectors::avx512(runs, max, temperature) };
                 each(rest, max, temperature);
             },
-            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Sse41
+            | X86::Avx
+            | X86::AvxF16c
+            | X86::AvxVnni
+            | X86::Avx512Vnni
+            | X86::Avx512Vbmi => return None,
         },
     })
 }
@@ -110,6 +121,11 @@ mod vectors {
         }
         powers
     });
+
+    #[target_feature(enable = "avx,fma")]
+    pub(super) fn fma(runs: &mut [[(f32, u32); AT_ONCE]], max: f32, temperature: f32) {
+        weigh(runs, max, temperature);
+    }
 
     #[target_feature(enable = "avx2,fma")]
     pub(super) fn avx2(runs: &mut [[(f32, u32); AT_ONCE]], max: f32, temperature: f32) {

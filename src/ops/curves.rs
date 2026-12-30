@@ -65,11 +65,18 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
         InstructionSet::Portable => by_tanh,
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            // SAFETY: the CPU has AVX.
+            X86::Avx => |values| unsafe { vectors::avx(values) },
             // SAFETY: the CPU has AVX2.
             X86::Avx2 => |values| unsafe { vectors::avx2(values) },
             // SAFETY: the CPU has AVX-512.
             X86::Avx512 => |values| unsafe { vectors::avx512(values) },
-            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Sse41
+            | X86::AvxF16c
+            | X86::AvxFma
+            | X86::AvxVnni
+            | X86::Avx512Vnni
+            | X86::Avx512Vbmi => return None,
         },
     })
 }
@@ -87,6 +94,11 @@ fn by_tanh(values: &mut [f32]) {
 
 #[cfg(target_arch = "x86_64")]
 mod vectors {
+    #[target_feature(enable = "avx")]
+    pub(super) fn avx(values: &mut [f32]) {
+        super::by_tanh(values);
+    }
+
     #[target_feature(enable = "avx2")]
     pub(super) fn avx2(values: &mut [f32]) {
         super::by_tanh(values);

@@ -107,7 +107,12 @@ pub(super) fn rounding_in(on: Runnable) -> Option<Rounding> {
                 // SAFETY: the CPU has AVX-512.
                 unsafe { avx512::rounded(run, values) }
             },
-            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Avx
+            | X86::AvxF16c
+            | X86::AvxFma
+            | X86::AvxVnni
+            | X86::Avx512Vnni
+            | X86::Avx512Vbmi => return None,
         },
     })
 }
@@ -214,8 +219,8 @@ pub(super) fn kernels(on: Runnable) -> &'static [(Windows, Kernel)] {
         InstructionSet::X86(set) => match set {
             X86::Sse41 => &sse41::KERNELS,
             X86::Avx2 => &avx2::KERNELS,
-            // TODO: sum the products of words in one step in vectors of 32 bytes.
-            X86::AvxVnni | X86::Avx512Vbmi => &[],
+            // TODO: with AVX-VNNI, sum the products of words in one step in vectors of 32 bytes.
+            X86::Avx | X86::AvxF16c | X86::AvxFma | X86::AvxVnni | X86::Avx512Vbmi => &[],
             X86::Avx512 => &avx512::PLAIN,
             X86::Avx512Vnni => &avx512::VNNI,
         },

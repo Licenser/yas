@@ -10,7 +10,7 @@ mod f16c;
 #[cfg(test)]
 mod tests;
 
-use super::{Decode, WeightType, e8m0_half, f8_e4m3};
+use super::{Decode, WeightType, e8m0_half};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
@@ -49,26 +49,64 @@ fn decoder_in(on: Runnable) -> Option<Decode> {
         InstructionSet::Portable => plain,
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            X86::Avx => |bytes, out| {
+                // SAFETY: the CPU has AVX.
+                unsafe { plain_avx(bytes, out) }
+            },
+            X86::AvxF16c => |bytes, out| {
+                // SAFETY: the CPU has AVX and F16C.
+                unsafe { f16c::avx::decode(bytes, out) }
+            },
             X86::Avx2 => |bytes, out| {
                 // SAFETY: the CPU has AVX2 and F16C.
-                unsafe { f16c::decode(bytes, out) }
+                unsafe { f16c::avx2::decode(bytes, out) }
             },
             X86::Avx512 => |bytes, out| {
                 // SAFETY: the CPU has AVX-512.
                 unsafe { avx512::decode(bytes, out) }
             },
-            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Sse41 | X86::AvxFma | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => {
+                return None;
+            }
         },
     })
 }
 
-/// Decodes a value at a time.
+/// Decodes in steps without a branch, which a compiler makes vectors of.
+#[expect(
+    clippy::inline_always,
+    reason = "compiled in the vectors of its caller"
+)]
+#[inline(always)]
 fn plain(bytes: &[u8], out: &mut [f32]) {
     each_scale(bytes, out, |scale, codes, values| {
         for (value, &code) in values.iter_mut().zip(codes) {
-            *value = f8_e4m3(code) * scale;
+            *value = value_of(code) * scale;
         }
     });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+fn plain_avx(bytes: &[u8], out: &mut [f32]) {
+    plain(bytes, out);
+}
+
+/// The value of an E4M3 code.
+#[inline(always)]
+fn value_of(code: u8) -> f32 {
+    /// The bits of the code that is no number, and those of the least that is not subnormal.
+    const NONE: i32 = 0x7F;
+    const NORMAL: i32 = 0x08;
+    let size = i32::from(code & 0x7F);
+    // f32's exponent is 127 above its own.
+    let normal = (size << 20) + ((127 - 7) << 23);
+    let nan = f32::NAN.to_bits().cast_signed();
+    let normal = if size == NONE { nan } else { normal };
+    #[expect(clippy::cast_precision_loss, reason = "a size has seven bits")]
+    let subnormal = (size as f32 / 512.0).to_bits().cast_signed();
+    let size = if size < NORMAL { subnormal } else { normal };
+    f32::from_bits(size.cast_unsigned() | u32::from(code & 0x80) << 24)
 }
 
 /// Calls `decode` with each scale, its codes and the room for their values; a block is `e: [u8; 4], qs: [u8; 128]`,
