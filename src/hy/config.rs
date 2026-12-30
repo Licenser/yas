@@ -33,6 +33,9 @@ pub struct Config {
     pub layers: Vec<Layer>,
     /// Whether a next-token layer, which picks its rows and has experts, follows the trunk.
     pub next: bool,
+    /// GPU memory that a token's product takes beside its input and output with the widest matrix of the file's layers
+    /// in STQ or EXL3 but the experts', 0 without one.
+    pub dense_in_tiles: usize,
 }
 
 /// The attention of a layer's heads over the row that they share for each token: a latent and a turned part.
@@ -72,6 +75,8 @@ pub struct MoeSizes {
     pub latent: usize,
     /// What the weights of a token's experts sum to.
     pub scale: f32,
+    /// Whether the model's files hold experts in STQ, whose products take more memory.
+    pub in_stq: bool,
 }
 
 /// What a layer is made of.
@@ -171,6 +176,7 @@ impl Config {
             indexer: indexer(read)?,
             moe: moe(read)?,
             engram: engram::load::sizes(read)?,
+            dense_in_tiles: 0,
             layers,
             next,
         })
@@ -249,6 +255,7 @@ fn moe(read: &Settings) -> Result<MoeSizes, ConfigError> {
         hidden: read.size("expert_feed_forward_length")?,
         latent: read.size("expert_latent_length")?,
         scale: read.float("expert_weights_scale")?,
+        in_stq: false,
     })
 }
 

@@ -97,6 +97,8 @@ impl<'d, 'a> Drafting<'d, 'a> {
                 let own = glm::draft::NextToken;
                 Self::Glm(drafting::Drafting::new(own, chooser, context))
             }),
+            // TODO: draft with Hy4.1's DFly2.1, which comes in a file of its own, and with the next-token layer of files that have one.
+            Model::Hy(_) => None,
         }
     }
 }

@@ -104,6 +104,13 @@ impl Attention<'_> {
         reading
     }
 
+    /// The forms in which it reads the `tokens` tokens from `start` on.
+    #[must_use]
+    pub(in crate::hy) fn reads(&self, gpu: &Gpu, start: Position, tokens: usize) -> Forms {
+        let end = start.0 as usize + tokens;
+        products::forms(gpu, &self.reading(end), tokens)
+    }
+
     /// A norm of the attention by `weight`.
     fn norm_by<'w>(&self, weight: &'w Slice<f32>) -> Norm<'w> {
         Norm {

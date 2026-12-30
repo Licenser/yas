@@ -18,7 +18,7 @@ use crate::quant::exl3::Bits;
 use crate::quant::stq::{Code, Rate};
 use crate::tokens::{TokenCount, TokenId};
 use crate::vision::fixture::tiny_for;
-use crate::{deepseek41, glm, nemochonk, qwen4};
+use crate::{deepseek41, glm, hy, nemochonk, qwen4};
 use serde_json::json;
 use std::fs;
 use std::num::NonZeroU32;
@@ -58,7 +58,7 @@ fn an_unknown_architecture_is_refused_by_name() {
     let error = Architecture::of(&metadata).err().unwrap();
     assert_eq!(
         error.to_string(),
-        "yas does not run the model's architecture perceptron, only deepseek41, qwen4exp, nemochonk, glm-loop"
+        "yas does not run the model's architecture perceptron, only deepseek41, qwen4exp, nemochonk, glm-loop, hy_v4_flash"
     );
 }
 
@@ -86,11 +86,13 @@ fn matrices_in_tiles_widen_the_room_of_a_pass() {
     let nemochonk = Metadata::from_iter(nemochonk::fixture::metadata("score"));
     let glm = glm::fixture::TINY.0.metadata();
     let glm = glm.with("glm-loop.expert_count", Value::U32(8));
+    let hy = hy::fixture::TINY.0.metadata();
     for (settings, used) in [
         (tiny.gguf().metadata(), "deepseek41.expert_used_count"),
         (&qwen4, "qwen4exp.expert_used_count"),
         (&nemochonk, "nemochonk.expert_used_count"),
         (&glm, "glm-loop.expert_used_count"),
+        (hy, "hy_v4_flash.expert_used_count"),
     ] {
         // As many picks as make the experts the widest part of a layer.
         let settings = settings.with(used, Value::U32(8));
@@ -127,6 +129,11 @@ fn a_cap_is_the_context_of_every_family() {
         (
             (glm::fixture::TINY.0.metadata()).with("glm-loop.context_length", Value::U32(8192)),
             "glm-loop.context_length",
+            32_768,
+        ),
+        (
+            (hy::fixture::TINY.0.metadata()).with("hy_v4_flash.context_length", Value::U32(8192)),
+            "hy_v4_flash.context_length",
             32_768,
         ),
     ];
@@ -591,7 +598,7 @@ fn a_model_keeps_the_cache_in_the_precision_asked_for() {
             let kept = match opened.architecture {
                 Architecture::Qwen4(config) => config.attention.kept,
                 Architecture::NemoChonk(config) => config.kept,
-                Architecture::DeepSeek(_) | Architecture::Glm(_) => {
+                Architecture::DeepSeek(_) | Architecture::Glm(_) | Architecture::Hy(_) => {
                     unreachable!("a model with a precision to choose")
                 }
             };

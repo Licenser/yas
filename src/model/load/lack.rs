@@ -82,6 +82,7 @@ impl Architecture {
                 (tables, row)
             }
             Self::Qwen4(config) => (vec![qwen4::model::TABLE.to_owned()], config.ple.head_dim),
+            Self::Hy(config) => (vec![JOINT_TABLE.to_owned()], config.engram.head_dim),
             Self::NemoChonk(_) | Self::Glm(_) => (Vec::new(), 0),
         }
     }
