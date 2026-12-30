@@ -316,6 +316,60 @@ fn a_choice_within_another_is_timed_first() {
     );
 }
 
+/// Experts taken whole and in pieces find blocks of their own each before the race of how to take them goes on, so that
+/// pieces win which are only sooner in other blocks than whole experts.
+#[test]
+fn experts_in_pieces_find_blocks_of_their_own() {
+    let kind = Kind::Rows(WeightType::Q4_K);
+    let experts = Choice::PromptExperts {
+        kind,
+        rows: 512,
+        columns: 2048,
+        halves: false,
+    };
+    let blocks_of = |way: Way| Choice::PromptBlocks {
+        kind,
+        rows: 512,
+        columns: 2048,
+        halves: false,
+        pieces: match way {
+            Way::PiecesOf16Tokens => Some(TokenCount(16)),
+            Way::PiecesOf32Tokens => Some(TokenCount(32)),
+            _ => None,
+        },
+    };
+    let (experts, begun, first) = (of(experts, 512), Way::SpreadFirst, Way::Warps4Of256Columns);
+    let mut choices = Choices {
+        trial: Some(Trial::default()),
+        ..Choices::default()
+    };
+    loop {
+        choices.trial.as_mut().unwrap().runs = true;
+        let (way, outer) = choices.now(experts, begun, |_| true);
+        let (block, inner) = choices.now(of(blocks_of(way), 512), first, |_| true);
+        choices.trial.as_mut().unwrap().runs = false;
+        let took = match (way, block) {
+            (Way::PiecesOf16Tokens, Way::Warps8Of256Columns) => 90,
+            (Way::PiecesOf16Tokens | Way::PiecesOf32Tokens, _) => 110,
+            (_, Way::Warps4Of256Columns) => 100,
+            _ => 120,
+        };
+        let Some(at) = inner.or(outer) else {
+            break;
+        };
+        choices.time(at, 1, Duration::from_micros(took));
+    }
+    choices.end_trial();
+    let way = choices.way(experts, begun, |_| true);
+    assert_eq!(way, Way::PiecesOf16Tokens);
+    for (way, blocks) in [(way, Way::Warps8Of256Columns), (begun, first)] {
+        assert_eq!(
+            choices.way(of(blocks_of(way), 512), first, |_| true),
+            blocks
+        );
+    }
+}
+
 /// A launch that spreads rows takes the blocks that the work around it chooses, with the same bits in each, and is not
 /// timed by itself there.
 #[test]
