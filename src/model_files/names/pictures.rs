@@ -50,6 +50,8 @@ const OF_BLOCKS: [(&str, Theirs); 4] = [
 ];
 
 /// The settings of `vision_encoder` in `params.json` that yas reads.
+///
+/// Those that yas runs in one way alone are none where the model was made from a checkpoint that does not tell them.
 #[derive(Deserialize)]
 struct Parameters {
     hidden_size: u32,
@@ -61,10 +63,10 @@ struct Parameters {
     max_image_size: u32,
     spatial_merge_size: u32,
     rope_theta: f32,
-    mm_projector_id: String,
-    add_pre_mm_projector_layer_norm: bool,
-    adapter_bias: bool,
-    projector_gelu_tanh_approximate: bool,
+    mm_projector_id: Option<String>,
+    add_pre_mm_projector_layer_norm: Option<bool>,
+    adapter_bias: Option<bool>,
+    projector_gelu_tanh_approximate: Option<bool>,
 }
 
 /// Whether `metadata` is that of such an encoder.
@@ -110,25 +112,30 @@ pub(super) fn translate(metadata: &Metadata, tensors: &Listing) -> Result<Named,
 }
 
 impl Parameters {
-    /// Checks what yas takes as given.
+    /// Checks what yas takes as given, where the settings tell it.
     fn check(&self) -> Result<(), NamesError> {
+        let told = |set: Option<bool>| set.map(|set| set.to_string());
         let given = [
             ("projector", self.mm_projector_id.clone(), "patch_merge"),
-            ("number of colours", self.num_channels.to_string(), "3"),
+            (
+                "number of colours",
+                Some(self.num_channels.to_string()),
+                "3",
+            ),
             (
                 "norm before the projector",
-                self.add_pre_mm_projector_layer_norm.to_string(),
+                told(self.add_pre_mm_projector_layer_norm),
                 "true",
             ),
-            ("projector's bias", self.adapter_bias.to_string(), "false"),
+            ("projector's bias", told(self.adapter_bias), "false"),
             (
                 "projector's curve by a tangent",
-                self.projector_gelu_tanh_approximate.to_string(),
+                told(self.projector_gelu_tanh_approximate),
                 "true",
             ),
         ];
         for (name, found, runs) in given {
-            if found != runs {
+            if let Some(found) = found.filter(|found| found != runs) {
                 return Err(NamesError::Unsupported { name, found, runs });
             }
         }

@@ -162,6 +162,21 @@ fn an_encoder_with_the_names_of_aether_or_of_the_release_is_the_same_encoder() {
     }
 }
 
+/// Packs made from a checkpoint of another form tell only the sizes.
+#[test]
+fn an_encoder_whose_settings_tell_only_its_sizes_is_the_same_encoder() {
+    let mut told = parameters();
+    for key in [
+        "mm_projector_id",
+        "add_pre_mm_projector_layer_norm",
+        "adapter_bias",
+        "projector_gelu_tanh_approximate",
+    ] {
+        told.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    check(&model(&stating(&told), &aethers()));
+}
+
 #[test]
 fn an_encoder_that_yas_does_not_run_is_refused_by_what_it_does() {
     let dir = tempfile::tempdir().unwrap();
