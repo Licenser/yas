@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::attention::Heads;
+use crate::attention::at::InTurn;
 use crate::attention::kept::{Form, KeepsRows, KeptHeads, KeptRows, Precision};
 use crate::delta::DeltaSizes;
 use crate::gpu::Bytes;
@@ -61,6 +62,8 @@ pub struct AttentionSizes {
     /// The leading dimensions of a head that are rotated by position, as halves apart.
     pub rope_dim: usize,
     pub rope_base: f32,
+    /// Which of the pairs turn by a picture's rows and columns.
+    pub in_turn: InTurn,
     /// How the keys and values are kept.
     pub kept: Precision,
 }
@@ -251,18 +254,19 @@ fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> {
         rope_dim.is_multiple_of(2) && rope_dim <= head_dim,
         "must be even and fit a head",
     )?;
-    // The pairs that turn by a token's time, row and column: every third, as the kernels take them.
-    let thirds: [usize; 3] = std::array::from_fn(|side| (rope_dim / 2 + 2 - side) / 3);
-    read.honoured("rope.dimension_sections", Settings::sizes, |sections| {
-        let (sides, rest) = sections.split_at(sections.len().min(3));
-        sides == thirds && rest.iter().all(|&pairs| pairs == 0)
-    })?;
+    let sections = "rope.dimension_sections";
+    let in_turn = match read.optional(sections, Settings::sizes)? {
+        None => InTurn(rope_dim / 2),
+        Some(each) => InTurn::of(&each, rope_dim / 2)
+            .ok_or_else(|| read.invalid(sections, "is unsupported"))?,
+    };
     Ok(AttentionSizes {
         heads,
         kv_heads,
         head_dim,
         rope_dim,
         rope_base: read.float("rope.freq_base")?,
+        in_turn,
         kept: Precision::default(),
     })
 }

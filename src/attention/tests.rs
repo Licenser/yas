@@ -1,4 +1,4 @@
-use super::at::{At, Standing};
+use super::at::{At, InTurn, Standing};
 use super::{
     AttentionKernels, GROUP_KEYS, Gates, Heads, HeadsIn, HeadsOut, MASK_BLOCK, Mask, Pairs, Pass,
     Picks, Prepare, Split, Stored, bytes,
@@ -29,13 +29,13 @@ static HELD: LazyLock<Each<AttentionKernels<'static>>> = LazyLock::new(|| {
 });
 
 /// The host's query or key head: normed, then `pairs` of `rope_dim` of its values turned with the angles of `base`,
-/// every third pair by the same one of `place`.
+/// the first `in_turn` pairs by each of `place` in turn and the others by the first.
 fn prepared(
     head: &[f32],
     weight: &[f32],
     (rope_dim, pairs): (usize, Pairs),
     base: f32,
-    place: [u32; 3],
+    (place, InTurn(in_turn)): ([u32; 3], InTurn),
 ) -> Vec<f32> {
     let mut out = norm(head, weight, 1e-6);
     let half = rope_dim / 2;
@@ -46,8 +46,8 @@ fn prepared(
             Pairs::LastAdjacent => [2 * i, 2 * i + 1].map(|d| head.len() - rope_dim + d),
         };
         #[allow(clippy::cast_precision_loss)]
-        let theta =
-            f64::from(place[i % 3]) * f64::from(base).powf(-2.0 * i as f64 / rope_dim as f64);
+        let theta = f64::from(place[if i < in_turn { i % 3 } else { 0 }])
+            * f64::from(base).powf(-2.0 * i as f64 / rope_dim as f64);
         let (sin, cos) = theta.sin_cos();
         let (a, b) = (f64::from(out[one]), f64::from(out[other]));
         #[allow(clippy::cast_possible_truncation)]
@@ -78,18 +78,33 @@ fn of_bytes(stored: &[u8], dim: usize) -> Vec<f32> {
 }
 
 /// Heads taken from a strided layout are normed and turned by their positions into their rows: pairs
-/// whose values two lanes write or one, neighbours, more heads than a block takes, and heads kept as they are.
+/// whose values two lanes write or one, neighbours, all or a part of them by a picture's rows and columns, more heads
+/// than a block takes, and heads kept as they are.
 #[test]
 fn heads_are_normed_and_turned_into_their_rows() {
     for kernels in KERNELS.each() {
-        for places in [Places::Line(7), pictured()] {
+        let line = (Places::Line(7), InTurn(0));
+        for stands in [line, (pictured(), InTurn(32)), (pictured(), InTurn(30))] {
             for pairs in [Pairs::Halves, Pairs::Adjacent, Pairs::LastAdjacent] {
-                heads_are_prepared(kernels, 4, 64, (16, pairs), &places);
-                heads_are_prepared(kernels, 5, 128, (64, pairs), &places);
-                heads_are_prepared(kernels, 3, 64, (64, pairs), &places);
+                heads_are_prepared(kernels, 4, 64, (16, pairs), &stands);
+                heads_are_prepared(kernels, 5, 128, (64, pairs), &stands);
+                heads_are_prepared(kernels, 3, 64, (64, pairs), &stands);
             }
-            heads_are_prepared(kernels, 16, 256, (0, Pairs::Halves), &places);
+            heads_are_prepared(kernels, 16, 256, (0, Pairs::Halves), &stands);
         }
+    }
+}
+
+/// The sections of Qwen4's heads name all their pairs in turn, those of Hy4.1 Flash's leave the last two to the time; others
+/// than the first ones in turn are none.
+#[test]
+fn sections_say_which_pairs_turn_in_turn() {
+    let of = |sections: &[usize]| InTurn::of(sections, 32);
+    assert_eq!(of(&[11, 11, 10, 0]), Some(InTurn(32)));
+    assert_eq!(of(&[12, 10, 10]), Some(InTurn(30)));
+    assert_eq!(of(&[32, 0, 0, 0]), Some(InTurn(0)));
+    for other in [&[8, 16, 8, 0][..], &[12, 10, 9], &[10, 10, 10, 2], &[32, 0]] {
+        assert_eq!(of(other), None, "{other:?}");
     }
 }
 
@@ -107,18 +122,18 @@ fn place(places: &Places, n: usize, apart: usize) -> [u32; 3] {
     }
 }
 
-/// `heads` heads a token of `dim` values, normed and `pairs` of `rope_dim` of them turned by `places`, or neither
+/// `heads` heads a token of `dim` values, normed and `pairs` of `rope_dim` of them turned by where they stand, or neither
 /// where that is none, against the host's.
 fn heads_are_prepared(
     kernels: &'static AttentionKernels<'static>,
     heads: usize,
     dim: usize,
     (rope_dim, pairs): (usize, Pairs),
-    places: &Places,
+    (places, in_turn): &(Places, InTurn),
 ) {
     let gpu = kernels.gpu;
     let (tokens, first_row) = (3, 5);
-    let standing = Standing::new(gpu, places.clone()).unwrap();
+    let standing = Standing::new(gpu, places.clone(), *in_turn).unwrap();
     let from = values(6, tokens * heads * 2 * dim, 2.0);
     let weight = values(7, dim, 1.5);
     let mut want = vec![0.0; (first_row + tokens) * heads * dim];
@@ -127,7 +142,13 @@ fn heads_are_prepared(
             let head = &from[(t * heads + h) * 2 * dim..][..dim];
             let row = match rope_dim {
                 0 => head.to_vec(),
-                _ => prepared(head, &weight, (rope_dim, pairs), 1e4, place(places, t, 1)),
+                _ => prepared(
+                    head,
+                    &weight,
+                    (rope_dim, pairs),
+                    1e4,
+                    (place(places, t, 1), *in_turn),
+                ),
             };
             want[((first_row + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
         }
@@ -263,7 +284,7 @@ fn heads_turn_by_positions_apart() {
     let weight = values(11, dim, 1.5);
     let pairs = Pairs::LastAdjacent;
     let rows = from.chunks(dim).enumerate().flat_map(|(n, row)| {
-        let stands = place(&Places::Line(first), n, apart);
+        let stands = (place(&Places::Line(first), n, apart), InTurn(0));
         prepared(row, &weight, (turned, pairs), 1e7, stands)
     });
     let want: Vec<f32> = rows.collect();
@@ -290,17 +311,18 @@ fn heads_turn_by_positions_apart() {
 /// turned by where the block's first token stands.
 #[test]
 fn blocks_pool_their_rows_normed_and_turned() {
-    let both = [
-        (Places::Line(7), Pairs::Halves),
-        (pictured(), Pairs::Halves),
-        (Places::Line(7), Pairs::Adjacent),
+    let each = [
+        (Places::Line(7), InTurn(0), Pairs::Halves),
+        (pictured(), InTurn(32), Pairs::Halves),
+        (pictured(), InTurn(30), Pairs::Halves),
+        (Places::Line(7), InTurn(0), Pairs::Adjacent),
     ];
-    for (kernels, (places, pairs)) in KERNELS
+    for (kernels, (places, in_turn, pairs)) in KERNELS
         .each()
-        .flat_map(|k| both.iter().map(move |p| (k, p)))
+        .flat_map(|k| each.iter().map(move |p| (k, p)))
     {
         let gpu = kernels.gpu;
-        let standing = Standing::new(gpu, places.clone()).unwrap();
+        let standing = Standing::new(gpu, places.clone(), *in_turn).unwrap();
         let (dim, rope_dim, ratio, rows) = (128, 64, 4, 43);
         let raw = rounded(&values(12, rows * dim, 2.0));
         let weight = values(13, dim, 1.5);
@@ -318,7 +340,7 @@ fn blocks_pool_their_rows_normed_and_turned() {
                 let share = *m / ratio as f32;
                 *m = share;
             }
-            let stands = place(places, b - first, ratio);
+            let stands = (place(places, b - first, ratio), *in_turn);
             let key = prepared(&mean, &weight, (rope_dim, *pairs), 1e4, stands);
             want[b * dim..][..dim].copy_from_slice(&key);
         }

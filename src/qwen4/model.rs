@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::attention::at::Standing;
+use crate::attention::at::{Standing, Stands};
 use crate::attention::kept::KeyValues;
 use crate::attention::{self, AttentionKernels, HeadsIn, HeadsOut, Mask, Pairs, Picks, Prepare};
 use crate::delta::{
@@ -1490,15 +1490,19 @@ impl<'a> Model<'a> {
     }
 
     /// The `count` tokens from position `start` on, of a sequence with the rows of `given`.
-    fn span(&self, given: &Given, start: usize, count: usize) -> Result<Span, GpuError> {
-        let ratio = self.config.indexer.ratio;
-        let (done, seen) = (start / ratio, (start + count) / ratio);
-        let standing = |places| Standing::new(self.gpu, places);
-        Ok(Span {
-            start,
-            tokens: standing(given.places(start, count, 1))?,
-            blocks: standing(given.places(done * ratio, seen - done, ratio))?,
-        })
+    fn span(
+        &self,
+        given: &Given,
+        start: usize,
+        count: usize,
+    ) -> Result<Stands<Standing>, GpuError> {
+        let stands = Stands::of(
+            given,
+            Position::after(start),
+            count,
+            self.config.indexer.ratio,
+        );
+        stands.on(self.gpu, self.config.attention.in_turn)
     }
 
     /// Runs `layer` with its part `state` of a sequence on the streams of the tokens of `span`.
@@ -1507,7 +1511,7 @@ impl<'a> Model<'a> {
         layer: &Layer<'a>,
         state: &mut LayerState,
         streams: &mut Streams,
-        span: &Span,
+        span: &Stands<Standing>,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
         if let Some(started) = self.start_block(layer, (state, None), streams, span, held)? {
@@ -1523,7 +1527,7 @@ impl<'a> Model<'a> {
         layer: &Layer<'a>,
         state: (&mut LayerState, Option<&mut DeltaSteps>),
         streams: &mut Streams,
-        span: &Span,
+        span: &Stands<Standing>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Option<Started<'a>>, GpuError> {
         let count = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
@@ -1560,7 +1564,7 @@ impl<'a> Model<'a> {
         layer: &Layer<'a>,
         state: (&mut LayerState, Option<&mut DeltaSteps>),
         streams: &mut Streams,
-        span: &Span,
+        span: &Stands<Standing>,
         router: Option<&Router>,
     ) -> Result<(), GpuError> {
         let count = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
@@ -1636,7 +1640,7 @@ impl<'a> Model<'a> {
         layer: &Layer<'a>,
         (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
         streams: &mut Streams,
-        span: &Span,
+        span: &Stands<Standing>,
     ) -> Result<(), GpuError> {
         let (Mix::Attention(attention), LayerState::Attention(rows)) = (&layer.mix, &mut *state)
         else {
@@ -1660,7 +1664,7 @@ impl<'a> Model<'a> {
         weights: &Attention,
         rows: &mut Rows,
         x: Tokens,
-        span: &Span,
+        span: &Stands<Standing>,
     ) -> Result<(), GpuError> {
         let (gpu, tokens) = (self.gpu, x.len() / self.config.dim);
         let [new_keys, new_values, index] = products::of_each(gpu, weights.keeping(), x)?;
@@ -1688,7 +1692,7 @@ impl<'a> Model<'a> {
         weights: &Attention,
         [keys, values]: [&Slice<f32>; 2],
         kept: &mut KeyValues,
-        span: &Span,
+        span: &Stands<Standing>,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let a = &self.config.attention;
@@ -1704,7 +1708,7 @@ impl<'a> Model<'a> {
             (keys, prepare(Some(&weights.k_norm), a.rope_dim)),
             (values, prepare(None, 0)),
         ];
-        (self.kernels.attention).keep(new, kept, span.start, tokens)
+        (self.kernels.attention).keep(new, kept, span.start.0 as usize, tokens)
     }
 
     /// Runs the rest of `layer` after the work `started`; gives its experts' write into the streams.
@@ -2065,7 +2069,7 @@ impl<'a> Model<'a> {
         mix: &'m Mix<'a>,
         x: Tokens,
         (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
-        span: &Span,
+        span: &Stands<Standing>,
     ) -> Result<(Written, &'m Weights<'a>), GpuError> {
         let tokens = x.len() / self.config.dim;
         match (mix, state) {
@@ -2109,9 +2113,9 @@ impl<'a> Model<'a> {
         weights: &Attention,
         rows: &mut Rows,
         x: Tokens,
-        span: &Span,
+        span: &Stands<Standing>,
     ) -> Result<Written, GpuError> {
-        let (gpu, start) = (self.gpu, span.start);
+        let (gpu, start) = (self.gpu, (span.start.0 as usize));
         let tokens = x.len() / self.config.dim;
         let Attention {
             q,
@@ -2197,11 +2201,11 @@ impl<'a> Model<'a> {
         x: Tokens,
         index_keys: &mut Part<f16>,
         blocks: &mut Buffer<f32>,
-        span: &Span,
+        span: &Stands<Standing>,
         lists: bool,
     ) -> Result<Option<Index>, GpuError> {
         let (gpu, k, i) = (self.gpu, &self.kernels, &self.config.indexer);
-        let (start, tokens) = (span.start, x.len() / self.config.dim);
+        let (start, tokens) = ((span.start.0 as usize), x.len() / self.config.dim);
         let seen = (start + tokens) / i.ratio;
         let budget = i.top_k / i.ratio;
         // TODO: multiply by `q` and `k` in one launch in a long read: 146 us a layer for 236 at 512 tokens (RTX 2080 Ti).
@@ -2259,11 +2263,11 @@ impl<'a> Model<'a> {
         new: &Slice<f32>,
         index_keys: &mut Part<f16>,
         blocks: &mut Buffer<f32>,
-        span: &Span,
+        span: &Stands<Standing>,
     ) -> Result<(), GpuError> {
         let (gpu, k) = (self.gpu, &self.kernels.attention);
         let (a, i) = (&self.config.attention, &self.config.indexer);
-        let (dim, tokens, start) = (i.head_dim, new.len() / i.head_dim, span.start);
+        let (dim, tokens, start) = (i.head_dim, new.len() / i.head_dim, (span.start.0 as usize));
         let (done, seen) = (start / i.ratio, (start + tokens) / i.ratio);
         let prepare = |norm, rope_dim| Prepare {
             norm,
@@ -2279,7 +2283,7 @@ impl<'a> Model<'a> {
         let out = HeadsOut::packed(dim);
         k.prepare_heads(new, one, unturned, to, out, at / dim, tokens)?;
         let pooled = Prepare {
-            at: span.blocks.at(),
+            at: span.groups.at(),
             ..prepare(Some(&indexer.k_norm), a.rope_dim)
         };
         let raw = joined.rows(joined.whole());
@@ -2292,7 +2296,7 @@ impl<'a> Model<'a> {
         &self,
         indexer: &Indexer,
         x: Tokens,
-        span: &Span,
+        span: &Stands<Standing>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, i) = (self.gpu, &self.config.indexer);
         let tokens = x.len() / self.config.dim;
@@ -2397,32 +2401,13 @@ struct Pass<'p, 'a> {
     model: &'p Model<'a>,
     /// By layer, how many of its tokens run through it.
     reaches: Vec<Reach>,
-    span: Span,
+    span: Stands<Standing>,
     /// Whether it can be taken back inside.
     back: bool,
     /// Whether a layer's work may be captured ahead of the rest of the one before it.
     captures: bool,
     parts: &'p mut Remembered,
     streams: Streams,
-}
-
-/// The tokens of a pass as the attention takes them.
-struct Span {
-    /// The row of the first in what the layers keep.
-    start: usize,
-    /// Where they stand, and where the first token of each index block that they complete does.
-    tokens: Standing,
-    blocks: Standing,
-}
-
-impl Span {
-    /// Whether they stand one after another, and so do the blocks.
-    const fn in_line(&self) -> bool {
-        matches!(
-            (&self.tokens, &self.blocks),
-            (Standing::Line(_), Standing::Line(_))
-        )
-    }
 }
 
 /// The hyper streams of a pass's tokens, and the write into them that the next read adds as it goes over them.

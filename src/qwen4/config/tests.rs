@@ -235,7 +235,7 @@ fn shapes_the_engine_does_not_run_are_named() {
         ("attention.causal", Value::Bool(false)),
         ("rope.scaling.type", named("linear")),
         ("rope.scaling.factor", Value::F32(2.0)),
-        ("rope.dimension_sections", u32s(&[16, 8, 8, 0])),
+        ("rope.dimension_sections", u32s(&[8, 16, 8, 0])),
         ("attention.compress_ratios", u32s(&ratios)),
         ("attention.indexer.top_k", Value::U32(3)),
         ("nextn_predict_layers", Value::String("one".into())),

@@ -696,7 +696,7 @@ impl<'g> AttentionKernels<'g> {
             first_row,
         ]
         .map(int);
-        let (start, step, places) = prepare.at.arguments(tokens);
+        let (start, step, places, in_turn) = prepare.at.arguments(tokens);
         let mut launch = self.gpu.launcher(function);
         launch.arg(from).arg(&stride).arg(&offset).arg(&from_heads);
         // A null weight leaves the heads unnormed.
@@ -713,7 +713,7 @@ impl<'g> AttentionKernels<'g> {
             .arg(&start)
             .arg(&step);
         or_null(&mut launch, places);
-        launch.arg(&prepare.eps);
+        launch.arg(&in_turn).arg(&prepare.eps);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
             grid_dim: (dim(tokens), dim(layout.heads.div_ceil(PREPARED)), 1),
@@ -759,7 +759,7 @@ impl<'g> AttentionKernels<'g> {
         let [head_dim, ratio, first, rope_dim] =
             [head_dim, ratio, first, prepare.rope_dim].map(int);
         let pairs = int(prepare.pairs.kernel());
-        let (start, _, places) = prepare.at.arguments(count);
+        let (start, _, places, in_turn) = prepare.at.arguments(count);
         let mut launch = self.gpu.launcher(&self.functions.pool_blocks);
         launch.arg(raw);
         // A null weight leaves the keys unnormed.
@@ -768,7 +768,7 @@ impl<'g> AttentionKernels<'g> {
         launch.arg(&rope_dim).arg(&pairs).arg(&prepare.rope_base);
         launch.arg(&start);
         or_null(&mut launch, places);
-        launch.arg(&prepare.eps);
+        launch.arg(&in_turn).arg(&prepare.eps);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(count).expect("blocks fit in u32"), 1, 1),
             block_dim: (32, 1, 1),

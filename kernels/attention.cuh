@@ -49,14 +49,15 @@ struct HeadOut<uint8_t> {
     }
 };
 
-// Where a head's token stands: at `position`, or where `place` holds its time, its row and its column, which every
-// third pair turns by in turn.
+// Where a head's token stands: at `position`, or where `place` holds its time, its row and its column, by which the first
+// `in_turn` pairs turn in turn and the others by its time.
 struct Stand {
     float position;
     const unsigned* place;
+    int in_turn;
 
     __device__ __forceinline__ float of(int pair) const {
-        return place == nullptr ? position : static_cast<float>(place[pair % 3]);
+        return place == nullptr ? position : static_cast<float>(place[pair < in_turn ? pair % 3 : 0]);
     }
 };
 
@@ -114,9 +115,9 @@ __device__ __forceinline__ void prepare_heads_into(const float* __restrict__ fro
                                                    int from_heads, const float* __restrict__ weight, Out* to,
                                                    int to_stride, int heads, int head_dim, int rope_dim, int pairs,
                                                    float base, int first_row, int start, int step,
-                                                   const unsigned* __restrict__ places, float eps) {
+                                                   const unsigned* __restrict__ places, int in_turn, float eps) {
     const int token = blockIdx.x, warps = blockDim.x / 32;
-    const Stand stand{static_cast<float>(start + token * step), places == nullptr ? nullptr : places + 3 * token};
+    const Stand stand{static_cast<float>(start + token * step), places == nullptr ? nullptr : places + 3 * token, in_turn};
     for (int head = blockIdx.y * warps + threadIdx.x / 32; head < heads; head += gridDim.y * warps) {
         const float* in = from + static_cast<size_t>(token) * from_heads * from_stride + head * from_stride +
                           from_offset;
@@ -129,27 +130,27 @@ extern "C" __global__ void prepare_heads(const float* __restrict__ from, int fro
                                          int from_heads, const float* __restrict__ weight, __half* __restrict__ to,
                                          int to_stride, int heads, int head_dim, int rope_dim, int pairs, float base,
                                          int first_row, int start, int step, const unsigned* __restrict__ places,
-                                         float eps) {
+                                         int in_turn, float eps) {
     prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, to_stride, heads, head_dim, rope_dim,
-                       pairs, base, first_row, start, step, places, eps);
+                       pairs, base, first_row, start, step, places, in_turn, eps);
 }
 
 extern "C" __global__ void prepare_heads_f32(const float* __restrict__ from, int from_stride, int from_offset,
                                              int from_heads, const float* __restrict__ weight, float* __restrict__ to,
                                              int to_stride, int heads, int head_dim, int rope_dim, int pairs,
                                              float base, int first_row, int start, int step,
-                                             const unsigned* __restrict__ places, float eps) {
+                                             const unsigned* __restrict__ places, int in_turn, float eps) {
     prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, to_stride, heads, head_dim, rope_dim,
-                       pairs, base, first_row, start, step, places, eps);
+                       pairs, base, first_row, start, step, places, in_turn, eps);
 }
 
 extern "C" __global__ void prepare_heads_bytes(const float* __restrict__ from, int from_stride, int from_offset,
                                                int from_heads, const float* __restrict__ weight,
                                                uint8_t* __restrict__ to, int to_stride, int heads, int head_dim,
                                                int rope_dim, int pairs, float base, int first_row, int start,
-                                               int step, const unsigned* __restrict__ places, float eps) {
+                                               int step, const unsigned* __restrict__ places, int in_turn, float eps) {
     prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, to_stride, heads, head_dim, rope_dim,
-                       pairs, base, first_row, start, step, places, eps);
+                       pairs, base, first_row, start, step, places, in_turn, eps);
 }
 
 // Block (block of keys), a warp: the pooled index key of block `first + blockIdx.x` into its row of `out`: the mean of
@@ -159,10 +160,10 @@ extern "C" __global__ void prepare_heads_bytes(const float* __restrict__ from, i
 extern "C" __global__ void pool_blocks(const __half* __restrict__ raw, const float* __restrict__ weight,
                                        float* __restrict__ out, int head_dim, int ratio, int first, int rope_dim,
                                        int pairs, float base, int start, const unsigned* __restrict__ places,
-                                       float eps) {
+                                       int in_turn, float eps) {
     const int block = first + blockIdx.x;
     const Stand stand{static_cast<float>(start + static_cast<int>(blockIdx.x) * ratio),
-                      places == nullptr ? nullptr : places + 3 * blockIdx.x};
+                      places == nullptr ? nullptr : places + 3 * blockIdx.x, in_turn};
     const __half* rows = raw + static_cast<size_t>(blockIdx.x) * ratio * head_dim;
     const float share = 1.0f / ratio;
     auto mean = [&](int d) {

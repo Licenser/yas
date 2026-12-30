@@ -47,15 +47,16 @@ inline void put_value(Written out, bool bytes, int dim, int d, float v) {
     }
 }
 
-// Where a head's token stands: at `position`, or where `place` holds its time, its row and its column, which every
-// third pair turns by in turn.
+// Where a head's token stands: at `position`, or where `place` holds its time, its row and its column, by which the first
+// `in_turn` pairs turn in turn and the others by its time.
 typedef struct {
     float position;
     __global const uint* place;
+    int in_turn;
 } Stand;
 
 inline float stand_of(Stand stand, int pair) {
-    return stand.place == 0 ? stand.position : (float)stand.place[pair % 3];
+    return stand.place == 0 ? stand.position : (float)stand.place[pair < stand.in_turn ? pair % 3 : 0];
 }
 
 // A warp: writes the head of `head_dim` values `in` gives to `out`, in 8 bits where `bytes`, else f16 where
@@ -111,9 +112,9 @@ inline void prepare_head(HeadIn in, Written out, bool bytes, __global const floa
 inline void prepare_heads_into(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
                                __global const float* restrict weight, Written to, bool bytes, int to_stride, int heads,
                                int head_dim, int rope_dim, int pairs, float base, int first_row, int start, int step,
-                               __global const uint* restrict places, float eps) {
+                               __global const uint* restrict places, int in_turn, float eps) {
     const int token = blockIdx_x, warps = blockDim_x / 32;
-    const Stand stand = {(float)(start + token * step), places == 0 ? 0 : places + 3 * token};
+    const Stand stand = {(float)(start + token * step), places == 0 ? 0 : places + 3 * token, in_turn};
     const size_t width = (size_t)to_stride * (bytes ? 1 : to.is_half ? 2 : 4);
     for (int head = blockIdx_y * warps + threadIdx_x / 32; head < heads; head += gridDim_y * warps) {
         const HeadIn in = {from + (size_t)token * from_heads * from_stride + head * from_stride + from_offset, 0, 1,
@@ -126,28 +127,28 @@ inline void prepare_heads_into(__global const float* restrict from, int from_str
 KERNEL void prepare_heads(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
                           __global const float* restrict weight, __global ushort* restrict to, int to_stride,
                           int heads, int head_dim, int rope_dim, int pairs, float base, int first_row, int start,
-                          int step, __global const uint* restrict places, float eps) {
+                          int step, __global const uint* restrict places, int in_turn, float eps) {
     const Written out = {(ulong)to, 1};
     prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, false, to_stride, heads, head_dim,
-                       rope_dim, pairs, base, first_row, start, step, places, eps);
+                       rope_dim, pairs, base, first_row, start, step, places, in_turn, eps);
 }
 
 KERNEL void prepare_heads_f32(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
                               __global const float* restrict weight, __global float* restrict to, int to_stride,
                               int heads, int head_dim, int rope_dim, int pairs, float base, int first_row,
-                              int start, int step, __global const uint* restrict places, float eps) {
+                              int start, int step, __global const uint* restrict places, int in_turn, float eps) {
     const Written out = {(ulong)to, 0};
     prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, false, to_stride, heads, head_dim,
-                       rope_dim, pairs, base, first_row, start, step, places, eps);
+                       rope_dim, pairs, base, first_row, start, step, places, in_turn, eps);
 }
 
 KERNEL void prepare_heads_bytes(__global const float* restrict from, int from_stride, int from_offset, int from_heads,
                                 __global const float* restrict weight, __global uchar* restrict to, int to_stride,
                                 int heads, int head_dim, int rope_dim, int pairs, float base, int first_row,
-                                int start, int step, __global const uint* restrict places, float eps) {
+                                int start, int step, __global const uint* restrict places, int in_turn, float eps) {
     const Written out = {(ulong)to, 0};
     prepare_heads_into(from, from_stride, from_offset, from_heads, weight, out, true, to_stride, heads, head_dim,
-                       rope_dim, pairs, base, first_row, start, step, places, eps);
+                       rope_dim, pairs, base, first_row, start, step, places, in_turn, eps);
 }
 
 // Block (block of keys), a warp: the pooled index key of block `first + blockIdx.x` into its row of `out`: the
@@ -156,9 +157,9 @@ KERNEL void prepare_heads_bytes(__global const float* restrict from, int from_st
 // `start`.
 KERNEL void pool_blocks(__global const ushort* restrict raw, __global const float* restrict weight,
                         __global float* restrict out, int head_dim, int ratio, int first, int rope_dim, int pairs,
-                        float base, int start, __global const uint* restrict places, float eps) {
+                        float base, int start, __global const uint* restrict places, int in_turn, float eps) {
     const int block = first + blockIdx_x;
-    const Stand stand = {(float)(start + (int)blockIdx_x * ratio), places == 0 ? 0 : places + 3 * blockIdx_x};
+    const Stand stand = {(float)(start + (int)blockIdx_x * ratio), places == 0 ? 0 : places + 3 * blockIdx_x, in_turn};
     const HeadIn in = {0, raw + (size_t)blockIdx_x * ratio * head_dim, ratio, head_dim};
     const Written to = {(ulong)(out + (size_t)block * head_dim), 0};
     prepare_head(in, to, false, weight, head_dim, rope_dim, pairs, base, stand, eps);
