@@ -1,5 +1,6 @@
 use super::{
-    CUT, Cuts, Recommended, Sampler, Settings, floor_at, greedy, light_weight, pick, pick_cut,
+    Allowed, CUT, Cuts, Recommended, Sampler, Settings, floor_at, greedy, light_weight, pick,
+    pick_cut,
 };
 use crate::fixture::needed;
 use crate::logits::{Logits, Needs};
@@ -478,6 +479,34 @@ fn tied_logits() -> impl Strategy<Value = Vec<f32>> {
     values.prop_flat_map(|values| vec(select(values), 1..300))
 }
 
+/// Bits of the tokens a pick is made among: few, any, or whole words of them.
+fn allowed_words() -> impl Strategy<Value = Vec<u32>> {
+    let word = prop_oneof![
+        2 => Just(0_u32),
+        2 => Just(u32::MAX),
+        2 => (0..32_u32).prop_map(|bit| 1 << bit),
+        1 => any::<u32>(),
+    ];
+    prop_oneof![vec(word, 1..130), vec(Just(u32::MAX), 130)]
+}
+
+/// Biases and penalties weigh the tokens a pick is made among, and the penalties count what it picks.
+#[test]
+fn a_pick_among_tokens_is_weighed_as_any_other() {
+    let allowed = Allowed::new(&[0b110]).unwrap();
+    let mut sampler = Sampler::new(penalized(0.5, 0.0, 1.0), &[]);
+    let picks = [(); 3].map(|()| sampler.pick_among(&mut [9.0, 1.0, 0.9], allowed).0);
+    assert_eq!(picks, [1, 2, 1]);
+    let bias = LogitBias::try_from(1.0).unwrap();
+    let settings = Settings {
+        logit_bias: HashMap::from([(TokenId(0), bias), (TokenId(2), bias)]),
+        ..penalized(0.0, 0.0, 1.0)
+    };
+    let picked = Sampler::new(settings, &[]).pick_among(&mut [9.0, 1.0, 0.9], allowed);
+    assert_eq!(picked, TokenId(2));
+    assert!(Allowed::new(&[0, 0]).is_none());
+}
+
 /// The sampler needs no more than the likeliest logits, unless something weighs others or no
 /// `top_k` leaves them out.
 #[test]
@@ -528,6 +557,40 @@ proptest! {
             let mut some = needed(&row, handed.needs());
             let want = whole.pick(&mut Logits::All(row));
             prop_assert_eq!(handed.pick(&mut some), want);
+        }
+    }
+
+    /// A pick among some tokens is the pick of a model that has no others: the cuts are made in what
+    /// is left, one number is drawn a token, and tokens past the last word are left out.
+    #[test]
+    fn a_pick_among_tokens_is_that_of_a_vocabulary_of_them(
+        rows in vec(
+            (prop_oneof![logits(), tied_logits(), model_logits()], allowed_words()),
+            1..6,
+        ),
+        temperature in prop_oneof![1 => Just(0.0_f32), 4 => 0.05_f32..=2.0],
+        cuts in cuts(),
+        seed in any::<i64>(),
+    ) {
+        let top_k = u32::try_from(cuts.top_k).unwrap_or(0);
+        let settings = Settings {
+            temperature: Temperature::try_from(temperature).unwrap(),
+            top_p: TopP::try_from(cuts.top_p).unwrap(),
+            top_k: TopK(top_k),
+            min_p: MinP::try_from(cuts.min_p).unwrap(),
+            seed: Some(Seed(seed)),
+            ..Settings::default()
+        };
+        let mut among = Sampler::new(settings.clone(), &[]);
+        let mut alone = Sampler::new(settings, &[]);
+        for (mut row, words) in rows {
+            let held = |at: &usize| words.get(at / 32).is_some_and(|word| word >> (at % 32) & 1 == 1);
+            let kept: Vec<usize> = (0..row.len()).filter(held).collect();
+            prop_assume!(!kept.is_empty());
+            let mut left: Vec<f32> = kept.iter().map(|&at| row[at]).collect();
+            let want = id(kept[alone.sample(&mut left).0 as usize]);
+            let picked = among.pick_among(&mut row, Allowed::new(&words).unwrap());
+            prop_assert_eq!(picked, want);
         }
     }
 

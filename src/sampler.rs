@@ -181,6 +181,56 @@ impl Penalties {
     }
 }
 
+/// Tokens that a pick is made among, one at least.
+#[derive(Clone, Copy, Debug)]
+pub struct Allowed<'a> {
+    /// A bit for each token, 32 to a word from its lowest up; tokens past the last word are left out.
+    words: &'a [u32],
+    /// The lowest of them.
+    first: TokenId,
+}
+
+impl<'a> Allowed<'a> {
+    /// The tokens whose bits are set in `words`, which hold 32 tokens each from the lowest bit up; none
+    /// where no bit is.
+    #[must_use]
+    pub fn new(words: &'a [u32]) -> Option<Self> {
+        let (at, word) = (0..).zip(words).find(|&(_, &word)| word != 0)?;
+        Some(Self {
+            words,
+            first: TokenId(at * u32::BITS + word.trailing_zeros()),
+        })
+    }
+
+    /// Whether `token` is one of them.
+    #[must_use]
+    pub fn holds(self, token: TokenId) -> bool {
+        let word = self.words.get((token.0 / u32::BITS) as usize);
+        word.is_some_and(|word| word >> (token.0 % u32::BITS) & 1 == 1)
+    }
+
+    /// Sets the logit of every other token to minus infinity.
+    fn mask(self, logits: &mut [f32]) {
+        let told = (self.words.len() * u32::BITS as usize).min(logits.len());
+        let (told, beyond) = logits.split_at_mut(told);
+        beyond.fill(f32::NEG_INFINITY);
+        for (run, &word) in told.chunks_mut(u32::BITS as usize).zip(self.words) {
+            // Most words hold none or all of their tokens.
+            match word {
+                0 => run.fill(f32::NEG_INFINITY),
+                u32::MAX => {}
+                word => {
+                    for (bit, logit) in run.iter_mut().enumerate() {
+                        if word >> bit & 1 == 0 {
+                            *logit = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Draws tokens for one generation.
 pub struct Sampler {
     /// What is added to the logits of tokens, before the penalties.
@@ -242,6 +292,30 @@ impl Sampler {
     /// The answer's next token, given one logit per token of the vocabulary, which it leaves as the
     /// settings weigh them.
     pub fn sample(&mut self, logits: &mut [f32]) -> TokenId {
+        self.weigh(logits);
+        let token = self.draw(logits);
+        self.count(token);
+        token
+    }
+
+    /// The answer's next token among those `allowed`, given one logit per token of the vocabulary: what the
+    /// settings pick where the model has no other tokens. It leaves the others' logits at minus infinity.
+    pub fn pick_among(&mut self, logits: &mut [f32], allowed: Allowed<'_>) -> TokenId {
+        self.weigh(logits);
+        allowed.mask(logits);
+        let drawn = self.draw(logits);
+        // Where every allowed token is impossible, the draw names one of any.
+        let token = if allowed.holds(drawn) {
+            drawn
+        } else {
+            allowed.first
+        };
+        self.count(token);
+        token
+    }
+
+    /// Adds the biases to `logits`, then takes the penalties off.
+    fn weigh(&self, logits: &mut [f32]) {
         for (token, bias) in &self.bias {
             if let Some(logit) = logits.get_mut(token.0 as usize) {
                 *logit += bias.get();
@@ -250,11 +324,13 @@ impl Sampler {
         if let Some(penalties) = &self.penalties {
             penalties.apply(logits);
         }
-        let token = self.draw(logits);
+    }
+
+    /// Counts `token` as the answer's next.
+    fn count(&mut self, token: TokenId) {
         if let Some(penalties) = &mut self.penalties {
             penalties.count(token);
         }
-        token
     }
 
     /// Takes `token` as the answer's next in place of a pick. The number a pick draws is passed
@@ -263,9 +339,7 @@ impl Sampler {
         if self.temperature > 0.0 {
             let _: f64 = self.rng.random();
         }
-        if let Some(penalties) = &mut self.penalties {
-            penalties.count(token);
-        }
+        self.count(token);
     }
 
     /// The token picked by weighed `logits`.
