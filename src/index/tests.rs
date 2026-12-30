@@ -1,6 +1,6 @@
 use super::{
     Best, Exact, INDEX_TILE_DIMS, IndexHeads, IndexKernels, IndexWide, MOST_SCORES, Seen, THREADS,
-    picking, runs,
+    picking, runs, top,
 };
 use crate::fixture::values;
 use crate::gpu::{
@@ -580,6 +580,27 @@ proptest! {
             let want = highest(&scores[token * case.keys..][..case.visible(token)], k);
             prop_assert_eq!(usize::try_from(counts[token]).unwrap(), want.len(), "token {}", token);
             prop_assert_eq!(&picks[token * k..][..want.len()], &want[..], "token {}", token);
+        }
+    }
+}
+
+proptest! {
+    /// Picks are the best-scoring allowed positions, in position order.
+    #[test]
+    fn picks_take_the_best_allowed_scores(
+        (scores, allowed) in (1_usize..40).prop_flat_map(|n| {
+            let positions: Vec<usize> = (0..n).collect();
+            (vec(-10.0_f32..10.0, n), proptest::sample::subsequence(positions, 1..=n))
+        }),
+        k in 1_usize..8,
+    ) {
+        let picked = top(&scores, allowed.clone(), k);
+        prop_assert!(picked.windows(2).all(|w| w[0] < w[1]), "{picked:?} in order");
+        prop_assert_eq!(picked.len(), k.min(allowed.len()));
+        prop_assert!(picked.iter().all(|p| allowed.contains(p)));
+        let weakest = picked.iter().map(|&p| scores[p]).fold(f32::MAX, f32::min);
+        for left in allowed.iter().filter(|p| !picked.contains(p)) {
+            prop_assert!(scores[*left] <= weakest, "{left} beats a pick");
         }
     }
 }

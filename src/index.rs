@@ -9,6 +9,7 @@ use crate::gpu::{
     Buffer, CLUSTER, Choice, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View, ViewMut,
     Way,
 };
+use crate::ops::dot;
 use crate::rows::{THREADS, int};
 use crate::tokens::Position;
 use std::ops::Range;
@@ -607,4 +608,26 @@ fn runs(tokens: usize, keys: usize) -> impl Iterator<Item = Range<usize>> {
     (0..tokens)
         .step_by(each)
         .map(move |from| from..(from + each).min(tokens))
+}
+
+/// The score of each of `keys` for a token, a head's product with it, zero in place of a negative one, times the head's
+/// weight, summed over its `heads`, one a weight of `weights`.
+pub(crate) fn scores(heads: &[f32], weights: &[f32], keys: &[f32]) -> Vec<f32> {
+    let dim = heads.len() / weights.len();
+    let score = |key| {
+        let each = heads.chunks_exact(dim).zip(weights);
+        each.map(|(head, weight)| dot(head, key).max(0.0) * weight)
+            .sum()
+    };
+    keys.chunks_exact(dim).map(score).collect()
+}
+
+/// The `k` positions of `allowed` with the highest `scores`, in position order.
+pub(crate) fn top(scores: &[f32], mut allowed: Vec<usize>, k: usize) -> Vec<usize> {
+    if k < allowed.len() {
+        allowed.select_nth_unstable_by(k - 1, |a, b| scores[*b].total_cmp(&scores[*a]));
+        allowed.truncate(k);
+    }
+    allowed.sort_unstable();
+    allowed
 }

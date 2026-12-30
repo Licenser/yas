@@ -10,8 +10,8 @@ use crate::deepseek41::rope::{GpuTables, Rope};
 use crate::deepseek41::rounding;
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{Buffer, Gpu, GpuError, Slice};
-use crate::index::{Exact, IndexHeads, Seen};
-use crate::ops::{dot, rms_norm};
+use crate::index::{self, Exact, IndexHeads, Seen};
+use crate::ops::rms_norm;
 use crate::rows::Norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
@@ -468,15 +468,7 @@ impl<'a> Indexer<'a> {
         candidates: &mut Vec<usize>,
     ) -> Vec<usize> {
         let (heads, weights) = query;
-        let scores: Vec<f32> = keys[..visible * self.head_dim]
-            .chunks_exact(self.head_dim)
-            .map(|key| {
-                let per_head = heads.chunks_exact(self.head_dim).zip(weights);
-                per_head
-                    .map(|(head, weight)| dot(head, key).max(0.0) * weight)
-                    .sum()
-            })
-            .collect();
+        let scores = index::scores(heads, weights, &keys[..visible * self.head_dim]);
         let allowed: Vec<usize> = match (self.role, self.candidates) {
             (config::Indexer::CandidateSource, Some(c)) => {
                 *candidates = candidate_blocks(&scores, c.blocks, c.block_size);
@@ -488,7 +480,7 @@ impl<'a> Indexer<'a> {
                 .collect(),
             _ => (0..visible).collect(),
         };
-        top(&scores, allowed, self.top_k)
+        index::top(&scores, allowed, self.top_k)
     }
 }
 
@@ -512,14 +504,4 @@ fn candidate_blocks(scores: &[f32], keep: usize, block_size: usize) -> Vec<usize
     kept.push(newest);
     kept.sort_unstable();
     kept
-}
-
-/// The `k` positions of `allowed` with the highest `scores`, in position order.
-fn top(scores: &[f32], mut allowed: Vec<usize>, k: usize) -> Vec<usize> {
-    if k < allowed.len() {
-        allowed.select_nth_unstable_by(k - 1, |a, b| scores[*b].total_cmp(&scores[*a]));
-        allowed.truncate(k);
-    }
-    allowed.sort_unstable();
-    allowed
 }

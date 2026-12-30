@@ -1,9 +1,9 @@
-use super::{Indexer, candidate_blocks, top};
+use super::{Indexer, candidate_blocks};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::kernels::{Blocks, Kernels};
 use crate::deepseek41::load::Loader;
 use crate::gpu::each_architecture;
-use crate::index::Seen;
+use crate::index::{Seen, top};
 use crate::tokens::Position;
 use crate::weights::read_in;
 use proptest::collection::vec;
@@ -55,25 +55,6 @@ proptest! {
         let weakest = kept[..kept.len() - 1].iter().map(|&b| best(b)).fold(f32::MAX, f32::min);
         for dropped in (0..blocks).filter(|b| !kept.contains(b)) {
             prop_assert!(best(dropped) <= weakest, "dropped {dropped} beats a kept block");
-        }
-    }
-
-    /// Picks are the best-scoring allowed positions, in position order.
-    #[test]
-    fn picks_take_the_best_allowed_scores(
-        (scores, allowed) in (1_usize..40).prop_flat_map(|n| {
-            let positions: Vec<usize> = (0..n).collect();
-            (vec(-10.0_f32..10.0, n), proptest::sample::subsequence(positions, 1..=n))
-        }),
-        k in 1_usize..8,
-    ) {
-        let picked = top(&scores, allowed.clone(), k);
-        prop_assert!(picked.windows(2).all(|w| w[0] < w[1]), "{picked:?} in order");
-        prop_assert_eq!(picked.len(), k.min(allowed.len()));
-        prop_assert!(picked.iter().all(|p| allowed.contains(p)));
-        let weakest = picked.iter().map(|&p| scores[p]).fold(f32::MAX, f32::min);
-        for left in allowed.iter().filter(|p| !picked.contains(p)) {
-            prop_assert!(scores[*left] <= weakest, "{left} beats a pick");
         }
     }
 }
