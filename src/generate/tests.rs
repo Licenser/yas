@@ -47,9 +47,11 @@ impl Run {
     fn text(&self) -> String {
         let texts = self.events.iter().filter_map(|event| match event {
             Event::Text(text) | Event::Scored(text, _) => Some(text.as_str()),
-            Event::Reasoning(_) | Event::Call(_) | Event::Finish { .. } | Event::TooLong { .. } => {
-                None
-            }
+            Event::Reasoning(_)
+            | Event::Call(_)
+            | Event::Finish { .. }
+            | Event::TooLong { .. }
+            | Event::Stuck(_) => None,
         });
         texts.collect()
     }
@@ -62,7 +64,8 @@ impl Run {
             | Event::Text(_)
             | Event::Call(_)
             | Event::Finish { .. }
-            | Event::TooLong { .. } => None,
+            | Event::TooLong { .. }
+            | Event::Stuck(_) => None,
         });
         scored.collect()
     }
@@ -81,7 +84,8 @@ impl Run {
             | Event::Scored(..)
             | Event::Call(_)
             | Event::Finish { .. }
-            | Event::TooLong { .. } => None,
+            | Event::TooLong { .. }
+            | Event::Stuck(_) => None,
         });
         texts.collect()
     }
@@ -93,7 +97,8 @@ impl Run {
             | Event::Text(_)
             | Event::Scored(..)
             | Event::Finish { .. }
-            | Event::TooLong { .. } => None,
+            | Event::TooLong { .. }
+            | Event::Stuck(_) => None,
         });
         calls.collect()
     }
@@ -110,7 +115,8 @@ impl Run {
             | Event::Text(_)
             | Event::Scored(..)
             | Event::Call(_)
-            | Event::TooLong { .. } => None,
+            | Event::TooLong { .. }
+            | Event::Stuck(_) => None,
         }
     }
 
@@ -122,7 +128,8 @@ impl Run {
             | Event::Text(_)
             | Event::Scored(..)
             | Event::Call(_)
-            | Event::TooLong { .. } => None,
+            | Event::TooLong { .. }
+            | Event::Stuck(_) => None,
         }
     }
 }
@@ -332,6 +339,77 @@ fn a_call_of_an_offered_tool_leaves_the_text_and_ends_the_answer_for_it() {
         assert_eq!(unoffered.calls().len(), 0);
         assert_eq!(unoffered.finish().unwrap().0, FinishReason::Stop);
     }
+}
+
+/// Fields that demand an object whose `colour` is red or blue, and those of `extra`.
+fn demanding(extra: &Value) -> Value {
+    let schema = json!({
+        "type": "object",
+        "properties": {"colour": {"enum": ["red", "blue"]}},
+        "required": ["colour"],
+        "additionalProperties": false,
+    });
+    let format = json!({"type": "json_schema", "json_schema": {"name": "paint", "schema": schema}});
+    let mut fields = extra.clone();
+    fields["response_format"] = format;
+    fields
+}
+
+/// Whether `run` answered what [`demanding`] demands, and ended with it.
+fn painted(run: &Run) -> bool {
+    let (reason, _, completion) = run.finish().unwrap();
+    let answer: Value = serde_json::from_str(&run.text()).unwrap();
+    // The last token closes the object, so the model is not asked for one after it.
+    reason == FinishReason::Stop
+        && run.fed.len() == completion.0 as usize
+        && [json!({"colour": "red"}), json!({"colour": "blue"})].contains(&answer)
+}
+
+/// Whatever the model would say, its answer is a value of the schema the request demands. Its reasoning is free,
+/// whether the prompt or the answer opens it, and leads to the answer even where the model would end in it.
+#[test]
+fn an_answer_has_the_form_its_request_demands() {
+    let said = ids("Sure, here it is");
+    assert!(painted(&run(&demanding(&json!({})), &said, 100, true)));
+    let thinking = demanding(&json!({"chat_template_kwargs": {"enable_thinking": true}}));
+    for end in [reasoning_end(), EOS] {
+        let script = [ids("Hello world"), vec![end], said.clone()].concat();
+        let thought = run(&thinking, &script, 100, true);
+        assert_eq!(thought.reasoning(), "Hello world");
+        assert!(painted(&thought), "{}", thought.text());
+        let script = [ids("<think>"), script].concat();
+        let thought = run(&demanding(&json!({})), &script, 100, true);
+        assert_eq!(thought.reasoning(), "Hello world");
+        assert!(painted(&thought), "{}", thought.text());
+    }
+}
+
+#[test]
+fn an_answer_in_a_demanded_form_is_cut_at_its_limit() {
+    let cut = run(&demanding(&json!({"max_tokens": 3})), &[], 100, true);
+    let (reason, _, completion) = cut.finish().unwrap();
+    assert_eq!((reason, completion), (FinishReason::Length, TokenCount(3)));
+    assert!(cut.text().starts_with('{') && !cut.text().ends_with('}'));
+}
+
+/// A model that is offered tools may call them in place of the answer demanded, and say nothing else.
+#[test]
+fn a_tool_may_be_called_in_place_of_the_form_demanded() {
+    let fields = demanding(&offering(&json!({})));
+    let called = run(&fields, &ids(CALL), 1000, true);
+    assert_eq!(called.calls().len(), 1);
+    assert_eq!(called.text(), "");
+    assert_eq!(called.finish().unwrap().0, FinishReason::ToolCalls);
+    assert!(painted(&run(&fields, &ids("{"), 1000, true)));
+}
+
+/// A request that demands plain text is answered as one that demands nothing.
+#[test]
+fn plain_text_is_no_demand() {
+    let script = ids("Hello world");
+    let asked = json!({"response_format": {"type": "text"}});
+    let run = run(&asked, &script, 100, true);
+    assert_eq!(run.text(), "Hello world");
 }
 
 /// A call in the model's reasoning is a thought about one.

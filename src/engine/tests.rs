@@ -16,6 +16,7 @@ use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Picks};
 use crate::generate::Answered;
 use crate::gpu::{Bytes, GpuError, full_after, own_of_each_architecture};
+use crate::grammar::answer::demanded;
 use crate::logits::{Logits, Needs};
 use crate::lookup::given::Given;
 use crate::model::Network;
@@ -131,8 +132,12 @@ fn asking_for(prompt: Vec<TokenId>, most: u32, extra: &Value) -> (Job, Unbounded
     let extra = extra.as_object().unwrap().clone();
     request.as_object_mut().unwrap().extend(extra);
     let (reply, events) = unbounded_channel();
+    let request = serde_json::from_value(request).unwrap();
     let job = Job {
-        request: serde_json::from_value(request).unwrap(),
+        grammar: demanded(&request, &FORM)
+            .unwrap()
+            .map(|(grammar, _)| grammar),
+        request,
         prompt: Prompt {
             tokens: prompt,
             ..Prompt::default()
@@ -1594,6 +1599,47 @@ fn a_penalized_answer_is_the_same_with_drafts() {
         assert!(read > 0, "drafts read");
         assert_eq!(with_drafts, alone);
         assert_ne!(answered(false, &json!({})).1, alone);
+    });
+}
+
+/// An answer in the form its request demands is the one without drafts, and a value of the schema.
+#[test]
+fn a_demanded_form_holds_with_drafts_as_without() {
+    let schema = json!({"type": "array", "items": {"enum": ["aa", "ab", "ba"]}, "minItems": 5, "maxItems": 5});
+    let format = json!({"type": "json_schema", "json_schema": {"name": "a", "schema": schema}});
+    let demanding = json!({"response_format": format});
+    on_each(|tiny| {
+        let (model, drafter) = (&mut tiny.model, tiny.drafter.as_ref());
+        let prompt = ids(&[2, 3, 4, 5, 4, 5]);
+        let mut answered = |with_drafts| {
+            let mut conversation = Conversation::new(model, drafts_of(model, drafter, with_drafts));
+            let (job, events) = asking_for(prompt.clone(), 50, &demanding);
+            answer(
+                job,
+                model,
+                &mut conversation,
+                &mut Idle::default(),
+                &TOKENIZER,
+                CONTEXT,
+            );
+            (conversation.counts().read, conversation.read, sent(events))
+        };
+        let (_, alone, events) = answered(false);
+        let (read, with_drafts, told) = answered(true);
+        assert!(read > 0, "drafts read");
+        assert_eq!((with_drafts, told), (alone, events.clone()));
+        let texts = events.iter().map(|event| match event {
+            Event::Text(text) => text.as_str(),
+            Event::Finish { reason, .. } if *reason == FinishReason::Stop => "",
+            other => panic!("{other:?}"),
+        });
+        let items: Vec<String> = serde_json::from_str(&texts.collect::<String>()).unwrap();
+        assert_eq!(items.len(), 5);
+        assert!(
+            items
+                .iter()
+                .all(|item| ["aa", "ab", "ba"].contains(&item.as_str()))
+        );
     });
 }
 

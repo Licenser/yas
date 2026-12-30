@@ -32,6 +32,9 @@ fn full() -> Value {
             }},
         ],
         "tool_choice": "auto",
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "bin", "schema": {"type": "object"}, "strict": true,
+        }},
     })
 }
 
@@ -41,7 +44,8 @@ fn objects(value: &Value, pointer: &str, place: &str, found: &mut Vec<(String, S
     match value {
         Value::Object(fields) => {
             found.push((pointer.to_owned(), place.to_owned()));
-            let read = fields.iter().filter(|(name, _)| *name != "parameters");
+            let schemas = ["parameters", "schema"];
+            let read = (fields.iter()).filter(|(name, _)| !schemas.contains(&name.as_str()));
             for (name, value) in read {
                 let place = format!("{place}{name}");
                 let place = if value.is_array() { place } else { place + "." };
@@ -79,7 +83,7 @@ proptest! {
         let mut request = full();
         let mut places = Vec::new();
         objects(&request, "", "", &mut places);
-        prop_assert_eq!(places.len(), 12);
+        prop_assert_eq!(places.len(), 14);
         let (pointer, place) = at.get(&places);
         request.pointer_mut(pointer).unwrap()["made_up"] = value.clone();
         let told = if value.is_null() { vec![] } else { vec![format!("{place}made_up")] };

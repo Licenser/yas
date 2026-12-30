@@ -2,6 +2,8 @@
 
 use crate::downloads::{self, Action, Downloads, Unfit};
 use crate::engine::{Engine, Event, SubmitError, Taken};
+use crate::grammar::GrammarError;
+use crate::grammar::answer::is_demanded;
 use crate::installed::{AskedLora, Family, InstalledError, LoraEntry, ModelName, NameError};
 use crate::lora;
 use crate::markdown::to_html;
@@ -370,12 +372,9 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
         .stream_options
         .as_ref()
         .is_some_and(|options| options.include_usage);
-    // Decoding pictures takes a while, in which the other clients' answers go on.
-    let taken = if request
-        .messages
-        .iter()
-        .any(|m| m.pictures().next().is_some())
-    {
+    let pictured = (request.messages.iter()).any(|m| m.pictures().next().is_some());
+    // Decoding pictures and reading schemas take a while, in which the other clients' answers go on.
+    let taken = if pictured || is_demanded(&request) {
         let submitting = Arc::clone(&engine);
         let submitted = spawn_blocking(move || submitting.submit(request)).await;
         submitted.unwrap_or(Err(SubmitError::Stopped))
@@ -568,6 +567,7 @@ async fn complete(
                 });
             }
             Event::TooLong { prompt, context } => return Err(ApiError::too_long(prompt, context)),
+            Event::Stuck(err) => return Err(ApiError::Stuck(err)),
         }
     }
     Err(ApiError::Interrupted)
@@ -665,6 +665,11 @@ fn chunks(
                     let error = ApiError::too_long(prompt, context);
                     sse::Event::default().json_data(error.body())
                 }
+                Some(Event::Stuck(err)) => {
+                    let error = ApiError::Stuck(err);
+                    tracing::error!("{error}");
+                    sse::Event::default().json_data(error.body())
+                }
                 None => {
                     let error = ApiError::Interrupted;
                     tracing::error!("{error}");
@@ -709,6 +714,8 @@ enum ApiError {
     Submit(#[from] SubmitError),
     #[error("the engine stopped before the answer was complete")]
     Interrupted,
+    #[error(transparent)]
+    Stuck(GrammarError),
 }
 
 impl ApiError {
@@ -725,9 +732,9 @@ impl ApiError {
             Self::BadRequest(_)
             | Self::Refused(Refusal::Unfit(_))
             | Self::Unfit(Unfit::NeedsYas { .. } | Unfit::Installed(_))
-            | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
-                StatusCode::BAD_REQUEST
-            }
+            | Self::Submit(
+                SubmitError::Prompt(_) | SubmitError::UnknownToken(_) | SubmitError::Form(_),
+            ) => StatusCode::BAD_REQUEST,
             Self::Unknown(_) | Self::UnknownLora(_) | Self::Unfit(Unfit::NotInCatalog(_)) => {
                 StatusCode::NOT_FOUND
             }
@@ -741,7 +748,8 @@ impl ApiError {
             | Self::Submit(SubmitError::Full) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unfit(Unfit::Download(_))
             | Self::Submit(SubmitError::Stopped)
-            | Self::Interrupted => StatusCode::INTERNAL_SERVER_ERROR,
+            | Self::Interrupted
+            | Self::Stuck(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -756,16 +764,17 @@ impl ApiError {
             | Self::UnknownLora(_)
             | Self::Refused(_)
             | Self::Unfit(_)
-            | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
-                (ErrorKind::InvalidRequestError, None)
-            }
+            | Self::Submit(
+                SubmitError::Prompt(_) | SubmitError::UnknownToken(_) | SubmitError::Form(_),
+            ) => (ErrorKind::InvalidRequestError, None),
             Self::Unauthorized => (ErrorKind::InvalidRequestError, Some("invalid_api_key")),
             Self::NoModel
             | Self::Loading
             | Self::NoHome
             | Self::Ending
             | Self::Submit(_)
-            | Self::Interrupted => (ErrorKind::ServerError, None),
+            | Self::Interrupted
+            | Self::Stuck(_) => (ErrorKind::ServerError, None),
         };
         ErrorResponse {
             error: ErrorBody {

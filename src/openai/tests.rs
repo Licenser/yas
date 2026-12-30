@@ -3,9 +3,9 @@ use super::{
     Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
     ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, ImageUrl,
     Level, LogitBias, Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty,
-    Reasoning, ReasoningBudget, ReasoningEffort, RepetitionPenalty, Role, Seed, Stop,
-    StreamOptions, Temperature, Thinking, ThinkingMenu, Timings, TokenLogprob, Tool, ToolCall,
-    ToolCallId, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
+    Reasoning, ReasoningBudget, ReasoningEffort, RepetitionPenalty, ResponseFormat, Role, Seed,
+    Stop, StreamOptions, Temperature, Thinking, ThinkingMenu, Timings, TokenLogprob, Tool,
+    ToolCall, ToolCallId, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
 };
 use crate::stats::Stretch;
 use crate::tokens::{TokenCount, TokenId};
@@ -377,15 +377,48 @@ fn the_fields_a_request_sets_in_vain_are_known_by_name() {
         "max_tokens": 5,
         "n": null,
         "user": "someone",
-        "response_format": {"type": "json_object"},
+        "service_tier": "auto",
         "chat_template_kwargs": {"enable_thinking": true, "tone": "kind", "style": null},
     });
     let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
     assert_eq!(
         request.unread(),
-        ["response_format", "user", "chat_template_kwargs.tone"]
+        ["service_tier", "user", "chat_template_kwargs.tone"]
     );
     assert_eq!(request.thinking(), Some(Thinking::On));
+}
+
+/// A form is read as OpenAI writes it, or with its schema beside its type as llama.cpp's server reads it.
+#[test]
+fn the_form_of_an_answer_is_read() {
+    let format = |format: Value| {
+        let body = json!({"messages": [], "response_format": format});
+        serde_json::from_value::<ChatCompletionRequest>(body)
+            .map(|request| (request.unread(), request.response_format.unwrap()))
+    };
+    let (_, text) = format(json!({"type": "text"})).unwrap();
+    assert!(matches!(text, ResponseFormat::Text { .. }));
+    let schema = json!({"type": "array"});
+    for given in [None, Some(schema.clone())] {
+        let sent = json!({"type": "json_object", "schema": given});
+        let (unread, object) = format(sent).unwrap();
+        assert!(unread.is_empty());
+        assert!(matches!(object, ResponseFormat::JsonObject { schema, .. } if schema == given));
+    }
+    let whole = json!({"name": "a", "description": "b", "schema": schema, "strict": true});
+    let sent = json!({"type": "json_schema", "json_schema": whole});
+    let (unread, demanded) = format(sent).unwrap();
+    assert_eq!(unread, ["response_format.json_schema.description"]);
+    let ResponseFormat::JsonSchema { json_schema, .. } = demanded else {
+        panic!("a JSON schema");
+    };
+    assert_eq!(
+        (json_schema.schema, json_schema.strict),
+        (Some(schema), Some(true))
+    );
+    for none in [json!({"type": "xml"}), json!({"type": "json_schema"})] {
+        assert!(format(none).is_err());
+    }
 }
 
 /// Log probabilities are told only to a request that sets `logprobs`, with as many of the

@@ -6,6 +6,7 @@ use crate::downloads::Downloads;
 use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::experts::Lanes;
 use crate::gpu::{Bytes, Ordinal};
+use crate::grammar::GrammarError;
 use crate::installed::{AskedLora, Entry, Installed, LoraEntry};
 use crate::lora::Source;
 use crate::markdown::to_html;
@@ -1253,6 +1254,63 @@ async fn a_prompt_the_gpus_have_no_memory_for_is_too_long() {
         let message = error["error"]["message"].as_str().unwrap();
         let wording = "maximum context length is 4 tokens";
         assert!(message.contains(wording), "{message}");
+    }
+}
+
+/// A schema that is none refuses the request, as does a strict one that cannot be enforced whole. What is not
+/// enforced of another is told beside the answer.
+#[tokio::test]
+async fn a_schema_is_enforced_or_told() {
+    let (engine, requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
+    let app = app(loaded(engine));
+    let demanding = |schema: Value, strict: bool| {
+        let schema = json!({"name": "a", "schema": schema, "strict": strict});
+        chat(&json!({"response_format": {"type": "json_schema", "json_schema": schema}}))
+    };
+    let unique = json!({"type": "array", "uniqueItems": true});
+    let param = "response_format.json_schema.schema";
+    for (request, why) in [
+        (demanding(json!({"type": "nonsense"}), false), "nonsense"),
+        (demanding(unique.clone(), true), "uniqueItems"),
+    ] {
+        let (status, error) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error = json_of(&error);
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(why) && message.contains(param),
+            "{message}"
+        );
+        assert!(!message.contains("start:"), "{message}");
+    }
+    assert!(requests.try_recv().is_err());
+    let (status, answer) = call(app, demanding(unique, false)).await;
+    assert_eq!(status, StatusCode::OK);
+    let warnings = &json_of(&answer)["warnings"];
+    assert_eq!(warnings[0]["param"], param);
+    let message = warnings[0]["message"].as_str().unwrap();
+    assert!(message.contains("uniqueItems"), "{message}");
+}
+
+/// An answer that cannot go on in its form is an error, plain and streamed, and no finished answer.
+#[tokio::test]
+async fn an_answer_that_leaves_its_form_is_a_server_error() {
+    for stream in [false, true] {
+        let stuck = Event::Stuck(GrammarError::Stuck("lost".into()));
+        let (engine, _requests) = engine(vec![Event::Text("{".into()), stuck]);
+        let request = chat(&json!({"stream": stream}));
+        let (status, body) = call(app(loaded(engine)), request).await;
+        let error = if stream {
+            assert_eq!(status, StatusCode::OK);
+            json_of(sse_data(&body).last().unwrap())
+        } else {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            json_of(&body)
+        };
+        assert_eq!(error["error"]["type"], "server_error");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("lost"), "{message}");
     }
 }
 

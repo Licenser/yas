@@ -5,6 +5,7 @@ mod tests;
 
 use super::{PROBES, answers, asks};
 use crate::chat::ChatTemplate;
+use crate::grammar::{GrammarError, Vocabulary};
 use crate::openai::{
     Arguments, Content, Function, FunctionCall, Message, Thinking, Tool, ToolCall, ToolCallId,
 };
@@ -14,7 +15,7 @@ use crate::tokens::{Position, TokenId};
 use crate::tools::{CallReader, Part, Syntax};
 use serde_json::{Map, Value, json};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The reasoning a template is probed with.
 const REASONED: &str = "yas-probe-reasoned";
@@ -32,6 +33,8 @@ pub struct Form {
     opening: Vec<TokenId>,
     /// The tokens that end an answer.
     ends: Vec<TokenId>,
+    /// The vocabulary as grammars read it, from the first request that needs one.
+    vocabulary: OnceLock<Result<Vocabulary, GrammarError>>,
 }
 
 /// The tokens in front of an answer's reasoning and after it.
@@ -110,7 +113,19 @@ impl Form {
             reasoning,
             ends,
             tokenizer,
+            vocabulary: OnceLock::new(),
         }
+    }
+
+    /// The model's vocabulary as grammars of its answers read it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vocabulary::new`].
+    pub fn vocabulary(&self) -> Result<&Vocabulary, GrammarError> {
+        // TODO: hand it over in the background once the model is loaded, as the first request with a grammar waits.
+        let read = || Vocabulary::new(Arc::clone(&self.tokenizer), &self.ends);
+        (self.vocabulary.get_or_init(read).as_ref()).map_err(Clone::clone)
     }
 
     /// How the model calls tools, when that is a syntax yas reads.

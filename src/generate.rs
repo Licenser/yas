@@ -6,6 +6,7 @@ mod tests;
 
 use crate::drafting::DraftTook;
 use crate::engine::{Event, Job, Reply};
+use crate::grammar::{Grammar, GrammarError};
 use crate::logits::{Logits, Needs};
 use crate::logprobs::Scores;
 use crate::openai::{FinishReason, ReasoningBudget, Stop, Timings};
@@ -60,6 +61,7 @@ pub fn answer(
             tokens: mut prompt, ..
         },
         form,
+        grammar,
         reply,
         ..
     } = job;
@@ -72,6 +74,7 @@ pub fn answer(
         tokenizer,
         form: &form,
         reply: &reply,
+        grammar,
         sampler: Sampler::new(Settings::from(&request), &prompt),
         decoder: tokenizer.decoder(),
         stage: form.start(&prompt),
@@ -120,6 +123,11 @@ pub fn answer(
         }
         Err(Cut::Unknown(err)) => {
             tracing::error!("cannot decode the model's answer: {err}");
+            None
+        }
+        Err(Cut::Stuck(err)) => {
+            // A client that has gone needs no reason.
+            let _ = reply.send(Event::Stuck(err));
             None
         }
     };
@@ -243,6 +251,8 @@ enum Cut {
     Unknown(TokenizerError),
     /// The GPUs had no memory to read all of the prompt.
     Full(Full),
+    /// The answer cannot go on in the form its request demands.
+    Stuck(GrammarError),
 }
 
 /// One answer as it is generated.
@@ -250,6 +260,8 @@ struct Generation<'a> {
     tokenizer: &'a Tokenizer,
     form: &'a Form,
     reply: &'a Reply,
+    /// The form of the text past the reasoning, where the request demands one.
+    grammar: Option<Grammar>,
     sampler: Sampler,
     decoder: Decoder<'a>,
     stage: Stage,
@@ -279,10 +291,11 @@ impl Generation<'_> {
         mut next: impl FnMut(&[TokenId], Phase, Needs) -> Result<Logits, Full>,
     ) -> Result<(FinishReason, TokenCount), Cut> {
         let mut fed = unread;
-        // Log probabilities are shares of the whole vocabulary's.
-        let needs = match self.scores {
-            Some(_) => Needs::All,
-            None => self.sampler.needs(),
+        // Log probabilities are shares of the whole vocabulary's, and a grammar may allow any part of it.
+        let needs = if self.scores.is_some() || self.grammar.is_some() {
+            Needs::All
+        } else {
+            self.sampler.needs()
         };
         loop {
             if self.completion == self.limit {
@@ -303,7 +316,7 @@ impl Generation<'_> {
                     self.sampler.take(end);
                     end
                 }
-                None => self.sampler.pick(&mut logits),
+                None => self.pick(&mut logits)?,
             };
             probes::sample_done(token);
             self.completion.0 += 1;
@@ -323,11 +336,38 @@ impl Generation<'_> {
                     if self.pass(parts)? {
                         return Ok((self.reason(FinishReason::Stop), self.completion));
                     }
+                    if let Some(grammar) = &mut self.grammar {
+                        grammar.take(token).map_err(Cut::Stuck)?;
+                        if grammar.is_over() {
+                            return self.end(FinishReason::Stop);
+                        }
+                    }
                 }
             }
             fed.clear();
             fed.push(token);
         }
+    }
+
+    /// The sampler's pick of the tokens that may follow: past the reasoning those its grammar allows, and in
+    /// front of the answer the one that opens the reasoning too.
+    fn pick(&mut self, logits: &mut Logits) -> Result<TokenId, Cut> {
+        let marks = self.form.reasoning();
+        let Some(grammar) = &mut self.grammar else {
+            return Ok(self.sampler.pick(logits));
+        };
+        let opens = match self.stage {
+            Stage::Reasoning => {
+                let picked = self.sampler.pick(logits);
+                // An answer that ended here would lack what the request demands.
+                let close = marks.filter(|_| self.form.ends(picked));
+                return Ok(close.map_or(picked, |marks| marks.close));
+            }
+            Stage::Begun => marks.map(|marks| marks.open),
+            Stage::Text => None,
+        };
+        let allowed = grammar.allowed(opens).map_err(Cut::Stuck)?;
+        Ok(self.sampler.pick_among(logits.all_mut(), allowed))
     }
 
     /// Whether `token` marks where the answer's reasoning begins or ends, the stage moving on.

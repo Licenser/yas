@@ -27,6 +27,8 @@ use crate::drafting::{DraftCounts, DraftTook, Pass};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Full, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::grammar::answer::{Refused, demanded};
+use crate::grammar::{Grammar, GrammarError};
 use crate::host;
 use crate::logits::{Logits, Needs};
 use crate::lookup::given::Given;
@@ -91,8 +93,8 @@ pub struct Holding {
     pub files: Bytes,
 }
 
-/// What the engine produces for a job, in order: reasoning, text and tool calls, then one `Finish`; or
-/// `TooLong` alone.
+/// What the engine produces for a job, in order: reasoning, text and tool calls, then one `Finish` or
+/// `Stuck`; or `TooLong` alone.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// The next piece of the reasoning the model writes before its answer, when asked to think.
@@ -118,6 +120,8 @@ pub enum Event {
         prompt: TokenCount,
         context: TokenCount,
     },
+    /// The answer ends without a finish: it cannot go on in the form its request demands.
+    Stuck(GrammarError),
 }
 
 /// A request for the engine, with the way back to its client.
@@ -128,6 +132,8 @@ pub struct Job {
     pub prompt: Prompt,
     /// How the model writes its answer.
     pub form: Arc<Form>,
+    /// What the answer may say past its reasoning, where the request demands a form.
+    pub grammar: Option<Grammar>,
     pub reply: Reply,
 }
 
@@ -164,6 +170,8 @@ pub enum SubmitError {
     Prompt(#[from] PromptError),
     #[error("`logit_bias` names token {}, which the model's vocabulary does not hold", .0.0)]
     UnknownToken(TokenId),
+    #[error(transparent)]
+    Form(#[from] Refused),
     #[error("the server is busy, try again later")]
     Full,
     #[error("the engine has stopped")]
@@ -278,6 +286,7 @@ impl Engine {
     ///
     /// [`SubmitError::UnknownToken`] when the request biases a token the vocabulary does not hold,
     /// [`SubmitError::Prompt`] when the conversation cannot be given to the model,
+    /// [`SubmitError::Form`] when the answer cannot be held to the form the request demands,
     /// [`SubmitError::Full`] when the queue is full, [`SubmitError::Stopped`] when the engine has
     /// stopped taking jobs.
     pub fn submit(&self, mut request: ChatCompletionRequest) -> Result<Taken, SubmitError> {
@@ -291,12 +300,15 @@ impl Engine {
                 .prompt(&request.messages, request.tools(), request.reasoning())?;
         let form = self.prompter.form();
         let (levels, turns_off) = (self.prompter.levels(), self.prompter.turns_off());
-        let warnings = request.warnings(levels, turns_off, form.start(&prompt.tokens));
+        let mut warnings = request.warnings(levels, turns_off, form.start(&prompt.tokens));
+        let (grammar, unenforced) = demanded(&request, form)?.unzip();
+        warnings.extend(unenforced.into_iter().flatten());
         let (reply, events) = unbounded_channel();
         let job = Job {
             request,
             prompt,
             form: Arc::clone(form),
+            grammar,
             reply: Reply(reply),
         };
         match self.jobs.offer(job) {

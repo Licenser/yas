@@ -55,7 +55,8 @@ impl Syntax {
     }
 
     /// The text every block of calls starts with.
-    fn opener(self) -> &'static str {
+    #[must_use]
+    pub fn opener(self) -> &'static str {
         match self {
             Self::Qwen | Self::Glm => "<tool_call>",
             Self::DeepSeek => "<｜DSML｜",

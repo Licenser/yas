@@ -1,5 +1,5 @@
 use super::fixture::{END, WORDS, wandered, written};
-use super::{Grammar, GrammarError, json, literal};
+use super::{Grammar, GrammarError, literal, value_of};
 use crate::tokenizer::fixture::TOKENIZER;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 /// The grammar of one value of `schema`.
 fn of(schema: &Value) -> Result<Grammar, GrammarError> {
-    WORDS.grammar(format!("start: {}", json(schema)))
+    WORDS.grammar(format!("start: {}", value_of(schema)))
 }
 
 fn person() -> Value {

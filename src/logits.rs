@@ -56,6 +56,19 @@ impl Logits {
         }
     }
 
+    /// [`Logits::all`], to weigh in place.
+    ///
+    /// # Panics
+    ///
+    /// As [`Logits::into_all`].
+    #[must_use]
+    pub fn all_mut(&mut self) -> &mut [f32] {
+        match self {
+            Self::All(logits) => logits,
+            Self::Likeliest { .. } => panic!("all logits, as the reader needs them"),
+        }
+    }
+
     /// The likeliest token, the lowest id among equals.
     #[must_use]
     pub fn greedy(&self) -> TokenId {

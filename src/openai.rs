@@ -358,6 +358,7 @@ pub struct ChatCompletionRequest {
     #[serde(alias = "thinking_budget_tokens", alias = "thinking_token_budget")]
     pub reasoning_budget_tokens: Option<ReasoningBudget>,
     pub chat_template_kwargs: Option<TemplateKwargs>,
+    pub response_format: Option<ResponseFormat>,
     tools: Option<Given<Tool>>,
     tool_choice: Option<ToolChoice>,
     #[serde(flatten)]
@@ -375,6 +376,7 @@ impl ChatCompletionRequest {
         let options = self.stream_options.iter();
         let options = options.flat_map(|options| options.unread.names());
         let tools = self.tools.iter().flat_map(Given::unread);
+        let format = (self.response_format.iter()).flat_map(ResponseFormat::unread);
         own.map(str::to_owned)
             .chain(kwargs.map(|name| format!("chat_template_kwargs.{name}")))
             .chain(options.map(|name| format!("stream_options.{name}")))
@@ -384,6 +386,7 @@ impl ChatCompletionRequest {
                     .map(|place| format!("messages[]{place}")),
             )
             .chain(tools.map(|place| format!("tools[]{place}")))
+            .chain(format)
             .collect()
     }
 
@@ -419,6 +422,58 @@ impl ChatCompletionRequest {
             Some(ToolChoice::None) => &[],
             Some(ToolChoice::Auto) | None => self.tools.as_deref().unwrap_or_default(),
         }
+    }
+}
+
+/// The form a request wants its answer in.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// Any text.
+    Text {
+        #[serde(flatten)]
+        unread: UnreadFields,
+    },
+    /// A JSON object, of the schema beside it where there is one, as llama.cpp's server reads it.
+    JsonObject {
+        schema: Option<Value>,
+        #[serde(flatten)]
+        unread: UnreadFields,
+    },
+    /// A value of a JSON schema.
+    JsonSchema {
+        json_schema: JsonSchema,
+        #[serde(flatten)]
+        unread: UnreadFields,
+    },
+}
+
+/// A JSON schema for an answer.
+#[derive(Debug, PartialEq, Deserialize)]
+pub struct JsonSchema {
+    pub schema: Option<Value>,
+    /// Whether the request is refused where a part of the schema cannot be enforced.
+    pub strict: Option<bool>,
+    #[serde(flatten)]
+    unread: UnreadFields,
+}
+
+impl ResponseFormat {
+    /// The fields yas does not read, each by its place in the request. OpenAI demands a `name` of a JSON schema,
+    /// so that one is left out.
+    fn unread(&self) -> Vec<String> {
+        let (own, schema) = match self {
+            Self::Text { unread } | Self::JsonObject { unread, .. } => (unread, None),
+            Self::JsonSchema {
+                json_schema,
+                unread,
+            } => (unread, Some(&json_schema.unread)),
+        };
+        let own = own.names().map(|name| format!("response_format.{name}"));
+        let schema = schema.into_iter().flat_map(UnreadFields::names);
+        let schema = schema.filter(|name| *name != "name");
+        own.chain(schema.map(|name| format!("response_format.json_schema.{name}")))
+            .collect()
     }
 }
 

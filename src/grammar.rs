@@ -1,6 +1,7 @@
 //! What an answer may say, where its request demands a form: a grammar that tells after each token which
 //! may follow. The `llguidance` crate reads and runs it.
 
+pub mod answer;
 #[cfg(test)]
 pub mod fixture;
 #[cfg(test)]
@@ -64,13 +65,23 @@ impl Vocabulary {
         let parser = (self.factory).create_parser(TopLevelGrammar::from_lark(source));
         let mut matcher = Matcher::new(parser);
         if let Some(err) = matcher.get_error() {
-            return Err(GrammarError::Unreadable(err));
+            return Err(GrammarError::Unreadable(reason(&err).to_owned()));
         }
         Ok(Grammar {
             unenforced: matcher.grammar_warnings(),
             matcher,
             allowed: SimpleVob::new(),
         })
+    }
+}
+
+/// Why the library cannot read a grammar, from its error `err`: without the place, and the source in the lines
+/// after it, which the request's client did not write.
+fn reason(err: &str) -> &str {
+    let line = err.lines().next().unwrap_or_default();
+    match line.split_once("): ") {
+        Some((place, reason)) if place.starts_with("at ") => reason,
+        _ => line,
     }
 }
 
@@ -153,7 +164,7 @@ pub fn literal(text: &str) -> String {
 /// Any value of `schema`, a JSON schema, as a grammar's source writes it. What the library cannot enforce of
 /// the schema is left out, and told by [`Grammar::unenforced`].
 #[must_use]
-pub fn json(schema: &Value) -> String {
+pub fn value_of(schema: &Value) -> String {
     let mut schema = match schema {
         Value::Bool(true) => Map::new(),
         Value::Object(schema) => schema.clone(),
