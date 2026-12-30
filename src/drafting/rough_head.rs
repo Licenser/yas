@@ -98,6 +98,7 @@ impl RoughHead {
         };
         let rows = change.rows_on(gpu).expect("a change on the GPU");
         let first = rows.first_rows(self.ids());
+        let first = first.expect("a change's rows lie one after another");
         let x = change.lowered_on_gpu(gpu, x)?;
         let added = products(gpu, &first, Tokens::Floats(&x))?;
         kernels.add(&mut logits, &added)?;

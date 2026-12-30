@@ -1105,7 +1105,8 @@ proptest! {
             got.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         };
         let whole = products(&matrix);
-        prop_assert_eq!(products(&matrix.first_rows(first)), &whole[..first]);
+        let cut = matrix.first_rows(first).expect("rows one after another");
+        prop_assert_eq!(products(&cut), &whole[..first]);
         let gathered = gpu.gathered_rows(&matrix, &listed, room).unwrap();
         let mut want: Vec<u32> = listed.iter().map(|&row| whole[row as usize]).collect();
         want.resize(listed.len() + room, 0.0_f32.to_bits());

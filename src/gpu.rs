@@ -3906,7 +3906,7 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When it would have no row, or the list names one `matrix` does not have.
+    /// When it would have no row, the list names one `matrix` does not have, or `matrix` is in STQ or EXL3.
     pub fn gathered_rows(
         &self,
         matrix: &GpuMatrix,
@@ -6002,23 +6002,23 @@ impl GpuMatrix {
             column_parts(blocks, self.rows.unsigned_abs(), self.cols.unsigned_abs());
     }
 
-    /// Its first `rows` rows, a matrix in its memory.
+    /// Its first `rows` rows, a matrix in its memory; none in STQ or EXL3, whose rows lie together.
     ///
     /// # Panics
     ///
     /// When it has fewer.
     #[must_use]
-    pub fn first_rows(&self, rows: usize) -> Self {
+    pub fn first_rows(&self, rows: usize) -> Option<Self> {
         assert!(rows <= self.rows(), "rows it has");
         let bytes = self.at.len() / self.rows() * rows;
-        Self {
-            kind: Kind::Rows(self.row_type()),
+        Some(Self {
+            kind: Kind::Rows(self.kind()?),
             rows: i32::try_from(rows).expect("fewer rows than it has"),
             cols: self.cols,
             memory: Arc::clone(&self.memory),
             at: self.at.start..self.at.start + bytes,
             column_parts: 1,
-        }
+        })
     }
 
     /// The bytes of its last `rows` rows on the GPU, to fill in.

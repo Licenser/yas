@@ -539,14 +539,16 @@ impl Gpu {
         })
     }
 
-    /// The architecture's most warps of a block for rows like `like`'s.
-    fn most_warps(&self, like: &GpuMatrix) -> Warps {
-        (self.backend()).spread_warps(like.row_type(), like.cols())
+    /// The architecture's most warps of a block for rows like `like`'s; none in STQ or EXL3, whose kernels deal no rows.
+    fn most_warps(&self, like: &GpuMatrix) -> Option<Warps> {
+        let kind = like.kind()?;
+        Some((self.backend()).spread_warps(kind, like.cols()))
     }
 
     /// Runs `work`, a layer's for a few `tokens` whose `picks` of `experts` run beside its mixer and its shared expert, of
     /// the last matrix `down`. From two tokens on, all of its launches that spread rows do so in blocks of up to as many
-    /// warps as it ran the soonest with, and until that is timed of up to the architecture's.
+    /// warps as it ran the soonest with, and until that is timed of up to the architecture's; with `down` in STQ or EXL3
+    /// each launch goes by its own fastest.
     ///
     /// # Errors
     ///
@@ -559,11 +561,11 @@ impl Gpu {
         work: impl FnOnce() -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
         // TODO: choose the blocks of a single token's products too, where they spread.
-        if tokens == 1 {
+        let Some(most) = self.most_warps(down).filter(|_| tokens > 1) else {
             return work();
-        }
+        };
         let choice = Choice::blocks_beside(down, experts, picks);
-        let begun = Way::of_most_warps(self.most_warps(down));
+        let begun = Way::of_most_warps(most);
         let any = |_| true;
         self.choose(choice, tokens, begun, any, |way| {
             let outer = self.choose_warps(way.most_warps());
@@ -583,7 +585,7 @@ impl Gpu {
         tokens: usize,
         launch: impl FnOnce(Warps) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
-        let most = self.most_warps(like);
+        let most = (self.most_warps(like)).expect("rows that are dealt lie one after another");
         let up_to = |most| {
             let least = self.counts.least_warps;
             even_warps(rows, self.multiprocessors, [least, most])
@@ -727,8 +729,8 @@ impl Gpu {
         let blocks = (self.multiprocessors / groups).max(1);
         let dealt = like.rows() * launch.matrices / launch.groups;
         // TODO: time these warps as `Gpu::in_even_warps` does, by sizes that stay the same whatever is picked.
-        let up_to = || [self.counts.least_warps, self.most_warps(like)];
-        let warps = even.then(|| even_warps(dealt, blocks, up_to()));
+        let most = self.most_warps(like).filter(|_| even);
+        let warps = most.map(|most| even_warps(dealt, blocks, [self.counts.least_warps, most]));
         let threads = warps.map_or(THREADS, Warps::threads);
         let config = LaunchConfig {
             grid_dim: (blocks, groups, 1),

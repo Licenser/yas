@@ -270,7 +270,8 @@ impl NextRows {
     }
 
     /// The likeliest id after the head's row `x`, and its chance, over the rows of `ids` where
-    /// `output` is on the GPU, else over every id, as where it is changed without a `rough` head.
+    /// `output` is on the GPU and not in STQ or EXL3, else over every id, as where it is changed without a `rough` head.
+    // TODO: draft over the rows of `ids` with an output in EXL3 too, whose tiles hold 128 rows each.
     fn drafted(
         &mut self,
         kernels: &RowKernels,
@@ -281,7 +282,8 @@ impl NextRows {
         let gpu = kernels.gpu;
         let (weights, change) = output.change_on(gpu);
         let on_gpu = (weights.matrix_on(gpu)).filter(|output| output.rows() >= ids.first());
-        let Some(on_gpu) = on_gpu.filter(|_| change.is_none() || rough.is_some()) else {
+        let on_gpu = on_gpu.and_then(|output| Some((output, output.first_rows(ids.first())?)));
+        let Some((on_gpu, first)) = on_gpu.filter(|_| change.is_none() || rough.is_some()) else {
             let mut logits = output.apply_on_gpu(gpu, x)?;
             let likeliest = kernels.likeliest_with_chances(&mut logits.slice_mut(..), 1, None)?;
             return Ok(likeliest.first().copied());
@@ -291,7 +293,6 @@ impl NextRows {
             let changed = change.and_then(|change| change.rows_on(gpu));
             self.head = LaterRows::gathered(gpu, ids, room, on_gpu, changed)?;
         }
-        let first = on_gpu.first_rows(ids.first());
         if let (Some(rough), Some(later)) = (rough, &mut self.head) {
             let Scored { logits, change } = rough.score(kernels, change, x)?;
             let output = Named {
