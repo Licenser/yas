@@ -3,7 +3,7 @@ use super::{AetherProblem, parse};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::model_files::fixture::{Spec, gguf, parts, spec};
 use crate::model_files::{Listing, MakeError, ModelFiles, NumberFormat, Value};
-use crate::quant::basalt::Part;
+use crate::quant::basalt::{Form, Part};
 use crate::quant::dequantize;
 use crate::quant::fixture::{drawn_interleaved, drawn_nvfp4, drawn_packed};
 use crate::quant::packed::{Packed, Side};
@@ -904,7 +904,7 @@ fn nvfp4_experts_are_told_in_blocks() {
     for (number, expert) in experts.iter().enumerate() {
         let parts = ["gate", "up", "down"]
             .into_iter()
-            .zip(Part::of_expert(shape).unwrap());
+            .zip(Part::of_expert(Form::Nvfp4, shape).unwrap());
         for (name, part) in parts {
             let tensor = model
                 .tensor(&format!("blk.2.ffn_{name}.{number}.weight"))

@@ -1041,7 +1041,7 @@ fn packed_experts_run_as_those_in_blocks() {
 /// As those in planes, experts in `NVFP4` in Basalt's form.
 #[test]
 fn experts_in_one_run_of_bytes_run_as_those_in_blocks() {
-    let parts = basalt::Part::of_expert([DIM; 2]).unwrap();
+    let parts = basalt::Part::of_expert(basalt::Form::Nvfp4, [DIM; 2]).unwrap();
     let orders: Vec<_> = parts.map(Order::Basalt).into_iter().enumerate().collect();
     let files = (0..8).map(|seed| drawn_joined(1020 + seed, DIM, drawn_nvfp4, &orders));
     let (joined, blocks): (Vec<_>, Vec<_>) = files.map(|[joined, blocks]| (joined, blocks)).unzip();

@@ -69,6 +69,8 @@ pub(super) enum Recipe {
         held: Span,
         rows: Vec<Range<usize>>,
     },
+    /// `rows` rows, the left half of each in the first span of `of` and the right one in the second.
+    Halves { of: [Span; 2], rows: u64 },
 }
 
 /// The bytes of a row's scales, and those with the padding after them.
@@ -91,6 +93,7 @@ impl fmt::Debug for Recipe {
             Self::Interleaved { held, rows, .. } => {
                 (f.debug_tuple("Interleaved").field(held).field(rows)).finish()
             }
+            Self::Halves { of, .. } => f.debug_tuple("Halves").field(of).finish(),
         }
     }
 }
@@ -201,6 +204,17 @@ impl Unmade<'_> {
                 value,
             } => regrouped(at(held), *row, *each, *value),
             Recipe::Interleaved { of, held, rows } => of.blocks(at(held), rows),
+            Recipe::Halves {
+                of: [left, right],
+                rows,
+            } => {
+                let (left, right) = (at(left), at(right));
+                let half = usize::try_from(left.len() as u64 / rows).expect("bytes in memory");
+                let rows = left.chunks_exact(half).zip(right.chunks_exact(half));
+                rows.flat_map(|(left, right)| [left, right])
+                    .collect::<Vec<_>>()
+                    .concat()
+            }
         }
     }
 }
@@ -286,6 +300,11 @@ impl From {
             Self::Made(Recipe::Regrouped { held, .. } | Recipe::Interleaved { held, .. }) => {
                 held.file += files;
             }
+            Self::Made(Recipe::Halves { of, .. }) => {
+                for half in of {
+                    half.file += files;
+                }
+            }
         }
     }
 
@@ -305,6 +324,7 @@ impl From {
             Self::Made(Recipe::Regrouped { held, .. } | Recipe::Interleaved { held, .. }) => {
                 vec![held]
             }
+            Self::Made(Recipe::Halves { of, .. }) => of.iter().collect(),
         }
     }
 }

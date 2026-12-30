@@ -865,12 +865,14 @@ enum Held {
     Fp8 { scales: Range<usize> },
     /// The words of its blocks, those of many rows in turn.
     Interleaved(Interleaved),
+    /// The left half of each of its rows, whose right halves are in `right`.
+    Halves { right: Range<usize> },
 }
 
 impl Parsed {
     /// Its name, and where its bytes come from when it lies in the model's file `file`.
     fn placed(self, file: usize) -> (String, Placed) {
-        let kind = self.kind;
+        let (kind, shape) = (self.kind, self.shape);
         let span = |bytes| Span { file, bytes };
         let bytes = span(self.bytes);
         let from = match self.held {
@@ -890,8 +892,11 @@ impl Parsed {
                 of: Arc::new(of),
                 held: bytes,
             }),
+            Held::Halves { right } => Origin::Made(Recipe::Halves {
+                rows: shape.dims()[1..].iter().product::<u64>(),
+                of: [bytes, span(right)],
+            }),
         };
-        let shape = self.shape;
         (self.name, Placed { kind, shape, from })
     }
 }

@@ -1,7 +1,8 @@
-use super::Part;
+use super::{Form, Part};
 use crate::model_files::NumberFormat;
 use crate::quant::dequantize;
-use crate::quant::fixture::drawn_nvfp4;
+use crate::quant::fixture::{drawn_joint_q2, drawn_nvfp4};
+use half::f16;
 use proptest::prelude::*;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -31,15 +32,15 @@ fn weight(expert: &[u8], weights: usize, number: usize, at: usize) -> f32 {
 }
 
 proptest! {
-    /// The blocks of each matrix of an expert decode to the weights that its bytes hold.
+    /// The blocks of each matrix of an expert in `NVFP4` decode to the weights that its bytes hold.
     #[test]
-    fn blocks_hold_the_weights_of_an_expert(
+    fn blocks_hold_the_weights_of_an_expert_in_nvfp4(
         shape in [1_usize..4, 1_usize..4].prop_map(|runs| runs.map(|n| 128 * n)),
         seed in any::<u64>(),
     ) {
         let expert = drawn_nvfp4(shape, &mut StdRng::seed_from_u64(seed));
         let weights = shape[0] * shape[1];
-        for (number, part) in Part::of_expert(shape).unwrap().into_iter().enumerate() {
+        for (number, part) in Part::of_expert(Form::Nvfp4, shape).unwrap().into_iter().enumerate() {
             let mut blocks = vec![0; part.size()];
             part.lay(&expert, &mut blocks);
             let mut values = vec![0.0; weights];
@@ -50,11 +51,61 @@ proptest! {
     }
 }
 
+/// Weight `at` of row `row` of matrix `number` of `expert` in `Q2_0`, of `hidden` activations for tokens of `dim`
+/// values, read by itself.
+fn weight_of_2_bits(
+    expert: &[u8],
+    [hidden, dim]: [usize; 2],
+    number: usize,
+    [row, at]: [usize; 2],
+) -> f32 {
+    let turn = match number {
+        2 => 2 * hidden * dim + row * hidden,
+        _ => (2 * row + number) * dim,
+    };
+    let (weight, codes) = (turn + at, 3 * hidden * dim / 4);
+    let level = expert[weight / 4] >> (2 * (weight % 4)) & 3;
+    let scale = expert[codes + weight / 64 * 2..].first_chunk().unwrap();
+    f16::from_le_bytes(*scale).to_f32() * (f32::from(level) - 1.0)
+}
+
+proptest! {
+    /// The blocks of each matrix of an expert in `Q2_0` decode to the weights that its bytes hold.
+    #[test]
+    fn blocks_hold_the_weights_of_an_expert_in_2_bits(
+        shape in [1_usize..4, 1_usize..4].prop_map(|runs| runs.map(|n| 64 * n)),
+        seed in any::<u64>(),
+    ) {
+        let expert = drawn_joint_q2(shape, &mut StdRng::seed_from_u64(seed));
+        for (number, part) in Part::of_expert(Form::Q2, shape).unwrap().into_iter().enumerate() {
+            prop_assert_eq!(part.whole(), expert.len());
+            let mut blocks = vec![0; part.size()];
+            part.lay(&expert, &mut blocks);
+            let [rows, cols] = part.shape();
+            let mut values = vec![0.0; rows * cols];
+            dequantize(part.kind(), &blocks, &mut values).unwrap();
+            let of = |at| weight_of_2_bits(&expert, shape, number, [at / cols, at % cols]);
+            let want: Vec<f32> = (0..rows * cols).map(of).collect();
+            prop_assert_eq!(values, want, "matrix {}", number);
+        }
+    }
+}
+
 /// Rows that are not whole blocks have no such matrices.
 #[test]
 fn an_expert_is_of_whole_blocks() {
-    assert!(Part::of_expert([128, 256]).is_some());
-    for shape in [[64, 256], [128, 200], [0, 128]] {
-        assert_eq!(Part::of_expert(shape), None);
+    for (form, shape, whole) in [
+        (Form::Nvfp4, [128, 256], true),
+        (Form::Nvfp4, [64, 256], false),
+        (Form::Nvfp4, [128, 200], false),
+        (Form::Nvfp4, [0, 128], false),
+        (Form::Q2, [64, 256], true),
+        (Form::Q2, [32, 256], false),
+    ] {
+        assert_eq!(
+            Part::of_expert(form, shape).is_some(),
+            whole,
+            "{form:?} of {shape:?}"
+        );
     }
 }

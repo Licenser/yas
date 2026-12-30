@@ -3,12 +3,13 @@
 
 mod deepseek41;
 mod mistral5;
+mod mtp;
 
 use super::gguf::{self, IDS};
 use super::{Header, Held, NumberFormat, Order, Parsed, RowScales, Shape, Value};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::Interleaved;
-use crate::quant::basalt::Part;
+use crate::quant::basalt::{Form, Part};
 use crate::quant::packed::{Packed as PackedExpert, Side};
 use crate::quant::stq::Rate;
 use serde::Deserialize;
@@ -98,6 +99,8 @@ pub enum AetherProblem {
     Truncated(String),
     #[error("the file has no section `{0}`")]
     Missing(&'static str),
+    #[error("the file has no tensor `{0}`")]
+    Tensor(&'static str),
     #[error("its section `{0}` is not text")]
     Text(&'static str),
     #[error("its section `meta`: {0}")]
@@ -220,7 +223,7 @@ fn gguf() -> String {
 pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     let sections = Sections::of(file)?;
     let wrong = |err: serde_json::Error| AetherProblem::Meta(err.to_string());
-    let meta: Meta = serde_json::from_slice(&file[sections.range("meta")?]).map_err(wrong)?;
+    let mut meta: Meta = serde_json::from_slice(&file[sections.range("meta")?]).map_err(wrong)?;
     let mut tensors = Vec::with_capacity(meta.tensors.len());
     let mut read = READ.map(str::to_owned).to_vec();
     for (name, listed) in meta.tensors {
@@ -269,6 +272,9 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     }
     if sections.find("experts.layout").is_some() {
         experts(&sections, &meta.gguf_kv, &mut tensors)?;
+    }
+    if let Some(sections) = mtp::add(&sections, &mut meta.gguf_kv, &mut tensors) {
+        read.extend(sections.map(str::to_owned));
     }
     let [mut encoder, drafter] = [(ENCODER, "image encoder"), (DRAFTER, "drafter")]
         .map(|(section, what)| within(&sections, section, what, &mut read));
@@ -831,13 +837,19 @@ fn experts(
                 |part: &str, end: &str| format!("blk.{}.ffn_{part}.{number}.{end}", layer.number);
             if kinds.contains(&NumberFormat::NVFP4) {
                 let expert = format!("expert {number} of layer {}", layer.number);
+                if let Some(kind) = kinds.iter().find(|kind| **kind != NumberFormat::NVFP4) {
+                    let format = format!("NVFP4 beside {}", kind.name());
+                    return Err(AetherProblem::Format {
+                        name: expert,
+                        format,
+                    });
+                }
                 let held = part(&within, at, *bytes);
                 let held = held.ok_or_else(|| AetherProblem::Truncated(format!("`{expert}`")))?;
-                let matrices = nvfp4(expert, *kinds, held, [hidden, width])?;
-                for ((part, _), matrix) in parts.iter().zip(matrices) {
-                    let name = name(part, "weight");
-                    tensors.push(Parsed { name, ..matrix });
-                }
+                let matrices = whole(Form::Nvfp4, &held, [hidden, width], |part| {
+                    name(part, "weight")
+                });
+                tensors.extend(matrices.ok_or(AetherProblem::Shape(expert))?);
                 at += bytes;
                 continue;
             }
@@ -864,29 +876,23 @@ fn experts(
     Ok(())
 }
 
-/// The matrices gate, up and down of `expert` in `NVFP4`, of `hidden` activations for tokens of `width` values, whose
-/// bytes are `held`.
-fn nvfp4(
-    expert: String,
-    kinds: [NumberFormat; 3],
-    held: Range<usize>,
+/// The matrices of an expert in `form` of `hidden` activations for tokens of `width` values, whose bytes are `held`, by
+/// the names that `named` gives gate, up and down; `None` where the bytes are not as many as theirs.
+fn whole(
+    form: Form,
+    held: &Range<usize>,
     [hidden, width]: [u64; 2],
-) -> Result<[Parsed; 3], AetherProblem> {
-    if let Some(kind) = kinds.iter().find(|kind| **kind != NumberFormat::NVFP4) {
-        return Err(AetherProblem::Format {
-            name: expert,
-            format: format!("NVFP4 beside {}", kind.name()),
-        });
-    }
-    let whole = [hidden, width].map(|dim| usize::try_from(dim).unwrap_or(usize::MAX));
-    let parts = Part::of_expert(whole).filter(|[part, ..]| part.whole() == held.len());
-    let parts = parts.ok_or(AetherProblem::Shape(expert))?;
-    Ok(parts.map(|part| {
-        let dims = part.shape().map(|dim| dim as u64);
+    named: impl Fn(&str) -> String,
+) -> Option<[Parsed; 3]> {
+    let shape = [hidden, width].map(|dim| usize::try_from(dim).unwrap_or(usize::MAX));
+    let parts = Part::of_expert(form, shape).filter(|[part, ..]| part.whole() == held.len())?;
+    let mut order = ["gate", "up", "down"].iter();
+    Some(parts.map(|part| {
+        let [rows, cols] = part.shape().map(|dim| dim as u64);
         Parsed {
-            name: String::new(),
-            kind: NumberFormat::NVFP4,
-            shape: Shape::from(vec![dims[1], dims[0]]),
+            name: order.next().map_or_default(|name| named(name)),
+            kind: part.kind(),
+            shape: Shape::from(vec![cols, rows]),
             bytes: held.clone(),
             held: Held::Blocks(Order::Basalt(part)),
         }

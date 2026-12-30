@@ -253,6 +253,17 @@ pub fn drawn_nvfp4([hidden, dim]: [usize; 2], rng: &mut StdRng) -> Vec<u8> {
 }
 
 #[cfg(test)]
+/// An expert in `Q2_0` in Basalt's form, drawn from `rng`, of `hidden` activations for tokens of `dim` values.
+pub fn drawn_joint_q2([hidden, dim]: [usize; 2], rng: &mut StdRng) -> Vec<u8> {
+    let blocks = 3 * hidden * dim / 64;
+    let mut expert = vec![0; blocks * 16];
+    rng.fill(&mut expert[..]);
+    expert
+        .extend((0..blocks).flat_map(|_| f16::from_f32(rng.random_range(-1.0..1.0)).to_le_bytes()));
+    expert
+}
+
+#[cfg(test)]
 /// `rows` rows of `cols` values of `kind` drawn from `rng`, of a size that gives products with
 /// values near 1 values near 1.
 pub fn drawn_to_size(kind: NumberFormat, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {

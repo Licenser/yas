@@ -24,7 +24,7 @@ pub enum Order {
     Planar,
     /// Packed with the other matrix of an expert, whose bytes are those of both.
     Packed(Packed),
-    /// In Basalt's form of an expert in `NVFP4`, in bytes that are those of all its matrices.
+    /// In Basalt's form of an expert, in bytes that are those of all its matrices.
     Basalt(basalt::Part),
 }
 
@@ -43,7 +43,7 @@ impl Order {
         match self {
             Self::Blocks | Self::Planar => None,
             Self::Packed(packed) => Some((NumberFormat::MXFP4, packed.shape())),
-            Self::Basalt(part) => Some((NumberFormat::NVFP4, part.shape())),
+            Self::Basalt(part) => Some((part.kind(), part.shape())),
         }
     }
 
