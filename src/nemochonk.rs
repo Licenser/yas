@@ -3,6 +3,7 @@
 //! of a narrower width of their own.
 
 mod attention;
+mod by_head;
 pub mod config;
 pub mod draft;
 #[cfg(test)]

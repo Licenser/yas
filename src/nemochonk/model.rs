@@ -5,6 +5,7 @@
 mod tests;
 
 use super::attention::Kernels;
+use super::by_head::ByHead;
 use super::config::{Config, ConfigError, Mixer};
 use super::layers::{Block, LayerError, LayerState, Mixed, Next, Plain, Reader, Streams, Trunk};
 use super::memory;
@@ -242,6 +243,7 @@ impl<'a> Model<'a> {
             rows: RowKernels::new(gpu)?,
             attention: AttentionKernels::new(gpu)?,
             index: IndexKernels::new(gpu)?,
+            by_head: ByHead::new(&config.delta),
         })
     }
 
@@ -592,6 +594,9 @@ impl<'a> Model<'a> {
         let streams = lookup::streams_on_gpu(rows, &self.embedding, entering, self.config.streams)?;
         // Uploaded before a graph captures the work that reads them.
         rows.ones(count)?;
+        if self.trunk.by_head {
+            self.kernels.by_head.order(gpu, count)?;
+        }
         let captures = few && gpu.captures();
         let mut graphs = captures.then(|| self.graphs.of(count));
         let mut pass = Pass {

@@ -1,9 +1,10 @@
-use super::{NamesError, Parameters, layers};
-use crate::model_files::fixture::{Spec, gguf, parts, spec};
+use super::{NamesError, Parameters, layers, translate};
+use crate::model_files::fixture::{Spec, gguf, model, parts, spec};
 use crate::model_files::names::tekken;
 use crate::model_files::strata::KNOWN;
 use crate::model_files::{Metadata, ModelFiles, NumberFormat, TensorRef, Value};
 use crate::nemochonk::fixture::LEVELLED;
+use crate::quant::exl3::Bits;
 use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Range;
@@ -252,6 +253,54 @@ fn a_model_with_mistrals_names_is_the_same_model() {
         let model = ModelFiles::open(&path).unwrap();
         check(&model);
         assert_eq!(settings(model.metadata()), settings(LEVELLED.metadata()));
+    }
+}
+
+/// The keys and values of a delta net in tiles go by names that tell their rows' order, as the file holds them and with
+/// their scales.
+#[test]
+fn keys_and_values_in_tiles_stay_head_by_head() {
+    let kind = NumberFormat::EXL3(Bits::new(8).unwrap());
+    let own = [("k", 1536_usize), ("v", 768)];
+    let held = own.map(|(part, rows)| {
+        let name = |end: &str| format!("layers.0.attention.w{part}.{end}");
+        let tiles = (0..rows * 512 / 2).map(|at| u8::try_from(at % 251).unwrap());
+        let weight = spec(&name("weight"), kind, &[512, rows as u64], tiles.collect());
+        let scales = vec![7; 2 * (512 + rows)];
+        let count = [512 + rows as u64];
+        [
+            weight,
+            spec(&name("scales"), NumberFormat::F16, &count, scales),
+        ]
+    });
+    let others = parts(&LEVELLED)
+        .1
+        .iter()
+        .flat_map(stored)
+        .collect::<Vec<_>>();
+    let tensors: Vec<Spec> = (others.into_iter())
+        .filter(|tensor| held.iter().all(|[weight, _]| weight.name != tensor.name))
+        .chain(held.iter().flatten().cloned())
+        .collect();
+    let mut model = model(&[], &tensors);
+    let settings = [(
+        "nemochonk.params_json".to_owned(),
+        Value::String(parameters()),
+    )];
+    let (_, named) = translate(&settings.into_iter().collect(), &model.tensors).unwrap();
+    model.tensors = named;
+    for ((part, _), [weight, scales]) in own.iter().zip(&held) {
+        assert!(!model.tensors.has(&format!("blk.0.attn_{part}.weight")));
+        for (end, spec) in [("weight", weight), ("scales", scales)] {
+            let name = format!("blk.0.attn_{part}_by_head.{end}");
+            let got = model.tensor(&name).unwrap();
+            assert_eq!(
+                (got.kind, got.shape.dims()),
+                (spec.kind, &spec.dims[..]),
+                "{name}"
+            );
+            assert!(*got.bytes() == *spec.data, "{name}");
+        }
     }
 }
 

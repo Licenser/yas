@@ -48,6 +48,8 @@ enum Mix<'a> {
 struct Net<'a> {
     /// To the query, key and value channels and the output's gate.
     projections: [Weights<'a>; 4],
+    /// Whether the rows of the key channels, and those of the value channels, go head by head.
+    by_head: [bool; 2],
     /// To each head's betas, an update's after another's, and then its decay.
     gates: Weights<'a>,
     out: Weights<'a>,
@@ -96,6 +98,8 @@ pub(super) struct Next<'a> {
 pub(super) struct Trunk<'a> {
     pub blocks: Vec<Block<'a>>,
     pub last: Vec<Plain<'a>>,
+    /// Whether a delta net's keys or values go head by head.
+    pub by_head: bool,
 }
 
 impl LayerState {
@@ -121,6 +125,11 @@ impl LayerState {
 }
 
 impl<'a> Mixed<'a> {
+    /// Whether it is a delta net whose keys or values go head by head.
+    fn is_by_head(&self) -> bool {
+        matches!(&self.mix, Mix::Delta(net) if net.by_head.contains(&true))
+    }
+
     /// Its matrices.
     fn weights_mut(&mut self) -> Vec<&mut Weights<'a>> {
         match &mut self.mix {
@@ -164,7 +173,7 @@ impl<'a> Mixed<'a> {
             (Mix::Delta(net), LayerState::Delta(state)) => {
                 probes::mixer_start(c"delta net", self.number, tokens);
                 let x = read()?;
-                (net.forward(gpu, delta, &x, (state, steps))?, &net.out)
+                (net.forward(kernels, delta, &x, (state, steps))?, &net.out)
             }
             (Mix::Attention(attention), LayerState::Attention(held)) => {
                 probes::mixer_start(c"attention", self.number, tokens);
@@ -200,7 +209,7 @@ impl<'a> Mixed<'a> {
                 probes::mixer_start(c"delta net", self.number, tokens);
                 let x = streams.read(rows, &self.read, net.reads(gpu, tokens))?;
                 // TODO: a scan without the outputs, which nothing reads here.
-                net.forward(gpu, delta, &x, (state, steps))?;
+                net.forward(kernels, delta, &x, (state, steps))?;
             }
             (Mix::Attention(attention), LayerState::Attention(held)) => {
                 probes::mixer_start(c"attention", self.number, tokens);
@@ -229,13 +238,23 @@ impl<'a> Net<'a> {
     /// Its outputs for the tokens of `x`, whose `state` it carries on.
     fn forward(
         &self,
-        gpu: &Gpu,
+        kernels: &Kernels,
         delta: &Delta,
         x: &Formed,
         held: (&mut DeltaState, Option<&mut DeltaSteps>),
     ) -> Result<Written, GpuError> {
+        let (rows, gpu) = (&kernels.rows, kernels.rows.gpu);
         let tokens = x.tokens().len() / self.gates.cols();
-        let [q, k, v, gate, gates] = products::of_each(gpu, self.reading(), x.tokens())?;
+        let [q, mut k, mut v, gate, gates] = products::of_each(gpu, self.reading(), x.tokens())?;
+        let [_, keys, values, _] = &self.projections;
+        for (by_head, products, of) in [
+            (self.by_head[0], &mut k, keys),
+            (self.by_head[1], &mut v, values),
+        ] {
+            if by_head {
+                *products = kernels.by_head.by_update(rows, products, of.rows())?;
+            }
+        }
         let each = Projected::Each([&q, &k, &v, &gate]);
         let reads = self.out.reads(gpu, tokens);
         delta.forward(&self.weights, each, &gates, tokens, held, reads)
@@ -366,6 +385,7 @@ impl<'a> Reader<'_, 'a> {
         let mut trunk = Trunk {
             blocks: Vec::new(),
             last: Vec::new(),
+            by_head: false,
         };
         for (l, &Layer { mixer, feed }) in self.config.layers.iter().enumerate() {
             let dense = match feed {
@@ -380,6 +400,10 @@ impl<'a> Reader<'_, 'a> {
             let mixed = self.mixed(l, mixer)?;
             trunk.last.push(Plain { mixed, dense });
         }
+        let before = trunk.blocks.iter().flat_map(|block| &block.before);
+        let plain = before.chain(&trunk.last).map(|layer| &layer.mixed);
+        let mut mixed = plain.chain(trunk.blocks.iter().map(|block| &block.mixed));
+        trunk.by_head = mixed.any(Mixed::is_by_head);
         Ok(trunk)
     }
 
@@ -443,6 +467,18 @@ impl<'a> Reader<'_, 'a> {
         let (dim, sizes) = (self.config.dim, self.config.delta);
         let (heads, [q, k, v]) = (sizes.value_heads, sizes.kinds());
         let matrix = |part: &str, rows| self.tensors.weights(&name(part), dim, rows);
+        // TODO: take the change of a LoRA for such keys and values, its rows put head by head; it is refused now.
+        let by_head = |part: &str, rows| {
+            let ordered = format!("{part}_by_head.weight");
+            let by_head = self.tensors.has(&name(&ordered));
+            let own = if by_head {
+                ordered
+            } else {
+                format!("{part}.weight")
+            };
+            Ok::<_, TensorError>((matrix(&own, rows)?, by_head))
+        };
+        let [(k, keys), (v, values)] = [by_head("attn_k", k)?, by_head("attn_v", v)?];
         let betas = sizes.updates * heads;
         let parts = [
             (name("ssm_beta.weight"), betas),
@@ -456,10 +492,11 @@ impl<'a> Reader<'_, 'a> {
         Ok(Net {
             projections: [
                 matrix("attn_q.weight", q)?,
-                matrix("attn_k.weight", k)?,
-                matrix("attn_v.weight", v)?,
+                k,
+                v,
                 matrix("attn_gate.weight", sizes.output())?,
             ],
+            by_head: [keys, values],
             gates,
             out: (self.tensors).weights(&name("attn_output.weight"), sizes.output(), dim)?,
             weights: DeltaWeights {

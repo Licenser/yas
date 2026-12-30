@@ -376,6 +376,11 @@ impl Listing {
         self.0.contains_key(name)
     }
 
+    /// Whether tensor `name` is a matrix of tiles, whose scales lie apart.
+    pub(super) fn is_in_tiles(&self, name: &str) -> bool {
+        (self.0.get(name)).is_some_and(|placed| placed.kind.code().is_some())
+    }
+
     /// How many rows tensor `name` has, 0 where there is none.
     pub(super) fn height(&self, name: &str) -> usize {
         let dims = self.0.get(name).map(|placed| placed.shape.dims());
@@ -423,8 +428,6 @@ impl Listing {
         let coded = |from: &str| of.0.get(from).filter(|placed| placed.kind.code().is_some());
         let coded = (runs.iter()).find_map(|(from, own)| Some((*from, own, coded(from)?)));
         // A tile is of several rows, so a matrix of tiles is taken whole.
-        // TODO: take the rows of a matrix of tiles in another order, that of a delta net's keys and values, by putting
-        // its products in order: a run of them is shorter than the rows that are turned together.
         if let Some((from, own, placed)) = coded {
             if runs.len() > 1 || placed.shape.dims()[1..] != [own.len() as u64] {
                 return Err(MakeError::Rows(from.to_owned()));

@@ -530,7 +530,7 @@ impl Names<'_> {
     }
 
     /// Lists as layer `to` the delta net in `from`, whose keys, values and rates go head by head, where
-    /// yas reads them update by update.
+    /// yas reads them update by update, or head by head under a name of their own.
     fn delta_net(&mut self, to: &str, from: &str) -> Result<(), MakeError> {
         let gdp = &self.parameters.gdp;
         let heads = gdp.n_v_heads;
@@ -549,6 +549,11 @@ impl Names<'_> {
             ("ssm_beta", "w_beta", 1),
         ] {
             let own = format!("{from}.{own}.weight");
+            if self.of.is_in_tiles(&own) {
+                // Rows of tiles are rotated together, so the model orders their products.
+                self.take(format!("{to}.{part}_by_head.weight"), &own);
+                continue;
+            }
             let runs: Vec<_> = by_update(width).map(|rows| (&*own, rows)).collect();
             self.to
                 .rows(format!("{to}.{part}.weight"), self.of, &runs)?;

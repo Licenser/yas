@@ -1,6 +1,7 @@
 //! Mistral 5's attention: heads that read the positions in no order of their own, over every row so
 //! far or, past the indexer's budget, over the rows whose index keys each token scores highest.
 
+use super::by_head::ByHead;
 use super::config::Config;
 use super::moe::FEW;
 use crate::attention::at::At;
@@ -15,11 +16,12 @@ use crate::tokens::Position;
 use crate::weights::Weights;
 use half::f16;
 
-/// The kernels attention runs.
+/// The kernels that the layers run.
 pub(super) struct Kernels<'a> {
     pub rows: RowKernels<'a>,
     pub attention: AttentionKernels<'a>,
     pub index: IndexKernels<'a>,
+    pub by_head: ByHead,
 }
 
 /// The weight and the bias of a layer norm.
