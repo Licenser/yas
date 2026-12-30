@@ -1,4 +1,4 @@
-use super::fixture::{deepseeks_parts, tiny, tiny_mistral};
+use super::fixture::{deepseeks_parts, hys_parts, tiny, tiny_mistral};
 use super::{Encoder, Linear, LoadError, Norm};
 use crate::model_files::ModelFiles;
 use crate::model_files::fixture::{model, parts};
@@ -133,6 +133,36 @@ fn deepseeks_encoder_holds_the_weights_of_its_file() {
     assert_eq!(marks.start, floats(&files, "v.token_embd.img_start"));
     assert_eq!(marks.line, floats(&files, "v.image_newline"));
     assert_eq!(marks.end, floats(&files, "v.token_embd.img_end"));
+}
+
+/// Hy's encoder has a row to end each line of a picture's tokens with, and none before or after them all.
+#[test]
+fn hys_encoder_holds_the_weights_of_its_file() {
+    let (settings, tensors) = hys_parts();
+    let files = model(&settings, &tensors);
+    let encoder = Encoder::open(&files).unwrap();
+    assert_eq!(encoder.blocks.len(), encoder.config.blocks);
+    for (l, block) in encoder.blocks.iter().enumerate() {
+        let name = |part: &str| format!("v.blk.{l}.{part}");
+        is_norm(&files, &block.before_attention, &name("ln1"));
+        assert_eq!(
+            (block.qkv.weights.cols(), block.qkv.weights.rows()),
+            (64, 192)
+        );
+        is_linear(&files, &block.out, &name("attn_out"));
+        is_norm(&files, &block.before_mlp, &name("ln2"));
+        is_linear(&files, &block.up, &name("ffn_up"));
+        is_linear(&files, &block.down, &name("ffn_down"));
+    }
+    is_norm(&files, &encoder.norm, "v.post_ln");
+    assert!(encoder.norm.shift.is_none() && encoder.first.is_none() && encoder.merge.is_none());
+    assert_eq!(
+        encoder.places.unwrap(),
+        floats(&files, "v.position_embd.weight")
+    );
+    let marks = encoder.marks.unwrap();
+    assert_eq!(marks.line, floats(&files, "v.image_newline"));
+    assert!(marks.start.is_empty() && marks.end.is_empty());
 }
 
 /// A file that lacks any of an encoder's tensors is refused by the name of the one.

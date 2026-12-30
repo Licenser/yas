@@ -18,7 +18,7 @@ use crate::model_files::{ModelFiles, NumberFormat};
 use crate::tensors::{TensorError, Tensors};
 use crate::weights::plan::ReadError;
 use crate::weights::{Weights, read_in};
-use config::{Biased, Config, ConfigError, Feed, Join, Norms};
+use config::{Biased, Config, ConfigError, Feed, Join, Marked, Norms};
 
 /// Why an image encoder cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -50,7 +50,7 @@ pub struct Encoder<'a> {
     pub marks: Option<Marks>,
 }
 
-/// The rows that a picture's tokens stand between, each as wide as theirs.
+/// The rows that a picture's tokens stand between, each as wide as theirs or none.
 #[derive(Clone, Debug)]
 pub struct Marks {
     /// Before the first token.
@@ -100,7 +100,7 @@ impl<'a> Encoder<'a> {
         let tensors = &Tensors::new(files);
         let (dim, out, parts) = (config.dim, config.out, config.parts);
         let all = dim * config.merge * config.merge;
-        let norm = |name| Norm::open(tensors, name, dim, parts.norms);
+        let norm = |name, norms| Norm::open(tensors, name, dim, norms);
         let biased = parts.biased != Biased::Nowhere;
         let linear = |name, shape| Linear::open(tensors, name, shape, biased);
         let places = |grid| tensors.floats("v.position_embd.weight", &[dim, grid * grid]);
@@ -122,14 +122,14 @@ impl<'a> Encoder<'a> {
         Ok(Self {
             patches: patches(tensors, &config)?,
             places: config.grid.map(places).transpose()?,
-            first: (parts.normed_first.then(|| norm("v.pre_ln"))).transpose()?,
+            first: (parts.normed_first.then(|| norm("v.pre_ln", parts.norms))).transpose()?,
             blocks: (0..config.blocks)
                 .map(|number| Block::open(tensors, &config, number))
                 .collect::<Result<_, _>>()?,
-            norm: norm(after)?,
+            norm: norm(after, parts.after)?,
             merge,
             join,
-            marks: (parts.marked.then(|| Marks::open(tensors, out))).transpose()?,
+            marks: Marks::open(tensors, out, parts.marked)?,
             config,
         })
     }
@@ -241,14 +241,19 @@ impl Marks {
         all
     }
 
-    /// The learned rows of `width` values.
-    fn open(tensors: &Tensors, width: usize) -> Result<Self, TensorError> {
+    /// The learned rows of `width` values, where there are such as `marked` says.
+    fn open(tensors: &Tensors, width: usize, marked: Marked) -> Result<Option<Self>, TensorError> {
         let row = |name| tensors.floats(name, &[width]);
-        Ok(Self {
-            start: row("v.token_embd.img_start")?,
+        let (start, end) = match marked {
+            Marked::Nowhere => return Ok(None),
+            Marked::Lines => (Vec::new(), Vec::new()),
+            Marked::Around => (row("v.token_embd.img_start")?, row("v.token_embd.img_end")?),
+        };
+        Ok(Some(Self {
+            start,
             line: row("v.image_newline")?,
-            end: row("v.token_embd.img_end")?,
-        })
+            end,
+        }))
     }
 }
 

@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::lookup::given::{Breaks, Grid};
 use crate::model_files::Metadata;
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;
@@ -10,10 +11,12 @@ use crate::settings::Settings;
 /// The `general.architecture` of image encoders' GGUFs, which prefixes their settings.
 pub const ARCHITECTURE: &str = "clip";
 
-/// The `projector_type` of the encoder that Qwen's models since Qwen3-VL share, of Mistral 5's and of DeepSeek V4.1's.
+/// The `projector_type` of the encoder that Qwen's models since Qwen3-VL share, of Mistral 5's, of DeepSeek V4.1's and
+/// of Hy4.1 Flash's.
 const QWEN: &str = "qwen3vl_merger";
 pub const MISTRAL: &str = "nemochonk";
 pub const DEEPSEEK: &str = "deepseek41v";
+pub const HY: &str = "hy_v4_flash";
 
 /// The pixels that Qwen's processor resizes a picture to at least and at most, where a file states none.
 const PIXELS: [usize; 2] = [1 << 16, 1 << 24];
@@ -75,17 +78,22 @@ pub enum Sizes {
 pub struct Parts {
     /// The frames that the product of a patch reads, each by weights of its own.
     pub frames: usize,
+    /// The norms in blocks, and one before the first.
     pub norms: Norms,
+    /// The norm after the last block.
+    pub after: Norms,
     /// Whether the patches' rows are normed before the first block.
     pub normed_first: bool,
     pub biased: Biased,
-    pub columns: Columns,
+    /// How heads turn by the places of patches, where they do.
+    pub columns: Option<Columns>,
+    /// How learned places lie over a picture, where the encoder has those.
+    pub spread: Spread,
     pub feed: Feed,
     pub join: Join,
     /// The curve between the last two products.
     pub last: Curve,
-    /// Whether it learned the rows that stand around those of a picture.
-    pub marked: bool,
+    pub marked: Marked,
     pub fitted: Fitted,
 }
 
@@ -114,6 +122,25 @@ pub enum Columns {
     Alike,
     /// Each pair at the speed between those of that one and the next.
     Between,
+}
+
+/// How the square of learned places is stretched over a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spread {
+    /// The outermost patches lie on the outermost places.
+    ToPlaces,
+    /// The square's edges lie on those of the picture, which is taken for a tenth of a patch longer than it is.
+    ToEdges,
+}
+
+/// Which rows an encoder learned to stand around those of a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marked {
+    Nowhere,
+    /// One after each line of tokens, which takes the place of a further column.
+    Lines,
+    /// One before all, one after each line and one after all.
+    Around,
 }
 
 /// What a block's feed-forward network does between its two products.
@@ -157,42 +184,80 @@ impl Parts {
     const QWENS: Self = Self {
         frames: 2,
         norms: Norms::Layer,
+        after: Norms::Layer,
         normed_first: false,
         biased: Biased::Everywhere,
-        columns: Columns::Alike,
+        columns: Some(Columns::Alike),
+        spread: Spread::ToPlaces,
         feed: Feed::Curved(Curve::GeluByTanh),
         join: Join::Wide,
         last: Curve::Gelu,
-        marked: false,
+        marked: Marked::Nowhere,
         fitted: Fitted::Stretched,
     };
     const MISTRALS: Self = Self {
         frames: 1,
         norms: Norms::Rms,
+        after: Norms::Rms,
         normed_first: true,
         biased: Biased::Nowhere,
-        columns: Columns::Between,
+        columns: Some(Columns::Between),
+        spread: Spread::ToPlaces,
         feed: Feed::Gated,
         join: Join::Merged,
         last: Curve::GeluByTanh,
-        marked: false,
+        marked: Marked::Nowhere,
         fitted: Fitted::Stretched,
     };
     const DEEPSEEKS: Self = Self {
         frames: 1,
         norms: Norms::Rms,
+        after: Norms::Rms,
         normed_first: false,
         biased: Biased::OutsideFeed,
-        columns: Columns::Alike,
+        columns: Some(Columns::Alike),
+        spread: Spread::ToPlaces,
         feed: Feed::Gated,
         join: Join::Narrow,
         last: Curve::Gelu,
-        marked: true,
+        marked: Marked::Around,
         fitted: Fitted::Framed,
+    };
+    const HYS: Self = Self {
+        frames: 1,
+        norms: Norms::Layer,
+        after: Norms::Rms,
+        normed_first: false,
+        biased: Biased::Everywhere,
+        columns: None,
+        spread: Spread::ToEdges,
+        feed: Feed::Curved(Curve::Gelu),
+        join: Join::Wide,
+        last: Curve::Gelu,
+        marked: Marked::Lines,
+        fitted: Fitted::Stretched,
     };
 }
 
 impl Config {
+    /// How the tokens of a picture of `rows` by `columns` patches lie, beside which a model has tokens of its own that end
+    /// its rows where `ended`.
+    #[must_use]
+    pub const fn grid(&self, [rows, columns]: [usize; 2], ended: bool) -> Grid {
+        let (rows, columns) = (rows.div_ceil(self.merge), columns.div_ceil(self.merge));
+        let (columns, breaks) = match self.parts.marked {
+            Marked::Around => (columns, Breaks::Given),
+            Marked::Lines => (columns + 1, Breaks::None),
+            Marked::Nowhere if ended => (columns, Breaks::Embedded),
+            Marked::Nowhere => (columns, Breaks::None),
+        };
+        Grid {
+            rows,
+            columns,
+            breaks,
+        }
+    }
+
     /// Reads the settings of an encoder.
     ///
     /// # Errors
@@ -206,6 +271,7 @@ impl Config {
             QWEN => Parts::QWENS,
             MISTRAL => Parts::MISTRALS,
             DEEPSEEK => Parts::DEEPSEEKS,
+            HY => Parts::HYS,
             _ => return Err(read.invalid("projector_type", reason)),
         };
         read.honoured("has_vision_encoder", Settings::bool, |has| has)?;

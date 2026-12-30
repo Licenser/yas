@@ -516,8 +516,39 @@ impl Listing {
         let Some(placed) = of.0.get(from) else {
             return Ok(());
         };
+        let shape = placed.shape.clone();
+        self.regroup(name, (from, placed), shape, each)
+    }
+
+    /// Lists as `name` the convolution `from` of `of`, whose steps are as wide as its square, as the matrix that takes the
+    /// channels of one place of the square after those of another, line by line; does nothing where `of` lacks it.
+    ///
+    /// # Errors
+    ///
+    /// [`MakeError::Values`] when it is no convolution in two directions, or its values are not of whole bytes each.
+    pub fn convolved(&mut self, name: String, of: &Self, from: &str) -> Result<(), MakeError> {
+        let Some(placed) = of.0.get(from) else {
+            return Ok(());
+        };
+        let &[across, down, channels, rows] = placed.shape.dims() else {
+            return Err(MakeError::Values(from.to_owned()));
+        };
+        let shape = Shape::from(vec![across * down * channels, rows]);
+        let square = usize::try_from(across * down).unwrap_or(0);
+        self.regroup(name, (from, placed), shape, square)
+    }
+
+    /// Lists as `name` the values of `placed`, the tensor `from`, as a matrix of `shape`, each row regrouped from `each`
+    /// values for one input after another.
+    fn regroup(
+        &mut self,
+        name: String,
+        (from, placed): (&str, &Placed),
+        shape: Shape,
+        each: usize,
+    ) -> Result<(), MakeError> {
         let layout = placed.kind.layout();
-        let row = usize::try_from(placed.shape.dims()[0]).unwrap_or(0) * layout.bytes;
+        let row = usize::try_from(shape.dims()[0]).unwrap_or(0) * layout.bytes;
         let whole = layout.block == 1 && each > 0 && row.is_multiple_of(each * layout.bytes);
         let (From::File(held), true) = (&placed.from, whole) else {
             return Err(MakeError::Values(from.to_owned()));
@@ -530,7 +561,7 @@ impl Listing {
         };
         let placed = Placed {
             kind: placed.kind,
-            shape: placed.shape.clone(),
+            shape,
             from: From::Made(recipe),
         };
         self.0.insert(name, placed);

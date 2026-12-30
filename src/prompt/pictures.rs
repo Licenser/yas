@@ -85,17 +85,6 @@ impl Sight {
         }
     }
 
-    /// The tokens that a picture has beside those of its rows: those the encoder learned rows for, or the model's own.
-    const fn breaks(&self) -> Breaks {
-        if self.encoder.parts.marked {
-            Breaks::Given
-        } else if self.tokens.ends.is_some() {
-            Breaks::Embedded
-        } else {
-            Breaks::None
-        }
-    }
-
     /// The picture that `image` holds, cut into patches where it was not before: the model has most likely read
     /// the others.
     ///
@@ -111,11 +100,8 @@ impl Sight {
             (grid, None)
         } else {
             let patches = Patches::of(&Picture::decode(&file)?, &self.encoder)?;
-            let grid = Grid {
-                rows: patches.rows.div_ceil(self.encoder.merge),
-                columns: patches.columns.div_ceil(self.encoder.merge),
-                breaks: self.breaks(),
-            };
+            let sides = [patches.rows, patches.columns];
+            let grid = self.encoder.grid(sides, self.tokens.ends.is_some());
             let mut decoded = decoded();
             if decoded.len() == REMEMBERED {
                 decoded.clear();

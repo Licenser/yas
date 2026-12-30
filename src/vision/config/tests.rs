@@ -179,6 +179,54 @@ fn deepseeks_metadata_reads_as_its_shape() {
     assert!(named, "{refused:?}");
 }
 
+/// The settings of the encoder beside Hy4.1 Flash as its GGUF states them.
+#[test]
+fn hys_metadata_reads_as_its_shape() {
+    let floats = |value| Value::Array(vec![Value::F32(value); 3]);
+    let settings = [
+        ("has_vision_encoder", Value::Bool(true)),
+        ("vision.projection_dim", Value::U32(3072)),
+        ("vision.image_size", Value::U32(2048)),
+        ("vision.patch_size", Value::U32(16)),
+        ("vision.embedding_length", Value::U32(1152)),
+        ("vision.feed_forward_length", Value::U32(4304)),
+        ("vision.block_count", Value::U32(27)),
+        ("vision.attention.head_count", Value::U32(16)),
+        ("vision.image_mean", floats(0.5)),
+        ("vision.image_std", floats(0.5)),
+        ("projector_type", Value::String("hy_v4_flash".into())),
+        ("use_gelu", Value::Bool(true)),
+        ("vision.attention.layer_norm_epsilon", Value::F32(1e-5)),
+        ("vision.spatial_merge_size", Value::U32(2)),
+        ("vision.image_min_pixels", Value::U32(4096)),
+        ("vision.image_max_pixels", Value::U32(4_194_304)),
+    ];
+    let settings = settings.into_iter();
+    let metadata: Metadata = settings
+        .map(|(key, value)| (format!("clip.{key}"), value))
+        .collect();
+    let want = Config {
+        dim: 1152,
+        hidden: 4304,
+        heads: 16,
+        blocks: 27,
+        norm_eps: 1e-5,
+        patch: 16,
+        grid: Some(128),
+        merge: 2,
+        sizes: Sizes::Pixels {
+            min: 4096,
+            max: 4_194_304,
+        },
+        out: 3072,
+        mean: [0.5; 3],
+        std: [0.5; 3],
+        parts: Parts::HYS,
+    };
+    assert_eq!(Config::from_metadata(&metadata).unwrap(), want);
+    assert_eq!(metadata.unread("clip."), Vec::<&str>::new());
+}
+
 #[test]
 fn an_encoder_that_yas_does_not_run_is_refused_by_the_setting() {
     let number = |key, n| (key, Value::U32(n));

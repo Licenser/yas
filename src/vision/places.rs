@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::config::{Columns, Config, SLOWEST};
+use super::config::{Columns, Config, SLOWEST, Spread};
 use super::patches::{Patches, places};
 
 /// How the queries and the keys of each patch turn by its place, a half of their pairs by its row and the other by its
@@ -34,17 +34,23 @@ impl Turns {
             let of = move |place| (0..pairs).map(move |pair| turn(place, pair as f32 + after));
             (0..side).flat_map(of)
         };
-        let after = match config.parts.columns {
-            Columns::Alike => 0.0,
-            Columns::Between => 0.5,
-        };
         let (rows, columns) = (patches.rows, patches.columns);
+        let by_place = match config.parts.columns {
+            None => vec![(1.0, 0.0); pairs * (rows + columns)],
+            Some(by) => {
+                let after = match by {
+                    Columns::Alike => 0.0,
+                    Columns::Between => 0.5,
+                };
+                of_side(rows, 0.0).chain(of_side(columns, after)).collect()
+            }
+        };
         Self {
             places: places(rows, columns, config.merge)
                 .map(|(row, column)| [row, rows + column])
                 .collect(),
             pairs,
-            by_place: of_side(rows, 0.0).chain(of_side(columns, after)).collect(),
+            by_place,
         }
     }
 }
@@ -70,8 +76,9 @@ pub(super) fn in_tokens(patches: &Patches, merge: usize) -> Option<Vec<Option<us
 pub(super) fn nearest(patches: &Patches, config: &Config, grid: usize) -> Vec<[(u32, f32); 4]> {
     let number = |place: usize| u32::try_from(place).expect("learned places fit in u32");
     let of = |(line, column)| {
-        let lines = between(line, patches.rows, grid);
-        let columns = between(column, patches.columns, grid);
+        let spread = config.parts.spread;
+        let lines = between(line, patches.rows, grid, spread);
+        let columns = between(column, patches.columns, grid, spread);
         std::array::from_fn(|at| {
             let ((line, by_line), (column, by_column)) = (lines[at / 2], columns[at % 2]);
             (number(line * grid + column), by_line * by_column)
@@ -81,14 +88,26 @@ pub(super) fn nearest(patches: &Patches, config: &Config, grid: usize) -> Vec<[(
     places.map(of).collect()
 }
 
-/// The two places of a side of `grid` that the one at `at` of `count` lies between, with the weight of each: the first
-/// and the last lie on those of the grid.
+/// The two places of a side of `grid` that the one at `at` of `count` lies between, with the weight of each, where the
+/// grid is `spread` over them.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "patches a side are far below 2^23"
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "patches a side are far below 2^23, and their places at least 0"
 )]
-fn between(at: usize, count: usize, grid: usize) -> [(usize, f32); 2] {
-    let (steps, along) = ((count - 1).max(1), at * (grid - 1));
-    let (place, rest) = (along / steps, (along % steps) as f32 / steps as f32);
+fn between(at: usize, count: usize, grid: usize, spread: Spread) -> [(usize, f32); 2] {
+    let (place, rest) = match spread {
+        Spread::ToPlaces => {
+            let (steps, along) = ((count - 1).max(1), at * (grid - 1));
+            (along / steps, (along % steps) as f32 / steps as f32)
+        }
+        Spread::ToEdges => {
+            let each = grid as f64 / (count as f64 + 0.1);
+            let along = (at as f64 + 0.5).mul_add(each, -0.5);
+            let along = along.clamp(0.0, (grid - 1) as f64);
+            (along as usize, along.fract() as f32)
+        }
+    };
     [(place, 1.0 - rest), ((place + 1).min(grid - 1), rest)]
 }
