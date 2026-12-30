@@ -300,12 +300,7 @@ fn single_block_rows(kernel: &Kernel, cols: usize) -> u32 {
 /// `kernels/levels.cuh` gives them.
 // TODO: time two rows a warp where its last step idles: 0.05 ms a token less for DeepSeek's Q8_0 downs (A40, calculated).
 fn single_lanes(cols: usize) -> usize {
-    let steps = cols / 64;
-    if steps < 32 && steps.is_power_of_two() {
-        steps
-    } else {
-        32
-    }
+    (cols / 64).next_power_of_two().min(32)
 }
 
 /// Whether the single-token int8 kernels leave lanes idle in the last step of a row of `cols` columns.
@@ -313,14 +308,15 @@ fn idles(cols: usize) -> bool {
     !(cols / 64).is_multiple_of(single_lanes(cols))
 }
 
-/// Threads a row of `cols` columns takes where a kernel packs rows: as many steps of 64 columns to
-/// each, at least four where the row has them, or four threads to 256 and 512 columns, timed at 512.
+/// Threads a row of `cols` columns takes where a kernel packs rows: at least two, with as many steps of 64 columns to
+/// each where the steps are even, at least four where the row has them, or four threads to 256 and 512 columns, timed
+/// at 512.
 fn packed_lanes(cols: usize) -> usize {
     let steps = cols / 64;
     let alike = 1 << steps.trailing_zeros();
     let least = if steps.is_power_of_two() { 4 } else { 2 };
     let most = (steps / 4).clamp(least, 32);
-    alike.min(1 << most.ilog2())
+    alike.min(1 << most.ilog2()).max(2)
 }
 
 /// Whether matrices of `cols` columns, of which `tokens` tokens pick `picked` bytes, are better read once for
@@ -2311,6 +2307,17 @@ impl Gpu {
         levels.map(|levels| &levels.int8)
     }
 
+    /// The kernels of [`Gpu::int8_for`] for a token to a few, which take 64 columns a step, an odd number of steps where
+    /// the rows then start at whole words.
+    // TODO: take such rows of MXFP4 and Q2_0, whose decoders read words from where a row starts.
+    fn few_int8_for(&self, kind: WeightType, cols: usize) -> Option<&Int8<Kernel>> {
+        let layout = kind.format().layout();
+        let words = cols.is_multiple_of(64)
+            && (cols / layout.block * layout.bytes).is_multiple_of(size_of::<u32>());
+        let levels = (self.levels_of(kind)).filter(|_| cols.is_multiple_of(128) || words);
+        levels.map(|levels| &levels.int8)
+    }
+
     /// Names the products of `matrix` where it holds int8 levels and neither the int8 kernels nor the
     /// [`InOrder`] ones take its width.
     pub(crate) fn general_products(&self, matrix: &GpuMatrix) -> Option<String> {
@@ -2664,19 +2671,23 @@ impl Gpu {
         })
     }
 
-    /// Whether [`Gpu::matrix_table`] takes `matrices`: those that [`Gpu::multiplies_singles`] takes, or ones of one
-    /// shape in STQ or in EXL3.
+    /// Whether [`Gpu::matrix_table`] takes `matrices`: of one shape, that the GPU multiplies a few tokens with in int8,
+    /// or ones in STQ or in EXL3.
     pub(crate) fn picks_among(&self, matrices: &[&GpuMatrix]) -> bool {
-        // TODO: a table for each, where a layer has some in STQ and some in EXL3.
-        let in_stq = |first: &&GpuMatrix| {
-            let alike = |m: &&GpuMatrix| match (m.kind, first.kind) {
+        let in_int8 = |m: &&GpuMatrix| {
+            let kernels = m.kind().and_then(|kind| self.few_int8_for(kind, m.cols()));
+            kernels.is_some()
+        };
+        matrices.first().is_some_and(|first| {
+            let shaped = |m: &&GpuMatrix| (m.rows, m.cols) == (first.rows, first.cols);
+            // TODO: a table for each, where a layer has some in STQ and some in EXL3.
+            let in_tiles = |m: &&GpuMatrix| match (m.kind, first.kind) {
                 (Kind::Stq(code), Kind::Stq(firsts)) => code.is_like(firsts),
                 _ => false,
             };
-            let shaped = |m: &&GpuMatrix| (m.rows, m.cols) == (first.rows, first.cols);
-            matrices.iter().all(|m| shaped(m) && alike(m))
-        };
-        self.multiplies_singles(matrices) || matrices.first().is_some_and(in_stq)
+            matrices.iter().all(shaped)
+                && (matrices.iter().all(in_int8) || matrices.iter().all(in_tiles))
+        })
     }
 
     /// Multiplies each of `matrices` with an int8 row of `rounded`, `stride` bytes after the row of
@@ -3247,7 +3258,7 @@ impl Gpu {
             let kind = picked::Kind {
                 tokens: self.backend().picked_tokens(of.kind),
                 tables: spreads.map(|spreads| spreads.tables),
-                by_16_bytes: (self.int8_for(of.kind, cols))
+                by_16_bytes: (self.few_int8_for(of.kind, cols))
                     .and_then(|int8| int8.picked_by_16_bytes.as_ref())
                     .map(|by| by.begins),
                 bulk_row: (self.bulk[of.kind as usize].as_ref())
@@ -3289,7 +3300,7 @@ impl Gpu {
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (table.rows.unsigned_abs(), table.cols());
-        let kernels = (self.int8_for(of.kind, cols)).expect("checked by the table");
+        let kernels = (self.few_int8_for(of.kind, cols)).expect("checked by the table");
         let sharing = by.sharing();
         let launch = match by {
             PickedBy::Spread {

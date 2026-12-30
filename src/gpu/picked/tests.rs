@@ -299,7 +299,7 @@ proptest! {
     /// The way that picks begin with has a kernel, and each way that has one gives it rows and lanes that it takes.
     #[test]
     fn every_way_of_picks_takes_rows_as_its_kernel_does(
-        (rows, cols) in (1_usize..400, 1_usize..64).prop_map(|(rows, blocks)| (rows * 32, blocks * 256)),
+        (rows, cols) in (1_usize..400, 1_usize..256).prop_map(|(rows, steps)| (rows * 32, steps * 64)),
         (tokens, per_token) in (1_usize..9, 1_usize..10),
         (awaited, kind) in (any::<bool>(), select(vec![IQ2_S, IQ3_XXS, IQ4_NL, Q2_K, Q8_0, S2_E8P])),
         by_16_bytes in any::<Option<bool>>(),

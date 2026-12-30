@@ -63,8 +63,16 @@ fn each_head_multiplies_with_its_own_matrix_on_a_gpu() {
         let host = HeadMatrices::new(each.iter().map(resident).collect());
         for gpu in each_architecture() {
             let place = |matrix: &Matrix<'_>| Weights::Gpu(gpu, gpu.matrix(matrix).unwrap());
-            let on_gpu = HeadMatrices::new(each.iter().map(place).collect());
-            for tokens in [1, 2, 40] {
+            let mut on_gpu = HeadMatrices::new(each.iter().map(place).collect());
+            // Without their table, then with it.
+            for (ready, tokens) in [false, true]
+                .into_iter()
+                .flat_map(|ready| [1, 2, 8, 40].map(|n| (ready, n)))
+            {
+                if ready && on_gpu.table.is_none() {
+                    on_gpu.ready_on(gpu).unwrap();
+                    assert!(on_gpu.table.is_some(), "{shape:?} takes one launch");
+                }
                 let x = whole(tokens * heads * cols);
                 let mut want = vec![0.0; tokens * heads * rows];
                 host.apply(&x, &mut want);

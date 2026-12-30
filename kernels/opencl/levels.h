@@ -503,7 +503,7 @@ inline void decode_q6_k(__global const Block_q6_k* blocks, int col, int* q, floa
 #define Q8_0_DOTS 0
 typedef uint Words_q8_0[17];
 inline void load_q8_0(__global const Block_q8_0* blocks, int col, uint* w) {
-    // Two blocks are 68 bytes and a row holds a multiple of four blocks, so the pair is 4-aligned.
+    // Two blocks are 68 bytes and a row holds whole pairs, so the pair is 4-aligned.
     __global const uint* words = (__global const uint*)(blocks + col / 32);
     for (int k = 0; k < 17; ++k) {
         w[k] = words[k];
@@ -718,11 +718,11 @@ inline void decode_s3_k(__global const Block_s3_k* blocks, int col, int* q, floa
 // Most tokens a launch of the few-token int8 kernels multiplies.
 #define FEW_TOKENS 8
 
-// Lanes a row of the single-token kernels takes: a step of 64 columns each where the steps are a power of two
-// below 32, else a warp. Idle lanes would add only zeros, so a row's sum is the same either way.
+// Lanes a row of the single-token kernels takes: a step of 64 columns each, as many as the next power of two, at most
+// a warp's. Idle lanes add only zeros, so a row's sum is the same however many there are.
 inline int single_lanes(int cols) {
     const int steps = cols / 64;
-    return steps < 32 && (steps & (steps - 1)) == 0 ? steps : 32;
+    return steps > 16 ? 32 : 1 << (32 - clz(steps - 1));
 }
 
 // The token's 64 levels from column `col` of its int8 row `x`, or of its copy `staged` in local memory when

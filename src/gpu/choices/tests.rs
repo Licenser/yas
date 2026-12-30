@@ -1,7 +1,7 @@
 use super::{Choice, ChoiceFor, Choices, Ranked, Trial, Way, Written};
 use crate::backend::ReadShape;
 use crate::gpu::fixture::some_of;
-use crate::gpu::tests::{KINDS, rows_for};
+use crate::gpu::tests::{KINDS, SMALL_BLOCKS, rows_for};
 use crate::gpu::{
     Buffer, FEW_TOKENS, Form, Gpu, GpuMatrix, Kind, Launched, MIXED, Slice, TokenPicks, Tokens,
     int8_row_bytes, opened,
@@ -18,11 +18,17 @@ use rand::rngs::StdRng;
 use rand::seq::index::sample;
 use rand::{RngExt, SeedableRng};
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// The GPUs of the property that has their launches take each way in turn.
-static OWN: LazyLock<Vec<Gpu>> = LazyLock::new(opened);
+/// The GPUs of the properties that have their launches take each way in turn, each for one trial at a time.
+static OWN: LazyLock<Vec<Mutex<Gpu>>> =
+    LazyLock::new(|| opened().into_iter().map(Mutex::new).collect());
+
+/// The one of [`OWN`] at `at`, also after a trial failed on it.
+fn alone_on(at: usize) -> MutexGuard<'static, Gpu> {
+    OWN[at].lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A read of a model's streams after a write, whose ways are four.
 const READ: Choice = Choice::StreamRead {
@@ -572,7 +578,8 @@ proptest! {
         cols in select(vec![256_usize, 768, 1024, 2048, 2304, 4096, 5120]),
         seed in any::<u64>(),
     ) {
-        let Some(gpu) = gpu.map(|gpu| &OWN[gpu]) else { return Ok(()) };
+        let Some(held) = gpu.map(alone_on) else { return Ok(()) };
+        let gpu = &*held;
         let in_half = WeightType::of(kinds[0]).is_some_and(|kind| gpu.halves(kind));
         prop_assume!(in_half || !matches!(products, Products::Spans { halves: true }));
         let mut rng = StdRng::seed_from_u64(seed);
@@ -637,6 +644,72 @@ proptest! {
         for _ in 0..3 * 12 {
             gpu.begin_pass();
             let got = pass();
+            let left = gpu.end_pass(true).unwrap();
+            prop_assert!(got == want, "{:?}", gpu.compared_choices().last());
+            if left == 0 {
+                break;
+            }
+        }
+        gpu.end_trial();
+    }
+}
+
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Whatever way they go, picks of rows with an odd number of steps of 64 columns give the bits of the same rows with a
+    /// step of zeros behind them. A card takes them of the types whose rows then start at whole words.
+    #[test]
+    fn picks_of_odd_steps_are_those_with_a_step_of_zeros(
+        gpu in some_of((0..OWN.len()).collect()),
+        kind in select(SMALL_BLOCKS.to_vec()),
+        (rows, count, tokens) in (1..140_usize, 1..=64_usize, 1..=FEW_TOKENS),
+        // GLM's heads read 192 columns.
+        steps in prop_oneof![Just(3_usize), (0..20_usize).prop_map(|half| 2 * half + 1)],
+        awaited: bool,
+        seed in any::<u64>(),
+    ) {
+        let Some(held) = gpu.map(alone_on) else { return Ok(()) };
+        let gpu = &*held;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let (cols, layout) = (steps * 64, kind.layout());
+        let words = (cols / layout.block * layout.bytes).is_multiple_of(4);
+        let bytes: Vec<Vec<u8>> = (0..count).map(|_| drawn(kind, rows, cols, &mut rng)).collect();
+        let x: Vec<f32> = (0..tokens * count * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let ids: Vec<u32> = (0..tokens).flat_map(|_| 0..u32::try_from(count).unwrap()).collect();
+        let ids = gpu.upload(&ids).unwrap();
+        // The products with `more` columns of zeros behind each row.
+        let table = |more: usize| {
+            let dims = [cols + more, rows].map(|n| u64::try_from(n).unwrap());
+            let on: Vec<GpuMatrix> = (bytes.iter())
+                .map(|bytes| {
+                    let rows = bytes.chunks_exact(cols / layout.block * layout.bytes);
+                    let zeros = vec![0; more / layout.block * layout.bytes];
+                    let wide: Vec<u8> = rows.flat_map(|row| [row, &zeros].concat()).collect();
+                    gpu.matrix(&Matrix::new(kind, &dims, &wide).unwrap()).unwrap()
+                })
+                .collect();
+            let all: Vec<&GpuMatrix> = on.iter().collect();
+            assert_eq!(gpu.picks_among(&all), words || more > 0, "{kind:?} of {} columns", cols + more);
+            if !gpu.picks_among(&all) {
+                return None;
+            }
+            let wide: Vec<f32> = x.chunks_exact(cols).flat_map(|x| [x, &vec![0.0; more]].concat()).collect();
+            let rounded = rows_for(gpu, &all, &gpu.upload(&wide).unwrap(), cols + more);
+            Some((gpu.matrix_table(&all.into_iter().map(Some).collect::<Vec<_>>(), None).unwrap(), rounded))
+        };
+        let Some(odd) = table(0) else { return Ok(()) };
+        let products = |(table, rounded): &(_, _), cols: usize| -> Vec<u32> {
+            let mut out = gpu.zeros(tokens * count * rows).unwrap();
+            let picked = TokenPicks { ids: &ids, tokens, per_row: 1, awaited };
+            gpu.picked_int8_products(table, picked, (rounded, int8_row_bytes(cols)), 1, &mut out).unwrap();
+            gpu.download(&out).unwrap().into_iter().map(f32::to_bits).collect()
+        };
+        let want = products(&table(64).unwrap(), cols + 64);
+        for _ in 0..3 * 12 {
+            gpu.begin_pass();
+            let got = products(&odd, cols);
             let left = gpu.end_pass(true).unwrap();
             prop_assert!(got == want, "{:?}", gpu.compared_choices().last());
             if left == 0 {

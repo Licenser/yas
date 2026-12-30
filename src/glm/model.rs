@@ -221,6 +221,11 @@ impl<'a> Model<'a> {
         let mut read = plan.read()?;
         dense.settle(&mut read);
         places.settle(placing, &mut read)?;
+        if let Some(gpu) = gpu {
+            for layer in &mut layers {
+                layer.attention.ready_on(gpu)?;
+            }
+        }
         // A layer's weights are read before its second run shares them.
         for (row, run) in runs(true) {
             let (moe, again) = layers[run.layer].experts_mut();

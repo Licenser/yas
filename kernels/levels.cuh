@@ -523,7 +523,7 @@ struct Q8_0Levels {
     static constexpr int ROWS = 1;
     using Words = uint32_t[17];
     __device__ static void load(const Block* blocks, int col, Words& w) {
-        // Two blocks are 68 bytes and a row holds a multiple of four blocks, so the pair is 4-aligned.
+        // Two blocks are 68 bytes and a row holds whole pairs, so the pair is 4-aligned.
         const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 32);
 #pragma unroll
         for (int k = 0; k < 17; ++k) {
@@ -810,11 +810,11 @@ concept Int8Levels = requires(const typename Levels::Block* blocks) { Levels::le
 // The widest token row the single-token int8 kernels stage in shared memory.
 constexpr int STAGED_COLS = 8192;
 
-// Lanes a row of the single-token kernels takes: a step of 64 columns each where the steps are a power of two
-// below 32, else a warp. Idle lanes would add only zeros, so a row's sum is the same either way.
+// Lanes a row of the single-token kernels takes: a step of 64 columns each, as many as the next power of two, at most
+// a warp's. Idle lanes add only zeros, so a row's sum is the same however many there are.
 __device__ __forceinline__ int single_lanes(int cols) {
     const int steps = cols / 64;
-    return steps < 32 && (steps & (steps - 1)) == 0 ? steps : 32;
+    return steps > 16 ? 32 : 1 << (32 - __clz(steps - 1));
 }
 
 // The token's 64 levels from column `col` of its int8 row `x`, or of its copy `staged` in shared memory when `staging`.

@@ -31,6 +31,7 @@ gpu::bulk::tests::picks_copied_in_bulk_multiply_as_where_they_lie
 gpu::bulk::tests::rows_copied_in_bulk_multiply_as_where_they_lie
 gpu::bulk::tests::tiles_that_take_a_stage_in_turn_multiply_once_there
 gpu::choices::tests::every_way_gives_the_same_bits
+gpu::choices::tests::picks_of_odd_steps_are_those_with_a_step_of_zeros
 gpu::choices::tests::work_chooses_the_blocks_of_its_launches
 gpu::experts_few::tests::pieces_give_the_bits_of_whole_spans
 gpu::fp8::tests::experts_give_the_bits_of_whole_spans_in_pieces

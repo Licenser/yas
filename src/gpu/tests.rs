@@ -55,7 +55,7 @@ pub(super) static KINDS: LazyLock<[Vec<NumberFormat>; 2]> = LazyLock::new(|| {
 });
 
 /// The types of int8 levels whose rows can have widths that the int8 tiles do not take.
-const SMALL_BLOCKS: [NumberFormat; 8] = [
+pub(super) const SMALL_BLOCKS: [NumberFormat; 8] = [
     NumberFormat::Q8_0,
     NumberFormat::MXFP4,
     NumberFormat::IQ4_NL,
@@ -907,16 +907,16 @@ fn qwen4s_experts_are_read_once_from_a_few_tokens_on() {
     assert_eq!(shapes(WeightType::Q8_0), [[2, 3], [2, 3]]);
 }
 
-/// Packed rows leave no lanes idle at any width, which rows of a warp or a single step to a lane do at some.
+/// Packed rows leave no lanes idle at any even number of steps, which rows of a warp or a single step to a lane do at
+/// some; of an odd number two lanes share the steps.
 #[test]
 fn packed_rows_leave_no_lanes_idle() {
     let lanes = [512, 640, 768, 2048, 2560].map(packed_lanes);
     assert_eq!(lanes, [4, 2, 2, 8, 8]);
     for steps in 1..=128_usize {
-        assert!(
-            steps.is_multiple_of(packed_lanes(64 * steps)),
-            "{steps} steps"
-        );
+        let lanes = packed_lanes(64 * steps);
+        let even = steps.is_multiple_of(lanes);
+        assert!(even || steps % 2 == 1 && lanes == 2, "{steps} steps");
     }
     assert_eq!(
         [512, 640, 768, 2048, 2560].map(idles),
