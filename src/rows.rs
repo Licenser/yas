@@ -439,8 +439,8 @@ impl<'g> RowKernels<'g> {
     /// When `x` is not whole rows for each part of the weight.
     pub fn norm_rows(&self, x: &mut Slice<f32>, norm: &Norm) -> Result<(), GpuError> {
         let len = x.len();
-        let queue = x.queue();
-        let (at, _written) = x.device_ptr_mut(&queue);
+        // The rows may still be on their way among the copies.
+        let (at, _written) = x.device_ptr_mut(self.gpu.queue());
         self.queue_norm(at, at, len, 1, norm, None)
     }
 
@@ -471,9 +471,9 @@ impl<'g> RowKernels<'g> {
             (gpu.unwritten::<f32>(len)?, bytes.transpose()?)
         };
         let parts = self.parts(len / norm.width, norm.width);
-        let queue = x.queue();
-        let (from, read) = x.device_ptr(&queue);
-        let (to, written) = floats.device_ptr_mut(&queue);
+        // The rows may still be on their way among the copies.
+        let (from, read) = x.device_ptr(gpu.queue());
+        let (to, written) = floats.device_ptr_mut(gpu.queue());
         self.queue_norm(from, to, len, parts, norm, rounded.as_mut())?;
         drop((read, written));
         Ok(TokenFloats::new(floats, rounded))

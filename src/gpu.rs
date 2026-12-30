@@ -5444,6 +5444,11 @@ impl Gpu {
         self.kernels.function_sharing(entry, bytes)
     }
 
+    /// The queue of its work, which launches go on.
+    pub(crate) fn queue(&self) -> &Queue {
+        &self.stream
+    }
+
     /// A launch of `function` on the GPU's stream, its arguments still to be added.
     pub(crate) fn launcher<'a>(&'a self, function: &'a Function) -> Launch<'a> {
         Launch::on(&self.stream, function)

@@ -17,12 +17,13 @@ use crate::backend::{Ampere, Backend, Turing};
 use crate::backend::{Grouped, Many, ROW_FORMS, RowShare, TILE_TOKENS, TileForm};
 use crate::deepseek41::fixture::Reference;
 use crate::experts::activation::Activation;
+use crate::fixture::values;
 use crate::kernels::Kernel;
 use crate::matrix::{Matrix, Region};
 use crate::model_files::NumberFormat;
 use crate::quant::fixture::drawn;
 use crate::quant::{Rounding, WeightType, int8, rotate};
-use crate::rows::{Activated, RowKernels};
+use crate::rows::{Activated, Norm, RowKernels, Squares};
 use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -3203,6 +3204,40 @@ fn untracked_copies_reach_the_work_that_reads_them() {
         drop(untracked);
         assert!(gpu.tracks(), "synced again");
         assert!(got == values, "the values as filled");
+    }
+}
+
+/// Rows are normed as they were copied, in place and into new rows, though their copy waits behind milliseconds of others.
+#[test]
+fn rows_among_the_copies_are_normed_once_they_are_there() {
+    const BUSY: usize = 256 << 20;
+    const WIDTH: usize = 96;
+    for gpu in own_with_stand_ins() {
+        let kernels = RowKernels::new(&gpu).unwrap();
+        let rows = values(7, WIDTH * 4096, 3.0);
+        let weight = gpu.upload(&values(8, WIDTH, 2.0)).unwrap();
+        let norm = Norm {
+            weight: &weight,
+            width: WIDTH,
+            eps: 1e-5,
+            squares: Squares::Floats,
+        };
+        let there = gpu.upload(&rows).unwrap();
+        let want = kernels.normed_rows(&there, &norm, false).unwrap();
+        let want = gpu.download(want.floats()).unwrap();
+        let mut busy = gpu.copies.alloc_zeros::<u8>(BUSY).unwrap();
+        let mut copied = || {
+            for _ in 0..8 {
+                gpu.copies.zero(&mut busy.slice_mut(..)).unwrap();
+            }
+            (gpu.copy_filled(rows.len(), |to| to.copy_from_slice(&rows))).unwrap()
+        };
+        let behind = copied();
+        let new = kernels.normed_rows(&behind, &norm, false).unwrap();
+        assert!(gpu.download(new.floats()).unwrap() == want, "new rows");
+        let mut behind = copied();
+        kernels.norm_rows(&mut behind, &norm).unwrap();
+        assert!(gpu.download(&behind).unwrap() == want, "rows in place");
     }
 }
 

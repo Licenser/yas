@@ -67,6 +67,7 @@ gpu::tests::matrices_reading_spans_of_a_few_rows_give_each_its_own_products
 gpu::tests::memory_grows_around_what_it_holds
 gpu::tests::products_activated_in_their_launch_are_those_activated_after_it
 gpu::tests::products_are_the_decoded_dot_products
+gpu::tests::rows_among_the_copies_are_normed_once_they_are_there
 gpu::tests::rows_taken_from_a_matrix_multiply_as_in_the_whole
 gpu::tests::single_q8_0_products_sum_as_a_warp
 gpu::tests::single_tokens_multiplied_together_are_each_matrixs_own
