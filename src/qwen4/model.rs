@@ -741,7 +741,7 @@ impl<'a> Model<'a> {
             (self.layers.iter_mut().chain(next)).map(|layer| layer.moe.routed.router_mut());
         place_routers(files, gpu, routers, Cut::Columns)?;
         if self.next.is_some() {
-            self.rough = RoughHead::of(gpu, &self.output, ROUGH_IDS)?;
+            self.rough = RoughHead::or_exact(gpu, &self.output, ROUGH_IDS)?;
         }
         let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
         let room = |pass| memory::lengths(&config, drafted, pass).room();

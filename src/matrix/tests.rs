@@ -389,6 +389,39 @@ fn a_task_is_a_share_of_the_work_left_within_limits() {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// The first runs of a matrix in STQ or EXL3 give the bits of its first products; rows that are not whole runs of
+    /// it, and those of other formats, are none.
+    #[test]
+    fn the_first_runs_of_a_matrix_give_its_first_products(
+        code in select(Code::all().collect::<Vec<_>>()),
+        (runs, first) in (1..4_usize, 0..5_usize),
+        off in 0..2_usize,
+        seed in any::<u64>(),
+    ) {
+        let (cols, rows, first) = (TURNED, runs * TURNED, first * TURNED + off);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let [tiles, scales] = drawn_stq(1.0, code, [cols, rows], &mut rng);
+        let x: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let matrix = Matrix::stq(code, [cols, rows], &tiles, &scales).unwrap();
+        let got = matrix.first_runs(first);
+        prop_assert_eq!(got.is_some(), off == 0 && (1..=rows).contains(&first));
+        if let Some(got) = got {
+            let products = |matrix: Matrix| {
+                let mut out = vec![0.0; matrix.rows()];
+                matrix.apply(&x, &mut out);
+                out.into_iter().map(bits).collect::<Vec<_>>()
+            };
+            prop_assert_eq!(&products(got)[..], &products(matrix)[..first]);
+        }
+        let floats = vec![0; rows * cols * 4];
+        let plain = Matrix::new(NumberFormat::F32, &[cols as u64, rows as u64], &floats).unwrap();
+        prop_assert!(plain.first_runs(TURNED).is_none());
+    }
+}
+
 #[test]
 fn a_matrix_in_stq_has_a_scale_to_each_column_and_row() {
     let rate = Rate::new(24).unwrap();

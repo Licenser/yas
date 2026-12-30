@@ -86,7 +86,7 @@ use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::probes;
 use crate::quant::stq::Code;
-use crate::quant::{Rounding, WeightType};
+use crate::quant::{Rounding, TURNED, WeightType};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
 #[cfg(feature = "cuda")]
@@ -3934,6 +3934,56 @@ impl Gpu {
             rows,
             cols: matrix.cols,
             at: 0..len,
+            memory: Arc::new(to),
+            column_parts: 1,
+        })
+    }
+
+    /// A matrix of the runs of [`TURNED`] rows of `matrix`, which is in STQ or EXL3, that start at the rows `starts`
+    /// names, in the list's order and in memory of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy them.
+    ///
+    /// # Panics
+    ///
+    /// When it would have no row, the list names a run that `matrix` does not have, or `matrix` is in another format.
+    pub fn gathered_runs(&self, matrix: &GpuMatrix, starts: &[u32]) -> Result<GpuMatrix, GpuError> {
+        let Kind::Stq(code) = matrix.kind else {
+            panic!("a matrix in STQ or EXL3");
+        };
+        let (held, cols) = (matrix.rows(), matrix.cols());
+        let run = u32::try_from(TURNED).expect("a run fits in u32");
+        let has = |start: &u32| start.is_multiple_of(run) && (*start as usize) < held;
+        assert!(!starts.is_empty() && starts.iter().all(has), "runs it has");
+        let rows = starts.len() * TURNED;
+        let too_large = |_| GpuError::TooLarge { rows, cols };
+        let runs: Vec<u32> = starts.iter().map(|start| start / run).collect();
+        let listed = self.upload(&runs)?;
+        let [held_tiles, _] = code.matrix_bytes([held, cols]);
+        let [tiles, scales] = code.matrix_bytes([rows, cols]);
+        let of_cols = cols * size_of::<f16>();
+        let from = matrix.bytes();
+        let mut to = self.stream.alloc_zeros::<u8>(tiles + scales)?;
+        for (its, into, width) in [
+            (0..held_tiles, 0..tiles, tiles / starts.len()),
+            (
+                held_tiles + of_cols..from.len(),
+                tiles + of_cols..tiles + scales,
+                TURNED * size_of::<f16>(),
+            ),
+        ] {
+            let into = &mut to.slice_mut(into);
+            self.gather(&from.slice(its), &listed.slice(..), width, into)?;
+        }
+        let columns = from.slice(held_tiles..held_tiles + of_cols);
+        self.copy_into(&columns, &mut to.slice_mut(tiles..tiles + of_cols))?;
+        Ok(GpuMatrix {
+            kind: matrix.kind,
+            rows: i32::try_from(rows).map_err(too_large)?,
+            cols: matrix.cols,
+            at: 0..tiles + scales,
             memory: Arc::new(to),
             column_parts: 1,
         })

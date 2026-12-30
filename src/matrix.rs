@@ -488,6 +488,25 @@ impl<'a> Matrix<'a> {
         })
     }
 
+    /// Its first `rows` rows, of a matrix in STQ or EXL3 that has them, where they are whole runs of [`TURNED`]: the
+    /// tiles of a run and the scales lie behind those of the runs before.
+    #[must_use]
+    pub fn first_runs(&self, rows: usize) -> Option<Self> {
+        let Form::Stq(code) = self.layout.form else {
+            return None;
+        };
+        let cols = self.layout.cols;
+        let whole = (1..=self.layout.rows).contains(&rows) && rows.is_multiple_of(TURNED);
+        let [tiles, scales] = code.matrix_bytes([rows, cols]);
+        let form = Form::Stq(code);
+        whole.then(|| Self {
+            layout: Layout { rows, cols, form },
+            bytes: &self.bytes[..tiles],
+            scales: &self.scales[..scales],
+            order: self.order,
+        })
+    }
+
     /// How the blocks of its rows lie in its bytes.
     #[must_use]
     pub fn order(&self) -> Order {

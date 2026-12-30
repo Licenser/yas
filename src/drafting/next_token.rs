@@ -10,7 +10,7 @@ use crate::payoff::Plan;
 use crate::rows::{Likeliest, RowKernels, candidates};
 use crate::sequence::{Part, Walk};
 use crate::tokens::TokenId;
-use crate::weights::Weights;
+use crate::weights::{LowRank, Weights};
 use std::iter;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ impl NextNotes {
     pub fn new(rough: Option<&RoughHead>) -> Self {
         Self {
             behind: Behind::default(),
-            ids: HeadIds::new(rough.map_or(FIRST_IDS, RoughHead::ids)),
+            ids: rough.map_or_else(|| HeadIds::new(FIRST_IDS), RoughHead::head_ids),
         }
     }
 
@@ -112,14 +112,21 @@ impl LaterRows {
         output: &GpuMatrix,
         change: Option<&GpuMatrix>,
     ) -> Result<Option<Self>, GpuError> {
-        let later: Vec<u32> = ids.later().iter().map(|token| token.0).collect();
-        if later.len() + room == 0 {
+        let runs: Vec<u32> = ids.later().iter().map(|token| token.0).collect();
+        if runs.len() + room == 0 {
             return Ok(None);
         }
+        let later: Vec<u32> = (runs.iter())
+            .flat_map(|&start| start..start + ids.run())
+            .collect();
         let of = |matrix| gpu.gathered_rows(matrix, &later, room);
         Ok(Some(Self {
             ids: ids.clone(),
-            output: of(output)?,
+            output: if output.is_in_stq() {
+                gpu.gathered_runs(output, &runs)?
+            } else {
+                of(output)?
+            },
             change: change.map(of).transpose()?,
         }))
     }
@@ -270,8 +277,7 @@ impl NextRows {
     }
 
     /// The likeliest id after the head's row `x`, and its chance, over the rows of `ids` where
-    /// `output` is on the GPU and not in STQ or EXL3, else over every id, as where it is changed without a `rough` head.
-    // TODO: draft over the rows of `ids` with an output in EXL3 too, whose tiles hold 128 rows each.
+    /// `output` is on the GPU, else over every id, as where it is changed or in STQ or EXL3 without a `rough` head.
     fn drafted(
         &mut self,
         kernels: &RowKernels,
@@ -282,6 +288,10 @@ impl NextRows {
         let gpu = kernels.gpu;
         let (weights, change) = output.change_on(gpu);
         let on_gpu = (weights.matrix_on(gpu)).filter(|output| output.rows() >= ids.first());
+        let exact = rough.filter(|rough| rough.is_exact());
+        if let Some((on_gpu, exact)) = on_gpu.zip(exact) {
+            return self.drafted_exactly(kernels, (on_gpu, change, exact), x, ids);
+        }
         let on_gpu = on_gpu.and_then(|output| Some((output, output.first_rows(ids.first())?)));
         let Some((on_gpu, first)) = on_gpu.filter(|_| change.is_none() || rough.is_some()) else {
             let mut logits = output.apply_on_gpu(gpu, x)?;
@@ -323,6 +333,40 @@ impl NextRows {
             let mut to = logits.slice_mut(at..at + part.rows());
             gpu.copy_into(&products.slice(..), &mut to)?;
             at += part.rows();
+        }
+        let likeliest = kernels.likeliest_with_chances(&mut logits.slice_mut(..), 1, None)?;
+        Ok(likeliest.first().map(|drafted| Likeliest {
+            token: ids.id(drafted.token.0 as usize),
+            ..*drafted
+        }))
+    }
+
+    /// [`NextRows::drafted`] over the rows of `ids` with an `exact` head, of an `output` with the `change` to it.
+    fn drafted_exactly(
+        &mut self,
+        kernels: &RowKernels,
+        (output, change, exact): (&GpuMatrix, Option<&LowRank>, &RoughHead),
+        x: Tokens<'_>,
+        ids: &HeadIds,
+    ) -> Result<Option<Likeliest>, GpuError> {
+        let gpu = kernels.gpu;
+        if !(self.head.as_ref()).is_some_and(|held| held.ids.shares(ids)) {
+            let changed = change.and_then(|change| change.rows_on(gpu));
+            self.head = LaterRows::gathered(gpu, ids, 0, output, changed)?;
+        }
+        let Scored { mut logits, change } = exact.score(kernels, change, x)?;
+        if let Some(later) = &self.head {
+            let mut products = rough_head::products(gpu, &later.output, x)?;
+            if let Some((rows, change)) = later.change.as_ref().zip(change) {
+                let added = rough_head::products(gpu, rows, Tokens::Floats(&change.x))?;
+                kernels.add(&mut products, &added)?;
+            }
+            let first = logits.len();
+            // SAFETY: the copies write every logit.
+            let mut all = unsafe { gpu.unwritten::<f32>(first + products.len()) }?;
+            gpu.copy_into(&logits.slice(..), &mut all.slice_mut(..first))?;
+            gpu.copy_into(&products.slice(..), &mut all.slice_mut(first..))?;
+            logits = all;
         }
         let likeliest = kernels.likeliest_with_chances(&mut logits.slice_mut(..), 1, None)?;
         Ok(likeliest.first().map(|drafted| Likeliest {

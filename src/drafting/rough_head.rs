@@ -1,14 +1,15 @@
 //! The first rows of a model's output in two bits, by which a draft's head finds the few ids whose
-//! rows it multiplies as they are.
+//! rows it multiplies as they are; or those rows as they are, where they are in STQ or EXL3.
 
 #[cfg(test)]
 mod tests;
 
+use super::head_ids::HeadIds;
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Slice, Tokens};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
-use crate::quant::WeightType;
 use crate::quant::rounding::to_q2_0;
+use crate::quant::{TURNED, WeightType};
 use crate::rows::{Likeliest, RowKernels};
 use crate::weights::{LowRank, Weights};
 
@@ -16,7 +17,7 @@ use crate::weights::{LowRank, Weights};
 // TODO: as many as pay on the model's card: 16,384 more take 14 us a draft (A40, 2,048 values a row).
 pub const ROUGH_IDS: usize = 65_536;
 
-/// The output's first rows in `Q2_0`, on the model's GPU.
+/// The output's first rows on the model's GPU, in `Q2_0` or as they are in STQ or EXL3.
 #[derive(Debug)]
 pub struct RoughHead(GpuMatrix);
 
@@ -56,6 +57,32 @@ impl RoughHead {
         let rounded = rounded_weights(output, first);
         let placed = rounded.map(|rows| gpu.matrix(&in_two_bits(&rows, output.cols())));
         Ok(placed.transpose()?.map(Self))
+    }
+
+    /// [`RoughHead::of`], or the `first` rows as they are of an output in STQ or EXL3.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub fn or_exact(gpu: &Gpu, output: &Weights, first: usize) -> Result<Option<Self>, GpuError> {
+        // TODO: keep `Q2_0` of such rows too, which multiplies 65,536 in 212 us where EXL3 takes 298 (RTX 2080 Ti).
+        let matrix = output.unchanged().mapped();
+        match matrix.and_then(|matrix| matrix.first_runs(first)) {
+            Some(rows) => Ok(Some(Self(gpu.matrix(&rows)?))),
+            None => Self::of(gpu, output, first),
+        }
+    }
+
+    /// Whether its products are the output's own.
+    #[must_use]
+    pub fn is_exact(&self) -> bool {
+        self.0.is_in_stq()
+    }
+
+    /// The ids of the rows of a sequence's drafts that holds nothing yet.
+    #[must_use]
+    pub fn head_ids(&self) -> HeadIds {
+        HeadIds::in_runs(self.ids(), if self.is_exact() { TURNED } else { 1 })
     }
 
     /// How many ids it reads.
@@ -108,7 +135,11 @@ impl RoughHead {
 }
 
 /// The products of each token of `x` with the rows of `matrix`.
-fn products(gpu: &Gpu, matrix: &GpuMatrix, x: Tokens<'_>) -> Result<Buffer<f32>, GpuError> {
+pub(super) fn products(
+    gpu: &Gpu,
+    matrix: &GpuMatrix,
+    x: Tokens<'_>,
+) -> Result<Buffer<f32>, GpuError> {
     let tokens = x.len() / matrix.cols();
     // SAFETY: `apply` writes every product.
     let mut products = unsafe { gpu.unwritten::<f32>(tokens * matrix.rows()) }?;

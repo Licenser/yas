@@ -339,6 +339,33 @@ fn sums_in_f16_are_near_those_in_f32_or_the_same() {
     }
 }
 
+/// The runs of rows that a list names, gathered into a matrix of their own, give the products of the whole matrix's rows.
+#[test]
+fn gathered_runs_give_the_products_of_their_rows() {
+    let bits = |sums: &[f32]| sums.iter().map(|sum| sum.to_bits()).collect::<Vec<_>>();
+    let rng = &mut StdRng::seed_from_u64(46);
+    let [rows, cols] = [5, 3].map(|runs| runs * TURNED);
+    let x: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+    for code in [stq(24), exl3(5), exl3(12)] {
+        let [tiles, scales] = drawn_stq(1.0, code, [cols, rows], rng);
+        let matrix = Matrix::stq(code, [cols, rows], &tiles, &scales).unwrap();
+        for gpu in each_architecture() {
+            let x = gpu.upload(&x).unwrap();
+            let products = |matrix: &GpuMatrix| {
+                let mut out = gpu.zeros(matrix.rows()).unwrap();
+                matrix.apply(gpu, &x, &mut out).unwrap();
+                bits(&gpu.download(&out).unwrap())
+            };
+            let whole = gpu.matrix(&matrix).unwrap();
+            let all = products(&whole);
+            let run = |start: usize| all[start * TURNED..][..TURNED].to_vec();
+            let starts = [3, 0, 4].map(|run| u32::try_from(run * TURNED).unwrap());
+            let gathered = gpu.gathered_runs(&whole, &starts).unwrap();
+            assert_eq!(products(&gathered), [3, 0, 4].map(run).concat());
+        }
+    }
+}
+
 /// In FP8 a piece's sums are those of the values nearest to its weights times 2^15 in STQ and 2^3 in EXL3 and to its
 /// tokens over the powers of two that their columns share, in each form of the tiles, however the columns are split or
 /// decoded first: tokens of a single 1 tell the weights.

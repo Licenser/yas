@@ -262,7 +262,7 @@ impl<'a> Model<'a> {
         let mut plan = Plan::new(files);
         // The weights every token needs take their memory before the experts measure theirs.
         if self.next.is_some() {
-            self.rough = RoughHead::of(gpu, &self.output, ROUGH_IDS)?;
+            self.rough = RoughHead::or_exact(gpu, &self.output, ROUGH_IDS)?;
         }
         let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
         let room = |pass| memory::lengths(&config, drafts, pass).room();
