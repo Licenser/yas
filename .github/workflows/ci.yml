@@ -23,16 +23,38 @@ jobs:
           git fetch --depth 1 origin "${{ github.ref }}"
           git checkout --detach FETCH_HEAD
       - name: Install the CUDA compiler
+        id: cuda
         run: |
           curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cuda-nvcc-13-4 cuda-cudart-dev-13-4 cuda-cuobjdump-13-4
+          echo "nvcc=$(dpkg-query -W -f '${Version}' cuda-nvcc-13-4)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The build script takes from here each kernel whose sources are the same.
+      - name: Restore compiled kernels
+        id: kernels
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/yas/kernels
+          key: kernels-${{ steps.cuda.outputs.nvcc }}-${{ hashFiles('build.rs', 'kernels/**') }}
+          restore-keys: kernels-${{ steps.cuda.outputs.nvcc }}-
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Drop kernels of older sources
+        if: steps.kernels.outputs.cache-hit != 'true'
+        run: |
+          cd ~/.cache/yas/kernels
+          ls | grep -vFf <(find "$GITHUB_WORKSPACE/target" -name '*.inputs' -exec grep -h '' {} +) | xargs -r rm -v
+      # Before the tests, so that the kernels are kept even if one fails.
+      - name: Save compiled kernels
+        if: steps.kernels.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/yas/kernels
+          key: ${{ steps.kernels.outputs.cache-primary-key }}
       - name: Test what runs without a GPU
         run: cargo test --workspace -- $(sed 's/^/--skip /' .github/needs-gpu.txt)
