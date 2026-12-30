@@ -143,7 +143,7 @@ pub(crate) struct TokenStreams<'w> {
     writes: Writes<Pending<'w>>,
 }
 
-/// A write to make: the sum of `update`'s rows and those `beside` them, a row for each token.
+/// A write to make, for each token the sum of its row of `update` and its rows of those `beside` them, in order.
 struct Pending<'w> {
     update: Buffer<f32>,
     beside: Option<Buffer<f32>>,
@@ -189,7 +189,7 @@ impl<'w> TokenStreams<'w> {
         self.writes.waits()
     }
 
-    /// Writes the rows of `update`, those `beside` them added, to them by `write`.
+    /// Writes the rows of `update` to them by `write`, each token's rows of those `beside` added to its row in order.
     ///
     /// # Errors
     ///
@@ -253,13 +253,14 @@ impl<'w> TokenStreams<'w> {
         let gpu = kernels.gpu;
         let (floats, tokens) = (self.values.len(), self.tokens());
         let of = reads.map(|(read, forms)| (read.as_kernels_take_it(), forms));
+        let rows_beside = pending.as_kernels_take_it().rows_beside();
         let [begun, most] = kernels.parts_of_write(floats, &pending.as_kernels_take_it(), &of);
         let count = |n: usize| u32::try_from(n).expect("counts fit in u32");
         let choice = Choice::StreamWrite {
             streams: count(reads[0].0.weights.len()),
             columns: count(reads[0].0.norm.len()),
             reads: count(READS),
-            beside: pending.beside.is_some(),
+            rows_beside: count(rows_beside),
         };
         let clusters = kernels.writes_in_cluster(reads[0].0.norm.len());
         let write = WriteThenReads {
@@ -304,11 +305,11 @@ impl<'w> TokenStreams<'w> {
     /// Makes `write` in launches of its own.
     fn make(&mut self, kernels: &RowKernels, write: Pending<'w>) -> Result<(), GpuError> {
         let (mut update, Write(weights)) = (write.update, write.write);
+        let width = update.len() / self.tokens();
         // TODO: add the rows beside in the write's own launch.
         if let Some(beside) = &write.beside {
-            kernels.add(&mut update, beside)?;
+            kernels.add_rows(&mut update, beside, width)?;
         }
-        let width = update.len() / self.tokens();
         kernels.write_streams(&mut self.values, &update, weights, width)
     }
 

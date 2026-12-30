@@ -113,7 +113,7 @@ extern "C" __global__ void __launch_bounds__(PICK_THREADS)
 // takes every gridDim.x-th step of the row from its own on, and the first one sums the squares of all in their order. A
 // block's shared memory holds a float4 for each thread of each step of each read.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
-    write_and_read_in_cluster(const float* streams, float* written, const float* update, const float* beside,
+    write_and_read_in_cluster(const float* streams, float* written, const float* update, const float* beside, int rows,
                               const float* turns, int count, int n, const float* weights, const float* norm, float eps,
                               float* floats, __half* halves, uint8_t* plain, uint8_t* rotated,
                               const float* other_weights, const float* other_norm, float other_eps,
@@ -129,7 +129,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         const int first = threadIdx.x * NEIGHBOURS, stretch = threads * NEIGHBOURS;
         const int steps = (n + stretch - 1) / stretch, reads = other_weights == nullptr ? 1 : 2;
         const size_t token = blockIdx.y;
-        const float *from = streams + token * count * n, *more = beside == nullptr ? nullptr : beside + token * n;
+        const float *from = streams + token * count * n, *more = beside + token * rows * n;
         float* to = written + token * count * n;
         const float* norms[2] = {norm, other_norm};
         const auto slot = [&](int read, int step) { return sums + (read * steps + step) * threads + threadIdx.x; };
@@ -146,7 +146,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
             float summed[2][NEIGHBOURS] = {};
             if (j < n) {
                 float turned[MOST][NEIGHBOURS];
-                turn_streams<MOST>(from, to, update + token * n, more, turned_by, count, n, j, true, turned);
+                turn_streams<MOST>(from, to, update + token * n, more, rows, turned_by, count, n, j, true, turned);
                 add_streams<MOST>(turned, by[0], count, summed[0]);
                 if (reads == 2) {
                     add_streams<MOST>(turned, by[1], count, summed[1]);

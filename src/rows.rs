@@ -17,7 +17,7 @@ use crate::gpu::{
 };
 use crate::logits::{Logits, Needs};
 use crate::quant::{Rounding, WeightType};
-use crate::rows::given::{PickOrder, RowWeights};
+use crate::rows::given::{GivenOrder, PickOrder, RowWeights};
 use crate::threads::crew;
 use crate::tokens::TokenId;
 use half::f16;
@@ -206,11 +206,19 @@ pub(crate) const MOST_STREAMS: usize = 8;
 
 /// A write to the streams of a pass's tokens.
 pub(crate) struct StreamWrite<'w> {
-    /// A row for each token, and those added to them.
+    /// A row for each token.
     pub update: &'w Slice<f32>,
+    /// As many rows for each token, one after another's, which are added to its row in order.
     pub beside: Option<&'w Slice<f32>>,
     /// For each stream, the weights of them all and then that of the update.
     pub weights: &'w Slice<f32>,
+}
+
+impl StreamWrite<'_> {
+    /// How many rows are added to each token's.
+    pub fn rows_beside(&self) -> usize {
+        self.beside.map_or(0, |rows| rows.len() / self.update.len())
+    }
 }
 
 /// The blocks that write a token's streams and make the reads after it.
@@ -847,8 +855,8 @@ impl<'g> RowKernels<'g> {
             weights,
         } = write;
         assert!(
-            beside.is_none_or(|rows| rows.len() == update.len()),
-            "as many rows beside"
+            beside.is_none_or(|rows| rows.len().is_multiple_of(update.len())),
+            "as many rows beside each"
         );
         for (read, _) in &reads {
             let shape = (read.weights.len(), read.norm.len());
@@ -889,7 +897,7 @@ impl<'g> RowKernels<'g> {
                 (launch, config, c"write_and_read_in_cluster")
             }
         };
-        let [count, n] = [count, n].map(int);
+        let [count, n, rows_beside] = [count, n, write.rows_beside()].map(int);
         let (null, no_eps) = (0_u64, 0.0_f32);
         let queue = streams.queue();
         let (from, to, access) = if let Some(fresh) = fresh.as_mut() {
@@ -901,7 +909,8 @@ impl<'g> RowKernels<'g> {
             (at, at, (None, written))
         };
         launch.arg(&from).arg(&to);
-        launch.arg(update).arg(beside).arg(weights);
+        launch.arg(update).arg(beside).arg(&rows_beside);
+        launch.arg(weights);
         launch.arg(&count).arg(&n);
         for ((read, _), rows) in reads.iter().zip(&mut rows) {
             launch.arg(read.weights).arg(read.norm).arg(&read.eps);
@@ -1578,6 +1587,34 @@ impl<'g> RowKernels<'g> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })
+    }
+
+    /// Adds to each token's row of `to`, `width` floats, its rows of `from`, which lie one after another's, in order.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `from` does not hold as many rows for each token.
+    pub fn add_rows(
+        &self,
+        to: &mut Slice<f32>,
+        from: &Slice<f32>,
+        width: usize,
+    ) -> Result<(), GpuError> {
+        assert!(from.len().is_multiple_of(to.len()), "as many rows for each");
+        let (each, rows) = (from.len() / to.len(), from.len() / width);
+        if each == 1 {
+            return self.add(to, from);
+        }
+        let order = 0..int(rows).cast_unsigned();
+        if let Some(given) = GivenOrder::of(order.clone()) {
+            return self.add_picks(from, PickOrder::Given(&given, rows), to, each);
+        }
+        let order = self.gpu.upload(&order.collect::<Vec<_>>())?;
+        self.add_picks(from, &order.slice(..), to, each)
     }
 
     /// Adds `from` to `to` in place.

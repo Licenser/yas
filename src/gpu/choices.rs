@@ -167,13 +167,13 @@ pub enum Choice {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         experts: Option<Way>,
     },
-    /// The write into `streams` streams a token of `columns` floats before `reads` reads of them, the output of a
-    /// second block `beside` it or not.
+    /// The write into `streams` streams a token of `columns` floats before `reads` reads of them, of the sum of a row
+    /// and `rows_beside` more for each token.
     StreamWrite {
         streams: u32,
         columns: u32,
         reads: u32,
-        beside: bool,
+        rows_beside: u32,
     },
     /// The int8 rows of many tokens' read of `streams` streams a token of `columns` floats.
     ReadOfMany { streams: u32, columns: u32 },

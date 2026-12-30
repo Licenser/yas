@@ -490,7 +490,7 @@ proptest! {
         count in prop_oneof![4 => 1_usize..=4, 1 => 5..=MOST_STREAMS],
         n in select(vec![4_usize, 128, 300, 3072, 5120, 5632, 7168]),
         tokens in prop_oneof![3 => 1_usize..9, 1 => select(vec![30_usize, 96])],
-        (forms, besides) in ([forms(), forms()], any::<bool>()),
+        (forms, besides) in ([forms(), forms()], 0_usize..=9),
         parts in 1_usize..=6,
         seed in any::<u64>(),
     ) {
@@ -500,7 +500,7 @@ proptest! {
         let parts = parts.min((n / READ_AT_ONCE).div_ceil(THREADS as usize));
         let streams = || drawn(0, tokens * count * n, 3.0);
         let mut update = drawn(1, tokens * n, 3.0);
-        let beside = besides.then(|| drawn(2, tokens * n, 3.0));
+        let beside = (besides > 0).then(|| drawn(2, tokens * besides * n, 3.0));
         let turns = drawn(3, count * (count + 1), 1.5);
         let (by, norm) = ([4, 5].map(|nth| drawn(nth, count, 2.0)), [6, 7].map(|nth| drawn(nth, n, 1.5)));
         let read = |nth: usize, eps| {
@@ -514,7 +514,15 @@ proptest! {
         let got = kernels.write_and_read_streams(&mut at_once, &write, reads(), shared).unwrap();
         let [alone] = kernels.write_and_read_streams(&mut once, &write, [read(0, 1e-5)], shared).unwrap();
         if let Some(beside) = &beside {
-            kernels.add(&mut update, beside).unwrap();
+            let mut sums = gpu.download(&update).unwrap();
+            let more = gpu.download(beside).unwrap();
+            for (sums, rows) in sums.chunks_exact_mut(n).zip(more.chunks_exact(besides * n)) {
+                for row in rows.chunks_exact(n) {
+                    sums.iter_mut().zip(row).for_each(|(sum, more)| *sum += more);
+                }
+            }
+            kernels.add_rows(&mut update, beside, n).unwrap();
+            prop_assert_eq!(bits(&gpu.download(&update).unwrap()), bits(&sums), "added");
         }
         kernels.write_streams(&mut apart, &update, &turns, n).unwrap();
         let want = reads().map(|(read, forms)| kernels.read_streams(&apart, &read, forms).unwrap());
@@ -532,7 +540,7 @@ proptest! {
         count in prop_oneof![4 => 1_usize..=4, 1 => 5..=MOST_STREAMS],
         n in select(vec![1028_usize, 3072, 5120, 5632, 7168, 8192]),
         tokens in prop_oneof![3 => 1_usize..4, 1 => Just(30_usize)],
-        (forms, besides) in ([forms(), forms()], any::<bool>()),
+        (forms, besides) in ([forms(), forms()], 0_usize..=9),
         seed in any::<u64>(),
     ) {
         let Some(kernels) = &*IN_CLUSTERS else { return Ok(()) };
@@ -540,7 +548,7 @@ proptest! {
         prop_assert!(kernels.writes_in_cluster(n));
         let drawn = |nth: u64, len, scale| gpu.upload(&values(seed.wrapping_add(nth), len, scale)).unwrap();
         let (update, turns) = (drawn(1, tokens * n, 3.0), drawn(3, count * (count + 1), 1.5));
-        let beside = besides.then(|| drawn(2, tokens * n, 3.0));
+        let beside = (besides > 0).then(|| drawn(2, tokens * besides * n, 3.0));
         let (by, norm) = ([4, 5].map(|nth| drawn(nth, count, 2.0)), [6, 7].map(|nth| drawn(nth, n, 1.5)));
         let write = StreamWrite { update: &update, beside: beside.as_deref(), weights: &turns };
         let read = |nth: usize, eps| {

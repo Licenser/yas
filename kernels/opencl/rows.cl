@@ -346,10 +346,11 @@ KERNEL void write_streams(__global float* streams, __global const float* update,
     }
 }
 
-// Block (token, part): as write_streams of `update`, `beside` added unless null, into `written`, and read_streams there
-// once or twice. A block stores every gridDim.y-th step, so `written` is `streams` only where a token is one block.
+// Block (token, part): as write_streams of `update`, a token's `rows` of `beside` added in order, into `written`, and
+// read_streams there once or twice. A block stores every gridDim.y-th step, so `written` is `streams` only where a token
+// is one block.
 KERNEL void write_and_read_streams(ulong streams, ulong written, __global const float* update,
-                                   __global const float* beside, __global const float* turns, int count, int n,
+                                   __global const float* beside, int rows, __global const float* turns, int count, int n,
                                    __global const float* weights, __global const float* norm, float eps,
                                    __global float* floats, __global ushort* halves, __global uchar* plain,
                                    __global uchar* rotated, __global const float* other_weights,
@@ -373,8 +374,9 @@ KERNEL void write_and_read_streams(ulong streams, ulong written, __global const 
             held[c] = c < count ? vload4(0, from + (size_t)c * n + j) : (float4)(0.0f);
         }
         float4 added = vload4(0, update + token * n + j);
-        if (beside != 0) {
-            added = fadd4_rn(added, vload4(0, beside + token * n + j));
+        // TODO: load several rows at once, as the CUDA kernel does, timed on an Arc card.
+        for (int row = 0; row < rows; ++row) {
+            added = fadd4_rn(added, vload4(0, beside + (token * rows + row) * n + j));
         }
         float4 sums = (float4)(0.0f), other_sums = (float4)(0.0f);
         // TODO: load a write's weights once before the steps, as the CUDA kernel does, timed on an Arc card.

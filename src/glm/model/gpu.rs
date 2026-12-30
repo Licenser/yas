@@ -39,8 +39,6 @@ pub(super) struct OnGpu<'a> {
     pub head: Read,
     /// Adds an update to a token's row.
     add: Write,
-    /// The numbers from none on, by which a few tokens' picked experts are summed in order.
-    in_order: Buffer<u32>,
     /// The tokens of the pass that the GPU was to keep room for.
     pub pass: usize,
     /// What passes and conversations have of the GPU's memory together.
@@ -101,8 +99,6 @@ impl<'a> OnGpu<'a> {
                 head: read(&next.norm)?,
             })
         };
-        let picks = STEP_TOKENS * config.moe.used;
-        let in_order: Vec<u32> = (0..).take(picks).collect();
         Ok(Self {
             gpu,
             kernels: Kernels {
@@ -119,7 +115,6 @@ impl<'a> OnGpu<'a> {
             next: next.map(on).transpose()?,
             head: read(norm)?,
             add: Write(gpu.upload(&[1.0, 1.0])?),
-            in_order: gpu.upload(&in_order)?,
             pass: 0,
             room: Bytes(0),
             graphs: Graphs::new(config.routed().count()),
@@ -485,22 +480,15 @@ impl<'p, 'a> Pass<'p, 'a> {
         waiting: Waiting<'a>,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
-        let ((moe, _), rows) = (self.experts(at), &self.on_gpu.kernels.rows);
-        let update = match waiting {
-            Waiting::Routed { early, x } => held.finish(moe, x.tokens(), early)?,
-            Waiting::Picked {
-                picking,
-                mut shared,
-            } => {
-                let (tokens, used) = (self.streams.tokens(), moe.router().used());
-                let picked = held.finish_picks(moe, picking, tokens)?;
-                let in_order = self.on_gpu.in_order.slice(..tokens * used);
-                // TODO: sum the picks in the launch of the read after them.
-                rows.add_picks(&picked, &in_order, &mut shared, used)?;
-                shared
+        let (moe, _) = self.experts(at);
+        let (update, picked) = match waiting {
+            Waiting::Routed { early, x } => (held.finish(moe, x.tokens(), early)?, None),
+            Waiting::Picked { picking, shared } => {
+                let picked = held.finish_picks(moe, picking, self.streams.tokens())?;
+                (shared, Some(picked))
             }
         };
-        self.add(update, None)?;
+        self.add(update, picked)?;
         self.settle_for_turn(at + 1)?;
         probes::moe_done(self.order[at].layer);
         Ok(())

@@ -417,22 +417,44 @@ __device__ __forceinline__ void load_turns(const float* turns, int count, float 
     }
 }
 
-// The thread's values from value `j` on of a token's streams at `from` after the write of its rows `update` and, unless
-// null, `beside` by the weights `by`, stored at `to` where `own` says so.
+// Rows that a thread of `add_rows` loads at once.
+constexpr int SUMMED_AHEAD = 8;
+
+// Adds to `sums` the thread's values from value `at` on of the `each` rows of `n` floats at `from`, in order.
+__device__ __forceinline__ void add_rows(const float* from, int each, int n, int at, float (&sums)[NEIGHBOURS]) {
+    for (int row = 0; row < each; row += SUMMED_AHEAD) {
+        float ahead[SUMMED_AHEAD][NEIGHBOURS];
+#pragma unroll
+        for (int k = 0; k < SUMMED_AHEAD; ++k) {
+            load_neighbours(from + static_cast<size_t>(row + k) * n, row + k < each ? n : 0, at, ahead[k]);
+        }
+#pragma unroll
+        for (int k = 0; k < SUMMED_AHEAD * NEIGHBOURS; ++k) {
+            if (row + k / NEIGHBOURS < each) {
+                sums[k % NEIGHBOURS] = __fadd_rn(sums[k % NEIGHBOURS], ahead[k / NEIGHBOURS][k % NEIGHBOURS]);
+            }
+        }
+    }
+}
+
+// The thread's values from value `j` on of a token's streams at `from` after the write of the sum of its row `update` and
+// the `rows` at `beside` by the weights `by`, stored at `to` where `own` says so.
 template <int MOST>
 __device__ __forceinline__ void turn_streams(const float* from, float* to, const float* update, const float* beside,
-                                             const float (&by)[MOST][MOST + 1], int count, int n, int j, bool own,
-                                             float (&turned)[MOST][NEIGHBOURS]) {
+                                             int rows, const float (&by)[MOST][MOST + 1], int count, int n, int j,
+                                             bool own, float (&turned)[MOST][NEIGHBOURS]) {
     float held[MOST][NEIGHBOURS], added[NEIGHBOURS];
     load_streams<MOST>(from, count, n, j, held);
     load_neighbours(update, n, j, added);
-    if (beside != nullptr) {
+    if (rows == 1) {
         float more[NEIGHBOURS];
         load_neighbours(beside, n, j, more);
 #pragma unroll
         for (int k = 0; k < NEIGHBOURS; ++k) {
             added[k] = __fadd_rn(added[k], more[k]);
         }
+    } else {
+        add_rows(beside, rows, n, j, added);
     }
 #pragma unroll
     for (int c = 0; c < MOST; ++c) {
@@ -450,11 +472,12 @@ __device__ __forceinline__ void turn_streams(const float* from, float* to, const
     }
 }
 
-// Block (token, part): as write_streams of `update`, `beside` added unless null, into `written`, and read_streams there
-// once or twice. A block stores every gridDim.y-th step, so `written` is `streams` only where a token is one block.
+// Block (token, part): as write_streams of `update`, a token's `rows` of `beside` added in order, into `written`, and
+// read_streams there once or twice. A block stores every gridDim.y-th step, so `written` is `streams` only where a token
+// is one block.
 // TODO: load ahead as read_few_streams does, for yas to time: 5,632 floats 7 to 12% less on an A40, 15% less to 10% more on an RTX 2080 Ti.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
-    write_and_read_streams(const float* streams, float* written, const float* update, const float* beside,
+    write_and_read_streams(const float* streams, float* written, const float* update, const float* beside, int rows,
                            const float* turns, int count, int n, const float* weights, const float* norm, float eps,
                            float* floats, __half* halves, uint8_t* plain, uint8_t* rotated,
                            const float* other_weights, const float* other_norm, float other_eps, float* other_floats,
@@ -467,11 +490,11 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
         StreamRead<MOST> read(weights, count), other(other_weights, other_weights == nullptr ? 0 : count);
         float by[MOST][MOST + 1];
         load_turns<MOST>(turns, count, by);
-        const float* more = beside == nullptr ? nullptr : beside + token * n;
+        const float* more = beside + token * rows * n;
         each_step(n, [&]<int STEP>(int j) {
             float turned[MOST][NEIGHBOURS];
             const bool own = j / stretch % parts == part;
-            turn_streams<MOST>(from, to, update + token * n, more, by, count, n, j, own, turned);
+            turn_streams<MOST>(from, to, update + token * n, more, rows, by, count, n, j, own, turned);
             read.template take<STEP>(turned, count);
             if (other_weights != nullptr) {
                 other.template take<STEP>(turned, count);
@@ -575,9 +598,6 @@ extern "C" __global__ void add_given_picks(const float* from, const __grid_const
     add_picked(from, pick, to, per_token, count, width, tokens);
 }
 
-// Rows that a thread of `norm_sums` loads at once.
-constexpr int SUMMED_AHEAD = 8;
-
 // TODO: join the warps' sums behind one barrier: norm_rows gained 0.32 us a launch by that and loads begun together, for Mistral 5's sum (A40).
 // Block (token): adds up the token's `each` rows of `from`, `n` floats each, one after another's, norms the sum by the `n`
 // floats of `weight` as norm_rows does, its squares summed in float, and writes it as write_row does. `n` a multiple of 4.
@@ -589,22 +609,9 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     const int first = threadIdx.x * NEIGHBOURS, step = blockDim.x * NEIGHBOURS;
     from += token * each * n;
     for (int at = first; at < n; at += step) {
-        float4 sum = {};
-        for (int row = 0; row < each; row += SUMMED_AHEAD) {
-            float ahead[SUMMED_AHEAD][NEIGHBOURS];
-#pragma unroll
-            for (int k = 0; k < SUMMED_AHEAD; ++k) {
-                load_neighbours(from + static_cast<size_t>(row + k) * n, row + k < each ? n : 0, at, ahead[k]);
-            }
-#pragma unroll
-            for (int k = 0; k < SUMMED_AHEAD; ++k) {
-                if (row + k < each) {
-                    sum = {__fadd_rn(sum.x, ahead[k][0]), __fadd_rn(sum.y, ahead[k][1]), __fadd_rn(sum.z, ahead[k][2]),
-                           __fadd_rn(sum.w, ahead[k][3])};
-                }
-            }
-        }
-        *reinterpret_cast<float4*>(sums + at) = sum;
+        float sum[NEIGHBOURS] = {};
+        add_rows(from, each, n, at, sum);
+        *reinterpret_cast<float4*>(sums + at) = {sum[0], sum[1], sum[2], sum[3]};
     }
     float values[NEIGHBOURS];
     load_neighbours(weight, n, first, values);
