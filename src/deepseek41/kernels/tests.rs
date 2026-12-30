@@ -3,8 +3,8 @@ use super::{
     Launches, PART_KEYS, Picked, Ring, Split, Turn, averaged,
 };
 use crate::attention::fours;
+use crate::attention::latent::attend;
 use crate::backend::AttendWide;
-use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;

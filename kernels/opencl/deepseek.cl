@@ -3,6 +3,7 @@
 
 #include "common.h"
 #include "halves.h"
+#include "parts.h"
 #include "select.h"
 
 // The copies of a token's residual stream.
@@ -423,10 +424,6 @@ inline float4 key_values(__global const float* ring, __global const float* chunk
 #define MOST_DIMS 512
 #define TILE 8
 
-// Floats a part leaves for a head: its running maximum, its total weight at that maximum, and its weighted sum of
-// `head_dim` values.
-inline size_t part_floats(int head_dim) { return (size_t)head_dim + 2; }
-
 // Block (token, eight heads, part), a warp a head: each head of the token's query in `queries` attends over its
 // part of the `counts[token]` key rows its list in `lists` names, `stride` entries a token and `part` rows a part,
 // each key also its value. It leaves its running maximum, total weight and weighted sum in `parts`, `most_parts`
@@ -528,7 +525,6 @@ typedef struct {
 
 // Block (token, eight heads, 32 dims), a warp a head: the softmax of the head's sink and its parts in order, turned
 // back and, when `round`, rounded to e4m3, into `out` or, given `rows`, into plain int8 rows of `cols` values.
-// TODO: load several parts at once, as CUDA's kernel does, and time it on an Arc card.
 KERNEL void attend_merge(HeadGroups out, __global const float* parts, __global const int* counts, int part,
                          int most_parts, __global const float* sinks, __global const float* rotations, int heads,
                          int head_dim, int rope, int round_, __global uchar* rows, int cols) {
@@ -539,22 +535,7 @@ KERNEL void attend_merge(HeadGroups out, __global const float* parts, __global c
     }
     const int used = (counts[token] + part - 1) / part;
     __global const float* slots = parts + ((size_t)token * heads + head) * most_parts * part_floats(head_dim);
-    // The largest maximum first, so that every part's weight is known before its sums are read.
-    const float sink = sinks[head];
-    float top = sink;
-    for (int p = lane; p < used; p += 32) {
-        top = fmax(top, slots[p * part_floats(head_dim)]);
-    }
-    top = warp_max(top);
-    // The sink starts the softmax: its weight is one at its own score.
-    float total = exp(sink - top), acc = 0.0f;
-    for (int p = 0; p < used; ++p) {
-        __global const float* slot = slots + p * part_floats(head_dim);
-        const float take = exp(slot[0] - top);
-        total += slot[1] * take;
-        acc += slot[2 + d] * take;
-    }
-    float value = acc / total;
+    float value = merged(slots, used, head_dim, d, sinks[head]);
     const int tail = head_dim - rope;
     // A rotated pair sits in neighbouring lanes, its first value in the even one.
     const float partner = shfl_xor_f(value, 1);

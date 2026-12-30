@@ -5,7 +5,7 @@
 //! Its reading of the backbone's picks, keys and last row follows Jucee, Apache-2.0.
 
 use super::{Draft, Logits, likeliest};
-use crate::deepseek41::attention::attend;
+use crate::attention::latent::attend;
 use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::model::Model;
 use crate::deepseek41::rope::{Rope, Rotation};

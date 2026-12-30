@@ -9,6 +9,7 @@ mod tests;
 pub use gpu::{DraftBlock, GpuHandoff, Vectors, key_bytes};
 
 use crate::attention::fours;
+use crate::attention::latent::attend;
 use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::{Indexer, IndexerWeights};
@@ -16,7 +17,7 @@ use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::rope::{Rope, Rotation};
 use crate::deepseek41::rounding;
 use crate::gpu::GpuError;
-use crate::ops::{dot, rms_norm};
+use crate::ops::rms_norm;
 use crate::rows::RowKernels;
 use crate::sequence::{Part, Walk};
 use crate::threads::crew;
@@ -690,28 +691,4 @@ impl<'a> Attention<'a> {
 fn window_keys(window: &Part<f32>, position: usize) -> impl Iterator<Item = &[f32]> {
     let keys = window.on_host();
     window.held_slots(position).map(|slot| &keys[slot])
-}
-
-/// Each head of `query`, a head a sink, attends over `keys`, its scores scaled by `scale`, with its
-/// sink taking a share of the weight.
-pub(crate) fn attend(query: &[f32], keys: &[&[f32]], sinks: &[f32], scale: f32, out: &mut [f32]) {
-    let head_dim = out.len() / sinks.len();
-    let heads = out.chunks_mut(head_dim).zip(query.chunks(head_dim));
-    crew().for_each(heads.zip(sinks).collect(), |((out, query), sink)| {
-        let scores: Vec<f32> = keys.iter().map(|key| dot(query, key) * scale).collect();
-        let max = scores.iter().fold(f32::NEG_INFINITY, |max, s| max.max(*s));
-        out.fill(0.0);
-        let mut total = 0.0;
-        for (key, score) in keys.iter().zip(&scores) {
-            let weight = (score - max).exp();
-            total += weight;
-            for (out, value) in out.iter_mut().zip(*key) {
-                *out += weight * value;
-            }
-        }
-        total += (sink - max).exp();
-        for out in out {
-            *out /= total;
-        }
-    });
 }
