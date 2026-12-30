@@ -1,7 +1,8 @@
 use super::operations::spans;
-use super::{Alone, Build, Operation, ROUNDS, Ran, difference};
-use crate::gpu::Gpu;
+use super::{Alone, Build, Operation, ROUNDS, Ran, difference, led_by};
+use crate::gpu::{Gpu, Ranked, Way};
 use crate::quant::WeightType;
+use crate::tokens::TokenCount;
 use proptest::prelude::*;
 
 proptest! {
@@ -43,6 +44,22 @@ fn every_type_is_timed() {
     }
 }
 
+/// Launches take the way that leads, and the others stay for launches that cannot take it.
+#[test]
+fn a_way_leads_the_others() {
+    let ranked = Ranked {
+        tokens: TokenCount(2),
+        ways: vec![Way::Spread, Way::InBulk, Way::WarpARow],
+        begun: Way::WarpARow,
+    };
+    for &way in &ranked.ways {
+        let led = led_by(&ranked, way);
+        assert_eq!((led.ways[0], led.ways.len()), (way, 3));
+        assert_eq!((led.tokens, led.begun), (ranked.tokens, ranked.begun));
+        assert!(ranked.ways.iter().all(|way| led.ways.contains(way)));
+    }
+}
+
 /// Every operation runs by each build of the kernels that a card has, and gives what yas's own gives with the same options.
 #[test]
 fn every_build_gives_the_same_results() {
@@ -61,6 +78,11 @@ fn every_build_gives_the_same_results() {
                     continue;
                 };
                 assert_eq!(took.milliseconds.len(), ROUNDS, "{operation:?}");
+                let ways: usize = (took.ways.iter()).map(|of| of.compared.ways.len()).sum();
+                let told = if of.build.tells_ways() { ways } else { 0 };
+                assert_eq!(took.each_way.len(), told, "{operation:?}");
+                let taken = took.each_way.iter().filter(|in_way| in_way.taken);
+                assert_eq!(taken.count(), if told > 0 { took.ways.len() } else { 0 });
                 // Products in FP8 round weights and tokens.
                 let most = if of.build == Build::OwnInFp8 {
                     0.2

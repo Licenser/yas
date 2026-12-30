@@ -143,9 +143,23 @@ pub enum Build {
 #[derive(Debug, Deserialize)]
 pub struct Took {
     pub ways: Vec<Map<String, Value>>,
+    #[serde(default)]
+    pub each_way: Vec<InWay>,
     pub milliseconds: Vec<f64>,
     /// None where it is no number, as JSON has no infinity.
     pub differs: Option<f64>,
+}
+
+/// What an operation took with one choice of its launches in one way.
+#[derive(Debug, Deserialize)]
+pub struct InWay {
+    pub way: String,
+    /// Whether it is the one that yas takes.
+    pub taken: bool,
+    pub milliseconds: Vec<f64>,
+    /// The choice with its sizes.
+    #[serde(flatten)]
+    pub of: Map<String, Value>,
 }
 
 impl Timed {

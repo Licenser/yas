@@ -566,13 +566,29 @@ impl Strays {
     }
 }
 
-/// How an operation by one build compares with the same by another.
+/// What tells the operations of a table apart.
+const BY_WEIGHTS: [&str; 2] = ["operation", "weights"];
+
+/// How operations by one build, or in one way, compare with the same by another.
 #[derive(Default)]
 struct Against {
     cases: usize,
     sooner: usize,
     later: usize,
     changes: Vec<f64>,
+}
+
+impl Against {
+    /// Counts a case that took `ours` against `theirs`.
+    fn add(&mut self, ours: &[f64], theirs: &[f64], strays: &Strays) {
+        let Some((one, other)) = median(ours).zip(median(theirs)) else {
+            return;
+        };
+        self.cases += 1;
+        self.sooner += usize::from(strays.sooner(ours, theirs));
+        self.later += usize::from(strays.sooner(theirs, ours));
+        self.changes.push(one / other - 1.0);
+    }
 }
 
 /// `build` against `reference` in each kind of operation and type of weights, in the order they were timed.
@@ -587,10 +603,6 @@ fn against(
         let (Some(ours), Some(theirs)) = (timed.by(build), timed.by(reference)) else {
             continue;
         };
-        let (Some(one), Some(other)) = (median(&ours.milliseconds), median(&theirs.milliseconds))
-        else {
-            continue;
-        };
         let kind = timed.kind();
         let at = all
             .iter()
@@ -599,11 +611,7 @@ fn against(
                 all.push((kind, Against::default()));
                 all.len() - 1
             });
-        let against = &mut all[at].1;
-        against.cases += 1;
-        against.sooner += usize::from(strays.sooner(&ours.milliseconds, &theirs.milliseconds));
-        against.later += usize::from(strays.sooner(&theirs.milliseconds, &ours.milliseconds));
-        against.changes.push(one / other - 1.0);
+        (all[at].1).add(&ours.milliseconds, &theirs.milliseconds, strays);
     }
     all
 }
@@ -612,13 +620,13 @@ fn percent(share: Option<f64>) -> String {
     share.map_or_else(String::new, |share| format!("{:+.1}%", share * 100.0))
 }
 
-/// The table of `against` for a report.
-fn against_told(against: &[((String, String), Against)]) -> String {
-    let rows = against.iter().map(|((operation, weights), of)| {
+/// The table of `against` for a report, whose first two columns have the heads `of`.
+fn against_told(of: [&str; 2], against: &[((String, String), Against)]) -> String {
+    let rows = against.iter().map(|((first, second), of)| {
         let [least, most] = bounds(&of.changes).map_or([None; 2], |bounds| bounds.map(Some));
         vec![
-            operation.clone(),
-            weights.clone(),
+            first.clone(),
+            second.clone(),
             of.cases.to_string(),
             of.sooner.to_string(),
             of.later.to_string(),
@@ -629,8 +637,8 @@ fn against_told(against: &[((String, String), Against)]) -> String {
     });
     table(
         &[
-            "operation",
-            "weights",
+            of[0],
+            of[1],
             "cases",
             "sooner",
             "later",
@@ -661,12 +669,12 @@ fn operations_told(operations: &[Timed]) -> String {
         text += "A case is *sooner* or *later* where all 6 times are below or above all of the reference's, by more than \
                  the equal builds differ in operations that take about as long. Less time is better.\n\n\
                  ### Own kernels against the shared ones\n\n";
-        text += &against_told(&own);
+        text += &against_told(BY_WEIGHTS, &own);
     }
     let in_fp8 = against(operations, Build::OwnInFp8, Build::Shared, &strays);
     if !in_fp8.is_empty() {
         text += "### The same with `--fp8-products`, which rounds weights and tokens, against the shared kernels\n\n";
-        text += &against_told(&in_fp8);
+        text += &against_told(BY_WEIGHTS, &in_fp8);
     }
     let wrong = wrong(operations);
     if !wrong.is_empty() {
@@ -736,7 +744,7 @@ fn sizes_told(operations: &[Timed]) -> String {
         text += &if better.is_empty() {
             "None.\n\n".to_owned()
         } else {
-            against_told(&better)
+            against_told(BY_WEIGHTS, &better)
         };
     }
     text
@@ -772,6 +780,48 @@ fn ways_told(operations: &[Timed]) -> String {
      kernels.\n\n"
         .to_owned()
         + &table(&["choice", "weights", "ways"], 3, &rows.collect::<Vec<_>>())
+        + &other_ways_told(operations)
+}
+
+/// Each way that `build` did not pick against the one that it did, by the choice and the way.
+fn other_ways(
+    operations: &[Timed],
+    build: Build,
+    strays: &Strays,
+) -> BTreeMap<(String, String), Against> {
+    let mut all: BTreeMap<_, Against> = BTreeMap::new();
+    for took in operations.iter().filter_map(|timed| timed.by(build)) {
+        let (taken, others): (Vec<_>, Vec<_>) =
+            took.each_way.iter().partition(|in_way| in_way.taken);
+        for other in others {
+            let Some(taken) = taken.iter().find(|taken| taken.of == other.of) else {
+                continue;
+            };
+            let choice = (other.of.get("choice")).and_then(Value::as_str);
+            let names = [choice.unwrap_or_default(), &other.way].map(|name| format!("`{name}`"));
+            let against = all.entry(names.into()).or_default();
+            against.add(&other.milliseconds, &taken.milliseconds, strays);
+        }
+    }
+    all
+}
+
+/// The tables of [`other_ways`].
+fn other_ways_told(operations: &[Timed]) -> String {
+    let (strays, mut text) = (Strays::of(operations), String::new());
+    for (build, name) in [(Build::Own, "own"), (Build::Shared, "shared")] {
+        let all: Vec<_> = other_ways(operations, build, &strays).into_iter().collect();
+        if !all.is_empty() {
+            let _ = writeln!(
+                text,
+                "### The other ways against those picked, by the {name} kernels\n\nThe operation's time with one choice \
+                 of its launches held in another way, against its time as yas runs it. In a case that is *sooner* yas \
+                 may have picked wrongly.\n"
+            );
+            text += &against_told(["choice", "way"], &all);
+        }
+    }
+    text
 }
 
 fn basics_told(speeds: &[Speed]) -> String {

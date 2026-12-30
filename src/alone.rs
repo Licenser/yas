@@ -12,13 +12,15 @@ use crate::backend::TileForm;
 use crate::gpu::basics::Holds;
 #[cfg(feature = "resized-kernels")]
 use crate::gpu::{Architecture, Sizes};
-use crate::gpu::{Gpu, GpuError, Lane, Ordinal, OwnKernels, Tiled, TimedChoice, Worked};
+use crate::gpu::{
+    ChoiceFor, Gpu, GpuError, Lane, Ordinal, OwnKernels, Ranked, Tiled, TimedChoice, Way, Worked,
+};
 use crate::quickest::Compared;
 use crate::stats::Milliseconds;
 use operations::Placed;
 use serde::Serialize;
-use std::mem;
 use std::time::Duration;
+use std::{iter, mem};
 
 /// Which kernels a card runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -65,6 +67,11 @@ impl Build {
             #[cfg(feature = "resized-kernels")]
             Self::Resized(_) => Self::OwnInFp8,
         }
+    }
+
+    /// Whether operations are timed in each way of its launches, and not only in those that it takes.
+    const fn tells_ways(self) -> bool {
+        matches!(self, Self::Own | Self::Shared)
     }
 
     /// The GPU `ordinal` with these kernels.
@@ -115,6 +122,8 @@ pub enum Ran {
 pub struct Took {
     /// Each way of its launches that were timed first with this operation.
     pub ways: Vec<TimedChoice>,
+    /// What it took in each of those, by yas's own build and by the shared kernels.
+    pub each_way: Vec<InWay>,
     /// The forms of its tiles, timed first with this operation.
     pub tiles: Vec<Compared<Tiled, TileForm>>,
     /// Its kernels one after the other, in the soonest ways.
@@ -128,8 +137,22 @@ pub struct Took {
     pub differs: Option<f64>,
 }
 
+/// What an operation took with the launches of one choice in one of their ways and all others in the soonest.
+#[derive(Debug, Serialize)]
+pub struct InWay {
+    #[serde(flatten)]
+    pub of: ChoiceFor,
+    pub way: Way,
+    /// Whether it is the one that yas takes.
+    pub taken: bool,
+    pub milliseconds: Vec<Milliseconds>,
+}
+
 /// How often each build runs an operation in turn with the others.
 const ROUNDS: usize = 6;
+
+/// How often an operation runs in each way of its launches, in turn with the others.
+const TURNS_OF_WAYS: usize = 3;
 
 /// How long the runs in a row take together, about, and how many these are at most: few in the tests, which compare
 /// results.
@@ -169,7 +192,13 @@ impl Alone {
         let mut runs = Vec::new();
         for (build, gpu) in &self.cards {
             let mut results = Vec::new();
-            let run = (drawn.placed(gpu)).and_then(|placed| Run::new(gpu, placed, &mut results));
+            let run = (drawn.placed(gpu)).and_then(|placed| {
+                let mut run = Run::new(gpu, placed, &mut results)?;
+                if build.tells_ways() {
+                    run.time_each_way()?;
+                }
+                Ok(run)
+            });
             runs.push((*build, gpu, run, results));
         }
         for round in 0..ROUNDS {
@@ -304,6 +333,42 @@ impl<'g> Run<'g> {
         Ok(())
     }
 
+    /// Times it with the launches of each choice timed first with it in each of their ways, these in turn.
+    fn time_each_way(&mut self) -> Result<(), GpuError> {
+        let (gpu, count, known) = (self.gpu, self.took.in_a_row, self.gpu.known_choices());
+        let mut each = Vec::new();
+        for timed in &self.took.ways {
+            let of = timed.compared.of;
+            let all = known.get(&of.choice).into_iter().flatten();
+            for ranked in all.filter(|ranked| ranked.tokens == of.tokens) {
+                each.extend(timed.compared.ways.iter().map(|times| {
+                    let in_way = InWay {
+                        of,
+                        way: times.way,
+                        taken: times.way == timed.takes,
+                        milliseconds: Vec::new(),
+                    };
+                    (ranked, in_way)
+                }));
+            }
+        }
+        for turn in 0..TURNS_OF_WAYS {
+            let mut all: Vec<_> = each.iter_mut().collect();
+            if turn % 2 == 1 {
+                all.reverse();
+            }
+            for (ranked, in_way) in all {
+                let choice = in_way.of.choice;
+                gpu.know_choices([(choice, vec![led_by(ranked, in_way.way)])]);
+                let took = self.in_a_row(count);
+                gpu.know_choices([(choice, vec![(*ranked).clone()])]);
+                in_way.milliseconds.push((took? / count).into());
+            }
+        }
+        self.took.each_way = each.into_iter().map(|(_, in_way)| in_way).collect();
+        Ok(())
+    }
+
     /// What each of its kernels takes.
     fn kernels(&mut self) -> Result<Vec<Worked>, GpuError> {
         self.gpu.time_work(true);
@@ -312,5 +377,14 @@ impl<'g> Run<'g> {
         self.gpu.time_work(false);
         ran?;
         Ok(worked?.work)
+    }
+}
+
+/// `ranked` as if `way` were the soonest.
+fn led_by(ranked: &Ranked, way: Way) -> Ranked {
+    let others = ranked.ways.iter().copied().filter(|&other| other != way);
+    Ranked {
+        ways: iter::once(way).chain(others).collect(),
+        ..ranked.clone()
     }
 }

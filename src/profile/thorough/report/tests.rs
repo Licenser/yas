@@ -1,4 +1,4 @@
-use super::{Strays, above, against, csv, median, of, settings_told, short, wrong};
+use super::{Strays, above, against, csv, median, of, other_ways, settings_told, short, wrong};
 use crate::profile::thorough::measured::{Build, Profiled, Timed};
 use crate::profile::thorough::parts::{Folder, Part, With, Work};
 use proptest::collection::vec;
@@ -113,6 +113,38 @@ fn only_more_than_equal_builds_differ_by_is_sooner_or_later() {
     };
     assert_eq!(of(Build::Own, Build::Shared), (3, 1, 0));
     assert_eq!(of(Build::OwnAgain, Build::Own), (3, 0, 0));
+}
+
+/// Another way is told against the one that yas took for the same choice, and not against that of another.
+#[test]
+fn other_ways_are_compared_with_the_one_taken() {
+    let in_way = |tokens: u32, way: &str, taken: bool, ms: f64| {
+        json!({
+            "choice": "few_tokens", "tokens": tokens, "way": way, "taken": taken,
+            "milliseconds": [ms, ms * 1.01],
+        })
+    };
+    let each_way = json!([
+        in_way(2, "spread", true, 1.0),
+        in_way(2, "warp_a_row", false, 2.0),
+        in_way(4, "spread", true, 4.0),
+        in_way(4, "warp_a_row", false, 3.0),
+    ]);
+    let took = json!({"ways": [], "each_way": each_way, "milliseconds": [1.0], "differs": 0.0});
+    let timed = json!({
+        "operation": "product", "type": "Q4_K", "builds": [{"build": "own", "took": took}],
+    });
+    let all = [serde_json::from_value::<Timed>(timed).unwrap()];
+    let others = other_ways(&all, Build::Own, &Strays::of(&all));
+    let [((choice, way), of)] = &others.iter().collect::<Vec<_>>()[..] else {
+        panic!("one other way")
+    };
+    assert_eq!(
+        (choice.as_str(), way.as_str()),
+        ("`few_tokens`", "`warp_a_row`")
+    );
+    assert_eq!((of.cases, of.sooner, of.later), (2, 1, 1));
+    assert!(other_ways(&all, Build::Shared, &Strays::of(&all)).is_empty());
 }
 
 /// Only values outside the range of yas's own runs are listed.
