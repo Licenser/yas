@@ -61,10 +61,11 @@ struct Stand {
 };
 
 // A warp: writes the head of `head_dim` values `in` gives to `out`, scaled to a root mean square of one and by
-// `weight` unless it is null, its first `rope_dim` values turned by `stand` as halves `rope_dim / 2` apart.
+// `weight` unless it is null, its first `rope_dim` values turned by `stand`: neighbours where `adjacent`, else halves
+// `rope_dim / 2` apart.
 template <typename Out, typename In>
 __device__ __forceinline__ void prepare_head(In in, HeadOut<Out> out, const float* weight, int head_dim, int rope_dim,
-                                             float base, Stand stand, float eps) {
+                                             bool adjacent, float base, Stand stand, float eps) {
     const int lane = threadIdx.x % 32, each = head_dim / 32;
     float scale = 1.0f;
     if (weight != nullptr) {
@@ -78,21 +79,21 @@ __device__ __forceinline__ void prepare_head(In in, HeadOut<Out> out, const floa
     auto value = [&](int d) { return in(d) * scale * (weight != nullptr ? weight[d] : 1.0f); };
     const int half = rope_dim / 2;
     // The lane that turns a pair has the places of both its values where they lie whole warps apart.
-    const bool both = half % 32 == 0;
+    const bool both = !adjacent && half % 32 == 0;
     for (int d = lane; d < head_dim; d += 32) {
         if (both && d >= half && d < rope_dim) {
             continue;
         }
         float v, second = 0.0f;
         if (d < rope_dim) {
-            const int pair = d % half;
+            const int pair = adjacent ? d / 2 : d % half;
+            const int one = adjacent ? 2 * pair : pair, other = one + (adjacent ? 1 : half);
             const float theta = stand.of(pair) * powf(base, -2.0f * pair / rope_dim);
             float sin, cos;
             sincosf(theta, &sin, &cos);
-            const float a = value(pair), b = value(pair + half);
-            v = a * cos - b * sin;
+            const float a = value(one), b = value(other);
             second = a * sin + b * cos;
-            v = d < half ? v : second;
+            v = d == one ? a * cos - b * sin : second;
         } else {
             v = value(d);
         }
@@ -105,47 +106,49 @@ __device__ __forceinline__ void prepare_head(In in, HeadOut<Out> out, const floa
 
 // Block (token, some of its heads), a warp a head: copies each of the token's `heads` heads of `head_dim` values from
 // `from`, a head every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to`
-// from row `first_row + token` on, prepared as prepare_head says for the token's own of `places`, or where that is null
-// for the position `start + token`.
+// from row `first_row + token` on, a head every `to_stride`, prepared as prepare_head says for the token's own of
+// `places`, or where that is null for the position `start + token`.
 template <typename Out>
 __device__ __forceinline__ void prepare_heads_into(const float* __restrict__ from, int from_stride, int from_offset,
                                                    int from_heads, const float* __restrict__ weight, Out* to,
-                                                   int heads, int head_dim, int rope_dim, float base, int first_row,
-                                                   int start, const unsigned* __restrict__ places, float eps) {
+                                                   int to_stride, int heads, int head_dim, int rope_dim, int adjacent,
+                                                   float base, int first_row, int start,
+                                                   const unsigned* __restrict__ places, float eps) {
     const int token = blockIdx.x, warps = blockDim.x / 32;
     const Stand stand{static_cast<float>(start + token), places == nullptr ? nullptr : places + 3 * token};
     for (int head = blockIdx.y * warps + threadIdx.x / 32; head < heads; head += gridDim.y * warps) {
         const float* in = from + static_cast<size_t>(token) * from_heads * from_stride + head * from_stride +
                           from_offset;
-        const size_t width = sizeof(Out) == 1 ? head_bytes(head_dim) : head_dim;
-        const HeadOut<Out> out{to + (static_cast<size_t>(first_row + token) * heads + head) * width};
-        prepare_head([&](int d) { return in[d]; }, out, weight, head_dim, rope_dim, base, stand, eps);
+        const HeadOut<Out> out{to + (static_cast<size_t>(first_row + token) * heads + head) * to_stride};
+        prepare_head([&](int d) { return in[d]; }, out, weight, head_dim, rope_dim, adjacent != 0, base, stand, eps);
     }
 }
 
 extern "C" __global__ void prepare_heads(const float* __restrict__ from, int from_stride, int from_offset,
                                          int from_heads, const float* __restrict__ weight, __half* __restrict__ to,
-                                         int heads, int head_dim, int rope_dim, float base, int first_row, int start,
-                                         const unsigned* __restrict__ places, float eps) {
-    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, heads, head_dim, rope_dim, base,
-                       first_row, start, places, eps);
+                                         int to_stride, int heads, int head_dim, int rope_dim, int adjacent,
+                                         float base, int first_row, int start, const unsigned* __restrict__ places,
+                                         float eps) {
+    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, to_stride, heads, head_dim, rope_dim,
+                       adjacent, base, first_row, start, places, eps);
 }
 
 extern "C" __global__ void prepare_heads_f32(const float* __restrict__ from, int from_stride, int from_offset,
                                              int from_heads, const float* __restrict__ weight, float* __restrict__ to,
-                                             int heads, int head_dim, int rope_dim, float base, int first_row,
-                                             int start, const unsigned* __restrict__ places, float eps) {
-    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, heads, head_dim, rope_dim, base,
-                       first_row, start, places, eps);
+                                             int to_stride, int heads, int head_dim, int rope_dim, int adjacent,
+                                             float base, int first_row, int start,
+                                             const unsigned* __restrict__ places, float eps) {
+    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, to_stride, heads, head_dim, rope_dim,
+                       adjacent, base, first_row, start, places, eps);
 }
 
 extern "C" __global__ void prepare_heads_bytes(const float* __restrict__ from, int from_stride, int from_offset,
                                                int from_heads, const float* __restrict__ weight,
-                                               uint8_t* __restrict__ to, int heads, int head_dim, int rope_dim,
-                                               float base, int first_row, int start,
+                                               uint8_t* __restrict__ to, int to_stride, int heads, int head_dim,
+                                               int rope_dim, int adjacent, float base, int first_row, int start,
                                                const unsigned* __restrict__ places, float eps) {
-    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, heads, head_dim, rope_dim, base,
-                       first_row, start, places, eps);
+    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, to_stride, heads, head_dim, rope_dim,
+                       adjacent, base, first_row, start, places, eps);
 }
 
 // Block (block of keys), a warp: the pooled index key of block `first + blockIdx.x` into its row of `out`: the mean of
@@ -154,7 +157,8 @@ extern "C" __global__ void prepare_heads_bytes(const float* __restrict__ from, i
 // TODO: load a value's rows at once, here and in prepare_head: 3.7 us less a layer at 4 tokens on an A40.
 extern "C" __global__ void pool_blocks(const __half* __restrict__ raw, const float* __restrict__ weight,
                                        float* __restrict__ out, int head_dim, int ratio, int first, int rope_dim,
-                                       float base, int start, const unsigned* __restrict__ places, float eps) {
+                                       int adjacent, float base, int start, const unsigned* __restrict__ places,
+                                       float eps) {
     const int block = first + blockIdx.x;
     const Stand stand{static_cast<float>(start + static_cast<int>(blockIdx.x) * ratio),
                       places == nullptr ? nullptr : places + 3 * blockIdx.x};
@@ -167,8 +171,8 @@ extern "C" __global__ void pool_blocks(const __half* __restrict__ raw, const flo
         }
         return sum * share;
     };
-    prepare_head(mean, HeadOut<float>{out + static_cast<size_t>(block) * head_dim}, weight, head_dim, rope_dim, base,
-                 stand, eps);
+    prepare_head(mean, HeadOut<float>{out + static_cast<size_t>(block) * head_dim}, weight, head_dim, rope_dim,
+                 adjacent != 0, base, stand, eps);
 }
 
 // The width of the heads attend_groups takes, and a block's keys a tile, warps and queries: 16 rows of the products a

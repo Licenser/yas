@@ -6,7 +6,7 @@ mod tests;
 
 use crate::attention::at::Standing;
 use crate::attention::kept::KeyValues;
-use crate::attention::{self, AttentionKernels, HeadsIn, Mask, Picks, Prepare};
+use crate::attention::{self, AttentionKernels, HeadsIn, HeadsOut, Mask, Pairs, Picks, Prepare};
 use crate::delta::{
     Delta, DeltaRules, DeltaState, DeltaSteps, DeltaWeights, OutputGate, Projected,
 };
@@ -1695,6 +1695,7 @@ impl<'a> Model<'a> {
             norm,
             rope_dim,
             rope_base: a.rope_base,
+            pairs: Pairs::Halves,
             at: span.tokens.at(),
             eps: self.config.norm_eps,
         };
@@ -2139,6 +2140,7 @@ impl<'a> Model<'a> {
             norm,
             rope_dim,
             rope_base: a.rope_base,
+            pairs: Pairs::Halves,
             at: span.tokens.at(),
             eps: self.config.norm_eps,
         };
@@ -2156,7 +2158,7 @@ impl<'a> Model<'a> {
                 paired,
                 prepare(Some(q_norm), a.rope_dim),
                 &mut queries,
-                hd,
+                HeadsOut::packed(hd),
                 0,
                 tokens,
             )
@@ -2266,13 +2268,15 @@ impl<'a> Model<'a> {
             norm,
             rope_dim,
             rope_base: a.rope_base,
+            pairs: Pairs::Halves,
             at: span.tokens.at(),
             eps: self.config.norm_eps,
         };
         let (one, unturned) = (HeadsIn::packed(1, dim), prepare(None, 0));
         let mut joined = index_keys.joined(gpu, Position::after(start), tokens)?;
         let (to, at) = joined.pass();
-        k.prepare_heads(new, one, unturned, to, dim, at / dim, tokens)?;
+        let out = HeadsOut::packed(dim);
+        k.prepare_heads(new, one, unturned, to, out, at / dim, tokens)?;
         let pooled = Prepare {
             at: span.blocks.at(),
             ..prepare(Some(&indexer.k_norm), a.rope_dim)
@@ -2296,6 +2300,7 @@ impl<'a> Model<'a> {
             norm: Some(&indexer.q_norm),
             rope_dim: self.config.attention.rope_dim,
             rope_base: self.config.attention.rope_base,
+            pairs: Pairs::Halves,
             at: span.tokens.at(),
             eps: self.config.norm_eps,
         };
@@ -2307,7 +2312,7 @@ impl<'a> Model<'a> {
             heads,
             turned,
             &mut queries,
-            i.head_dim,
+            HeadsOut::packed(i.head_dim),
             0,
             tokens,
         )?;

@@ -23,7 +23,7 @@ use std::ffi::CStr;
 pub(crate) const GROUP_DIM: usize = 256;
 
 /// The widest head `prepare_heads` takes.
-pub(crate) const MOST_HEAD: usize = 256;
+pub(crate) const MOST_HEAD: usize = 512;
 
 /// The heads of a token that a block of `prepare_heads` takes, a warp each.
 const PREPARED: usize = 4;
@@ -337,6 +337,35 @@ impl<'a> Stored<'a> {
     }
 }
 
+/// Which of a head's turned values turn together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pairs {
+    /// One of the first half with that of the second.
+    Halves,
+    /// Neighbours.
+    Adjacent,
+}
+
+/// Where prepared heads of `dim` values go: each `stride` values after the last, from `offset` on.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadsOut {
+    pub dim: usize,
+    pub stride: usize,
+    pub offset: usize,
+}
+
+impl HeadsOut {
+    /// Heads back to back.
+    #[must_use]
+    pub const fn packed(dim: usize) -> Self {
+        Self {
+            dim,
+            stride: dim,
+            offset: 0,
+        }
+    }
+}
+
 /// How heads are prepared for attention: normed by a weight, and their leading dimensions turned
 /// by position.
 #[derive(Clone, Copy, Debug)]
@@ -344,6 +373,7 @@ pub struct Prepare<'w> {
     pub norm: Option<&'w Slice<f32>>,
     pub rope_dim: usize,
     pub rope_base: f32,
+    pub pairs: Pairs,
     /// Where the tokens stand.
     pub at: At<'w>,
     pub eps: f32,
@@ -407,8 +437,8 @@ impl<'g> AttentionKernels<'g> {
         })
     }
 
-    /// Copies `tokens` tokens' heads, `head_dim` wide and as `from` lays them out, as f16 into `to`
-    /// from row `first_row` on, `heads` a row, prepared as `prepare` says.
+    /// Copies `tokens` tokens' heads, as `layout` finds them in `from`, as f16 into `to` as `out` lays them out, from
+    /// row `first_row` on, as many a row as a token has, prepared as `prepare` says.
     ///
     /// # Errors
     ///
@@ -416,7 +446,7 @@ impl<'g> AttentionKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `to` holds too few rows, or heads are not whole warps of at most 256 values.
+    /// When `to` holds too few rows, or heads are not whole warps of at most [`MOST_HEAD`] values.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_heads(
         &self,
@@ -424,13 +454,19 @@ impl<'g> AttentionKernels<'g> {
         layout: HeadsIn,
         prepare: Prepare,
         to: &mut Slice<f16>,
-        head_dim: usize,
+        out: HeadsOut,
         first_row: usize,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let function = &self.functions.prepare_heads;
-        let rows = [head_dim, first_row, tokens];
-        self.prepare_into(function, from, layout, prepare, (to, head_dim), rows)
+        self.prepare_into(
+            function,
+            from,
+            layout,
+            prepare,
+            (to, out),
+            [first_row, tokens],
+        )
     }
 
     /// [`Self::prepare_heads`] in 8 bits, as [`bytes`] lays heads out.
@@ -441,7 +477,7 @@ impl<'g> AttentionKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `to` holds too few rows, or heads are not whole warps of at most 256 values.
+    /// When `to` holds too few rows, or heads are not whole warps of at most [`MOST_HEAD`] values.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_heads_bytes(
         &self,
@@ -454,9 +490,19 @@ impl<'g> AttentionKernels<'g> {
         tokens: usize,
     ) -> Result<(), GpuError> {
         let function = &self.functions.prepare_heads_bytes;
-        let rows = [head_dim, first_row, tokens];
-        let to = (to, bytes::head_bytes(head_dim));
-        self.prepare_into(function, from, layout, prepare, to, rows)
+        let out = HeadsOut {
+            dim: head_dim,
+            stride: bytes::head_bytes(head_dim),
+            offset: 0,
+        };
+        self.prepare_into(
+            function,
+            from,
+            layout,
+            prepare,
+            (to, out),
+            [first_row, tokens],
+        )
     }
 
     /// [`Self::prepare_heads`] into f32.
@@ -467,7 +513,7 @@ impl<'g> AttentionKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `to` holds too few rows, or heads are not whole warps of at most 256 values.
+    /// When `to` holds too few rows, or heads are not whole warps of at most [`MOST_HEAD`] values.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_heads_f32(
         &self,
@@ -475,50 +521,60 @@ impl<'g> AttentionKernels<'g> {
         layout: HeadsIn,
         prepare: Prepare,
         to: &mut Slice<f32>,
-        head_dim: usize,
+        out: HeadsOut,
         first_row: usize,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let function = &self.functions.prepare_heads_f32;
-        let rows = [head_dim, first_row, tokens];
-        self.prepare_into(function, from, layout, prepare, (to, head_dim), rows)
+        self.prepare_into(
+            function,
+            from,
+            layout,
+            prepare,
+            (to, out),
+            [first_row, tokens],
+        )
     }
 
-    /// Launches `function`, a kernel of `prepare_heads_into`, with `[head_dim, first_row, tokens]`,
-    /// into a buffer in which a head takes `width` elements.
+    /// Launches `function`, a kernel of `prepare_heads_into`, for `tokens` tokens into `to` from row `first_row` on.
     fn prepare_into<T: DeviceRepr>(
         &self,
         function: &Function,
         from: &Slice<f32>,
         layout: HeadsIn,
         prepare: Prepare,
-        (to, width): (&mut Slice<T>, usize),
-        [head_dim, first_row, tokens]: [usize; 3],
+        (to, out): (&mut Slice<T>, HeadsOut),
+        [first_row, tokens]: [usize; 2],
     ) -> Result<(), GpuError> {
         assert!(
-            head_dim.is_multiple_of(32) && head_dim <= MOST_HEAD,
+            out.dim.is_multiple_of(32) && out.dim <= MOST_HEAD,
             "whole warps"
         );
         let heads = layout.heads;
+        let mut to = to.slice_mut(out.offset..);
         assert!(
-            to.len() >= (first_row + tokens) * heads * width,
+            to.len() + out.stride >= (first_row + tokens) * heads * out.stride + out.dim,
             "rows for the tokens"
         );
         let [
             stride,
             offset,
             from_heads,
+            to_stride,
             heads,
             head_dim,
             rope_dim,
+            adjacent,
             first_row,
         ] = [
             layout.stride,
             layout.offset,
             layout.heads,
+            out.stride,
             heads,
-            head_dim,
+            out.dim,
             prepare.rope_dim,
+            usize::from(prepare.pairs == Pairs::Adjacent),
             first_row,
         ]
         .map(int);
@@ -528,10 +584,12 @@ impl<'g> AttentionKernels<'g> {
         // A null weight leaves the heads unnormed.
         or_null(&mut launch, prepare.norm);
         launch
-            .arg(to)
+            .arg(&mut to)
+            .arg(&to_stride)
             .arg(&heads)
             .arg(&head_dim)
             .arg(&rope_dim)
+            .arg(&adjacent)
             .arg(&prepare.rope_base)
             .arg(&first_row)
             .arg(&start);
@@ -581,13 +639,15 @@ impl<'g> AttentionKernels<'g> {
         }
         let [head_dim, ratio, first, rope_dim] =
             [head_dim, ratio, first, prepare.rope_dim].map(int);
+        let adjacent = int(usize::from(prepare.pairs == Pairs::Adjacent));
         let (start, places) = prepare.at.arguments(count);
         let mut launch = self.gpu.launcher(&self.functions.pool_blocks);
         launch.arg(raw);
         // A null weight leaves the keys unnormed.
         or_null(&mut launch, prepare.norm);
         launch.arg(blocks).arg(&head_dim).arg(&ratio).arg(&first);
-        launch.arg(&rope_dim).arg(&prepare.rope_base).arg(&start);
+        launch.arg(&rope_dim).arg(&adjacent).arg(&prepare.rope_base);
+        launch.arg(&start);
         or_null(&mut launch, places);
         launch.arg(&prepare.eps);
         let config = LaunchConfig {

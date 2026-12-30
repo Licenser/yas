@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{AttentionKernels, HeadsIn, Prepare, Stored, bytes, fours};
+use super::{AttentionKernels, HeadsIn, HeadsOut, Prepare, Stored, bytes, fours};
 use crate::gpu::{Bytes, GpuError, Slice};
 use crate::sequence::{Part, Walk};
 use clap::ValueEnum;
@@ -166,7 +166,8 @@ impl AttentionKernels<'_> {
             Rows::Halves([keys, values]) => {
                 let write = |(from, how), to: &mut Part<f16>| {
                     let to = to.on_gpu_mut();
-                    self.prepare_heads(from, layout, how, to, dim, start, tokens)
+                    let out = HeadsOut::packed(dim);
+                    self.prepare_heads(from, layout, how, to, out, start, tokens)
                 };
                 (self.gpu).beside(|| write(new_keys, keys), || write(new_values, values))?;
             }

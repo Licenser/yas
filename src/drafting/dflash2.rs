@@ -11,7 +11,7 @@ mod tests;
 
 pub use load::{LoadError, Settings};
 
-use crate::attention::{AttentionKernels, Heads, HeadsIn, Picks, Prepare, Stored};
+use crate::attention::{AttentionKernels, Heads, HeadsIn, HeadsOut, Picks, Prepare, Stored};
 use crate::experts::Expert;
 use crate::gpu::{Buffer, Forms, Gpu, GpuError, Slice};
 use crate::products::of_each;
@@ -241,7 +241,7 @@ impl Dflash2<'_> {
                     layout,
                     prepare,
                     to,
-                    s.head_dim,
+                    HeadsOut::packed(s.head_dim),
                     slot,
                     run.len(),
                 )?;
@@ -312,7 +312,15 @@ impl Dflash2<'_> {
         let mut queries = unsafe { gpu.unwritten::<f16>(q.len() + s.head_dim) }?;
         let layout = HeadsIn::packed(s.heads, s.head_dim);
         let prepare = s.prepare(Some(&layer.head_norms[0]), end);
-        (self.attention).prepare_heads(q, layout, prepare, &mut queries, s.head_dim, 0, tokens)?;
+        (self.attention).prepare_heads(
+            q,
+            layout,
+            prepare,
+            &mut queries,
+            HeadsOut::packed(s.head_dim),
+            0,
+            tokens,
+        )?;
         gpu.copy_into(&pads.zeros.slice(..), &mut queries.slice_mut(q.len()..))?;
         let queries = (self.rows).gather_rows(&queries, &pads.queries.slice(..), s.head_dim)?;
         let heads = Heads {

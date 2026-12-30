@@ -1,13 +1,15 @@
-use super::at::Standing;
+use super::at::{At, Standing};
 use super::{
-    AttentionKernels, GROUP_KEYS, Gates, Heads, HeadsIn, MASK_BLOCK, Mask, Picks, Prepare, Split,
-    Stored, bytes,
+    AttentionKernels, GROUP_KEYS, Gates, Heads, HeadsIn, HeadsOut, MASK_BLOCK, Mask, Pairs, Picks,
+    Prepare, Split, Stored, bytes,
 };
+use crate::deepseek41::rope::Rope;
 use crate::fixture::{assert_close, halves, norm, rounded, sigmoid, values};
 use crate::gpu::{Buffer, Each, Forms, Gpu};
 use crate::lookup::given::Places;
 use crate::products::Written;
 use crate::quant::Rounding;
+use crate::tokens::Position;
 use half::f16;
 use std::sync::LazyLock;
 
@@ -26,20 +28,30 @@ static HELD: LazyLock<Each<AttentionKernels<'static>>> = LazyLock::new(|| {
     })
 });
 
-/// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart
-/// with the angles of `base`, every third pair by the same one of `place`.
-fn prepared(head: &[f32], weight: &[f32], rope_dim: usize, base: f32, place: [u32; 3]) -> Vec<f32> {
+/// The host's query or key head: normed, then `pairs` of its first `rope_dim` values turned with the angles
+/// of `base`, every third pair by the same one of `place`.
+fn prepared(
+    head: &[f32],
+    weight: &[f32],
+    (rope_dim, pairs): (usize, Pairs),
+    base: f32,
+    place: [u32; 3],
+) -> Vec<f32> {
     let mut out = norm(head, weight, 1e-6);
     let half = rope_dim / 2;
     for i in 0..half {
+        let [one, other] = match pairs {
+            Pairs::Halves => [i, i + half],
+            Pairs::Adjacent => [2 * i, 2 * i + 1],
+        };
         #[allow(clippy::cast_precision_loss)]
         let theta =
             f64::from(place[i % 3]) * f64::from(base).powf(-2.0 * i as f64 / rope_dim as f64);
         let (sin, cos) = theta.sin_cos();
-        let (a, b) = (f64::from(out[i]), f64::from(out[i + half]));
+        let (a, b) = (f64::from(out[one]), f64::from(out[other]));
         #[allow(clippy::cast_possible_truncation)]
         let turned = [(a * cos - b * sin) as f32, (a * sin + b * cos) as f32];
-        [out[i], out[i + half]] = turned;
+        [out[one], out[other]] = turned;
     }
     out
 }
@@ -65,14 +77,17 @@ fn of_bytes(stored: &[u8], dim: usize) -> Vec<f32> {
 }
 
 /// Heads taken from a strided layout are normed and turned by their positions into their rows: pairs
-/// whose values two lanes write or one, more heads than a block takes, and heads kept as they are.
+/// whose values two lanes write or one, neighbours, more heads than a block takes, and heads kept as they are.
 #[test]
 fn heads_are_normed_and_turned_into_their_rows() {
     for kernels in KERNELS.each() {
         for places in [Places::Line(7), pictured()] {
-            heads_are_prepared(kernels, 4, 64, 16, &places);
-            heads_are_prepared(kernels, 5, 128, 64, &places);
-            heads_are_prepared(kernels, 16, 256, 0, &places);
+            for pairs in [Pairs::Halves, Pairs::Adjacent] {
+                heads_are_prepared(kernels, 4, 64, (16, pairs), &places);
+                heads_are_prepared(kernels, 5, 128, (64, pairs), &places);
+                heads_are_prepared(kernels, 3, 64, (64, pairs), &places);
+            }
+            heads_are_prepared(kernels, 16, 256, (0, Pairs::Halves), &places);
         }
     }
 }
@@ -91,13 +106,13 @@ fn place(places: &Places, n: usize, apart: usize) -> [u32; 3] {
     }
 }
 
-/// `heads` heads a token of `dim` values, normed and `rope_dim` of them turned by `places`, or neither where
-/// that is none, against the host's.
+/// `heads` heads a token of `dim` values, normed and `pairs` of `rope_dim` of them turned by `places`, or neither
+/// where that is none, against the host's.
 fn heads_are_prepared(
     kernels: &'static AttentionKernels<'static>,
     heads: usize,
     dim: usize,
-    rope_dim: usize,
+    (rope_dim, pairs): (usize, Pairs),
     places: &Places,
 ) {
     let gpu = kernels.gpu;
@@ -111,7 +126,7 @@ fn heads_are_prepared(
             let head = &from[(t * heads + h) * 2 * dim..][..dim];
             let row = match rope_dim {
                 0 => head.to_vec(),
-                _ => prepared(head, &weight, rope_dim, 1e4, place(places, t, 1)),
+                _ => prepared(head, &weight, (rope_dim, pairs), 1e4, place(places, t, 1)),
             };
             want[((first_row + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
         }
@@ -122,6 +137,7 @@ fn heads_are_prepared(
         norm: (rope_dim > 0).then_some(&weight_on),
         rope_dim,
         rope_base: 1e4,
+        pairs,
         at: standing.at(),
         eps: 1e-6,
     };
@@ -136,7 +152,7 @@ fn heads_are_prepared(
             layout,
             prepare,
             &mut got,
-            dim,
+            HeadsOut::packed(dim),
             first_row,
             tokens,
         )
@@ -152,7 +168,7 @@ fn heads_are_prepared(
             layout,
             prepare,
             &mut got,
-            dim,
+            HeadsOut::packed(dim),
             first_row,
             tokens,
         )
@@ -187,12 +203,67 @@ fn heads_are_prepared(
     }
 }
 
+/// A key of two parts, one normed and one turned, lies in one row: each part goes to its place and leaves the
+/// other's as it is.
+#[test]
+fn parts_of_a_head_go_into_one_row() {
+    let (plain, turned, tokens) = (512, 64, 3);
+    let whole = plain + turned;
+    let from = values(8, tokens * whole, 2.0);
+    let weight = values(9, plain, 1.5);
+    let rows = from.chunks(whole).zip(7..);
+    let want = rows.flat_map(|(row, position)| {
+        let mut out = norm(&row[..plain], &weight, 1e-6);
+        let mut last = row[plain..].to_vec();
+        let rope = Rope::new(turned, 8e6, None);
+        rope.at(Position(position)).apply(&mut last);
+        out.extend(last);
+        out
+    });
+    let want: Vec<f32> = want.collect();
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let (from, weight) = (gpu.upload(&from).unwrap(), gpu.upload(&weight).unwrap());
+        let mut got = gpu.upload(&vec![f16::ZERO; want.len()]).unwrap();
+        let parts = [(0, plain, Some(&*weight), 0), (plain, turned, None, turned)];
+        for (offset, dim, norm, rope_dim) in parts {
+            let prepare = Prepare {
+                norm,
+                rope_dim,
+                rope_base: 8e6,
+                pairs: Pairs::Adjacent,
+                at: At::Line(7),
+                eps: 1e-6,
+            };
+            let layout = HeadsIn {
+                stride: whole,
+                offset,
+                heads: 1,
+            };
+            let out = HeadsOut {
+                dim,
+                stride: whole,
+                offset,
+            };
+            let prepared = kernels.prepare_heads(&from, layout, prepare, &mut got, out, 0, tokens);
+            prepared.unwrap();
+        }
+        let got = gpu.download(&got).unwrap();
+        let got: Vec<f32> = got.iter().map(|v| v.to_f32()).collect();
+        assert_close(&got, &rounded(&want), 2e-3, "a key of two parts");
+    }
+}
+
 /// The pooled key of each block a pass completes: the mean of its rows' index keys, normed and
 /// turned by where the block's first token stands.
 #[test]
 fn blocks_pool_their_rows_normed_and_turned() {
-    let both = [Places::Line(7), pictured()];
-    for (kernels, places) in KERNELS
+    let both = [
+        (Places::Line(7), Pairs::Halves),
+        (pictured(), Pairs::Halves),
+        (Places::Line(7), Pairs::Adjacent),
+    ];
+    for (kernels, (places, pairs)) in KERNELS
         .each()
         .flat_map(|k| both.iter().map(move |p| (k, p)))
     {
@@ -216,7 +287,7 @@ fn blocks_pool_their_rows_normed_and_turned() {
                 *m = share;
             }
             let stands = place(places, b - first, ratio);
-            let key = prepared(&mean, &weight, rope_dim, 1e4, stands);
+            let key = prepared(&mean, &weight, (rope_dim, *pairs), 1e4, stands);
             want[b * dim..][..dim].copy_from_slice(&key);
         }
         let weight_on = gpu.upload(&weight).unwrap();
@@ -224,6 +295,7 @@ fn blocks_pool_their_rows_normed_and_turned() {
             norm: Some(&weight_on),
             rope_dim,
             rope_base: 1e4,
+            pairs: *pairs,
             at: standing.at(),
             eps: 1e-6,
         };

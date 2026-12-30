@@ -6,7 +6,7 @@ use super::config::Config;
 use super::moe::FEW;
 use crate::attention::at::At;
 use crate::attention::kept::KeyValues;
-use crate::attention::{AttentionKernels, HeadsIn, Picks, Prepare};
+use crate::attention::{AttentionKernels, HeadsIn, HeadsOut, Pairs, Picks, Prepare};
 use crate::gpu::{Beside, Buffer, Forms, Gpu, GpuError, Slice, Tokens};
 use crate::index::{Best, Exact, IndexHeads, IndexKernels, Seen};
 use crate::products::{self, Written};
@@ -94,6 +94,7 @@ const fn plain(config: &Config) -> Prepare<'static> {
         norm: None,
         rope_dim: 0,
         rope_base: 1.0,
+        pairs: Pairs::Halves,
         at: At::Line(0),
         eps: config.norm_eps,
     }
@@ -194,12 +195,15 @@ impl<'a> Attention<'a> {
         let plain = plain(config);
         // SAFETY: preparing writes every head of every token.
         let mut queries = unsafe { gpu.unwritten::<f16>(q.len()) }?;
-        let (dim, packed) = (heads.dim, HeadsIn::packed(heads.queries, heads.dim));
+        let (out, packed) = (
+            HeadsOut::packed(heads.dim),
+            HeadsIn::packed(heads.queries, heads.dim),
+        );
         let indexed = &mut rows.index;
         let lists =
             gpu.fork(|| (self.indexer).lists(kernels, config, asking, &index, indexed, start))?;
         let turned =
-            gpu.fork(|| k.prepare_heads(&q, packed, plain, &mut queries, dim, 0, tokens))?;
+            gpu.fork(|| k.prepare_heads(&q, packed, plain, &mut queries, out, 0, tokens))?;
         let new = [(&*key, plain), (&*value, plain)];
         k.keep(new, &mut rows.kept, start, tokens)?;
         turned.join()?;

@@ -2,9 +2,8 @@
 
 use super::selector::Selector;
 use super::{Convolution, Dflash2, Kept, Layer, PAIR};
-use crate::attention::AttentionKernels;
-use crate::attention::Prepare;
 use crate::attention::at::At;
+use crate::attention::{AttentionKernels, Pairs, Prepare};
 use crate::experts::Expert;
 use crate::experts::activation::Activation;
 use crate::experts::matrices::Matrices;
@@ -162,6 +161,7 @@ impl Settings {
             norm,
             rope_dim: self.head_dim,
             rope_base: self.rope_base,
+            pairs: Pairs::Halves,
             at: At::Line(first),
             eps: self.eps,
         }
