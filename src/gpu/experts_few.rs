@@ -106,7 +106,7 @@ impl Launch {
 
 /// How the products of a prompt's experts go where that is not as the backend says for each type.
 #[derive(Clone, Copy, Debug, Default)]
-struct FewWays {
+pub(super) struct FewWays {
     /// Which matrices take blocks of a few tokens.
     takes: Option<Way>,
     /// What those blocks are.
@@ -193,17 +193,17 @@ fn shared_bytes<K>(
 }
 
 impl Gpu {
-    /// Runs `launch`, the products of `matrices`, all of one shape, with their `spans` of tokens for `sums`, by the way
-    /// that those of few tokens go, none where that is the backend's own for each type, and in the pieces of that way.
+    /// Runs `launch`, the products of `matrices`, all of one shape, with their `spans` of tokens for `sums`, in the
+    /// ways that are soonest for those of few tokens and in the pieces of these.
     pub(super) fn for_few_tokens<'m, T>(
         &self,
         sums: Sums,
         matrices: &[&'m GpuMatrix],
         spans: &[(usize, usize)],
-        launch: impl FnOnce(Option<Way>, (&[&'m GpuMatrix], &[(usize, usize)])) -> Result<T, GpuError>,
+        launch: impl FnOnce(FewWays, (&[&'m GpuMatrix], &[(usize, usize)])) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
         let Some(largest) = matrices.iter().max_by_key(|matrix| matrix.at.len()) else {
-            return launch(None, (matrices, spans));
+            return launch(FewWays::default(), (matrices, spans));
         };
         let choice = Choice::PromptExperts {
             kind: Kind::Rows(largest.row_type()),
@@ -234,13 +234,13 @@ impl Gpu {
             }),
         };
         self.choose(choice, tokens, begun, runs, |way| {
-            let named = (way != begun).then_some(way);
+            let takes = (way != begun).then_some(way);
             match piece_tokens(way) {
                 Some(most) => {
                     let (matrices, spans) = in_pieces(matrices, spans, most);
-                    launch(named, (&matrices, &spans))
+                    self.in_soonest_blocks(sums, takes, (&matrices, &spans), launch)
                 }
-                None => launch(named, (matrices, spans)),
+                None => self.in_soonest_blocks(sums, takes, (matrices, spans), launch),
             }
         })
     }
@@ -331,55 +331,50 @@ impl Gpu {
             && shared_bytes(blocks, (sums, matrix.row_type(), matrix.cols()), tokens) <= room
     }
 
-    /// Multiplies those of `matrices`, all of one shape, that few tokens read, as many as [`Gpu::few_of`]
-    /// takes in `way`, as [`Gpu::spread_few`] does, in the blocks that go soonest, and gives the other matrices with
-    /// their spans.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub(super) fn multiply_experts_few<'m, 'x, T: DeviceRepr + 'x>(
+    /// Runs `launch`, the products of `all`, with those of few tokens in the blocks that are soonest for all together.
+    fn in_soonest_blocks<'m, T>(
         &self,
         sums: Sums,
-        way: Option<Way>,
+        takes: Option<Way>,
         all: (&[&'m GpuMatrix], &[(usize, usize)]),
-        x: &impl Fn(WeightType) -> &'x Slice<T>,
-        listed: Option<&[u32]>,
-        out: &mut Slice<f32>,
-    ) -> Result<Spans<'m>, GpuError> {
+        launch: impl FnOnce(FewWays, (&[&'m GpuMatrix], &[(usize, usize)])) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
         let (matrices, spans) = all;
-        let ways = |blocks| FewWays { takes: way, blocks };
+        let ways = |blocks| FewWays { takes, blocks };
         let mut few = matrices.iter().zip(spans);
-        let takes =
-            few.any(|(matrix, span)| self.few_of(sums, matrix, span.1, ways(None)).is_some());
+        let any = few.any(|(matrix, span)| self.few_of(sums, matrix, span.1, ways(None)).is_some());
         let largest = matrices.iter().max_by_key(|matrix| matrix.at.len());
-        let largest = largest.filter(|_| takes);
+        let largest = largest.filter(|_| any);
         let blocks =
             largest.and_then(|largest| Some((largest, self.blocks_of_few(sums, largest)?.1)));
         let Some((largest, blocks)) = blocks else {
-            return self.multiply_in_blocks(sums, ways(None), all, x, listed, out);
+            return launch(ways(None), all);
         };
         let choice = Choice::PromptBlocks {
             kind: Kind::Rows(largest.row_type()),
             rows: largest.rows.unsigned_abs(),
             columns: largest.cols.unsigned_abs(),
             halves: matches!(sums, Sums::Halves),
-            experts: way,
+            experts: takes,
         };
-        // TODO: time the experts without room in these with them: Q5_0, 512 x 2048, 256 tokens, 197 us for 187 (A40).
         let begun = Way::of_block(blocks.warps, blocks.at_a_time());
         let runs = |way: Way| {
             let named = way.block().and_then(|(warps, at)| blocks.of(warps, at));
             named.is_some_and(|blocks| self.has_room(&blocks, (sums, largest), 1))
         };
         self.choose(choice, rows_of(spans), begun, runs, |way| {
-            let named = (way != begun).then_some(way);
-            self.multiply_in_blocks(sums, ways(named), all, x, listed, out)
+            launch(ways((way != begun).then_some(way)), all)
         })
     }
 
-    /// [`Gpu::multiply_experts_few`] in `ways`, a launch for each kernel and count of warps.
-    fn multiply_in_blocks<'m, 'x, T: DeviceRepr + 'x>(
+    /// Multiplies those of `matrices`, all of one shape, that few tokens read, as many as [`Gpu::few_of`] takes in
+    /// `ways`, as [`Gpu::spread_few`] does, a launch for each kernel and count of warps, and gives the other matrices
+    /// with their spans.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(super) fn multiply_in_blocks<'m, 'x, T: DeviceRepr + 'x>(
         &self,
         sums: Sums,
         ways: FewWays,

@@ -2488,9 +2488,8 @@ impl Gpu {
         );
         let rows = |kind: WeightType| -> &Slice<u8> { rounded.get(kind.rounding()) };
         let sums = Sums::Grouped;
-        self.for_few_tokens(sums, matrices, spans, |way, all| {
-            let (matrices, spans) =
-                self.multiply_experts_few(sums, way, all, &rows, listed, out)?;
+        self.for_few_tokens(sums, matrices, spans, |ways, all| {
+            let (matrices, spans) = self.multiply_in_blocks(sums, ways, all, &rows, listed, out)?;
             // A tile takes as long for one token as for a whole tile of them.
             let (matrices, spans) =
                 self.spread_few(sums, (&matrices, &spans), &rows, listed, out)?;
@@ -3948,9 +3947,9 @@ impl Gpu {
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let sums = Sums::Halves;
-        self.for_few_tokens(sums, matrices, spans, |way, all| {
+        self.for_few_tokens(sums, matrices, spans, |ways, all| {
             let (matrices, spans) =
-                self.multiply_experts_few(sums, way, all, &|_| x, listed, out)?;
+                self.multiply_in_blocks(sums, ways, all, &|_| x, listed, out)?;
             let (matrices, spans) =
                 self.spread_few(sums, (&matrices, &spans), &|_| x, listed, out)?;
             let out = ProductsTo::Floats(out);
