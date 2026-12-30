@@ -779,6 +779,7 @@ impl<'g> StqKernels<'g> {
         let tokens = picks.ids.len().div_ceil(picks.per_row);
         assert!(x.len() >= tokens * cols, "a row for each pick");
         let parts = parts.unwrap_or_else(|| self.parts(count * rows / ROWS, cols));
+        // TODO: decode a matrix once for all tokens that pick it, as `stq_few` does; each pick decodes its own.
         let few = by_piece(count, rows, parts);
         let [by_input, by_output] = [cols, rows].map(|width| by_row(count, width));
         let reads = || PickedReads {
