@@ -331,6 +331,20 @@ proptest! {
         prop_assert_eq!(read, value);
     }
 
+    /// With `ensure_ascii`, `tojson` writes printable ASCII that reads back as the value; without it, what it writes by default.
+    #[test]
+    fn tojson_escapes_what_is_beyond_ascii_only_when_asked(value in json()) {
+        let write = |ensure_ascii: Option<bool>| {
+            let kwargs = Kwargs::from_iter(ensure_ascii.map(|on| ("ensure_ascii", Value::from(on))));
+            tojson(&Value::from(Serde(&value)), kwargs).unwrap().to_string()
+        };
+        let escaped = write(Some(true));
+        prop_assert!(escaped.bytes().all(|byte| (b' '..=b'~').contains(&byte)), "{:?}", escaped);
+        let read: serde_json::Value = serde_json::from_str(&escaped).unwrap();
+        prop_assert_eq!(read, value.clone());
+        prop_assert_eq!(write(Some(false)), write(None));
+    }
+
     /// The text of a message reaches the prompt as written, never escaped.
     #[test]
     fn message_text_reaches_the_prompt_verbatim(text in any::<String>(), thinking in thinking()) {

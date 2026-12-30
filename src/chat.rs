@@ -211,29 +211,48 @@ fn with_generation_as_if(source: String) -> String {
     out
 }
 
-/// Python's `json.dumps(value, ensure_ascii=False, indent=indent)`, transformers' `tojson`.
+/// Python's `json.dumps(value, ensure_ascii=ensure_ascii, indent=indent)`, `ensure_ascii` false by default: transformers' `tojson`.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "minijinja passes keyword arguments by value"
 )]
 fn tojson(value: &Value, kwargs: Kwargs) -> Result<Value, Error> {
     let indent: Option<usize> = kwargs.get("indent")?;
+    let ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
     kwargs.assert_all_used()?;
-    match indent {
+    let json = match indent {
         Some(width) => written(value, PrettyFormatter::with_indent(&vec![b' '; width])),
         None => written(value, PythonFormatter),
+    }?;
+    Ok(Value::from(if ensure_ascii == Some(true) {
+        in_ascii(&json)
+    } else {
+        json
+    }))
+}
+
+/// `json` with each character past `~` , which only its strings have, as UTF-16 escapes.
+fn in_ascii(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for char in json.chars() {
+        if char > '~' {
+            let mut units = [0; 2];
+            let units = char.encode_utf16(&mut units).iter();
+            out.extend(units.map(|unit| format!("\\u{unit:04x}")));
+        } else {
+            out.push(char);
+        }
     }
+    out
 }
 
 /// `value` as JSON text in `formatter`'s layout.
-fn written(value: &Value, formatter: impl Formatter) -> Result<Value, Error> {
+fn written(value: &Value, formatter: impl Formatter) -> Result<String, Error> {
     let failed =
         |e: &dyn std::fmt::Display| Error::new(ErrorKind::BadSerialization, format!("tojson: {e}"));
     let mut json = Serializer::with_formatter(Vec::new(), formatter);
     value.serialize(&mut json).map_err(|e| failed(&e))?;
-    String::from_utf8(json.into_inner())
-        .map(Value::from)
-        .map_err(|e| failed(&e))
+    String::from_utf8(json.into_inner()).map_err(|e| failed(&e))
 }
 
 /// Ends rendering with the template's message, as transformers' `raise_exception` does.
