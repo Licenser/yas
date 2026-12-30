@@ -21,6 +21,7 @@ use crate::experts::placement::{Cut, plan_weights};
 use crate::gpu::{Gpu, GpuError};
 use crate::logits::{Logits, Needs};
 use crate::model_files::{Metadata, ModelFiles};
+use crate::ops::{dot, sigmoid};
 use crate::pass::reach::Rows;
 use crate::payoff::Plan as Payoff;
 use crate::sampler::greedy;
@@ -68,6 +69,8 @@ pub struct DraftSettings {
     /// Width of what a correction is made of, and of its activations.
     pub rank: usize,
     pub hidden: usize,
+    /// Whether a head tells how likely each draft hits.
+    pub confidence: bool,
     /// The stages as layers of a model.
     pub stages: Config,
 }
@@ -139,6 +142,13 @@ impl DraftSettings {
             slots >= drafts,
             "must cover every draft",
         )?;
+        let confidence = read
+            .optional("has_confidence_head", Settings::bool)?
+            .unwrap_or(false);
+        if confidence {
+            let flag = "confidence_head_with_lc";
+            read.check(flag, read.bool(flag)?, "must be set")?;
+        }
         let layer = Layer {
             heads: read.size("attention.head_count")?,
             rope_base: read.float("rope.freq_base")?,
@@ -156,6 +166,7 @@ impl DraftSettings {
             slots,
             rank: read.size("logit_correction_rank")?,
             hidden: read.size("logit_correction_length")?,
+            confidence,
             stages: Config {
                 norm_eps: read.float("attention.layer_norm_rms_epsilon")?,
                 attention,
@@ -202,6 +213,16 @@ struct Correction<'a> {
     out: Weights<'a>,
 }
 
+/// Tells how likely the model picks a draft where it picked those before it.
+///
+/// How it reads the rows follows vLLM's `hy_v4` models, Apache-2.0.
+#[derive(Debug)]
+struct Confidence {
+    /// By value of the row that the model's head reads, then of what the draft's correction is made of.
+    weight: Vec<f32>,
+    bias: f32,
+}
+
 /// A drafter's weights.
 #[derive(Debug)]
 struct DraftWeights<'a> {
@@ -210,6 +231,7 @@ struct DraftWeights<'a> {
     /// The norm before the model's head.
     norm: Vec<f32>,
     correction: Correction<'a>,
+    confidence: Option<Confidence>,
 }
 
 /// What the gate and up of its networks give together.
@@ -229,6 +251,13 @@ impl<'a> DraftWeights<'a> {
         let matrix = |part: &str, cols, rows| tensors.weights(&name(part), cols, rows);
         let correction = |part: &str| format!("dfly_logit_correction_{part}");
         let stages = 0..settings.stages.layers.len();
+        let confidence = || {
+            let width = dim + settings.rank;
+            Ok::<_, TensorError>(Confidence {
+                weight: tensors.floats("dfly_confidence.weight", &[width])?,
+                bias: tensors.floats("dfly_confidence.bias", &[1])?[0],
+            })
+        };
         Ok(Self {
             stages: stages
                 .map(|stage| Stage::read(tensors, settings, stage))
@@ -258,6 +287,7 @@ impl<'a> DraftWeights<'a> {
                 scales: tensors.floats(&name(&correction("slot_scale")), &[settings.slots])?,
                 out: matrix(&correction("out"), settings.rank, vocab)?,
             },
+            confidence: settings.confidence.then(confidence).transpose()?,
         })
     }
 
@@ -442,9 +472,13 @@ impl<'a> Drafter<'a> {
         drafted(plan, self.settings.drafts, |s, before| {
             let (mut logits, row) = each.next().expect("a row a draft");
             let before = model.embedded(&[before.unwrap_or(anchor)]);
-            w.correction.correct(&mut logits, row, &before, s, eps);
+            let low = w.correction.correct(&mut logits, row, &before, s, eps);
             let token = greedy(&logits);
-            Ok((token, share(&logits, token)))
+            let chance = match &w.confidence {
+                Some(confidence) => confidence.chance(row, &low),
+                None => share(&logits, token),
+            };
+            Ok((token, chance))
         })
         .expect("nothing in memory fails")
     }
@@ -506,9 +540,25 @@ impl Fusion<'_> {
     }
 }
 
+impl Confidence {
+    /// The chance of the draft made from the normed `row` of a block and from `low`, what its correction is made of.
+    fn chance(&self, row: &[f32], low: &[f32]) -> f32 {
+        let (rows, lows) = self.weight.split_at(row.len());
+        sigmoid(dot(rows, row) + dot(lows, low) + self.bias)
+    }
+}
+
 impl Correction<'_> {
-    /// Adds to `logits` what the block's normed `row` and the embedding `before` of the token before tell of draft `slot`.
-    fn correct(&self, logits: &mut [f32], row: &[f32], before: &[f32], slot: usize, eps: f32) {
+    /// Adds to `logits` what the block's normed `row` and the embedding `before` of the token before tell of draft `slot`,
+    /// and gives the few values it is made of.
+    fn correct(
+        &self,
+        logits: &mut [f32],
+        row: &[f32],
+        before: &[f32],
+        slot: usize,
+        eps: f32,
+    ) -> Vec<f32> {
         let mut joined = normed(row, &self.hidden_norm, eps);
         joined.extend(normed(before, &self.embed_norm, eps));
         let mut low = vec![0.0; self.out.cols()];
@@ -519,6 +569,7 @@ impl Correction<'_> {
         for (logit, change) in logits.iter_mut().zip(&change) {
             *logit += change;
         }
+        low
     }
 }
 

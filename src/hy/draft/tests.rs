@@ -15,13 +15,15 @@ use std::sync::LazyLock;
 const TOLERANCE: f32 = 2e-3;
 
 /// The tiny model on the CPU, and its drafter.
-static MODEL: LazyLock<(Model<'static>, Drafter<'static>)> = LazyLock::new(|| {
+static MODEL: LazyLock<(Model<'static>, Drafter<'static>)> = LazyLock::new(loaded);
+
+fn loaded() -> (Model<'static>, Drafter<'static>) {
     let (files, config) = &*TINY;
     let places = Places::new(&[], Settings::default()).unwrap();
     let model = Model::load_among(files, None, config.clone(), places).unwrap();
     let drafter = Drafter::load(&DRAFTER, config, model.vocab(), None).unwrap();
     (model, drafter)
-});
+}
 
 /// The drafts after the tokens of `sequence` and `block`'s first.
 fn drafts(sequence: &mut Sequence, memory: &mut DraftMemory, block: &Block) -> Made {
@@ -85,6 +87,40 @@ fn drafts_go_on_from_the_token_a_step_ends_at() {
         assert!(drafter.cut(model, &mut sequence, memory.next()).unwrap());
         let made = drafts(&mut sequence, &mut memory, block);
         assert_drafts(&made, block, "read in steps");
+    }
+}
+
+/// Without a confidence head a draft's chance is its share of the softmax.
+#[test]
+fn chances_are_shares_without_a_confidence_head() {
+    let (tokens, _) = &*LOGITS;
+    let (model, mut drafter) = loaded();
+    drafter.weights.confidence = None;
+    let drafter = &drafter;
+    for block in &*BLOCKS {
+        let (mut sequence, mut memory) = (model.sequence(), drafter.memory());
+        let read = &tokens[..block.read];
+        drafter
+            .read(&model, &mut sequence, read, &mut memory)
+            .unwrap();
+        let most = block.drafts.len();
+        let plan = Plan::Count(most);
+        let made = drafter.draft(
+            &model,
+            &mut sequence,
+            block.anchor,
+            most,
+            &plan,
+            &mut memory,
+        );
+        let made = made.unwrap().expect("drafts after a token that was read");
+        assert_eq!(made.tokens, block.drafts);
+        assert_close(
+            &made.chances,
+            &block.shares,
+            TOLERANCE,
+            &format!("after {}", block.read),
+        );
     }
 }
 

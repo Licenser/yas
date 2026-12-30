@@ -163,6 +163,10 @@ impl<'a> Drafter<'a> {
         // TODO: find each draft by a rough copy of the head, as DeepSeek's drafter does.
         let mut logits = model.head_on_gpu(gpu, read.tokens())?;
         let (vocab, read) = (model.vocab(), read.floats());
+        // TODO: read the confidence head on the GPU, for a copy less a block and one less a draft.
+        let confidence = (w.confidence.as_ref())
+            .map(|confidence| Ok::<_, GpuError>((confidence, gpu.download(read)?)))
+            .transpose()?;
         drafted(plan, self.settings.drafts, |s, before| {
             let before = gpu.upload(&model.embedded(&[before.unwrap_or(anchor)]))?;
             let row = gpu.suffix(read, s * dim)?;
@@ -178,7 +182,13 @@ impl<'a> Drafter<'a> {
             let change = c.out.apply_on_gpu(gpu, &low)?;
             let mut logits = logits.slice_mut(s * vocab..(s + 1) * vocab);
             let likeliest = rows.likeliest_with_chances(&mut logits, 1, Some(&change))?;
-            Ok((likeliest[0].token, likeliest[0].chance))
+            let sure = match &confidence {
+                Some((confidence, block)) => {
+                    confidence.chance(&block[s * dim..][..dim], &gpu.download(&low)?)
+                }
+                None => likeliest[0].chance,
+            };
+            Ok((likeliest[0].token, sure))
         })
     }
 }

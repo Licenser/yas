@@ -42,8 +42,10 @@ pub struct Block {
     /// The token that the model picks after them, and the drafts of those after it.
     pub anchor: TokenId,
     pub drafts: Vec<TokenId>,
-    /// By draft, the chance that it and those before it hit.
+    /// By draft, the chance that it and those before it hit, as the confidence head tells it.
     pub chances: Vec<f32>,
+    /// The same as the product of the drafts' shares of the softmax.
+    pub shares: Vec<f32>,
 }
 
 /// Blocks after several of the tokens.
@@ -54,17 +56,19 @@ pub static BLOCKS: LazyLock<Vec<Block>> = LazyLock::new(|| {
     let [drafts, blocks] = [dims[0], dims[1]].map(|n| usize::try_from(n).unwrap());
     let read = tensors.integers("read", &[blocks]).unwrap();
     let ids = tensors.integers("drafts", &[drafts + 1, blocks]).unwrap();
-    let chances = tensors.floats("chances", &[drafts, blocks]).unwrap();
+    let floats = |name| tensors.floats(name, &[drafts, blocks]).unwrap();
+    let (chances, shares) = (floats("chances"), floats("shares"));
     let ids: Vec<TokenId> = (ids.iter())
         .map(|id| TokenId(u32::try_from(*id).unwrap()))
         .collect();
     let each = read.iter().zip(ids.chunks(drafts + 1));
-    each.zip(chances.chunks(drafts))
-        .map(|((read, ids), chances)| Block {
+    each.zip(chances.chunks(drafts).zip(shares.chunks(drafts)))
+        .map(|((read, ids), (chances, shares))| Block {
             read: usize::try_from(*read).unwrap(),
             anchor: ids[0],
             drafts: ids[1..].to_vec(),
             chances: chances.to_vec(),
+            shares: shares.to_vec(),
         })
         .collect()
 });

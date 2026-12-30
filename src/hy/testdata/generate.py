@@ -333,6 +333,8 @@ DRAFTS = 5
 STAGES, HEADS = [1, 5], 4
 HIDDEN, RANK, CORRECTED = 44, 6, 36
 NOISE = 3
+# What the confidence head adds.
+CONFIDENT = 0.5
 # How many tokens the model has read before each block: few enough to attend over all, and then up to each place in a group.
 READ = [9, 21, 22, 27, 28]
 
@@ -382,6 +384,7 @@ def drafter():
         "slot_scale": norm(DRAFTS + 1),
     }
     given |= {f"dfly_logit_correction_{part}": tensor for part, tensor in correction.items()}
+    given["dfly_confidence"] = 2 * matrix(1, dim + RANK)[0]
     return given
 
 
@@ -424,7 +427,7 @@ def attended(w, x, start, held, picks):
 
 def drafted(w, read):
     """The drafts after the token that the model picks after `read` of the tokens, and the chance that each and those
-    before it hit."""
+    before it hit: by the confidence head, as vLLM (Apache-2.0) reads it, and by the drafts' shares of the softmax."""
     picked, hooks = {}, []
     for l in STAGES:
         keep = lambda _, args, out, l=l: picked.__setitem__(l, out[0, -1])
@@ -448,14 +451,16 @@ def drafted(w, read):
         x = x + rms(attended(stage, rms(x, stage["attn_norm"]), read, held, picks), stage["post_attention_norm"])
         x = x + swiglu(rms(x, stage["ffn_norm"]), stage["ffn_gate"], stage["ffn_up"], stage["ffn_down"])
     x = rms(x, w["output_norm"])
-    before, drafts, chances = anchor, [], []
+    before, drafts, chances, each = anchor, [], [], []
     for t, row in enumerate(x):
         low = swiglu(torch.cat([rms(row, c["hnorm"]), rms(embed[before], c["enorm"])]), c["gate"], c["up"], c["down"])
-        shares = (head @ row + c["out"] @ (c["slot_scale"][t] * low)).softmax(-1)
+        low = c["slot_scale"][t] * low
+        shares = (head @ row + c["out"] @ low).softmax(-1)
         before = shares.argmax()
         drafts.append(before)
-        chances.append(shares[before])
-    return torch.stack([anchor, *drafts]).int(), torch.stack(chances).cumprod(0)
+        each.append(shares[before])
+        chances.append((w["dfly_confidence"] @ torch.cat([row, low]) + CONFIDENT).sigmoid())
+    return torch.stack([anchor, *drafts]).int(), torch.stack(chances).cumprod(0), torch.stack(each).cumprod(0)
 
 
 def draft_settings(writer):
@@ -485,7 +490,7 @@ def draft_settings(writer):
     writer.add_float32(name("attention.layer_norm_rms_epsilon"), c.rms_norm_eps)
     writer.add_float32(name("rope.freq_base"), 1e7)
     writer.add_string(name("mtp_fusion"), "fuse012")
-    for flag in ["attention.causal", "sample_from_anchor", "has_logit_correction"]:
+    for flag in ["attention.causal", "sample_from_anchor", "has_logit_correction", "has_confidence_head", "confidence_head_with_lc"]:
         writer.add_bool(name(flag), True)
     writer.add_bool(name("has_hidden_correction"), False)
     for key in ["target_kv_layers", "target_index_layers"]:
@@ -495,7 +500,8 @@ def draft_settings(writer):
 
 weights = drafter()
 blocks = [drafted(weights, read) for read in READ]
-print("chances of the drafts", [round(chance.item(), 3) for _, chances in blocks for chance in chances[:2]])
-write(HERE / "dfly.gguf", ((f"{name}.weight", tensor) for name, tensor in weights.items()), draft_settings, arch="hy_v4_next_dfly")
-drafts, chances = (torch.stack(each) for each in zip(*blocks))
-write(HERE / "drafts.gguf", [("read", torch.tensor(READ).int()), ("drafts", drafts), ("chances", chances)])
+print("chances of the drafts", [round(chance.item(), 3) for _, chances, _ in blocks for chance in chances[:2]])
+named = [(f"{name}.weight", tensor) for name, tensor in weights.items()] + [("dfly_confidence.bias", torch.tensor([CONFIDENT]))]
+write(HERE / "dfly.gguf", named, draft_settings, arch="hy_v4_next_dfly")
+drafts, chances, shares = (torch.stack(each) for each in zip(*blocks))
+write(HERE / "drafts.gguf", [("read", torch.tensor(READ).int()), ("drafts", drafts), ("chances", chances), ("shares", shares)])
