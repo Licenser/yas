@@ -1048,6 +1048,7 @@ fn experts_move_with_the_text_and_passes_give_the_references_logits() {
                 ram: Some(Bytes(ram)),
                 most: None,
                 bonus: None,
+                drafts: None,
             };
             let mut model = among(&tiny, &gpus[..count], PREFETCH_TOKENS, settings);
             // Without memory lent, where every expert would lie, each must take a place of its own.

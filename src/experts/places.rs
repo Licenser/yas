@@ -49,7 +49,7 @@ use crate::experts::routed::{Home, Routed};
 use crate::experts::table::{Known, Picking};
 use crate::experts::{
     Copies, Early, Expert, ExpertBonus, ExpertId, Finished, FirstTokens, Moe, Owner, Picked,
-    PickedIn, Picks, PlaceId, Run, Spread,
+    PickedIn, Picks, PlaceId, Run, Spread, pass_beside,
 };
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Graph, Lane, Launched, Ordinal, Running,
@@ -92,6 +92,8 @@ pub struct Settings<'p> {
     pub card: Bytes,
     /// The bonus that steers a step's picks to the experts on the GPUs.
     pub bonus: Option<ExpertBonus>,
+    /// The GPU that a drafter runs on beside its experts, where that was asked for.
+    pub drafts: Option<Ordinal>,
 }
 
 impl Default for Settings<'_> {
@@ -102,6 +104,7 @@ impl Default for Settings<'_> {
             most: None,
             card: Bytes(usize::MAX),
             bonus: None,
+            drafts: None,
         }
     }
 }
@@ -148,6 +151,7 @@ pub struct Places<'a> {
     most: Option<Bytes>,
     card: Bytes,
     bonus: Option<ExpertBonus>,
+    drafts: Option<Ordinal>,
     state: Mutex<State<'a>>,
 }
 
@@ -461,6 +465,7 @@ impl<'a> Places<'a> {
             most: settings.most,
             card: settings.card,
             bonus: settings.bonus,
+            drafts: settings.drafts,
             state: Mutex::new(State {
                 cards: cards.collect::<Result<_, _>>()?,
                 layers: Vec::new(),
@@ -689,7 +694,8 @@ impl<'a> Places<'a> {
                     Some((runs, blocks)) if runs == c => {
                         (blocks.room.0 + copied, blocks.unused.0 + copied)
                     }
-                    _ => (SPARE.0, 0),
+                    _ if self.drafts_on(state.cards[c].gpu) => (SPARE.0, 0),
+                    _ => (SPARE.0, state.lends_of(c, SPARE).0),
                 };
                 Room {
                     bytes: Bytes(free.0.saturating_sub(spare).min(self.card.0)),
@@ -746,6 +752,16 @@ impl<'a> Places<'a> {
                 pieces: Vec::new(),
                 lent: Lent::new(sizes.to_vec(), AT_ONCE),
             });
+            let others = (0..state.cards.len()).filter(|&c| c != card);
+            let lend = others.filter(|&c| !self.drafts_on(state.cards[c].gpu));
+            let empty = lend.map(|card| Loan {
+                card,
+                long: None,
+                pieces: Vec::new(),
+                lent: Lent::new(Vec::new(), AT_ONCE),
+            });
+            let empty: Vec<Loan> = empty.collect();
+            state.loans.extend(empty);
         }
         let mut placing = state.plan(&order, &seated, files, plan)?;
         for (plan, _) in &mut placing.before {
@@ -760,6 +776,12 @@ impl<'a> Places<'a> {
             }
         }
         Ok(placing)
+    }
+
+    /// Whether a drafter runs on `gpu` beside its experts.
+    // TODO: lend there too, once the memory of a drafter's passes is counted.
+    fn drafts_on(&self, gpu: &Gpu) -> bool {
+        self.drafts == Some(gpu.ordinal())
     }
 
     /// Gives every expert of `placing` its place: those of the network that joined last from
@@ -1613,50 +1635,79 @@ impl<'a> State<'a> {
     /// `lending` leaves the experts, none beside a long pass where that is unknown. Passes of few tokens fill
     /// what is free again, some of it each.
     fn make_room(&mut self, tokens: usize, lending: Option<Lending>) -> Result<(), GpuError> {
-        let Some(at) = self.loan_beside_layers() else {
-            return Ok(());
-        };
-        let Some(lending) = lending else {
+        let Some(mut lending) = lending else {
             if tokens >= PREFETCH_TOKENS {
-                self.give_back_of(at, Bytes(usize::MAX))?;
+                for at in 0..self.loans.len() {
+                    self.give_back_of(at, Bytes(usize::MAX))?;
+                }
             }
             return Ok(());
         };
-        let lent = &mut self.loans[at].lent;
         let few = tokens <= STEP_TOKENS;
-        if !lent.counts_anew(tokens, lending.room) {
-            return if few && !self.plan_fills(tokens) {
-                self.fill_next()
+        let mut fills = false;
+        for at in 0..self.loans.len() {
+            let Loan { long, lent, .. } = &mut self.loans[at];
+            // A card that runs only experts holds no sequence that grows.
+            let room = if long.is_some() {
+                lending.room
             } else {
-                Ok(())
+                Some(0)
             };
-        }
-        let loan = lent.loan();
-        let unused = (lending.unused)(Beside {
-            pass: tokens,
-            lent: loan,
-        })?;
-        let change = self.change_loan(at, unused)?;
-        if few && self.planned.is_none() {
-            self.plan_copies(at, change.more);
-            if !self.plan_fills(tokens) {
-                self.fill_next()?;
+            if !lent.counts_anew(tokens, room) {
+                fills = true;
+                continue;
             }
+            let unused = self.unused(at, tokens, &mut lending)?;
+            let change = self.change_loan(at, unused)?;
+            if few && self.planned.is_none() {
+                self.plan_copies(at, change.more);
+                fills = true;
+            }
+        }
+        if few && fills && !self.plan_fills(tokens) {
+            self.fill_next()?;
         }
         Ok(())
     }
 
+    /// The bytes that the card of the loan `at` may lend beside a pass of `pass` tokens, those lent already among them.
+    fn unused(&self, at: usize, pass: usize, lending: &mut Lending) -> Result<Bytes, GpuError> {
+        let Loan {
+            card, long, lent, ..
+        } = &self.loans[at];
+        let lent = lent.loan();
+        if long.is_some() {
+            return (lending.unused)(Beside { pass, lent });
+        }
+        if pass >= PREFETCH_TOKENS {
+            return Ok(Bytes(0));
+        }
+        let free = self.cards[*card].gpu.available()?;
+        Ok(self.lends_of(*card, Bytes(free.0 + lent.0)))
+    }
+
+    /// What card `c`, which runs only experts, may lend of `free` bytes beside a pass shorter than those experts are
+    /// copied for.
+    fn lends_of(&self, c: usize, free: Bytes) -> Bytes {
+        let beside = |(row, layer): (usize, &Option<Layer>)| {
+            let layer = layer.as_ref()?;
+            let size = (layer.routed.width(), layer.routed.hidden());
+            let in_stq = self.cards[c].any_in_stq(row);
+            Some(pass_beside(PREFETCH_TOKENS - 1, size, layer.used, in_stq))
+        };
+        let beside = (self.layers.iter().enumerate()).filter_map(beside).max();
+        Bytes(free.0.saturating_sub(beside.unwrap_or(free).0))
+    }
+
     /// [`Places::fill_unused`].
-    fn fill_unused(&mut self, Lending { unused, .. }: Lending) -> Result<ExpertCount, GpuError> {
+    fn fill_unused(&mut self, mut lending: Lending) -> Result<ExpertCount, GpuError> {
         // A plan's places include those lent.
         self.end_plan()?;
-        let Some(at) = self.loan_beside_layers() else {
-            return Ok(ExpertCount(0));
-        };
-        let (pass, lent) = (self.most_step.0 as usize, self.loans[at].lent.loan());
-        let unused = unused(Beside { pass, lent })?;
-        let change = self.change_loan(at, unused)?;
-        self.plan_copies(at, change.more);
+        for at in 0..self.loans.len() {
+            let unused = self.unused(at, self.most_step.0 as usize, &mut lending)?;
+            let change = self.change_loan(at, unused)?;
+            self.plan_copies(at, change.more);
+        }
         loop {
             self.fill_next()?;
             for card in &self.cards {
@@ -1732,8 +1783,12 @@ impl<'a> State<'a> {
             let Loan {
                 card, pieces, lent, ..
             } = &mut self.loans[at];
-            if self.cards[*card].filling() {
+            if !lent.fills() {
                 continue;
+            }
+            // The cards after it get what it leaves.
+            if self.cards[*card].filling() {
+                break;
             }
             let (layers, cards) = (&self.layers, &self.cards[..=*card]);
             let gpu = cards[*card].gpu;
@@ -1744,6 +1799,9 @@ impl<'a> State<'a> {
                 |bytes| lend(gpu, pieces, bytes),
             );
             self.fill(at, each)?;
+            if self.loans[at].lent.fills() {
+                break;
+            }
         }
         Ok(())
     }

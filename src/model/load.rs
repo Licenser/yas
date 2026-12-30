@@ -1058,6 +1058,7 @@ impl Opened {
             ram: self.asked.expert_ram,
             most: host::lockable().map(|free| room_for_weights(self.asked.free_memory, free)),
             bonus: self.asked.expert_bonus,
+            drafts: named.filter(|_| self.drafter.is_some()),
             ..Settings::default()
         };
         let places = Places::new(cards, settings)?;

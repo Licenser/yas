@@ -2774,9 +2774,20 @@ pub(crate) fn token_bytes(dim: usize, hidden: usize, used: usize, in_stq: bool) 
 /// The most picks that a GPU which runs only experts runs at once in the [`SPARE`] memory it has beside them, for the
 /// rows of `tokens` tokens: picks of experts of `hidden` activations, for rows `dim` wide, some `in_stq` or none.
 fn picks_at_once(tokens: usize, (dim, hidden): (usize, usize), in_stq: bool) -> usize {
-    // The rows as they come and as the experts read them, and their sums.
-    let rows = tokens * 3 * dim * size_of::<f32>();
-    SPARE.0.saturating_sub(SLACK.0 + rows) / token_bytes(dim, hidden, 1, in_stq)
+    SPARE.0.saturating_sub(SLACK.0 + rows_bytes(tokens, dim)) / token_bytes(dim, hidden, 1, in_stq)
+}
+
+/// GPU memory that the rows of `tokens` tokens take on a GPU which runs only experts: as they come, as the experts
+/// read them, and their sums.
+fn rows_bytes(tokens: usize, dim: usize) -> usize {
+    tokens * 3 * dim * size_of::<f32>()
+}
+
+/// What a pass of `tokens` tokens takes of a GPU that runs only experts where they pick no others: `used` each of
+/// `hidden` activations, for rows `dim` wide, some `in_stq` or none.
+fn pass_beside(tokens: usize, (dim, hidden): (usize, usize), used: usize, in_stq: bool) -> Bytes {
+    let picks = tokens * token_bytes(dim, hidden, used, in_stq);
+    Bytes(SLACK.0 + rows_bytes(tokens, dim) + picks)
 }
 
 /// The experts of `groups` in runs of at most `most` picks, one with more alone, in their order.

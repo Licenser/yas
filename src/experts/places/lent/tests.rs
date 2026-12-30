@@ -297,3 +297,18 @@ proptest! {
         }
     }
 }
+
+/// A card without memory of long passes fills what it lends, and nothing is left to clear for a long pass.
+#[test]
+fn a_card_without_long_passes_fills_its_loan_alone() {
+    let sizes = [200, 100, 300];
+    let mut lent = Lent::new(Vec::new(), usize::MAX);
+    lent.plan(mib(300), || hottest(&sizes));
+    let want = [(Memory::Piece(0), vec![expert(0), expert(1)])];
+    assert_eq!(next(&mut lent, &sizes), want);
+    assert!(!lent.fills(), "no memory is left for the last");
+    assert_eq!((lent.loan(), lent.bytes()), (mib(300), mib(300)));
+    assert!(!lent.clear());
+    assert_eq!(lent.give_back_empty(&[true], &[]), Vec::<usize>::new());
+    assert_eq!(lent.change(Bytes(0)).back, mib(300));
+}

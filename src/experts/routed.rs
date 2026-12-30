@@ -84,6 +84,11 @@ impl<'a> Routed<'a> {
         self.file[0].down.rows()
     }
 
+    /// How many activations a token has in one of its experts.
+    pub(super) fn hidden(&self) -> usize {
+        self.file[0].down.cols()
+    }
+
     /// Expert `id`'s matrices in the model's file.
     pub(crate) fn file(&self, id: ExpertId) -> &Matrices<Matrix<'a>> {
         &self.file[id.0]

@@ -50,8 +50,9 @@ pub(crate) const LENT_PIECE: Bytes = Bytes::mib(256);
 /// about a thousand, and a pass that queues more waits for the first.
 pub(crate) const AT_ONCE: usize = 512;
 
-/// GPU memory the routed experts leave free on a GPU that runs only experts, for their tokens and a drafter's passes.
-// TODO: leave less where passes are shorter, once a drafter's room on that GPU is counted apart.
+/// GPU memory the routed experts leave free on a GPU that runs only experts, for their tokens and a drafter's passes;
+/// between long passes copies of the hottest take what is unused of it.
+// TODO: leave less for good where long passes are shorter, once a drafter's room on that GPU is counted apart.
 pub(crate) const SPARE: Bytes = Bytes::gib(2);
 
 /// A share of a count, `part` of every `whole`.

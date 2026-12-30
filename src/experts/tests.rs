@@ -7,12 +7,12 @@ use super::places::Settings;
 use super::{
     ADDED, Choice, Copies, Expert, ExpertBonus, ExpertId, Inputs, KEPT_PICKS, KEPT_PRODUCTS, List,
     Moe, Outputs, PRODUCTS, Pick, Picked, PickedIn, Picking, Picks, Router, Routes, RowChunks,
-    Spread, Steps, Sums, added_at_once, adds_of, by_expert, each_pick, picked_of, picks_at_once,
-    runs_of, sqrt_softplus, together_on, token_bytes,
+    Spread, Steps, Sums, added_at_once, adds_of, by_expert, each_pick, pass_beside, picked_of,
+    picks_at_once, runs_of, sqrt_softplus, together_on, token_bytes,
 };
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
-use crate::experts::limits::{DECODED, SPARE, STEP_TOKENS};
+use crate::experts::limits::{DECODED, PREFETCH_TOKENS, SPARE, STEP_TOKENS};
 use crate::experts::pictured::Pictured;
 use crate::experts::placement::Seat;
 use crate::gpu::{Each, Formed, Forms, Gpu, GpuError, Slice, Tokens, architecture};
@@ -373,6 +373,22 @@ proptest! {
         let takes = |picks| SLACK.0 + rows + picks * token_bytes(dim, hidden, 1, in_stq);
         prop_assert!(most == 0 || takes(most) <= SPARE.0);
         prop_assert!(takes(most + 1) > SPARE.0);
+    }
+
+    /// What a card keeps free beside its loan holds the rows of a pass and every pick of it, all at once.
+    #[test]
+    fn a_pass_beside_a_loan_has_room_for_all_its_picks(
+        tokens in 1..PREFETCH_TOKENS,
+        dim in (1..96_usize).prop_map(|n| 64 * n),
+        hidden in (1..64_usize).prop_map(|n| 64 * n),
+        used in 1..16_usize,
+        in_stq in any::<bool>(),
+    ) {
+        let beside = pass_beside(tokens, (dim, hidden), used, in_stq);
+        let rows = tokens * 3 * dim * size_of::<f32>();
+        let picks = tokens * used;
+        prop_assert!(SLACK.0 + rows + picks * token_bytes(dim, hidden, 1, in_stq) <= beside.0);
+        prop_assert!(beside <= pass_beside(PREFETCH_TOKENS - 1, (dim, hidden), used, in_stq));
     }
 
     /// Runs of experts hold every expert's picks once, in order, each as many as may run at once: an expert that

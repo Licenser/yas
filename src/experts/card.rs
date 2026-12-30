@@ -391,6 +391,12 @@ impl<'a> Card<'a> {
         lent.map(|(id, _)| ExpertId(id))
     }
 
+    /// Whether an expert of the layer of row `row` lies here in STQ.
+    pub(super) fn any_in_stq(&self, row: usize) -> bool {
+        let mut here = self.layers[row].experts.iter().flatten();
+        here.any(|expert| expert.is_in_stq(self.gpu))
+    }
+
     /// An expert that runs here, if any does.
     pub(super) fn any(&self) -> Option<Owner> {
         let mut layers = self.layers.iter().enumerate();
