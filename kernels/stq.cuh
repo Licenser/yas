@@ -254,7 +254,7 @@ __device__ __forceinline__ void stq_add_row(float* out, const float* sums, const
 // bits of those lie, and the factors that move each window to their top.
 template <int SPANS>
 struct StqLane {
-    uint32_t low[SPANS], high[SPANS], down[SPANS], up[4], half;
+    uint32_t low[SPANS], high[SPANS], down[SPANS], up[4];
     __device__ __forceinline__ StqLane(uint32_t lane, uint32_t words) {
         constexpr int EACH = 4 / SPANS;
         // Bits count from the highest of the first word, before which comes the last; window `j` ends before `end(j)`.
@@ -274,13 +274,10 @@ struct StqLane {
                 up[EACH * p + j] = 1u << (end(EACH * p + j) - end(EACH * p));
             }
         }
-        half = 1u << 16;
-        // Hidden from the compiler, which would shift instead, on the unit that the decoding keeps busy.
-        asm volatile("" : "+r"(half));
     }
     // Window `j` of its span's bits.
     __device__ __forceinline__ uint32_t window(uint32_t span, int j) const {
-        return __umulhi(j % (4 / SPANS) == 0 ? span : span * up[j], half);
+        return (j % (4 / SPANS) == 0 ? span : span * up[j]) >> 16;
     }
 };
 
