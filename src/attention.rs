@@ -5,7 +5,7 @@ pub mod at;
 pub mod bytes;
 pub mod fours;
 pub mod kept;
-pub(crate) mod latent;
+pub mod latent;
 pub mod per_head;
 #[cfg(test)]
 mod tests;

@@ -3,10 +3,10 @@
 
 use super::ampere::{DECODED_SHARED, OnBlackwell};
 use super::{
-    Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, ClusterReads,
-    Clustered, Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Fp8Experts, Fp8Tiles,
-    Index, IndexWide, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
-    RowShare, Rows, Scaled, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
+    Ampere, AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows,
+    ClusterReads, Clustered, Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8,
+    Fp8Experts, Fp8Tiles, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4,
+    ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -195,6 +195,10 @@ impl Backend for Blackwell {
     fn attend_wide(&self) -> AttendWide {
         // TODO: time Ampere's tiles for heads 512 wide on a Blackwell card.
         self.forms().attend_wide()
+    }
+
+    fn attend_latent(&self) -> AttendLatent {
+        self.forms().attend_latent()
     }
 
     fn index_wide(&self) -> IndexWide {

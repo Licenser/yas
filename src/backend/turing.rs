@@ -1,17 +1,17 @@
 //! Compute capability 7.5: int8 tiles of 16 × 16 × 16 on the tensor cores.
 
 use super::{
-    AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
-    DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8,
-    Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, NearFrom, NormsHalf, OtherColumns,
-    PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm,
-    TileSums, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared,
-    floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes,
-    spread_row, squared, tile_sums, wider, write_reads,
+    AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
+    Common, DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few,
+    FewBlocks, Fp8, Grouped, Index, IndexWide, LatentForm, Many, ManyReads, ManyRoutes, NearFrom,
+    NormsHalf, OtherColumns, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows,
+    ScoreBlock, Stq, TileForm, TileSums, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix,
+    few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
+    row_and_tiles, spread_by_8_bytes, spread_row, squared, tile_sums, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
-use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows};
+use crate::kernels::turing::{attention, deepseek, delta, index, latent, matrix, qwen4, rows};
 use crate::quant::WeightType;
 use crate::quant::stq::Code;
 use crate::tokens::TokenCount;
@@ -86,6 +86,9 @@ macro_rules! whole {
 /// Bytes of shared memory a block of the [`AttendWide::Tiles`] kernels takes, the kernels'
 /// `TileAttention::BYTES`.
 const ATTEND_SHARED: u32 = 35_456;
+
+/// Bytes of shared memory a block of latent attention takes: a tile of 32 keys and its softmax.
+const LATENT_SHARED: u32 = 39_552;
 
 /// The blocks of [`ExpertsFew`] whose warps decode 128 columns of 16 rows at a time.
 const FEW_128: FewBlocks = FewBlocks {
@@ -487,6 +490,24 @@ impl Backend for Turing {
             shared: ATTEND_SHARED,
             scores: deepseek::ATTEND_SCORES,
             sums: deepseek::ATTEND_SUMS,
+        }
+    }
+
+    fn attend_latent(&self) -> AttendLatent {
+        AttendLatent {
+            many: LatentForm {
+                kernel: latent::ATTEND_LATENT,
+                heads: 32,
+                threads: 256,
+                shared: LATENT_SHARED,
+            },
+            few: LatentForm {
+                kernel: latent::ATTEND_LATENT_FEW,
+                heads: 16,
+                threads: 128,
+                shared: LATENT_SHARED,
+            },
+            merge: latent::MERGE_LATENT,
         }
     }
 

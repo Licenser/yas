@@ -3,11 +3,11 @@
 //! products run on its matrix engine.
 
 use super::{
-    AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
-    DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Index, IndexWide, Many,
-    ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows,
-    ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads, floats, kib, levels, reads, rotated,
-    tile_sums, write_reads,
+    AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
+    Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Index, IndexWide,
+    LatentForm, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
+    RowShare, Rows, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads, floats, kib, levels,
+    reads, rotated, tile_sums, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -233,6 +233,21 @@ macro_rules! opencl_backend {
             fn attend_wide(&self) -> AttendWide {
                 // TODO: port `attend_tiles` and `attend_tiles_few`.
                 AttendWide::Parts
+            }
+
+            fn attend_latent(&self) -> AttendLatent {
+                use crate::kernels::$variant::latent;
+                let form = LatentForm {
+                    kernel: latent::ATTEND_LATENT,
+                    heads: 8,
+                    threads: 256,
+                    shared: 0,
+                };
+                AttendLatent {
+                    many: form,
+                    few: form,
+                    merge: latent::MERGE_LATENT,
+                }
             }
 
             fn index_wide(&self) -> IndexWide {

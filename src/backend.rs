@@ -130,6 +130,9 @@ pub(crate) trait Backend: Sync {
     /// Attention with heads 512 wide, in whole blocks of 32.
     fn attend_wide(&self) -> AttendWide;
 
+    /// Multi-head latent attention, over keys that a token's heads share.
+    fn attend_latent(&self) -> AttendLatent;
+
     /// The scores of index keys 128 wide that f16 holds.
     fn index_wide(&self) -> IndexWide;
 
@@ -1240,6 +1243,27 @@ pub(crate) enum AttendWide<K = Entry> {
     },
     /// In f32 as heads of any other width, in parts merged after.
     Parts,
+}
+
+/// How a GPU attends over latents.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttendLatent<K = Entry> {
+    /// For passes whose blocks give each multiprocessor work, and for those of fewer tokens.
+    pub(crate) many: LatentForm<K>,
+    pub(crate) few: LatentForm<K>,
+    /// Merges the parts of a token's keys.
+    pub(crate) merge: K,
+}
+
+/// A kernel of [`AttendLatent`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LatentForm<K = Entry> {
+    pub(crate) kernel: K,
+    /// The heads of a token that a block takes, and its threads.
+    pub(crate) heads: usize,
+    pub(crate) threads: u32,
+    /// Bytes of shared memory a block takes, the kernels' `TileAttention::BYTES`.
+    pub(crate) shared: u32,
 }
 
 /// How a GPU scores index keys 128 wide that f16 holds.

@@ -3,8 +3,8 @@
 #[cfg(feature = "resized-kernels")]
 use super::Sizes;
 use super::{
-    AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
-    Counts, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, Many,
+    AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
+    Common, Counts, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, Many,
     ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows,
     ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
 };
@@ -206,6 +206,7 @@ impl Backend for Holding {
         fn attention_shared() -> AttentionShared;
         fn delta() -> Delta;
         fn deepseek() -> DeepSeek;
+        fn attend_latent() -> AttendLatent;
         fn qwen4() -> Qwen4;
         fn vision() -> Vision;
         fn stq() -> Stq;
