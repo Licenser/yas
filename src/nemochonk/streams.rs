@@ -312,15 +312,30 @@ impl<'w> TokenStreams<'w> {
         kernels.write_streams(&mut self.values, &update, weights, width)
     }
 
+    /// Makes the write that waits, and gives their values.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn settle(&mut self, kernels: &RowKernels) -> Result<&mut Slice<f32>, GpuError> {
+        if let Some(write) = self.writes.settle() {
+            self.make(kernels, write)?;
+        }
+        Ok(&mut self.values)
+    }
+
+    /// Their values by the writes made so far.
+    pub fn made(&mut self) -> &mut Slice<f32> {
+        &mut self.values
+    }
+
     /// Their values, every write made.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     pub fn settled(mut self, kernels: &RowKernels) -> Result<Buffer<f32>, GpuError> {
-        if let Some(write) = self.writes.settle() {
-            self.make(kernels, write)?;
-        }
+        self.settle(kernels)?;
         Ok(self.values)
     }
 }

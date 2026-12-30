@@ -1,27 +1,32 @@
 //! The GLM-5.4 model: runs a conversation's tokens through its layers, some of them twice, and gives the logits of the
 //! token after them.
 
+mod gpu;
 #[cfg(test)]
 mod tests;
 
+use self::gpu::OnGpu;
 use super::attention::{Attention, Picks, Run};
 use super::config::{Config, LayerRun};
 use super::gate::Gate;
 use super::load::Reader;
-use super::memory::{Remembered, Sequence};
+use super::memory::{self, Remembered, Saved, Sequence};
 use crate::experts::placement::{Cut, plan_weights};
-use crate::experts::places::{Held, Places};
+use crate::experts::places::{Held, Lending, Places};
 use crate::experts::{Expert, Moe};
-use crate::gpu::GpuError;
-use crate::logits::Logits;
+use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::logits::{Logits, Needs};
 use crate::lookup;
 use crate::lora::Loras;
 use crate::matrix::Resident;
 use crate::model_files::ModelFiles;
 use crate::ops::rms_norm;
+use crate::pass::Graphs;
 use crate::pass::family::{Family, Runs};
+use crate::pass::length::{Lengths, passes};
 use crate::pass::reach::{Keeps, Reach, Rows, reaches};
 use crate::probes;
+use crate::stats::ExpertCount;
 use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -43,9 +48,13 @@ pub enum LoadError {
 /// The most tokens a pass takes.
 const PASS: usize = 8192;
 
-/// A GLM-5.4 model, which the CPU runs, its routed experts where its places put them.
-// TODO: run the layers on the first of the places' GPUs.
-#[derive(Debug)]
+/// The GPU memory that the longest pass of the model `config` describes and its conversation take.
+pub(crate) fn room(config: &Config) -> Bytes {
+    memory::lengths(config, *passes(config.context).end()).room()
+}
+
+/// A GLM-5.4 model: its layers on the first of its places' GPUs, or in memory without one, and its routed experts where
+/// the places put them.
 pub struct Model<'a> {
     config: Config,
     embedding: Resident,
@@ -56,6 +65,7 @@ pub struct Model<'a> {
     norm: Vec<f32>,
     head: Weights<'a>,
     places: Arc<Places<'a>>,
+    on_gpu: Option<OnGpu<'a>>,
 }
 
 /// A layer: attention, then a network or experts.
@@ -109,7 +119,7 @@ impl<'a> Layer<'a> {
         &self,
         x: &mut [f32],
         start: Position,
-        run: Run,
+        run: Run<Picks>,
         reach: Reach,
         eps: f32,
         held: &mut Held<'_, 'a>,
@@ -193,11 +203,21 @@ impl<'a> Model<'a> {
             let (moe, _) = layers[run.layer].experts_mut();
             places.join(files, row, moe, config.runs(row));
         }
+        let gpu = places.first();
+        let on = |gpu| OnGpu::new(gpu, &config, &layers, &gates, &norm);
+        let mut on_gpu = gpu.map(on).transpose()?;
         let mut plan = Plan::new(files);
         let embedding = plan.memory(embedding);
         let dense = layers.iter_mut().flat_map(Layer::weights_mut);
-        let dense = plan_weights(&mut plan, None, dense.chain([&mut head]), Cut::Rows)?;
-        let placing = places.place(files, &mut plan, None)?;
+        // The weights every token needs take their memory before the experts measure theirs.
+        let dense = plan_weights(&mut plan, gpu, dense.chain([&mut head]), Cut::Rows)?;
+        if let Some(on_gpu) = &mut on_gpu {
+            let room = |pass| memory::lengths(&config, pass).room();
+            let passes = passes(config.context);
+            on_gpu.pass = places.longest_pass(on_gpu.gpu, passes, room, plan.in_memory())?;
+        }
+        let blocks = on_gpu.as_ref().map(|on_gpu| on_gpu.blocks(&config));
+        let placing = places.place(files, &mut plan, blocks)?;
         let mut read = plan.read()?;
         dense.settle(&mut read);
         places.settle(placing, &mut read)?;
@@ -209,6 +229,9 @@ impl<'a> Model<'a> {
         let Weights::Host(embedding) = read.take(embedding) else {
             unreachable!("the embedding is planned in memory");
         };
+        if let Some(on_gpu) = &mut on_gpu {
+            on_gpu.room = on_gpu.gpu.available()?;
+        }
         Ok(Self {
             config,
             embedding,
@@ -217,6 +240,7 @@ impl<'a> Model<'a> {
             norm,
             head,
             places,
+            on_gpu,
         })
     }
 
@@ -239,13 +263,95 @@ impl<'a> Model<'a> {
     /// A conversation that holds no tokens yet.
     #[must_use]
     pub fn sequence(&self) -> Sequence {
-        Sequence::new(Remembered::new(&self.config), self.context())
+        Sequence::new(Remembered::new(&self.config), self.context()).on(self.gpu())
+    }
+
+    /// The GPU that runs its layers, if one does.
+    #[must_use]
+    pub(crate) fn gpu(&self) -> Option<&'a Gpu> {
+        self.on_gpu.as_ref().map(|on_gpu| on_gpu.gpu)
+    }
+
+    /// What its passes of a few tokens captured, where a GPU runs them.
+    pub(crate) fn captured(&self) -> Option<&Graphs> {
+        self.on_gpu.as_ref().map(|on_gpu| &on_gpu.graphs)
+    }
+
+    /// How long its passes on the GPU of `on_gpu` are.
+    fn lengths_on(
+        &self,
+        on_gpu: &OnGpu,
+    ) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
+        memory::lengths(&self.config, on_gpu.pass).within(on_gpu.room)
+    }
+
+    /// Lends the experts what a step of a new conversation leaves of the GPU's memory, filled with copies of the
+    /// hottest; gives how many.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn fill_unused(&self) -> Result<ExpertCount, GpuError> {
+        let Some(on_gpu) = &self.on_gpu else {
+            return Ok(ExpertCount(0));
+        };
+        let (lengths, mut sequence) = (self.lengths_on(on_gpu), self.sequence());
+        let lending = Lending {
+            room: None,
+            unused: &mut |beside| lengths.free_beside(on_gpu.gpu, &mut sequence, beside),
+        };
+        self.places.fill_unused(lending)
+    }
+
+    /// GPU memory lacking for `sequence` to read the positions `reads`, once the experts gave back what they were lent
+    /// of it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot tell, or work queued on it before failed.
+    pub fn lacks(
+        &self,
+        sequence: &mut Sequence,
+        reads: &Range<Position>,
+    ) -> Result<Bytes, GpuError> {
+        let Some(on_gpu) = &self.on_gpu else {
+            return Ok(Bytes(0));
+        };
+        let lengths = self.lengths_on(on_gpu);
+        let left = (reads.end.0 - reads.start.0) as usize;
+        let next = lengths.even(reads.start.0 as usize, left);
+        lengths.lacks((on_gpu.gpu, &self.places), sequence, reads, next)
+    }
+
+    /// The conversation `saved` holds, back where the model runs it; `saved` stays its copy in host memory.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
+    pub fn restore(&self, saved: Saved) -> Result<Sequence, GpuError> {
+        let mut sequence = self.sequence();
+        self.lacks(&mut sequence, &(saved.next()..saved.next()))?;
+        sequence.load(self.gpu(), saved)?;
+        Ok(sequence)
+    }
+
+    /// Takes `sequence` back to `to` within its last pass, as if it had read only the tokens before; whether it stands
+    /// there, which needs a pass of a few tokens with every row read.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the keys back; the sequence is then of no use.
+    pub fn cut(&self, sequence: &mut Sequence, to: Position) -> Result<bool, GpuError> {
+        Ok(sequence.cut(self.gpu(), to)?.is_some() || to == sequence.next())
     }
 
     /// The most tokens a conversation holds, prompt and answer together.
     #[must_use]
     pub fn context(&self) -> TokenCount {
-        TokenCount::of(self.config.context)
+        let most = self.config.context;
+        TokenCount::of(
+            (self.on_gpu.as_ref()).map_or(most, |on_gpu| self.lengths_on(on_gpu).context(most)),
+        )
     }
 
     /// How many tokens the model knows.
@@ -268,11 +374,29 @@ impl<'a> Model<'a> {
         tokens: &[TokenId],
         sequence: &mut Sequence,
     ) -> Result<Vec<f32>, GpuError> {
-        let mut logits = self.forward_rows(tokens, sequence, Rows::Last)?;
-        Ok(logits.pop().expect("those after the last token").into_all())
+        Ok(self.forward_for(tokens, sequence, Needs::All)?.into_all())
     }
 
-    /// [`Model::forward`] with the logits after each of `tokens`.
+    /// [`Model::forward`], the logits as far as `needs` says.
+    ///
+    /// # Errors
+    ///
+    /// As [`Model::forward`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`].
+    pub fn forward_for(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        needs: Needs,
+    ) -> Result<Logits, GpuError> {
+        let mut logits = self.forward_rows(tokens, sequence, Rows::Last, needs)?;
+        Ok(logits.pop().expect("those after the last token"))
+    }
+
+    /// [`Model::forward_for`] with the logits after each of `tokens`.
     ///
     /// # Errors
     ///
@@ -285,8 +409,9 @@ impl<'a> Model<'a> {
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
+        needs: Needs,
     ) -> Result<Vec<Logits>, GpuError> {
-        self.forward_rows(tokens, sequence, Rows::Each)
+        self.forward_rows(tokens, sequence, Rows::Each, needs)
     }
 
     fn forward_rows(
@@ -294,9 +419,15 @@ impl<'a> Model<'a> {
         tokens: &[TokenId],
         sequence: &mut Sequence,
         rows: Rows,
+        needs: Needs,
     ) -> Result<Vec<Logits>, GpuError> {
         assert!(!tokens.is_empty(), "a token to run");
         probes::forward_start(tokens.len(), sequence.next());
+        if let Some(on_gpu) = &self.on_gpu {
+            let logits = self.forward_on_gpu(on_gpu, tokens, sequence, rows, needs)?;
+            probes::forward_done(tokens.len());
+            return Ok(logits);
+        }
         let mut logits = Vec::new();
         let mut ahead = tokens.len();
         for pass in tokens.chunks(PASS) {

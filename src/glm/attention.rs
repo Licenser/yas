@@ -2,6 +2,8 @@
 //! head makes its value of. Among many tokens an indexer picks those to attend over, for its layer and the ones after it.
 //! In a layer's second run they also attend over the latest keys of that run.
 
+pub(super) mod gpu;
+
 use super::config::{Config, IndexerSizes, LatentSizes};
 use super::memory::LayerRows;
 use crate::attention::latent;
@@ -54,6 +56,8 @@ pub struct Attention<'a> {
     indexer: IndexerSizes,
     norm_eps: f32,
     rope: Rope,
+    /// The latest keys of a second run that a token attends over, none in a model whose layers run once.
+    window: usize,
 }
 
 /// The rows that each token of a pass attends over, of each layer that picks some.
@@ -80,12 +84,13 @@ impl Picks {
 
 /// Which of a layer's runs in a pass attends, and what it reads beside the tokens.
 #[derive(Debug)]
-pub struct Run<'r> {
+pub struct Run<'r, P> {
     /// The layer whose picks it attends over: its own number where it picks them now.
     pub picked_by: usize,
     pub again: bool,
     pub rows: &'r mut LayerRows,
-    pub picks: &'r mut Picks,
+    /// The rows that each layer picked, on the host or a GPU.
+    pub picks: &'r mut P,
 }
 
 impl<'a> Attention<'a> {
@@ -105,6 +110,7 @@ impl<'a> Attention<'a> {
             indexer: config.indexer,
             norm_eps: config.norm_eps,
             rope: Rope::new(rope, sizes.rope_base, None),
+            window: config.looped.as_ref().map_or(0, |looped| looped.window),
         }
     }
 
@@ -125,7 +131,7 @@ impl<'a> Attention<'a> {
     /// # Panics
     ///
     /// When `x` is not whole tokens, `out` is not as long, or the rows have no room for the tokens.
-    pub fn forward(&self, x: &[f32], start: Position, run: Run, out: &mut [f32]) {
+    pub fn forward(&self, x: &[f32], start: Position, run: Run<Picks>, out: &mut [f32]) {
         let (w, s) = (&self.weights, self.sizes);
         let tokens = x.len() / w.q_a.cols();
         assert_eq!(x.len(), tokens * w.q_a.cols(), "whole tokens");
@@ -192,7 +198,7 @@ impl<'a> Attention<'a> {
 
     /// The latent that each head of the tokens of `queries` sums over its token's keys, those of the tokens' run `run`
     /// being `keys`, from position `first` on.
-    fn attended(&self, queries: &[f32], keys: &[f16], first: usize, run: Run) -> Vec<f32> {
+    fn attended(&self, queries: &[f32], keys: &[f16], first: usize, run: Run<Picks>) -> Vec<f32> {
         let Run {
             picked_by,
             again,

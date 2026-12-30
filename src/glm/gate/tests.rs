@@ -1,5 +1,7 @@
 use super::Gate;
 use crate::fixture::{assert_close, values};
+use crate::gpu::each_architecture;
+use crate::rows::RowKernels;
 
 const DIM: u8 = 64;
 
@@ -37,5 +39,27 @@ fn a_gate_keeps_its_share_of_a_round() {
         let before = vec![size; 3 * dim];
         let want: Vec<f32> = after.iter().map(|a| size + share * (a - size)).collect();
         assert_close(&kept(&gate, &before), &want, 1e-5, "by the token");
+    }
+}
+
+/// A GPU keeps the shares that the host keeps, of tokens as wide as GLM's.
+#[test]
+fn a_gate_keeps_the_same_shares_on_a_gpu() {
+    let (dim, tokens) = (6144, 5);
+    let (before, after) = (values(3, tokens * dim, 2.0), values(4, tokens * dim, 2.0));
+    let gate = Gate {
+        weight: values(5, dim, 0.05),
+        bias: -0.5,
+    };
+    let mut want = after.clone();
+    gate.keep_shares(&before, &mut want);
+    for gpu in each_architecture() {
+        let kernels = RowKernels::new(gpu).unwrap();
+        let mut x = gpu.upload(&after).unwrap();
+        let before = gpu.upload(&before).unwrap();
+        (gate.on(gpu).unwrap())
+            .keep_shares(&kernels, &before, &mut x)
+            .unwrap();
+        assert_close(&gpu.download(&x).unwrap(), &want, 1e-5, "the shares");
     }
 }

@@ -583,6 +583,41 @@ impl<'g> RowKernels<'g> {
         })
     }
 
+    /// Takes each row of `x` back towards that of `before`: of what lies between them stays the sigmoid of `bias` and
+    /// the product of `weight` with the row before, scaled to a root mean square of one with `eps` beside its square.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the two are not as many whole rows as wide as `weight`.
+    pub fn keep_shares(
+        &self,
+        before: &Slice<f32>,
+        x: &mut Slice<f32>,
+        weight: &Slice<f32>,
+        bias: f32,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        let (len, width) = (x.len(), weight.len());
+        assert!(
+            len.is_multiple_of(width) && before.len() == len,
+            "whole rows"
+        );
+        let config = blocks((len / width, 1));
+        let width = int(width);
+        let mut launch = self.gpu.launcher(&self.functions.keep_shares);
+        launch.arg(before).arg(x).arg(weight);
+        launch.arg(&bias).arg(&width).arg(&eps);
+        self.gpu.timed(c"keep_shares", 0, || {
+            // SAFETY: a block reads its row of `before` and the weight, and writes its row of `x`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
     /// What `read` reads from each token's `streams`, which lie one after another, in `forms`.
     ///
     /// # Errors

@@ -113,6 +113,27 @@ KERNEL void layer_norm_rows(__global const float* x, __global float* out, __glob
     }
 }
 
+// Block (row): takes the row of `x`, `n` floats, back towards its row of `before`. Of what lies between them it keeps the
+// sigmoid of `bias` and the product of `weight` with the row before, scaled to a root mean square of one.
+KERNEL void keep_shares(__global const float* before, __global float* x, __global const float* weight, float bias, int n,
+                        float eps) {
+    __local float partial[32];
+    const size_t row = blockIdx_x;
+    __global const float* from = before + row * n;
+    float squares = 0.0f, product = 0.0f;
+    for (int j = threadIdx_x; j < n; j += blockDim_x) {
+        const float value = from[j];
+        squares = fma(value, value, squares);
+        product = fma(value, weight[j], product);
+    }
+    const float factor = rsqrt(block_sum(squares, partial) / n + eps);
+    const float share = 1.0f / (1.0f + exp(-(block_sum(product, partial) * factor + bias)));
+    for (int j = threadIdx_x; j < n; j += blockDim_x) {
+        __global float* to = x + row * n + j;
+        *to = fma(share, *to - from[j], from[j]);
+    }
+}
+
 // Writes the `values` of `row`, a thread's neighbours from value `at` of its `width` on, a warp a run of 128, to each
 // place that is not null: as floats, as f16, and as int8 rows rounded plainly and rotated. Where `taken` is given, a
 // row is rounded only by the Rounding it names there.

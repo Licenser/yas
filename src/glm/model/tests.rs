@@ -2,7 +2,7 @@ use super::Model;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::glm::fixture::{LOGITS, TINY};
-use crate::logits::Logits;
+use crate::logits::{Logits, Needs};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -30,7 +30,7 @@ fn each(tokens: &[TokenId], lengths: &[usize]) -> Vec<f32> {
             break;
         }
         let (run, after) = rest.split_at(length.min(rest.len()));
-        let each = MODEL.forward_each(run, &mut sequence).unwrap();
+        let each = MODEL.forward_each(run, &mut sequence, Needs::All).unwrap();
         logits.extend(each.into_iter().flat_map(Logits::into_all));
         rest = after;
     }

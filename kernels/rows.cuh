@@ -84,6 +84,26 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     }
 }
 
+// Block (row): takes the row of `x`, `n` floats, back towards its row of `before`. Of what lies between them it keeps the
+// sigmoid of `bias` and the product of `weight` with the row before, scaled to a root mean square of one.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    keep_shares(const float* before, float* x, const float* weight, float bias, int n, float eps) {
+    const size_t row = blockIdx.x;
+    const float* from = before + row * n;
+    float squares = 0.0f, product = 0.0f;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        const float value = from[j];
+        squares = fmaf(value, value, squares);
+        product = fmaf(value, weight[j], product);
+    }
+    const float factor = rsqrtf(block_sum(squares) / n + eps);
+    const float share = sigmoid(block_sum(product) * factor + bias);
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        float* to = x + row * n + j;
+        *to = fmaf(share, *to - from[j], from[j]);
+    }
+}
+
 // Writes the `values` of `row`, a thread's neighbours from value `at` of its `width` on, a warp a run of 128, to each
 // place that is not null: as floats, as f16, and as int8 rows rounded plainly and rotated. Where `taken` is given, a
 // row is rounded only by the Rounding it names there.

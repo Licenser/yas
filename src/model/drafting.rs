@@ -88,6 +88,8 @@ impl<'d, 'a> Drafting<'d, 'a> {
                 let own = nemochonk::draft::NextToken;
                 Self::NemoChonk(drafting::Drafting::new(own, chooser, context))
             }),
+            // TODO: draft with GLM's next-token layer, which comes in a file of its own.
+            Model::Glm(_) => None,
         }
     }
 }

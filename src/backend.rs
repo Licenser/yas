@@ -598,6 +598,7 @@ group! {
     Rows in rows {
         norm_rows,
         layer_norm_rows,
+        keep_shares,
         read_streams,
         read_few_streams_3,
         read_few_streams_6,

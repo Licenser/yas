@@ -14,7 +14,9 @@ use crate::experts::limits::{AHEAD_SHARE, DECODED};
 use crate::experts::pictured::Pictured;
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
-use crate::experts::{ExpertId, FirstTokens, Moe, Owner, Picked, Picks, PlaceId, Run, STEP_TOKENS};
+use crate::experts::{
+    ExpertId, FirstTokens, Moe, Owner, Picked, PickedIn, Picks, PlaceId, Run, STEP_TOKENS,
+};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
 use crate::matrix::Matrix;
 use crate::model_files::fixture::in_planes;
@@ -960,6 +962,15 @@ fn a_layer_runs_again_with_its_own_experts() {
     let of = |row: usize| picks[row].iter().map(|picks| picks.0).sum::<u32>();
     let run: u32 = 5 * 2 * DECODED.0;
     assert_eq!([0, 1, 2].map(of), [2 * run, run, 0]);
+    let told = [places.places().len(), places.lent().len()];
+    assert_eq!(told, [2, 2], "a page is told of each layer once");
+    assert_eq!(
+        [
+            places.picked().len(),
+            places.picked_in(PickedIn::Passes).len()
+        ],
+        [2, 2]
+    );
 }
 
 /// The runs of a pass are its layers and those that run one of them once more, which have no experts of their own.

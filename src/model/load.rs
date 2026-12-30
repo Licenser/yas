@@ -22,6 +22,7 @@ use crate::engine::{Counted, Encoding, Holding, Learned, name};
 use crate::experts::limits::SPARE;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
+use crate::glm;
 use crate::gpu::{Bytes, Gpu, GpuError, Ordinal, multiplies_experts_in_fp8, multiplies_in_fp8};
 use crate::host;
 use crate::lookup::remembered::Remembered;
@@ -107,6 +108,7 @@ enum Architecture {
     DeepSeek(deepseek41::config::Config),
     Qwen4(qwen4::config::Config),
     NemoChonk(nemochonk::config::Config),
+    Glm(glm::config::Config),
 }
 
 /// An image encoder beside a model, which was looked through as the model was opened.
@@ -169,7 +171,7 @@ fn all_fit(weights: Bytes, room: Bytes, free: &[Bytes]) -> bool {
 }
 
 /// The architectures yas runs, each by the name files give it.
-const ARCHITECTURES: [(&str, Read); 3] = [
+const ARCHITECTURES: [(&str, Read); 4] = [
     (deepseek41::config::ARCHITECTURE, |metadata| {
         let config = deepseek41::config::Config::from_metadata(metadata)?;
         Ok(Architecture::DeepSeek(config))
@@ -181,6 +183,10 @@ const ARCHITECTURES: [(&str, Read); 3] = [
     (nemochonk::config::ARCHITECTURE, |metadata| {
         let config = nemochonk::config::Config::from_metadata(metadata)?;
         Ok(Architecture::NemoChonk(config))
+    }),
+    (glm::config::ARCHITECTURE, |metadata| {
+        let config = glm::config::Config::from_metadata(metadata)?;
+        Ok(Architecture::Glm(config))
     }),
 ];
 
@@ -227,7 +233,7 @@ impl Architecture {
         match &mut self {
             Self::Qwen4(config) if !held => (config.next, config.unused) = (None, 0),
             Self::NemoChonk(config) => config.next &= held,
-            Self::Qwen4(_) | Self::DeepSeek(_) => {}
+            Self::Qwen4(_) | Self::DeepSeek(_) | Self::Glm(_) => {}
         }
         self
     }
@@ -243,7 +249,7 @@ impl Architecture {
             Self::NemoChonk(config) => {
                 (config.with_next_of(drafter.metadata())).map(Self::NemoChonk)
             }
-            Self::DeepSeek(_) => return Ok(self),
+            Self::DeepSeek(_) | Self::Glm(_) => return Ok(self),
         };
         joined.map_err(|err| LoadError::weights("drafter", drafter, err))
     }
@@ -259,7 +265,7 @@ impl Architecture {
                 config.kept = precision;
                 Self::NemoChonk(config)
             }
-            Self::DeepSeek(_) => self,
+            Self::DeepSeek(_) | Self::Glm(_) => self,
         }
     }
 
@@ -269,6 +275,7 @@ impl Architecture {
             Self::DeepSeek(config) => &mut config.context,
             Self::Qwen4(config) => &mut config.context,
             Self::NemoChonk(config) => &mut config.context,
+            Self::Glm(config) => &mut config.context,
         };
         *context = (*context).min(TokenCount::from(most).0 as usize);
         self
@@ -280,6 +287,7 @@ impl Architecture {
             Self::DeepSeek(config) => (&mut config.moe.in_stq, &mut config.dense_in_tiles),
             Self::Qwen4(config) => (&mut config.moe.in_stq, &mut config.dense_in_tiles),
             Self::NemoChonk(config) => (&mut config.moe.in_stq, &mut config.dense_in_tiles),
+            Self::Glm(config) => (&mut config.moe.in_stq, &mut config.dense_in_tiles),
         };
         *in_stq = files.in_stq();
         *dense = dense_in_tiles(files);
@@ -289,7 +297,7 @@ impl Architecture {
     /// The number of the next-token layer, where the model can have one: that after its own.
     fn next_layer(&self) -> Option<usize> {
         match self {
-            Self::DeepSeek(_) => None,
+            Self::DeepSeek(_) | Self::Glm(_) => None,
             Self::Qwen4(config) => Some(config.layers.len()),
             Self::NemoChonk(config) => Some(config.layers.len()),
         }
@@ -338,6 +346,17 @@ impl Architecture {
             Self::NemoChonk(config) => {
                 drafting_itself(config.next, shown(config.picture.is_some()), [halves, fp8])
             }
+            Self::Glm(_) => {
+                let drafts = Answer::Cannot("yas does not draft for GLM-5.4 yet");
+                let mmproj = Answer::Cannot("yas shows GLM-5.4 no pictures yet");
+                Answers {
+                    drafter: drafts,
+                    own_drafts: drafts,
+                    // TODO: keep its keys in 8 and 4 bits too.
+                    cache_precision: Answer::Cannot("yas keeps the keys of GLM-5.4 in f16"),
+                    ..drafting_itself(false, mmproj, [halves, fp8])
+                }
+            }
         })
     }
 
@@ -353,6 +372,8 @@ impl Architecture {
             Self::DeepSeek(config) => (config.dim, config.picture.map(alone)),
             Self::Qwen4(config) => (config.dim, config.ple.picture.map(alone)),
             Self::NemoChonk(config) => (config.dim, config.picture),
+            // TODO: show it pictures, whose encoder comes in a file of its own.
+            Self::Glm(config) => (config.dim, None),
         };
         let Some(tokens) = tokens else {
             return Ok(None);
@@ -385,7 +406,7 @@ impl Architecture {
                 let settings = dflash2::Settings::from_metadata(own.metadata(), config);
                 settings.inspect_err(told).is_ok().then_some(own)
             }
-            Self::NemoChonk(_) => None,
+            Self::NemoChonk(_) | Self::Glm(_) => None,
         }
     }
 
@@ -479,6 +500,12 @@ impl Architecture {
                 experts: config.moe.experts,
                 widest: config.moe.experts,
             },
+            Self::Glm(config) => Routed {
+                layers: config.routed().count(),
+                beside: Some(0),
+                experts: config.moe.experts,
+                widest: config.moe.experts,
+            },
         })
     }
 
@@ -488,6 +515,7 @@ impl Architecture {
             Self::DeepSeek(config) => deepseek41::model::room(config, PASS),
             Self::Qwen4(config) => qwen4::model::room(config),
             Self::NemoChonk(config) => nemochonk::model::room(config),
+            Self::Glm(config) => glm::model::room(config),
         }
     }
 
@@ -497,6 +525,7 @@ impl Architecture {
             Self::DeepSeek(config) => config.context,
             Self::Qwen4(config) => config.context,
             Self::NemoChonk(config) => config.context,
+            Self::Glm(config) => config.context,
         })
     }
 
@@ -559,6 +588,11 @@ impl Architecture {
                 let model = nemochonk::model::Model::load_among(files, loras, config, own, places)
                     .map_err(|err| LoadError::weights("model", files, err))?;
                 Ok((Model::NemoChonk(Box::new(model)), None))
+            }
+            Self::Glm(config) => {
+                let model = glm::model::Model::load_among(files, loras, config.clone(), places)
+                    .map_err(|err| LoadError::weights("model", files, err))?;
+                Ok((Model::Glm(Box::new(model)), None))
             }
         }
     }

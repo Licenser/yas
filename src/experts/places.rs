@@ -1033,7 +1033,7 @@ impl<'a> Places<'a> {
         state.cards.iter().map(|card| card.gpu.ordinal()).collect()
     }
 
-    /// The fastest place each expert lies in, by the row of its layer.
+    /// The fastest place each expert lies in, by layer.
     ///
     /// A card that holds the expert comes first. Otherwise it is host memory when that holds it, and
     /// disk when it does not: the same split the load log writes as "in memory" and "on disk".
@@ -1042,7 +1042,7 @@ impl<'a> Places<'a> {
         let state = self.state();
         let memory = state.cards.len();
         let disk = memory + 1;
-        state.by_row(|row, layer| {
+        state.by_layer(|row, layer| {
             (0..layer.routed.count())
                 .map(|id| {
                     let expert = (row, ExpertId(id));
@@ -1070,7 +1070,7 @@ impl<'a> Places<'a> {
         contents(state.cards.iter().map(Card::slots), experts)
     }
 
-    /// Whether each expert's fastest place is memory lent to a card, by the row of its layer.
+    /// Whether each expert's fastest place is memory lent to a card, by layer.
     #[must_use]
     pub fn lent(&self) -> Vec<Vec<bool>> {
         let state = self.state();
@@ -1078,33 +1078,34 @@ impl<'a> Places<'a> {
             let fastest = state.cards.iter().find_map(|card| card.lying(expert));
             fastest == Some(Lying::Lent)
         };
-        state.by_row(|row, layer| {
+        state.by_layer(|row, layer| {
             let ids = (0..layer.routed.count()).map(ExpertId);
             ids.map(|id| lent((row, id))).collect()
         })
     }
 
-    /// Each expert's share of its layer's picks by the profile the places started from, by rows.
+    /// Each expert's share of its layer's picks by the profile the places started from, by layer.
     #[must_use]
     pub fn shares(&self) -> Option<Vec<Vec<f64>>> {
         let profile = self.profile.as_ref()?;
-        Some(self.state().by_row(|row, layer| {
+        Some(self.state().by_layer(|row, layer| {
             (0..layer.routed.count())
                 .map(|id| profile.share(row, ExpertId(id)))
                 .collect()
         }))
     }
 
-    /// Each expert's share of its layer's picks since the load, by rows.
+    /// Each expert's share of its layer's picks since the load, by layer.
     #[must_use]
     pub fn picked(&self) -> Vec<Vec<f64>> {
-        self.state().by_row(|_, layer| layer.routed.picked())
+        self.state().by_layer(|_, layer| layer.routed.picked())
     }
 
-    /// Each expert's share of its layer's picks in `pass` since the load, by rows.
+    /// Each expert's share of its layer's picks in `pass` since the load, by layer.
     #[must_use]
     pub(crate) fn picked_in(&self, pass: PickedIn) -> Vec<Vec<f64>> {
-        self.state().by_row(|_, layer| layer.routed.picked_in(pass))
+        self.state()
+            .by_layer(|_, layer| layer.routed.picked_in(pass))
     }
 
     /// The picks each expert got of a token of late, by rows.
@@ -1182,6 +1183,14 @@ impl<'a> State<'a> {
     /// The files of every layer's experts.
     fn files(&self) -> Result<Disk<'a>, ReadError> {
         Disk::open(self.layers.iter().flatten().map(|layer| layer.files))
+    }
+
+    /// What `of` gives for each layer once, however often a pass runs it, and nothing for rows without one.
+    fn by_layer<T>(&self, of: impl Fn(usize, &Layer<'a>) -> Vec<T>) -> Vec<Vec<T>> {
+        let rows = self.by_row(of).into_iter().enumerate();
+        rows.filter(|(row, _)| !self.again.contains_key(row))
+            .map(|(_, given)| given)
+            .collect()
     }
 
     /// What `of` gives for each layer, nothing for rows without one.

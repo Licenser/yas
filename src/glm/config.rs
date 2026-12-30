@@ -32,6 +32,9 @@ pub struct Config {
     pub moe: MoeSizes,
     pub layers: Vec<Layer>,
     pub looped: Option<Loop>,
+    /// GPU memory that a token's product takes beside its input and output with the widest matrix of the file's layers
+    /// in STQ or EXL3 but the experts', 0 without one.
+    pub dense_in_tiles: usize,
 }
 
 /// What a layer is made of.
@@ -95,6 +98,8 @@ pub struct MoeSizes {
     pub hidden: usize,
     /// What the weights of a token's experts sum to.
     pub scale: f32,
+    /// Whether the files hold experts in STQ.
+    pub in_stq: bool,
 }
 
 impl Loop {
@@ -161,6 +166,7 @@ impl Config {
             dense: read.size("feed_forward_length")?,
             moe: moe(read)?,
             looped: looped(read, &layers)?,
+            dense_in_tiles: 0,
             layers,
         })
     }
@@ -288,6 +294,7 @@ fn moe(read: &Settings) -> Result<MoeSizes, ConfigError> {
         used,
         hidden: read.size("expert_feed_forward_length")?,
         scale: read.float("expert_weights_scale")?,
+        in_stq: false,
     })
 }
 
