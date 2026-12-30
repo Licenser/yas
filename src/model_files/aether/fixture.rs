@@ -11,13 +11,16 @@ use std::fmt::Write;
 const ALIGNMENT: usize = 64;
 
 /// An expert: its gate, up and down matrices, each with the scales of its columns and then rows where it is in
-/// STQ.
+/// STQ or EXL3.
 pub type Expert = [(Spec, Option<Spec>); 3];
 
 /// The id that Aether gives `kind`, if it has one.
 fn known_id(kind: NumberFormat) -> Option<usize> {
     if let NumberFormat::STQ(rate) | NumberFormat::PAIR1(rate) = kind {
         return Some(192 + (rate.tile_bytes() / 2 - 24) / 2);
+    }
+    if let NumberFormat::EXL3(bits) = kind {
+        return Some(160 + usize::from(u8::from(bits)));
     }
     let mut known = IDS.iter().chain(&OWN);
     known
@@ -55,8 +58,13 @@ pub fn sections(
             sections.len() - 1
         });
         let start = put(&mut sections[at].1, &tensor.data);
+        // A matrix in EXL3 is listed with its scales behind it.
+        let format = match tensor.kind {
+            NumberFormat::EXL3(bits) => format!("EXL3_K{}", u8::from(bits)),
+            kind => kind.name().to_owned(),
+        };
         let entry = json!({
-            "type": tensor.kind.name(), "type_id": known_id(tensor.kind), "shape": tensor.dims,
+            "type": format, "type_id": known_id(tensor.kind), "shape": tensor.dims,
             "offset": start, "bytes": tensor.data.len(), "section": section,
         });
         listed.insert(tensor.name.clone(), entry);

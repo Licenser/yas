@@ -50,7 +50,7 @@ use crate::qwen4::moe::{self, FEW, Gates, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
 use crate::stats::ExpertCount;
-use crate::tensors::{TensorError, Tensors};
+use crate::tensors::{TensorError, Tensors, dense_in_tiles};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, ReadError};
@@ -389,6 +389,7 @@ impl<'a> Model<'a> {
         };
         let mut config = Config::from_metadata(files.metadata())?;
         config.moe.in_stq = files.in_stq();
+        config.dense_in_tiles = dense_in_tiles(files);
         let drafted = if drafts { Drafted::Next } else { Drafted::No };
         Self::load_among(files, None, config, drafted, Places::new(gpus, settings)?)
     }

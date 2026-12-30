@@ -54,7 +54,8 @@ pub(super) fn token_bytes(config: &Config, next: bool) -> usize {
         + floats(dim);
     let experts = network(m.hidden).max(floats(dim) + routed);
     let streams = floats(config.streams * dim);
-    let trunk = both(m.latent) + dense.chain([mixer, experts]).max().unwrap_or(0);
+    let widest = dense.chain([mixer, experts]).max().unwrap_or(0);
+    let trunk = both(m.latent) + widest + config.dense_in_tiles;
     if !next {
         return streams + trunk;
     }

@@ -185,6 +185,11 @@ impl NumberFormat {
     }
 }
 
+/// The name of the scales of the matrix `name`, where they lie apart from its tiles.
+pub(crate) fn scales_of(name: &str) -> String {
+    format!("{}.scales", name.strip_suffix(".weight").unwrap_or(name))
+}
+
 impl From<Code> for NumberFormat {
     fn from(code: Code) -> Self {
         match code {

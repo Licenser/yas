@@ -18,6 +18,7 @@ mod tests;
 
 pub use aether::AetherProblem;
 pub use bits::BitsPerWeight;
+pub(crate) use format::scales_of;
 pub use format::{Layout, NumberFormat, Order};
 pub use gguf::GgufProblem;
 use listing::{From as Origin, Placed, Recipe, RowScales, Span};

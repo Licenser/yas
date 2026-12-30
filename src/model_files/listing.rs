@@ -1,6 +1,6 @@
 //! The tensors of a model by name, each where a file holds it or put together from others.
 
-use super::{Mapped, NumberFormat, Order, Shape};
+use super::{Mapped, NumberFormat, Order, Shape, scales_of};
 use crate::quant::basalt::Planes;
 use crate::quant::{Interleaved, decoder_of};
 use half::bf16;
@@ -395,11 +395,16 @@ impl Listing {
             .for_each(|placed| placed.from.shift(files));
     }
 
-    /// Lists tensor `from` of `of` as `name`; does nothing where `of` lacks it.
+    /// Lists tensor `from` of `of` as `name`, and its scales beside it where they lie apart; does nothing where `of`
+    /// lacks it.
     pub fn take(&mut self, name: String, of: &Self, from: &str) {
-        if let Some(placed) = of.0.get(from) {
-            self.0.insert(name, placed.clone());
+        let Some(placed) = of.0.get(from) else {
+            return;
+        };
+        if placed.kind.code().is_some() {
+            self.take(scales_of(&name), of, &scales_of(from));
         }
+        self.0.insert(name, placed.clone());
     }
 
     /// Lists as `name` the matrix of the rows `runs` of tensors of `of`, one run after another, in the
@@ -415,6 +420,18 @@ impl Listing {
         of: &Self,
         runs: &[(&str, Range<usize>)],
     ) -> Result<(), MakeError> {
+        let coded = |from: &str| of.0.get(from).filter(|placed| placed.kind.code().is_some());
+        let coded = (runs.iter()).find_map(|(from, own)| Some((*from, own, coded(from)?)));
+        // A tile is of several rows, so a matrix of tiles is taken whole.
+        // TODO: take the rows of a matrix of tiles in another order, that of a delta net's keys and values, by putting
+        // its products in order: a run of them is shorter than the rows that are turned together.
+        if let Some((from, own, placed)) = coded {
+            if runs.len() > 1 || placed.shape.dims()[1..] != [own.len() as u64] {
+                return Err(MakeError::Rows(from.to_owned()));
+            }
+            self.take(name, of, from);
+            return Ok(());
+        }
         let first = runs.first().and_then(|(from, _)| of.0.get(*from));
         if let Some(Placed {
             kind,

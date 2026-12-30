@@ -37,7 +37,7 @@ use crate::quant::WeightType;
 use crate::qwen4;
 use crate::qwen4::memory::Drafted;
 use crate::settings;
-use crate::tensors::of_experts;
+use crate::tensors::{dense_in_tiles, of_experts};
 use crate::tokens::{PictureTokens, TokenCount};
 use crate::vision;
 use std::path::{Path, PathBuf};
@@ -274,14 +274,15 @@ impl Architecture {
         self
     }
 
-    /// The architecture, its experts stored as `files` hold them.
+    /// The architecture, its matrices stored as `files` hold them.
     fn stored_as(mut self, files: &ModelFiles) -> Self {
-        let in_stq = match &mut self {
-            Self::DeepSeek(config) => &mut config.moe.in_stq,
-            Self::Qwen4(config) => &mut config.moe.in_stq,
-            Self::NemoChonk(config) => &mut config.moe.in_stq,
+        let (in_stq, dense) = match &mut self {
+            Self::DeepSeek(config) => (&mut config.moe.in_stq, &mut config.dense_in_tiles),
+            Self::Qwen4(config) => (&mut config.moe.in_stq, &mut config.dense_in_tiles),
+            Self::NemoChonk(config) => (&mut config.moe.in_stq, &mut config.dense_in_tiles),
         };
         *in_stq = files.in_stq();
+        *dense = dense_in_tiles(files);
         self
     }
 

@@ -1,5 +1,5 @@
 use super::fixture::{Expert, file, sections};
-use super::{AetherProblem, parse};
+use super::{AetherProblem, EXPERT_HEADER, EXPERT_HEADER_BYTES, parse};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::model_files::fixture::{Spec, gguf, parts, spec};
 use crate::model_files::{
@@ -7,6 +7,7 @@ use crate::model_files::{
 };
 use crate::quant::basalt::{Form, Part};
 use crate::quant::dequantize;
+use crate::quant::exl3::{Bits, FACTOR};
 use crate::quant::fixture::{drawn_interleaved, drawn_nvfp4, drawn_packed};
 use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::Rate;
@@ -36,6 +37,11 @@ fn stq(words: u8) -> NumberFormat {
     NumberFormat::STQ(Rate::new(words).unwrap())
 }
 
+/// EXL3 at `bits` for two weights.
+fn exl3(bits: u8) -> NumberFormat {
+    NumberFormat::EXL3(Bits::new(bits).unwrap())
+}
+
 /// Expert `number` of layer `layer`, its gate, up and down matrices in `kinds`.
 fn expert(layer: usize, number: usize, kinds: [NumberFormat; 3], rng: &mut StdRng) -> Expert {
     let parts = [
@@ -47,7 +53,7 @@ fn expert(layer: usize, number: usize, kinds: [NumberFormat; 3], rng: &mut StdRn
     parts.map(|(part, dims)| {
         let kind = kinds.next().unwrap();
         let name = |end: &str| format!("blk.{layer}.ffn_{part}.{number}.{end}");
-        let scales = matches!(kind, NumberFormat::STQ(_)).then(|| {
+        let scales = kind.code().is_some().then(|| {
             let count = dims.iter().sum();
             made(&name("scales"), NumberFormat::F16, &[count], rng)
         });
@@ -55,8 +61,8 @@ fn expert(layer: usize, number: usize, kinds: [NumberFormat; 3], rng: &mut StdRn
     })
 }
 
-/// The sections of a model with a layer of STQ experts, each at rates of its own, and a layer of experts in
-/// blocks, with the tensors that they hold.
+/// The sections of a model with a matrix in EXL3, a layer of experts in STQ and EXL3, each at rates of its own, and a
+/// layer of experts in blocks, with the tensors that they hold.
 fn model() -> (Vec<(String, Vec<u8>)>, Vec<Spec>) {
     let mut rng = StdRng::seed_from_u64(43);
     let settings = json!({
@@ -84,30 +90,41 @@ fn model() -> (Vec<(String, Vec<u8>)>, Vec<Spec>) {
             [WIDTH, 9],
         ),
     ];
-    let tensors =
-        tensors.map(|(section, name, kind, dims)| (section, made(name, kind, &dims, &mut rng)));
+    let mut tensors = tensors
+        .map(|(section, name, kind, dims)| (section, made(name, kind, &dims, &mut rng)))
+        .to_vec();
     let floats = [
         ("output_norm.weight", NumberFormat::F32, &[WIDTH][..]),
         ("blk.0.ffn_gate_inp.weight", NumberFormat::BF16, &[WIDTH, 3]),
         ("blk.1.ple_conv1d.weight", NumberFormat::F16, &[4, WIDTH]),
     ];
     let floats = floats.map(|(name, kind, dims)| made(name, kind, dims, &mut rng));
-    let rates = [[24, 24, 26], [48, 48, 46], [64, 64, 64]];
+    let coded = [
+        [24, 24, 26].map(stq),
+        [stq(48), exl3(5), exl3(12)],
+        [12, 12, 16].map(exl3),
+    ];
     let blocks = [
         NumberFormat::IQ4_NL,
         NumberFormat::IQ4_NL,
         NumberFormat::MXFP8,
     ];
     let layers = [
-        (0..3)
-            .map(|n| expert(0, n, rates[n].map(stq), &mut rng))
-            .collect(),
+        (0..3).map(|n| expert(0, n, coded[n], &mut rng)).collect(),
         (0..3)
             .map(|n| expert(1, n, blocks, &mut rng))
             .collect::<Vec<_>>(),
     ];
     let mut held: Vec<Spec> = tensors.iter().map(|(_, tensor)| tensor.clone()).collect();
     held.extend(floats.iter().cloned());
+    let name = |end: &str| format!("blk.0.ffn_down_shexp.{end}");
+    let tiles = made(&name("weight"), exl3(10), &[WIDTH, HIDDEN], &mut rng);
+    let sides = [WIDTH + HIDDEN];
+    let scales = made(&name("scales"), NumberFormat::F16, &sides, &mut rng);
+    let mut whole = tiles.clone();
+    whole.data.extend(&scales.data);
+    tensors.push(("gguf", whole));
+    held.extend([tiles, scales]);
     for (matrix, scales) in layers.iter().flatten().flatten() {
         held.push(matrix.clone());
         held.extend(scales.clone());
@@ -1050,6 +1067,63 @@ fn experts_without_a_gate_are_told_in_blocks() {
     }
 }
 
+/// Experts without a gate in EXL3 end in the scales of up and then of down, in some files after a header.
+#[test]
+fn experts_without_a_gate_end_in_their_scales() {
+    let mut rng = StdRng::seed_from_u64(50);
+    let kinds = [("up", exl3(8), [512, 256]), ("down", exl3(5), [256, 512])];
+    let experts = [(); 6].map(|()| {
+        let matrices = kinds.map(|(side, kind, dims)| made(side, kind, &dims, &mut rng));
+        let scales = kinds.map(|(side, ..)| made(side, NumberFormat::F16, &[768], &mut rng));
+        [matrices, scales].concat()
+    });
+    let mut header = [
+        &FACTOR.to_le_bytes()[..],
+        &FACTOR.to_le_bytes(),
+        EXPERT_HEADER,
+    ]
+    .concat();
+    header.resize(EXPERT_HEADER_BYTES, 7);
+    let first =
+        "# experts v8: layer gu_type d_type offset slot_bytes up_type (n_expert 3, total 0)";
+    let sections = |between: &[u8], cut: usize| {
+        let bytes = experts.each_ref().map(|expert| {
+            let mut held = expert.iter().map(|part| &part.data[..]).collect::<Vec<_>>();
+            held.insert(2, between);
+            held.concat()
+        });
+        let len = bytes[0].len();
+        let mut sections = projecting(&bytes, first);
+        let (second, len) = (3 * len, len - cut);
+        let layout = format!("{first}\n0 168 165 {second} {len} 168\n1 168 165 0 {len} 168\n");
+        sections.last_mut().unwrap().1 = layout.into_bytes();
+        sections
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scaled.basalt");
+    for between in [&[][..], &header] {
+        fs::write(&path, basalts(&sections(between, 0), 2, [0, 0])).unwrap();
+        let model = ModelFiles::open(&path).unwrap();
+        for (at, expert) in experts.iter().enumerate() {
+            for (part, end) in expert.iter().zip(["", "", ".scales", ".scales"]) {
+                let name = format!("experts.{}.{}.{}{end}", at / 3, at % 3, part.name);
+                let got = model.tensor(&name).unwrap();
+                assert_eq!((got.kind, got.shape.dims()), (part.kind, &part.dims[..]));
+                assert!(*got.bytes() == *part.data, "{name}");
+            }
+        }
+        assert_eq!(
+            why(&sections(between, 2)),
+            AetherProblem::Shape("experts.0.0".into())
+        );
+    }
+    let unmarked = [7; EXPERT_HEADER_BYTES];
+    assert_eq!(
+        why(&sections(&unmarked, 0)),
+        AetherProblem::Shape("experts.0.0".into())
+    );
+}
+
 /// Experts in `NVFP4`, whose bytes end in the scales of their matrices, are told as these in blocks.
 #[test]
 fn nvfp4_experts_are_told_in_blocks() {
@@ -1120,6 +1194,10 @@ fn what_yas_does_not_know_is_named() {
         format("an expert of layer 0", "type 213")
     );
     assert_eq!(
+        layout("\ne 0 1 204 ", "\ne 0 1 171 "),
+        format("an expert of layer 0", "type 171")
+    );
+    assert_eq!(
         layout("experts v8", "experts v9"),
         AetherProblem::Layout("# experts v9".into())
     );
@@ -1127,6 +1205,10 @@ fn what_yas_does_not_know_is_named() {
     assert_eq!(why(&meta), format("token_embd.weight", "TQ1_0"));
     let meta = edited(&sections, "meta", "\"type_id\":204", "\"type_id\":213");
     assert_eq!(why(&meta), format("per_layer_token_embd.weight", "PAIR1"));
+    let dense = |to: &str| why(&edited(&sections, "meta", "\"EXL3_K10\"", to));
+    let name = "blk.0.ffn_down_shexp.weight";
+    assert_eq!(dense("\"EXL3_K9\""), format(name, "EXL3_K9"));
+    assert_eq!(dense("\"EXL3_K8\""), AetherProblem::Shape(name.into()));
     let index = |to: &str| {
         why(&edited(
             &sections,

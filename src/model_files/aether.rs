@@ -7,10 +7,13 @@ mod mistral5;
 mod mtp;
 
 use super::gguf::{self, IDS};
-use super::{Header, Held, Mapped, NumberFormat, Order, Parsed, Problem, RowScales, Shape, Value};
+use super::{
+    Header, Held, Mapped, NumberFormat, Order, Parsed, Problem, RowScales, Shape, Value, scales_of,
+};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::Interleaved;
 use crate::quant::basalt::{Form, Part, Planes};
+use crate::quant::exl3::Bits;
 use crate::quant::packed::{Packed as PackedExpert, Side};
 use crate::quant::stq::Rate;
 use serde::Deserialize;
@@ -49,9 +52,11 @@ const NAME: usize = 64;
 const LAYOUT: u32 = 8;
 const INDEX: &str = "# dense index v3";
 
-/// The last id of a format that means the same in a layout as in GGUF, and the id of STQ's lowest rate.
+/// The last id of a format that means the same in a layout as in GGUF, the id of STQ's lowest rate, and the one that
+/// the ids of EXL3 follow by the bits of two weights.
 const LAST_SHARED: usize = 42;
 const STQ: usize = 192;
+const EXL3: usize = 160;
 
 /// The ids of the formats that a layout, and a GGUF file that is a section, have beside GGUF's and STQ.
 pub(super) const OWN: [(u32, NumberFormat); 1] = [(46, NumberFormat::MXFP8)];
@@ -61,6 +66,14 @@ const NVFP4: usize = 40;
 
 /// The format of matrices whose levels a trellis codes, each of parts that lie one after another.
 const PACKED: &str = "PACKED_DENSE";
+
+/// What the format of a matrix in EXL3 starts with, before the bits of two weights: its scales follow its tiles.
+const DENSE_EXL3: &str = "EXL3_K";
+
+/// The mark of a header of 256 bytes between an expert's matrices and their scales, which tells their places: it comes
+/// after a number of four bytes for each matrix.
+const EXPERT_HEADER: &[u8] = b"NCEXLB01";
+const EXPERT_HEADER_BYTES: usize = 256;
 
 /// The format of tables in FP8 (E4M3), with a power of two before each 32 codes or without.
 const RAW: &str = "F8_E4M3_RAW";
@@ -300,6 +313,8 @@ pub(super) fn parse(files: &[&[u8]]) -> Result<Header, AetherProblem> {
         let listed: Listed = serde_json::from_value(listed).map_err(wrong)?;
         if listed.format.as_deref() == Some(PACKED) {
             tensors.extend(listed.parts(&name, &sections)?);
+        } else if let Some(bits) = listed.in_exl3() {
+            tensors.extend(listed.with_scales(name, bits, &sections)?);
         } else {
             tensors.push(listed.parsed(name, &sections)?);
         }
@@ -593,10 +608,10 @@ fn size(kind: NumberFormat, dims: &[u64]) -> Option<usize> {
     let layout = kind.layout();
     let mut each = dims.iter();
     let elements = each.try_fold(1_u64, |product, dim| product.checked_mul(*dim))?;
-    // A tile of STQ is of several rows, a block of every other format of one.
-    let run = match kind {
-        NumberFormat::STQ(_) => elements,
-        _ => *dims.first()?,
+    // A tile of STQ or EXL3 is of several rows, a block of every other format of one.
+    let run = match kind.code() {
+        Some(_) => elements,
+        None => *dims.first()?,
     };
     let whole = run.is_multiple_of(layout.block as u64);
     let blocks = usize::try_from(elements / layout.block as u64).ok()?;
@@ -730,8 +745,25 @@ impl Connection {
     }
 }
 
+/// The scales, of its columns and then of its rows, of the matrix `name` of `cols` and `rows`, from `start` on of the
+/// bytes `within`.
+fn scales(
+    name: &str,
+    [cols, rows]: [u64; 2],
+    within: (&Range<usize>, usize),
+) -> Result<Parsed, AetherProblem> {
+    tensor(
+        scales_of(name),
+        NumberFormat::F16,
+        &[cols.saturating_add(rows)],
+        within,
+    )
+}
+
 impl Listed {
     /// The tensor under its `name`.
+    // TODO: read the rows of tables in EXL3 (`EXL3R_<bits>`), whose layout goes by their width and to which each head
+    // adds a bias of its own, `per_layer_token_embd.head_bias`; decode them on the CPU as other rows are.
     fn parsed(&self, name: String, sections: &Sections) -> Result<Parsed, AetherProblem> {
         if self.format.as_deref() == Some(PLANES) {
             return self.in_planes(name, sections);
@@ -789,6 +821,41 @@ impl Listed {
             bytes,
             held: Held::Planes(of),
         })
+    }
+
+    /// The bits of two weights of a matrix in EXL3.
+    fn in_exl3(&self) -> Option<Bits> {
+        let bits = self.format.as_deref()?.strip_prefix(DENSE_EXL3)?;
+        bits.parse().ok().and_then(Bits::new)
+    }
+
+    /// The matrix `name` in EXL3 at `bits` for two weights, and its scales.
+    fn with_scales(
+        &self,
+        name: String,
+        bits: Bits,
+        sections: &Sections,
+    ) -> Result<[Parsed; 2], AetherProblem> {
+        let within = sections.find(&self.section);
+        let within = within.ok_or_else(|| AetherProblem::Elsewhere(name.clone()))?;
+        let &[cols, rows] = &self.shape[..] else {
+            return Err(AetherProblem::Shape(name));
+        };
+        let tiles = tensor(
+            name,
+            NumberFormat::EXL3(bits),
+            &self.shape,
+            (&within, self.offset),
+        )?;
+        let scales = scales(
+            &tiles.name,
+            [cols, rows],
+            (&within, self.offset + tiles.bytes.len()),
+        )?;
+        if tiles.bytes.len() + scales.bytes.len() != self.bytes {
+            return Err(AetherProblem::Shape(tiles.name));
+        }
+        Ok([tiles, scales])
     }
 
     /// The parts of the tensor `name` in [`PACKED`], one below another: under its name where there is one alone, else
@@ -1033,6 +1100,7 @@ fn experts(
         ("up", [width, hidden]),
         ("down", [hidden, width]),
     ];
+    let mut headed = None;
     for layer in &layers {
         let mut at = layer.start;
         for number in 0..count {
@@ -1058,20 +1126,14 @@ fn experts(
                 at += bytes;
                 continue;
             }
-            let mut add = |name: String, kind, dims: &[u64]| {
-                let tensor = tensor(name, kind, dims, (&within, at))?;
-                at += tensor.bytes.len();
-                tensors.push(tensor);
-                Ok(())
-            };
-            for ((part, dims), kind) in parts.iter().zip(kinds) {
-                add(name(part, "weight"), *kind, dims)?;
-            }
-            for ((part, [cols, rows]), kind) in parts.iter().zip(kinds) {
-                if let NumberFormat::STQ(_) = kind {
-                    add(name(part, "scales"), NumberFormat::F16, &[cols + rows])?;
-                }
-            }
+            let named = parts.map(|(part, dims)| (name(part, "weight"), dims));
+            at = matrices(
+                sections,
+                named.into_iter().zip(*kinds),
+                (&within, at, *bytes),
+                &mut headed,
+                tensors,
+            )?;
             if at - start != *bytes {
                 let expert = format!("expert {number} of layer {}", layer.number);
                 return Err(AetherProblem::Shape(expert));
@@ -1079,6 +1141,48 @@ fn experts(
         }
     }
     Ok(())
+}
+
+/// Adds to `tensors` the `matrices` of an expert, each a name and dimensions in a format, which lie one after another
+/// in the `bytes` from `at` on of those `within`, and after all of them the scales of those that have some; and where
+/// they end. `headed` keeps whether the file's first expert with room for a header has one, as looking reads the disk.
+// TODO: read a model that is cut in two for two machines, whose experts have empty scales between up's and down's.
+fn matrices(
+    sections: &Sections,
+    matrices: impl Iterator<Item = ((String, [u64; 2]), NumberFormat)>,
+    (within, mut at, bytes): (&Range<usize>, usize, usize),
+    headed: &mut Option<bool>,
+    tensors: &mut Vec<Parsed>,
+) -> Result<usize, AetherProblem> {
+    let end = at.checked_add(bytes);
+    let mut scaled = Vec::new();
+    for ((name, dims), kind) in matrices {
+        if kind.code().is_some() {
+            scaled.push((name.clone(), dims));
+        }
+        let matrix = tensor(name, kind, &dims, (within, at))?;
+        at += matrix.bytes.len();
+        tensors.push(matrix);
+    }
+    let sides = (scaled.iter()).map(|(_, [cols, rows])| cols.saturating_add(*rows));
+    let scales_bytes = size(NumberFormat::F16, &[sides.fold(0, u64::saturating_add)]);
+    let room = end.and_then(|end| end.checked_sub(at)?.checked_sub(scales_bytes?));
+    if room == Some(EXPERT_HEADER_BYTES) {
+        let mark = at + scaled.len() * size_of::<u32>();
+        let marked = || {
+            let mark = part(within, mark, EXPERT_HEADER.len());
+            mark.is_some_and(|mark| sections.bytes(mark) == EXPERT_HEADER)
+        };
+        if *headed.get_or_insert_with(marked) {
+            at += EXPERT_HEADER_BYTES;
+        }
+    }
+    for (name, dims) in scaled {
+        let its = scales(&name, dims, (within, at))?;
+        at += its.bytes.len();
+        tensors.push(its);
+    }
+    Ok(at)
 }
 
 /// The matrices of an expert in `form` of `hidden` activations for tokens of `width` values, whose bytes are `held`, by
@@ -1115,6 +1219,7 @@ fn ungated(
     let within = sections.range("experts")?;
     let lengths = lengths(sections, layers.len().checked_mul(count))?;
     let dims = [[latent, hidden], [hidden, latent]];
+    let mut headed = None;
     for layer in layers {
         let mut at = layer.start;
         for number in 0..count {
@@ -1127,18 +1232,26 @@ fn ungated(
                     format,
                 });
             }
+            let Some(lengths) = &lengths else {
+                let start = at;
+                let named = [("up", dims[0]), ("down", dims[1])]
+                    .map(|(side, dims)| (format!("{expert}.{side}"), dims));
+                at = matrices(
+                    sections,
+                    named.into_iter().zip([up, down]),
+                    (&within, at, bytes),
+                    &mut headed,
+                    tensors,
+                )?;
+                if at - start != bytes {
+                    return Err(AetherProblem::Shape(expert));
+                }
+                continue;
+            };
             let blocks = [size(up, &dims[0]), size(down, &dims[1])];
             if blocks.into_iter().sum::<Option<usize>>() != Some(bytes) {
                 return Err(AetherProblem::Shape(expert));
             }
-            let Some(lengths) = &lengths else {
-                for (side, kind, dims) in [("up", up, dims[0]), ("down", down, dims[1])] {
-                    let matrix = tensor(format!("{expert}.{side}"), kind, &dims, (&within, at))?;
-                    at += matrix.bytes.len();
-                    tensors.push(matrix);
-                }
-                continue;
-            };
             if let Some(kind) = [up, down].iter().find(|kind| **kind != NumberFormat::MXFP4) {
                 return Err(AetherProblem::Format {
                     name: expert,
@@ -1295,6 +1408,12 @@ fn format_of(id: usize) -> Option<NumberFormat> {
     }
     if let Some((_, kind)) = OWN.iter().find(|(known, _)| *known as usize == id) {
         return Some(*kind);
+    }
+    let bits = id
+        .checked_sub(EXL3)
+        .and_then(|bits| u8::try_from(bits).ok());
+    if let Some(bits) = bits.and_then(Bits::new) {
+        return Some(NumberFormat::EXL3(bits));
     }
     rate_of(id).map(NumberFormat::STQ)
 }

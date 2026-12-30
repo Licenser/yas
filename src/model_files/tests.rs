@@ -4,6 +4,7 @@ use super::{
     NumberFormat, Order, Pace, Problem, READ_AHEAD, Rate, Shape, Value, shares,
 };
 use crate::gpu::Bytes;
+use crate::quant::exl3::Bits;
 use crate::quant::fixture::drawn_packed;
 use crate::quant::packed::{Packed, Side};
 use proptest::collection::{hash_map, hash_set, vec};
@@ -853,6 +854,32 @@ proptest! {
         prop_assert_eq!(tensor.shape, &Shape::from(vec![COLS as u64, total as u64]));
         let follow = runs.windows(2).all(|pair| pair[0].0 == pair[1].0 && pair[0].1.end == pair[1].1.start);
         prop_assert!(!follow || tensor.mapped().is_some());
+    }
+}
+
+/// A matrix of tiles goes by another name with the scales beside it, whole or not at all.
+#[test]
+fn a_matrix_of_tiles_is_named_with_its_scales() {
+    let kind = NumberFormat::EXL3(Bits::new(8).unwrap());
+    let weight = spec("a.weight", kind, &[256, 128], vec![1; 256 * 128 / 2]);
+    let scales = spec("a.scales", NumberFormat::F16, &[384], vec![2; 768]);
+    let mut model = model(&[], &[weight.clone(), scales.clone()]);
+    let mut listing = Listing::default();
+    let of = &model.tensors;
+    listing.take("b.weight".into(), of, "a.weight");
+    let whole = listing.rows("c.weight".into(), of, &[("a.weight", 0..128)]);
+    whole.unwrap();
+    for part in [0..64, 64..128] {
+        let refused = listing.rows("d.weight".into(), of, &[("a.weight", part)]);
+        assert!(matches!(refused, Err(MakeError::Rows(name)) if name == "a.weight"));
+    }
+    model.tensors = listing;
+    assert_eq!(model.tensors().count(), 4);
+    for name in ["b", "c"] {
+        for (end, spec) in [("weight", &weight), ("scales", &scales)] {
+            let tensor = model.tensor(&format!("{name}.{end}")).unwrap();
+            assert_eq!(*tensor.bytes(), *spec.data);
+        }
     }
 }
 

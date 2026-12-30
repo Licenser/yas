@@ -45,6 +45,9 @@ pub struct Config {
     pub next: bool,
     /// The tokens of a picture, where the vocabulary has them.
     pub picture: Option<PictureTokens>,
+    /// GPU memory that a token's product takes beside its input and output with the widest matrix of the file's layers
+    /// in STQ or EXL3 but the experts', 0 without one.
+    pub dense_in_tiles: usize,
 }
 
 /// What a layer is made of.
@@ -132,6 +135,7 @@ impl Config {
             layers,
             next,
             picture: picture(metadata),
+            dense_in_tiles: 0,
         })
     }
 

@@ -4,10 +4,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, stq_product_bytes};
 use crate::lora::{Change, LoraError, Loras};
 use crate::matrix::{Matrix, MatrixError, Table};
-use crate::model_files::{ModelFiles, NumberFormat, Shape, Source, TensorRef};
+use crate::model_files::{ModelFiles, NumberFormat, Shape, Source, TensorRef, scales_of};
 use crate::weights::{Made, Weights};
 use std::ops::Range;
 
@@ -16,6 +16,22 @@ use std::ops::Range;
 pub(crate) fn of_experts(name: &str) -> bool {
     let number = || name.split_once(".ffn_")?.1.split('.').nth(1);
     name.contains("_exps.") || number().is_some_and(|number| number.parse::<usize>().is_ok())
+}
+
+/// GPU memory that a token's product takes beside its input and output with the widest matrix of the layers of `files`
+/// in STQ or EXL3 but the experts', 0 without one.
+pub(crate) fn dense_in_tiles(files: &ModelFiles) -> usize {
+    let dense = files.tensors().filter(|(name, tensor)| {
+        tensor.kind.code().is_some() && name.starts_with("blk.") && !of_experts(name)
+    });
+    let bytes = dense.filter_map(|(_, tensor)| {
+        let side = |dim: &u64| usize::try_from(*dim).ok();
+        let [cols, rows] = tensor.shape.dims() else {
+            return None;
+        };
+        Some(stq_product_bytes(side(rows)?, side(cols)?))
+    });
+    bytes.max().unwrap_or(0)
 }
 
 /// Why a tensor is not what a model's settings say.
@@ -178,7 +194,7 @@ impl<'a> Tensors<'a> {
 
     /// The `count` f16 that scale the matrix `name` in STQ or EXL3, which a file holds beside its `weight`.
     fn scales(&self, name: &str, count: usize) -> Result<&'a [u8], TensorError> {
-        let name = format!("{}scales", name.strip_suffix("weight").unwrap_or(name));
+        let name = scales_of(name);
         let tensor = self.shaped(&name, &[count])?;
         in_file(&name, &tensor)
     }

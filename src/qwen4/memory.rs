@@ -82,7 +82,7 @@ fn token_bytes(config: &Config, next: bool) -> usize {
     // The outputs, and the tokens' rows and sums of the experts elsewhere.
     let moe = floats(3 * dim) + experts::token_bytes(dim, m.hidden, m.used, m.in_stq);
     let parts = [read, ngrams, config.delta.token_bytes(), attention, moe];
-    let layer = input + parts.into_iter().max().unwrap_or(0);
+    let layer = input + parts.into_iter().max().unwrap_or(0) + config.dense_in_tiles;
     if !next {
         return floats(streams) + layer;
     }

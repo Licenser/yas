@@ -361,7 +361,7 @@ fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
     let picks = |in_stq| experts::token_bytes(config.dim, m.hidden, m.used, in_stq);
     let in_rows = picks(false) + size_of::<f32>() * config.dim;
     let experts = int8_row_bytes(config.dim) + picks(m.in_stq).max(in_rows);
-    let per_token = size_of::<f32>() * rows + attention.max(experts);
+    let per_token = size_of::<f32>() * rows + attention.max(experts) + config.dense_in_tiles;
     let parts = a.heads * listed.div_ceil(PART_KEYS) * (a.head_dim + 2) * size_of::<f32>();
     let parts = (tokens * parts).min(PARTS_BYTES.max(parts));
     // The sequence's and its marks'.

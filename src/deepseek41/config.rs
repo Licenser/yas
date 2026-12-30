@@ -61,6 +61,9 @@ pub struct Config {
     /// The token that stands for each of a picture's, those before, between and after its rows among them.
     pub picture: Option<TokenId>,
     pub layers: Vec<Layer>,
+    /// GPU memory that a token's product takes beside its input and output with the widest matrix of the file's layers
+    /// in STQ or EXL3 but the experts', 0 without one.
+    pub dense_in_tiles: usize,
 }
 
 /// Multi-head latent attention over one shared key-value head.
@@ -245,6 +248,7 @@ impl Config {
             hyper: hyper(read)?,
             engram: engram_layers.is_some().then(|| engram(read)).transpose()?,
             picture: picture(metadata),
+            dense_in_tiles: 0,
             layers: layers(
                 read,
                 count,

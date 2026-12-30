@@ -37,6 +37,9 @@ pub struct Config {
     pub next: Option<Mixer>,
     /// The next-token layers after that one, which nothing reads.
     pub unused: usize,
+    /// GPU memory that a token's product takes beside its input and output with the widest matrix of the file's layers
+    /// in STQ or EXL3 but the experts', 0 without one.
+    pub dense_in_tiles: usize,
 }
 
 /// How a layer mixes tokens.
@@ -157,6 +160,7 @@ impl Config {
             layers: mixers[..trunk].to_vec(),
             next: mixers.get(trunk).copied(),
             unused: mixers.len().saturating_sub(trunk + 1),
+            dense_in_tiles: 0,
         })
     }
 

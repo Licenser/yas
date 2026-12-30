@@ -14,6 +14,7 @@ use crate::model_files::fixture::{model, parts, spec};
 use crate::model_files::{Metadata, ModelFiles, NumberFormat, TensorRef, Value};
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::progress::LoadProgress;
+use crate::quant::exl3::Bits;
 use crate::quant::stq::{Code, Rate};
 use crate::tokens::{TokenCount, TokenId};
 use crate::vision::fixture::tiny_for;
@@ -62,9 +63,9 @@ fn an_unknown_architecture_is_refused_by_name() {
 }
 
 /// The longest pass of a model whose files hold experts in STQ is given more room than that of the same model
-/// with all experts in rows.
+/// with all experts in rows, and more still where they hold a dense matrix so.
 #[test]
-fn experts_in_stq_widen_the_room_of_a_pass() {
+fn matrices_in_tiles_widen_the_room_of_a_pass() {
     let holding = |kind: NumberFormat| {
         let bytes = 256 / kind.layout().block * kind.layout().bytes;
         model(
@@ -74,6 +75,12 @@ fn experts_in_stq_widen_the_room_of_a_pass() {
     };
     let in_rows = holding(NumberFormat::Q4_K);
     let in_stq = holding(NumberFormat::STQ(Rate::new(48).unwrap()));
+    let coded = NumberFormat::EXL3(Bits::new(12).unwrap());
+    let tiles = vec![0; 128 * 1024 / 256 * coded.layout().bytes];
+    let dense = model(
+        &[],
+        &[spec("blk.0.attn_k.weight", coded, &[128, 1024], tiles)],
+    );
     let tiny = Reference::open("tiny.gguf");
     let qwen4 = Metadata::from_iter(qwen4::fixture::metadata());
     let nemochonk = Metadata::from_iter(nemochonk::fixture::metadata("score"));
@@ -87,6 +94,7 @@ fn experts_in_stq_widen_the_room_of_a_pass() {
         let room = |files| Architecture::of(&settings).unwrap().stored_as(files).room();
         assert_eq!(room(&in_rows), Architecture::of(&settings).unwrap().room());
         assert!(room(&in_stq) > room(&in_rows));
+        assert!(room(&dense) > room(&in_stq));
     }
 }
 
