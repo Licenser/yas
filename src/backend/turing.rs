@@ -154,7 +154,7 @@ impl Backend for Turing {
                 floats!(matrix, BF16, decoded!(BF16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
             }
             WeightType::MXFP8 => {
-                floats!(matrix, MXFP8, decoded!(MXFP8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
+                floats!(matrix, MXFP8, decoded!(MXFP8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS, grouped Some([matrix::MATRIX_MXFP8_GROUPED, matrix::MATRIX_MXFP8_GROUPED_3, matrix::MATRIX_MXFP8_GROUPED_8]))
             }
             WeightType::IQ2_XXS => {
                 few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE)

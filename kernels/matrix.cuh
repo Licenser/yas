@@ -2894,6 +2894,101 @@ struct Matrices {
     }
 };
 
+// Blocks of a row of MXFP8 a lane loads from at once in a warp of `N` tokens, so that a row waits for its loads once a step.
+// TODO: time the steps on Ada and Blackwell cards: timed on an A40 and a 2080 Ti.
+template <int N>
+constexpr int BLOCKS_A_STEP = N == 1 ? 4 : 2;
+
+// Adds the products of `STEP` blocks of MXFP8 from `w` with the inputs at `x` of each token, `stride` apart, to its sum.
+template <int N, int STEP>
+__device__ __forceinline__ void add_blocks(float (&sums)[N], const BlockMxfp8* w, const float* x, int stride) {
+    const int lane = threadIdx.x % 32;
+    uint32_t codes[STEP], scales[STEP];
+    float4 in[STEP][N];
+#pragma unroll
+    for (int s = 0; s < STEP; ++s) {
+        codes[s] = reinterpret_cast<const uint32_t*>(w[s].codes)[lane];
+        scales[s] = w[s].scales[lane / 8];
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            in[s][t] = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * stride + 128 * s)[lane];
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < STEP; ++s) {
+        const float scale = mxfp8_scale(scales[s], e4m3_none(codes[s]));
+        float run[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            run[k] = e4m3(codes[s], k) * scale;
+        }
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            accumulate<4>(sums[t], run, reinterpret_cast<const float*>(&in[s][t]));
+        }
+    }
+}
+
+// Writes the products of `count` tokens, from 1 to `N`, with the row of MXFP8 at `w`: their inputs lie `stride` apart
+// from `x` on, their outputs `out_stride` apart from `out` on.
+template <int N>
+__device__ __forceinline__ void block_products(int count, const BlockMxfp8* w, const float* x, float* out, int cols,
+                                               int stride, int out_stride) {
+    if constexpr (N > 1) {
+        if (count < N) {
+            block_products<N - 1>(count, w, x, out, cols, stride, out_stride);
+            return;
+        }
+    }
+    constexpr int STEP = BLOCKS_A_STEP<N>;
+    const int blocks = cols / 128;
+    float sums[N] = {};
+    int block = 0;
+    for (; block + STEP <= blocks; block += STEP) {
+        add_blocks<N, STEP>(sums, w + block, x + 128 * block, stride);
+    }
+    for (; block < blocks; ++block) {
+        add_blocks<N, 1>(sums, w + block, x + 128 * block, stride);
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        const float sum = warp_sum(sums[t]);
+        if (threadIdx.x % 32 == 0) {
+            out[static_cast<size_t>(t) * out_stride] = sum;
+        }
+    }
+}
+
+// Writes the products of up to `N` tokens with `count` matrices of MXFP8, a warp a row: a token's `cols` inputs for each
+// matrix lie one after another's in `x`, and its `rows` outputs of each alike in `out`.
+template <int N>
+__device__ __forceinline__ void grouped_products(const Matrices& matrices, const float* x, float* out, int rows,
+                                                 int cols, int count, int tokens) {
+    const int at = warp_row();
+    if (at >= count * rows) {
+        return;
+    }
+    const int m = at / rows, row = at % rows;
+    const BlockMxfp8* w = static_cast<const BlockMxfp8*>(matrices.pick(m)) + static_cast<size_t>(row) * (cols / 128);
+    block_products<N>(tokens, w, x + static_cast<size_t>(m) * cols, out + at, cols, count * cols, count * rows);
+}
+
+// `grouped_products` of one token, of up to 3 and of up to `TOKENS`: a launch takes registers for the most it serves.
+extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_grouped(Matrices matrices, const float* x, float* out, int rows,
+                                                            int cols, int count, int tokens) {
+    grouped_products<1>(matrices, x, out, rows, cols, count, tokens);
+}
+
+extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_grouped_3(Matrices matrices, const float* x, float* out, int rows,
+                                                              int cols, int count, int tokens) {
+    grouped_products<3>(matrices, x, out, rows, cols, count, tokens);
+}
+
+extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_grouped_8(Matrices matrices, const float* x, float* out, int rows,
+                                                              int cols, int count, int tokens) {
+    grouped_products<TOKENS>(matrices, x, out, rows, cols, count, tokens);
+}
+
 // The matrices of a launch that read the same int8 rows, each into its own floats, taken by value: matrix `m` takes
 // the blocks from `first[m]` on, or the rows from it on where they spread; an unused one none.
 struct OneRow {

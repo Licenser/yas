@@ -1454,6 +1454,9 @@ use squared;
 /// Tokens a tile of each tiled kernel takes, the most first: `tiled_<type>`, then the kernels named by their tokens.
 pub(crate) const TILE_TOKENS: [u32; 3] = [128, 64, 32];
 
+/// Most tokens each kernel of [`Floats::grouped`] multiplies.
+pub(crate) const GROUPED_TOKENS: [usize; 3] = [1, 3, 8];
+
 /// A float row kernel whose warps take several rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RowForm {
@@ -1506,6 +1509,8 @@ pub(crate) struct Floats<K = Entry> {
     pub(crate) warp_rows: Option<WarpRows<K>>,
     /// Many tokens in tiles of each of [`TILE_TOKENS`], a block reusing its tokens and rows from shared memory.
     pub(crate) tiled: [K; TILE_TOKENS.len()],
+    /// Up to 8 matrices of one shape, each with its own columns of up to each of [`GROUPED_TOKENS`], a warp a row.
+    pub(crate) grouped: Option<[K; GROUPED_TOKENS.len()]>,
     pub(crate) many: Many<K>,
 }
 
@@ -1525,11 +1530,16 @@ impl Floats {
                 tokens: forms.tokens,
             })
         };
+        let grouped = |kernels: [Entry; GROUPED_TOKENS.len()]| {
+            let [one, three, eight] = kernels.map(&load);
+            Ok([one?, three?, eight?])
+        };
         Ok(Floats {
             rows: load(self.rows)?,
             few: load(self.few)?,
             warp_rows: self.warp_rows.map(warp_rows).transpose()?,
             tiled: [whole?, half?, quarter?],
+            grouped: self.grouped.map(grouped).transpose()?,
             many: self.many.load(load, sharing)?,
         })
     }
@@ -2338,12 +2348,16 @@ const IQ2_S_TABLES: usize = (1024 + 256) * 4;
 #[cfg(feature = "cuda")]
 const IQ1_S_TABLES: usize = 2048 * 4;
 
-/// `$kind`'s product, floats, in `$matrix`: many tokens as `$many`, several rows a warp from `$from` and `$tokens`.
+/// `$kind`'s product, floats, in `$matrix`: many tokens as `$many`, several rows a warp from `$from` and `$tokens`,
+/// several matrices in a launch by `$grouped`.
 macro_rules! floats {
     ($matrix:ident, $kind:ident, $many:expr) => {
-        crate::backend::floats!($matrix, $kind, $many, None)
+        crate::backend::floats!($matrix, $kind, $many, None, None)
     };
     ($matrix:ident, $kind:ident, $many:expr, from $from:expr, tokens $tokens:expr) => {
+        crate::backend::floats!($matrix, $kind, $many, from $from, tokens $tokens, grouped None)
+    };
+    ($matrix:ident, $kind:ident, $many:expr, from $from:expr, tokens $tokens:expr, grouped $grouped:expr) => {
         pastey::paste! {
             crate::backend::floats!(
                 $matrix,
@@ -2357,11 +2371,12 @@ macro_rules! floats {
                     ],
                     from: $from,
                     tokens: $tokens,
-                })
+                }),
+                $grouped
             )
         }
     };
-    ($matrix:ident, $kind:ident, $many:expr, $warp_rows:expr) => {
+    ($matrix:ident, $kind:ident, $many:expr, $warp_rows:expr, $grouped:expr) => {
         pastey::paste! {
             crate::backend::Product::Floats(crate::backend::Floats {
                 rows: $matrix::[<MATRIX_ $kind>],
@@ -2372,6 +2387,7 @@ macro_rules! floats {
                     $matrix::[<TILED_ $kind _64>],
                     $matrix::[<TILED_ $kind _32>],
                 ],
+                grouped: $grouped,
                 many: $many,
             })
         }

@@ -31,6 +31,7 @@ macro_rules! opencl_backend {
                     // TODO: multiply several rows of floats a warp, as CUDA's `rows_a_warp` does.
                     // TODO: multiply many tokens with floats in f16, as CUDA's `half_gemm` does, from fewer tokens where allowed.
                     // TODO: issue the float tiles' loads a step ahead, as CUDA's `tiled_products` does.
+                    // TODO: multiply several matrices of MXFP8 in a launch, as CUDA's `matrix_mxfp8_grouped` does.
                     WeightType::F32 => floats!(matrix, F32, Many::Tiles),
                     WeightType::F16 => floats!(matrix, F16, Many::Tiles),
                     WeightType::BF16 => floats!(matrix, BF16, Many::Tiles),

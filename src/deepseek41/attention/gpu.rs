@@ -639,18 +639,21 @@ impl Attention<'_> {
     fn groups_together(&self, gpu: &Gpu, tokens: usize) -> Option<Vec<&GpuMatrix>> {
         let matrices = self.weights.out_a.iter().map(|w| w.matrix_on(gpu));
         let matrices = matrices.collect::<Option<Vec<&GpuMatrix>>>()?;
-        (gpu.multiplies_few(&matrices, tokens)).then_some(matrices)
+        let together = gpu.multiplies_few(&matrices, tokens)
+            || gpu.multiplies_grouped_floats(&matrices, tokens);
+        together.then_some(matrices)
     }
 
-    /// How the groups' products on `gpu` read the heads of `tokens` tokens: as int8 rows or in one
-    /// part where one launch multiplies all groups, else a part a group.
+    /// How the groups' products on `gpu` read the heads of `tokens` tokens: as int8 rows or as
+    /// floats in one part where one launch multiplies all groups, else a part a group.
     fn heads_to(&self, gpu: &Gpu, tokens: usize) -> HeadsTo {
         let Some(matrices) = self.groups_together(gpu, tokens) else {
             let halves = (self.weights.out_a.iter()).all(|w| w.takes_halves(gpu, tokens));
             let count = self.sizes.out_groups;
             return HeadsTo::Groups { count, halves };
         };
-        if Roundings::taken_by(matrices) == Roundings::among([Rounding::Plain]) {
+        let floats = gpu.multiplies_grouped_floats(&matrices, tokens);
+        if !floats && Roundings::taken_by(matrices) == Roundings::among([Rounding::Plain]) {
             let width = self.sizes.heads * self.sizes.head_dim / self.sizes.out_groups;
             HeadsTo::Int8 { width }
         } else {
@@ -689,7 +692,7 @@ impl Attention<'_> {
         // of them.
         let mut grouped = unsafe { gpu.unwritten(tokens * out_groups * out_rank) }?;
         // A few tokens' groups multiply in one launch, each into its columns of `grouped`, with
-        // the int8 rows one rounding makes of their heads.
+        // the heads as they are or the int8 rows one rounding makes of them.
         if let Some(matrices) = self.groups_together(gpu, tokens) {
             let roundings = Roundings::taken_by(matrices.iter().copied());
             let out = &mut grouped.slice_mut(..);
@@ -702,8 +705,13 @@ impl Attention<'_> {
                     let [Written::Floats(heads)] = &parts[..] else {
                         panic!("a few tokens' heads in one part, in f32");
                     };
-                    let rounded = roundings.each(|rounding| gpu.rounded(rounding, heads, width))?;
-                    gpu.few_int8_products(&matrices, &rounded, row, tokens, out)?;
+                    if gpu.multiplies_grouped_floats(&matrices, tokens) {
+                        gpu.grouped_float_products(&matrices, heads, out)?;
+                    } else {
+                        let round = |rounding| gpu.rounded(rounding, heads, width);
+                        let rounded = roundings.each(round)?;
+                        gpu.few_int8_products(&matrices, &rounded, row, tokens, out)?;
+                    }
                 }
             }
         } else {

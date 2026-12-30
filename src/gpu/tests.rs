@@ -1,3 +1,5 @@
+#[cfg(feature = "arc")]
+use super::Architecture;
 use super::picked::Picked;
 use super::{
     BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form,
@@ -1322,6 +1324,56 @@ fn tokens_multiply_together_with_int8_matrices_of_one_shape() {
         assert!(!gpu.multiplies_singles(&[&q8, &taller]));
         assert!(!gpu.multiplies_singles(&[&narrower]));
         assert!(!gpu.multiplies_singles(&[&float]));
+    }
+}
+
+/// Matrices of `MXFP8` that one launch multiplies, each with its own columns of a few tokens, give the floats that
+/// each gives alone, whatever their number and shape: a launch takes neither other shapes nor more of them or of tokens.
+#[test]
+fn matrices_of_mxfp8_multiply_their_own_columns_together_as_alone() {
+    let mut rng = StdRng::seed_from_u64(17);
+    let shapes = [(1, 1, 128), (3, 130, 384), (8, 9, 1280), (8, 64, 640)];
+    for gpu in each_architecture() {
+        #[cfg(feature = "arc")]
+        if matches!(gpu.architecture(), Architecture::OpenCl | Architecture::Xe2) {
+            continue;
+        }
+        for (count, rows, cols) in shapes {
+            let bytes: Vec<Vec<u8>> = (0..count)
+                .map(|_| drawn(NumberFormat::MXFP8, rows, cols, &mut rng))
+                .collect();
+            let dims = [cols as u64, rows as u64];
+            let matrices: Vec<Matrix> = (bytes.iter())
+                .map(|bytes| Matrix::new(NumberFormat::MXFP8, &dims, bytes).unwrap())
+                .collect();
+            let on: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
+            let on: Vec<&GpuMatrix> = on.iter().collect();
+            assert!(gpu.multiplies_grouped_floats(&on, FEW_TOKENS));
+            assert!(!gpu.multiplies_grouped_floats(&on, FEW_TOKENS + 1));
+            assert!(!gpu.multiplies_grouped_floats(&[on[0]; MOST_MATRICES + 1], 1));
+            for tokens in 1..=FEW_TOKENS {
+                let x: Vec<f32> = (0..tokens * count * cols)
+                    .map(|_| rng.random_range(-1.0..1.0))
+                    .collect();
+                let mut out = gpu.zeros(tokens * count * rows).unwrap();
+                let input = gpu.upload(&x).unwrap();
+                gpu.grouped_float_products(&on, &input, &mut out.slice_mut(..))
+                    .unwrap();
+                let got = gpu.download(&out).unwrap();
+                for (m, matrix) in matrices.iter().enumerate() {
+                    let own = x.chunks_exact(cols).skip(m).step_by(count);
+                    let own: Vec<f32> = own.flatten().copied().collect();
+                    let its = got.chunks_exact(rows).skip(m).step_by(count);
+                    let its: Vec<u32> = its.flatten().map(|v| v.to_bits()).collect();
+                    let alone = products_on(gpu, matrix, &own);
+                    let alone: Vec<u32> = alone.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(
+                        its, alone,
+                        "matrix {m} of {count}, {tokens} tokens, {gpu:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

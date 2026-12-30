@@ -74,8 +74,9 @@ pub use crate::backend::Sizes;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
-    Backend, BulkRows, Common, Counts, Few, Floats, Fp8, Grouped, Holding, InOrder, Int8, Levels,
-    Many, Product, ROW_FORMS, RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS, TileForm,
+    Backend, BulkRows, Common, Counts, Few, Floats, Fp8, GROUPED_TOKENS, Grouped, Holding, InOrder,
+    Int8, Levels, Many, Product, ROW_FORMS, RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS,
+    TileForm,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -2807,6 +2808,80 @@ impl Gpu {
             // SAFETY: each block reads its matrix, `rows` rows of `cols` values of their type, and
             // each token's int8 row of `rounded` for it, and writes its rows of that matrix's
             // products for each token in `out`, which holds `rows` floats a matrix and token.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        drop(read);
+        Ok(())
+    }
+
+    /// Whether [`Gpu::grouped_float_products`] takes `matrices` and `tokens` tokens: up to
+    /// [`MOST_MATRICES`] of one shape and one type that has kernels for it, and up to [`FEW_TOKENS`].
+    pub(crate) fn multiplies_grouped_floats(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
+        self.grouped_floats_kernel(matrices, tokens).is_some()
+    }
+
+    /// The kernel that multiplies `matrices`, each with its own columns of `tokens` tokens, if one does.
+    fn grouped_floats_kernel(&self, matrices: &[&GpuMatrix], tokens: usize) -> Option<&Kernel> {
+        let first = matrices.first()?;
+        let of = |m: &GpuMatrix| (m.kind, m.rows, m.cols);
+        let takes = matrices.len() <= MOST_MATRICES
+            && tokens > 0
+            && matrices.iter().all(|m| of(m) == of(first));
+        let at = GROUPED_TOKENS.iter().position(|&most| tokens <= most)?;
+        let kernels = self.floats_of(first.kind()?)?.grouped.as_ref()?;
+        takes.then_some(&kernels[at])
+    }
+
+    /// Multiplies each of `matrices` with its columns of the tokens of `x`, a token's for each matrix after
+    /// another's, into its rows of `out`, which lie alike: one launch, with the floats each gives alone.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`Gpu::multiplies_grouped_floats`] refuses `matrices`, or `x` or `out` does not hold whole tokens.
+    pub(crate) fn grouped_float_products(
+        &self,
+        matrices: &[&GpuMatrix],
+        x: &Slice<f32>,
+        out: &mut ViewMut<f32>,
+    ) -> Result<(), GpuError> {
+        let (count, first) = (matrices.len(), matrices[0]);
+        let tokens = x.len() / (count * first.cols());
+        let kernel = (self.grouped_floats_kernel(matrices, tokens))
+            .expect("a few tokens and matrices of one shape, in floats");
+        assert_eq!(x.len(), tokens * count * first.cols(), "whole tokens");
+        assert_eq!(
+            out.len(),
+            tokens * count * first.rows(),
+            "the matrices' rows for each token"
+        );
+        let mut addresses = Matrices {
+            at: [0; MOST_MATRICES],
+        };
+        let mut read = Reads::new(&self.stream);
+        for (matrix, at) in matrices.iter().zip(&mut addresses.at) {
+            *at = read.address(matrix);
+        }
+        let rows = u32::try_from(count * first.rows()).expect("a launch's rows fit in u32");
+        let config = LaunchConfig {
+            grid_dim: (rows.div_ceil(ROWS_PER_BLOCK), 1, 1),
+            block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let [count, tokens] =
+            [count, tokens].map(|n| i32::try_from(n).expect("a few tokens and matrices"));
+        let mut launch = self.launcher(&kernel.function);
+        launch.arg(&addresses).arg(x).arg(out);
+        launch.arg(&first.rows).arg(&first.cols);
+        launch.arg(&count).arg(&tokens);
+        let bytes = matrices.iter().map(|m| m.at.len()).sum();
+        self.timed(kernel.name, bytes, || {
+            // SAFETY: a warp reads a row of its matrix, `cols` floats of each token of `x` for that matrix, and
+            // writes the row's float for each token in `out`, which holds `rows` floats a matrix and token.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;

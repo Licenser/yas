@@ -1,12 +1,16 @@
+use crate::deepseek41::attention::tests::{inputs, run_layers};
 use crate::deepseek41::attention::{Attention, window_keys};
 use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::fixture::{Reference, onto};
 use crate::deepseek41::kernels::{HeadRows, Kernels, Picked, Ring};
 use crate::deepseek41::load::Loader;
+#[cfg(feature = "arc")]
+use crate::gpu::Architecture;
 use crate::gpu::{Each, Gpu, architecture};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::products::Written;
+use crate::quant::fixture::drawn;
 use crate::sequence::Part;
 use crate::tokens::{Position, TokenCount};
 use crate::weights::{Weights, read_in};
@@ -142,13 +146,14 @@ fn q8_0(values: &[f32]) -> Vec<u8> {
     values.as_chunks::<32>().0.iter().flat_map(block).collect()
 }
 
-/// Layer `layer` of the tiny model with its output's matrices on the GPU, each group's in `Q8_0`,
-/// which the GPU multiplies in int8.
-fn int8_groups<'a>(
-    gpu: &'static Gpu,
-    tiny: &'a Reference,
+/// Layer `layer` of the tiny model with its output's matrices on the GPU, each group's in `kind`: its values
+/// in `Q8_0`, which the GPU multiplies in int8, or drawn from `rng`.
+fn groups_in<'a>(
+    kind: NumberFormat,
+    (gpu, tiny): (&'static Gpu, &'a Reference),
     config: &Config,
     layer: usize,
+    rng: &mut StdRng,
 ) -> Attention<'a> {
     let loader = Loader::new(tiny.gguf(), config.clone());
     let mut attention = loader.attention(layer).unwrap();
@@ -160,28 +165,38 @@ fn int8_groups<'a>(
         for (r, row) in values.chunks_exact_mut(cols).enumerate() {
             matrix.row(r, row);
         }
-        let bytes = q8_0(&values);
+        let bytes = match kind {
+            NumberFormat::Q8_0 => q8_0(&values),
+            _ => drawn(kind, rows, cols, rng),
+        };
         let dims = [cols as u64, rows as u64];
-        let copy = gpu.matrix(&Matrix::new(NumberFormat::Q8_0, &dims, &bytes).unwrap());
+        let copy = gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap());
         *weights = Weights::Gpu(gpu, copy.unwrap());
     }
     onto(&mut attention.weights.out_b, gpu);
     attention
 }
 
-/// A few tokens' heads in one part, rounded once and their groups multiplied in one launch,
-/// project to the floats of the host's projection of each token alone, which multiplies each group
+/// A few tokens' heads in one part, their groups multiplied in one launch, in int8 from one rounding or as
+/// floats, project to the floats of the host's projection of each token alone, which multiplies each group
 /// apart on the GPU and places its products itself.
 #[test]
 fn a_few_tokens_groups_project_together_as_apart() {
-    for kernels in KERNELS.each() {
+    let kinds = [NumberFormat::Q8_0, NumberFormat::MXFP8];
+    for (kernels, kind) in KERNELS.each().flat_map(|on| kinds.map(|kind| (on, kind))) {
         let gpu = kernels.gpu;
         let tiny = Reference::open("tiny.gguf");
         let config = tiny.config();
         let mut rng = StdRng::seed_from_u64(3);
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        #[cfg(feature = "arc")]
+        if kind == NumberFormat::MXFP8
+            && matches!(gpu.architecture(), Architecture::OpenCl | Architecture::Xe2)
+        {
+            continue;
+        }
         for layer in 0..config.layers.len() {
-            let attention = int8_groups(gpu, &tiny, &config, layer);
+            let attention = groups_in(kind, (gpu, &tiny), &config, layer, &mut rng);
             let AttentionSizes {
                 heads, head_dim, ..
             } = attention.sizes;
@@ -200,8 +215,33 @@ fn a_few_tokens_groups_project_together_as_apart() {
                     attention.project_out(heads, out);
                 }
                 let got = gpu.download(&together).unwrap();
-                assert_eq!(bits(&got), bits(&apart), "{tokens} tokens, layer {layer}");
+                assert_eq!(
+                    bits(&got),
+                    bits(&apart),
+                    "{kind:?}, {tokens} tokens, layer {layer}"
+                );
             }
         }
+    }
+}
+
+/// Layers whose output multiplies its groups in MXFP8 attend to a few tokens at a time as to each alone.
+#[test]
+fn groups_in_mxfp8_attend_to_a_few_tokens_as_to_each_alone() {
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let tiny = Reference::open("tiny.gguf");
+        let config = tiny.config();
+        let inputs = inputs(&config);
+        let bits = |chunks: &[usize]| {
+            let mut rng = StdRng::seed_from_u64(5);
+            let layers = (0..config.layers.len())
+                .map(|l| groups_in(NumberFormat::MXFP8, (gpu, &tiny), &config, l, &mut rng))
+                .collect();
+            let (run, _) = run_layers(layers, &config, &inputs, chunks, Some(gpu));
+            let outputs = run.outputs.into_iter().flatten();
+            outputs.map(f32::to_bits).collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&[3, 1, 8, 2, 6]), bits(&[1; 20]), "{gpu:?}");
     }
 }

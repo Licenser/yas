@@ -8,7 +8,7 @@ use crate::gpu::{Bytes, Gpu, architecture, gpu_of, in_turn};
 use crate::sequence::fixture::{MOST, Only, only};
 use crate::sequence::{Sequence, room_for};
 use crate::tokens::Position;
-use crate::weights::read_in;
+use crate::weights::{Weights, read_in};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
@@ -22,9 +22,9 @@ fn attention<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Attentio
 
 /// What the tiny model's attention layers give for inputs fed from position 0 in chunks.
 #[derive(Debug, PartialEq)]
-struct Run {
+pub(super) struct Run {
     /// Each layer's outputs.
-    outputs: Vec<Vec<f32>>,
+    pub(super) outputs: Vec<Vec<f32>>,
     /// Each index layer's picks, a list per token.
     picks: BTreeMap<usize, Vec<Vec<usize>>>,
     /// The candidate source's blocks, a list per token.
@@ -51,11 +51,23 @@ fn run_keeping(
     chunks: &[usize],
     gpu: Option<&Gpu>,
 ) -> (Run, Sequence<Only<Memory>>) {
-    let mut layers: Vec<Attention> = (0..config.layers.len())
+    let layers = (0..config.layers.len())
         .map(|l| attention(tiny, config, l))
         .collect();
+    run_layers(layers, config, inputs, chunks, gpu)
+}
+
+/// [`run_keeping`] of `layers`.
+pub(super) fn run_layers<'a>(
+    mut layers: Vec<Attention<'a>>,
+    config: &Config,
+    inputs: &[Vec<f32>],
+    chunks: &[usize],
+    gpu: Option<&'a Gpu>,
+) -> (Run, Sequence<Only<Memory>>) {
     let on_gpu = gpu.map(|gpu| {
-        for weights in layers.iter_mut().flat_map(Attention::weights_mut) {
+        let weights = layers.iter_mut().flat_map(Attention::weights_mut);
+        for weights in weights.filter(|weights| matches!(weights, Weights::Host(_))) {
             onto(weights, gpu);
         }
         let vectors: Vec<_> = layers.iter().map(|l| l.vectors(gpu).unwrap()).collect();
@@ -118,7 +130,7 @@ fn run_keeping(
 }
 
 /// The reference's attention inputs, a list per layer.
-fn inputs(config: &Config) -> Vec<Vec<f32>> {
+pub(super) fn inputs(config: &Config) -> Vec<Vec<f32>> {
     let reference = Reference::open("attention.gguf");
     (0..config.layers.len())
         .map(|l| reference.floats(&format!("attn.{l}.input")))
