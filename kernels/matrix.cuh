@@ -14,6 +14,7 @@
 #include "int8.cuh"
 #include "levels.cuh"
 #include "sizes.cuh"
+#include "warp_rows.cuh"
 
 // The f32 of an IEEE half given as its bits.
 __device__ __forceinline__ float from_f16(uint16_t bits) {
@@ -280,17 +281,6 @@ __device__ __forceinline__ void eight_bytes(const uint8_t* at, uint8_t (&bytes)[
         bytes[2 * k] = pair & 0xFF;
         bytes[2 * k + 1] = pair >> 8;
     }
-}
-
-// Threads in a block, a warp per row; the host launches blocks of `ROWS_PER_BLOCK` warps.
-constexpr int THREADS = 256;
-
-// Four blocks fit on a multiprocessor at 64 registers a thread, which keeps enough rows in flight.
-#define FOUR_BLOCKS __launch_bounds__(THREADS, 4)
-
-// The row this warp computes.
-__device__ __forceinline__ int warp_row() {
-    return blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
 }
 
 extern "C" __global__ void FOUR_BLOCKS matrix_f32(const float* w, const float* x, float* out, int rows,
@@ -2874,25 +2864,6 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
         }
     }
 }
-
-// Most matrices a launch of the grouped single-token kernels takes.
-constexpr int MOST_MATRICES = 8;
-
-// The matrices of a launch of the grouped single-token kernels, taken by value.
-struct Matrices {
-    const void* at[MOST_MATRICES];
-
-    // Matrix `m`: selects keep the struct in the parameter bank, the assumption makes its loads global.
-    __device__ __forceinline__ const void* pick(int m) const {
-        const void* w = at[0];
-#pragma unroll
-        for (int i = 1; i < MOST_MATRICES; ++i) {
-            w = i == m ? at[i] : w;
-        }
-        __builtin_assume(__isGlobal(w));
-        return w;
-    }
-};
 
 // Blocks of a row of MXFP8 a lane loads from at once in a warp of `N` tokens, so that a row waits for its loads once a step.
 // TODO: time the steps on Ada and Blackwell cards: timed on an A40 and a 2080 Ti.
