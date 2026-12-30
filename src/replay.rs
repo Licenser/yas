@@ -134,10 +134,10 @@ pub fn replay(
     answer: &[TokenId],
     logits: Logits,
 ) -> Result<Replay, GpuError> {
-    replay_with(model, drafting, prompt, form, answer, logits, || Ok(()))
+    replay_with(model, drafting, prompt, form, answer, logits, |_| Ok(()))
 }
 
-/// As [`replay`], with `after` done after the prompt's read and after each step, outside of their times.
+/// As [`replay`], with `after` done with the logits after the prompt's read and after each step, outside of their times.
 ///
 /// # Errors
 ///
@@ -153,7 +153,7 @@ pub fn replay_with(
     form: &Form,
     answer: &[TokenId],
     logits: Logits,
-    mut after: impl FnMut() -> Result<(), GpuError>,
+    mut after: impl FnMut(&logits::Logits) -> Result<(), GpuError>,
 ) -> Result<Replay, GpuError> {
     let needs = match logits {
         Logits::Hash(_) => Needs::All,
@@ -165,7 +165,7 @@ pub fn replay_with(
             gpus.iter().try_for_each(Gpu::synchronize)?;
             hashes.push(Hash::of(of.all()));
         }
-        after()
+        after(of)
     };
     let mut conversation = Conversation::new(model, drafting.map(Drafting::fresh));
     let (_, marks) = conversation.resume(prompt, model, form);

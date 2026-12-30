@@ -119,7 +119,7 @@ impl Reads {
             let form = ready.prompter.form();
             let needs = Logits::Read(Needs::Greedy);
             let mut read = None;
-            let ended = || {
+            let ended = |_: &_| {
                 read.get_or_insert_with(Instant::now);
                 Ok(())
             };

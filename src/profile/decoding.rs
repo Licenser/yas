@@ -201,7 +201,7 @@ impl Decoding {
                 let form = ready.prompter.form();
                 let needs = Logits::Read(Needs::Greedy);
                 let mut ends = None;
-                let ended = || {
+                let ended = |_: &_| {
                     let now = Instant::now();
                     ends.get_or_insert((now, now)).1 = now;
                     Ok(())

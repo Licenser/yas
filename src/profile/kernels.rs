@@ -87,7 +87,7 @@ fn timed(
 ) -> Result<Vec<Passes>, GpuError> {
     let drafting = ready.drafting.filter(|_| drafts);
     let (mut did, mut fed) = (Vec::new(), 0);
-    let after = || {
+    let after = |_: &_| {
         if let Some(part) = Part::ended(fed, answer.len()) {
             let end = Instant::now();
             let worked = ready.gpus.iter().map(Gpu::take_worked);
