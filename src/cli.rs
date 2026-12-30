@@ -481,9 +481,9 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_EXPERT_PROFILE")]
     expert_profile: Option<PathBuf>,
 
-    /// Steers the experts an answer's tokens pick toward those on the first GPU: their scores
-    /// gain this share, from 0 to 1, of the range of a token's scores. yas learns nothing from
-    /// steered picks.
+    /// Steers the picks of an answer's tokens to the experts on the GPUs, whose scores gain this share, from 0 to 1,
+    /// of the range of a token's scores. Faster where other experts are in memory, but lossy: the model computes with
+    /// other experts than it would pick. yas keeps nothing that it learns from such picks for its next run.
     #[arg(long, env = "YAS_EXPERT_BONUS")]
     expert_bonus: Option<ExpertBonus>,
 
