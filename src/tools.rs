@@ -19,6 +19,8 @@ pub enum Syntax {
     DeepSeek,
     /// `[TOOL_CALLS]name[ARGS]` and the arguments as a JSON object a call, as Mistral 5 writes.
     Mistral,
+    /// `<tool_call>` around a name, and an `<arg_key>` and an `<arg_value>` a value, as GLM writes.
+    Glm,
 }
 
 /// What an answer holds, in the order the model wrote it.
@@ -32,13 +34,21 @@ pub enum Part {
 
 impl Syntax {
     /// Every syntax there is.
-    pub const ALL: [Self; 3] = [Self::Qwen, Self::DeepSeek, Self::Mistral];
+    pub const ALL: [Self; 4] = [Self::Qwen, Self::DeepSeek, Self::Mistral, Self::Glm];
 
     /// The texts of the syntax that a vocabulary may hold as tokens of their own.
     #[must_use]
     pub fn marks(self) -> &'static [&'static str] {
         match self {
             Self::Qwen => &["<tool_call>", "</tool_call>"],
+            Self::Glm => &[
+                "<tool_call>",
+                "</tool_call>",
+                KEY[0],
+                KEY[1],
+                VALUE[0],
+                VALUE[1],
+            ],
             Self::DeepSeek => &[DSML],
             Self::Mistral => &[NAMED, GIVEN],
         }
@@ -47,7 +57,7 @@ impl Syntax {
     /// The text every block of calls starts with.
     fn opener(self) -> &'static str {
         match self {
-            Self::Qwen => "<tool_call>",
+            Self::Qwen | Self::Glm => "<tool_call>",
             Self::DeepSeek => "<｜DSML｜",
             Self::Mistral => NAMED,
         }
@@ -56,7 +66,7 @@ impl Syntax {
     /// The texts a block of calls may end with.
     fn closers(self) -> &'static [&'static str] {
         match self {
-            Self::Qwen => &["</tool_call>"],
+            Self::Qwen | Self::Glm => &["</tool_call>"],
             Self::DeepSeek => &[
                 "</｜DSML｜ calls>",
                 "</｜DSML｜tool_calls>",
@@ -70,7 +80,7 @@ impl Syntax {
     /// What a model may leave out at the end of its last block of calls.
     fn omitted(self) -> &'static str {
         match self {
-            Self::Qwen => "</tool_call>",
+            Self::Qwen | Self::Glm => "</tool_call>",
             Self::DeepSeek => "</｜DSML｜ calls>",
             Self::Mistral => "",
         }
@@ -82,6 +92,7 @@ impl Syntax {
             Self::Qwen => qwen_calls(block, tools),
             Self::DeepSeek => deepseek_calls(block),
             Self::Mistral => Some(vec![mistral_call(block)?]),
+            Self::Glm => Some(vec![glm_call(block, tools)?]),
         }
     }
 }
@@ -209,9 +220,7 @@ fn qwen_calls(block: &str, tools: &[Tool]) -> Option<Vec<FunctionCall>> {
     let mut rest = block.strip_prefix("<tool_call>")?.trim_start();
     while rest != "</tool_call>" {
         let (name, body) = rest.strip_prefix("<function=")?.split_once('>')?;
-        let schema = (tools.iter())
-            .find(|tool| tool.function.name == name)
-            .and_then(|tool| tool.function.parameters.as_ref());
+        let schema = parameters(tools, name);
         let mut arguments = Map::new();
         rest = body.trim_start();
         while !rest.starts_with("</function>") {
@@ -225,7 +234,7 @@ fn qwen_calls(block: &str, tools: &[Tool]) -> Option<Vec<FunctionCall>> {
             let written = &body[..end];
             let written = written.strip_prefix('\n').unwrap_or(written);
             let written = written.strip_suffix('\n').unwrap_or(written);
-            arguments.insert(key.to_owned(), qwen_value(written, key, schema));
+            arguments.insert(key.to_owned(), untyped_value(written, key, schema));
             rest = after;
         }
         calls.push(FunctionCall {
@@ -237,9 +246,15 @@ fn qwen_calls(block: &str, tools: &[Tool]) -> Option<Vec<FunctionCall>> {
     (!calls.is_empty()).then_some(calls)
 }
 
+/// The parameters of the function `name` of `tools`, where it declares them.
+fn parameters<'t>(tools: &'t [Tool], name: &str) -> Option<&'t Map<String, Value>> {
+    let tool = tools.iter().find(|tool| tool.function.name == name)?;
+    tool.function.parameters.as_ref()
+}
+
 /// The value `written` for the parameter `key` of a function whose parameters are `schema`: the
 /// text itself where the parameter takes one, else the JSON or Python literal it is.
-fn qwen_value(written: &str, key: &str, schema: Option<&Map<String, Value>>) -> Value {
+fn untyped_value(written: &str, key: &str, schema: Option<&Map<String, Value>>) -> Value {
     let parameter = schema.and_then(|root| Some((root, root.get("properties")?.get(key)?)));
     let allows = |kind| {
         let mut steps = STEPS;
@@ -356,5 +371,39 @@ fn mistral_call(block: &str) -> Option<FunctionCall> {
     Some(FunctionCall {
         name: Some(name.trim()).filter(named)?.to_owned(),
         arguments: Arguments(serde_json::from_str(written).ok()?),
+    })
+}
+
+/// The tokens around the name of an argument in GLM's calls, and those around its value.
+const KEY: [&str; 2] = ["<arg_key>", "</arg_key>"];
+const VALUE: [&str; 2] = ["<arg_value>", "</arg_value>"];
+
+/// The call of a `<tool_call>` block of GLM's, its values read by the schemas of `tools`.
+fn glm_call(block: &str, tools: &[Tool]) -> Option<FunctionCall> {
+    const END: &str = "</tool_call>";
+    let body = block.strip_prefix("<tool_call>")?;
+    let (name, mut rest) = body.split_at(body.find(KEY[0]).or_else(|| body.find(END))?);
+    let name = name.trim();
+    if name.is_empty() || name.contains(|c: char| c.is_whitespace() || "<>{}".contains(c)) {
+        return None;
+    }
+    let schema = parameters(tools, name);
+    let mut arguments = Map::new();
+    while rest != END {
+        let (key, body) = rest.strip_prefix(KEY[0])?.split_once(KEY[1])?;
+        let body = body.trim_start().strip_prefix(VALUE[0])?;
+        // A value may hold the closing tag; its own has a tag of the call after it.
+        let (end, after) = body.match_indices(VALUE[1]).find_map(|(at, tag)| {
+            let after = body[at + tag.len()..].trim_start();
+            let tagged = after.starts_with(KEY[0]) || after == END;
+            tagged.then_some((at, after))
+        })?;
+        let key = key.trim();
+        arguments.insert(key.to_owned(), untyped_value(&body[..end], key, schema));
+        rest = after;
+    }
+    Some(FunctionCall {
+        name: name.to_owned(),
+        arguments: Arguments(arguments),
     })
 }

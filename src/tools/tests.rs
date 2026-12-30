@@ -85,6 +85,14 @@ fn mistral(answer: &str) -> Vec<Part> {
     read(Syntax::Mistral, &TOOLS, [answer])
 }
 
+fn glm(answer: &str) -> Vec<Part> {
+    read(Syntax::Glm, &TOOLS, [answer])
+}
+
+const GLM_TWO: &str = "I'll read both files at once.<tool_call>read_file<arg_key>path</arg_key>\
+<arg_value>a.txt</arg_value><arg_key>limit</arg_key><arg_value>20</arg_value></tool_call>\
+<tool_call>read_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>";
+
 const MISTRAL_TWO: &str = "I'll read both files at once.[TOOL_CALLS]read_file[ARGS]{\"path\": \"a}.txt\", \
 \"limit\": 20}[TOOL_CALLS]read_file[ARGS]{\"path\": \"b.txt\"}";
 
@@ -148,6 +156,31 @@ fn mistrals_calls_are_read_as_it_writes_them() {
     assert_eq!(mistral(nested), [call("search", &found)]);
     let bare = "[TOOL_CALLS]now[ARGS]{}";
     assert_eq!(mistral(bare), [call("now", &json!({}))]);
+}
+
+#[test]
+fn glms_calls_are_read_as_it_writes_them() {
+    let two = [
+        text("I'll read both files at once."),
+        call("read_file", &json!({"path": "a.txt", "limit": 20})),
+        call("read_file", &json!({"path": "b.txt"})),
+    ];
+    assert_eq!(glm(GLM_TWO), two);
+    assert_eq!(
+        glm(&GLM_TWO
+            .replace("><", ">\n<")
+            .replace("read_file", "read_file\n")),
+        two
+    );
+    let content = "\n<arg_key>path</arg_key>\n<arg_value>x</arg_value>, then 5\n";
+    let write = format!(
+        "<tool_call>write_file<arg_key>content</arg_key><arg_value>{content}</arg_value>\
+         <arg_key>overwrite</arg_key><arg_value>true</arg_value></tool_call>"
+    );
+    let written = json!({"content": content, "overwrite": true});
+    assert_eq!(glm(&write), [call("write_file", &written)]);
+    let bare = "<tool_call>now</tool_call>";
+    assert_eq!(glm(bare), [call("now", &json!({}))]);
 }
 
 /// V4 writes the tags without the space and names the block `tool_calls`.
@@ -236,6 +269,8 @@ fn a_whole_call_counts_without_its_last_tag() {
     assert_eq!(qwen(cut), qwen(QWEN_TWO));
     let cut = DEEPSEEK_TWO.strip_suffix("\n</｜DSML｜ calls>").unwrap();
     assert_eq!(deepseek(cut), deepseek(DEEPSEEK_TWO));
+    let cut = GLM_TWO.strip_suffix("</tool_call>").unwrap();
+    assert_eq!(glm(cut), glm(GLM_TWO));
 }
 
 #[test]
@@ -246,6 +281,8 @@ fn a_call_cut_short_is_text() {
     assert_eq!(deepseek(cut), [text(cut)]);
     let cut = "Wait.[TOOL_CALLS]read_file[ARGS]{\"path\": \"a.txt\", \"limit\": 2";
     assert_eq!(mistral(cut), [text(cut)]);
+    let cut = "Wait.<tool_call>read_file<arg_key>path</arg_key><arg_value>a.txt";
+    assert_eq!(glm(cut), [text(cut)]);
 }
 
 #[test]
@@ -259,6 +296,10 @@ fn a_malformed_call_is_text_and_those_after_it_count() {
     let mut expected = mistral(MISTRAL_TWO);
     expected[0] = text(&format!("{malformed}I'll read both files at once."));
     assert_eq!(mistral(&format!("{malformed}{MISTRAL_TWO}")), expected);
+    let malformed = "<tool_call>{\"name\": \"now\"}</tool_call>";
+    let mut expected = glm(GLM_TWO);
+    expected[0] = text(&format!("{malformed}I'll read both files at once."));
+    assert_eq!(glm(&format!("{malformed}{GLM_TWO}")), expected);
 }
 
 /// The text in front of a call reaches the client before the call is whole.
@@ -321,6 +362,18 @@ fn as_qwen_writes(call: &FunctionCall) -> String {
     )
 }
 
+/// `call` as GLM-5.4's chat template writes it.
+fn as_glm_writes(call: &FunctionCall) -> String {
+    let arguments = call.arguments.0.iter().map(|(name, value)| {
+        let written = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+        format!("<arg_key>{name}</arg_key><arg_value>{written}</arg_value>")
+    });
+    let arguments: String = arguments.collect();
+    format!("<tool_call>{}{arguments}</tool_call>", call.name)
+}
+
 /// A tool that declares the arguments of `call` with the types they have.
 fn declaring(call: &FunctionCall) -> Tool {
     let kind = |value: &Value| match value {
@@ -367,6 +420,20 @@ fn answer(syntax: Syntax) -> impl Strategy<Value = String> {
             "é",
             "text",
         ],
+        Syntax::Glm => &[
+            GLM_TWO,
+            "<tool_call>",
+            "</tool_call>",
+            "now",
+            "<tool",
+            "<arg_key>",
+            "</arg_key>",
+            "<arg_value>",
+            "</arg_value>",
+            "\n",
+            " ",
+            "é",
+        ],
         Syntax::Mistral => &[
             MISTRAL_TWO,
             "[TOOL_CALLS]",
@@ -390,6 +457,7 @@ fn written() -> impl Strategy<Value = (Syntax, String)> {
         answer(Syntax::Qwen).prop_map(|answer| (Syntax::Qwen, answer)),
         answer(Syntax::DeepSeek).prop_map(|answer| (Syntax::DeepSeek, answer)),
         answer(Syntax::Mistral).prop_map(|answer| (Syntax::Mistral, answer)),
+        answer(Syntax::Glm).prop_map(|answer| (Syntax::Glm, answer)),
     ]
 }
 
@@ -417,6 +485,13 @@ proptest! {
     #[test]
     fn qwens_template_and_the_reader_agree(call in function_call()) {
         let parts = read(Syntax::Qwen, &[declaring(&call)], [as_qwen_writes(&call).as_str()]);
+        prop_assert_eq!(parts, [Part::Call(call)]);
+    }
+
+    /// What GLM-5.4's chat template writes for calls reads as those calls, given their tools.
+    #[test]
+    fn glms_template_and_the_reader_agree(call in function_call()) {
+        let parts = read(Syntax::Glm, &[declaring(&call)], [as_glm_writes(&call).as_str()]);
         prop_assert_eq!(parts, [Part::Call(call)]);
     }
 

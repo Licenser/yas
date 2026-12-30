@@ -129,28 +129,47 @@ fn flash_next_composes_accents_around_whole_tokens() {
     assert_eq!(encoded(&flash_next, "<think>\u{338}")[0], mark[0]);
 }
 
-/// The fixture vocabulary under Mistral 5's pre-tokenizer, as `change` leaves it.
-fn mistral(change: impl FnOnce(&mut Vec<(&'static str, Value)>)) -> Tokenizer {
+/// The fixture vocabulary under the pre-tokenizer `name`, as `change` leaves it.
+fn named(name: &str, change: impl FnOnce(&mut Vec<(&'static str, Value)>)) -> Tokenizer {
     Tokenizer::from_metadata(&metadata(|m| {
-        set(m, "tokenizer.ggml.pre", Value::String("tekken-num3".into()));
+        set(m, "tokenizer.ggml.pre", Value::String(name.into()));
         change(m);
     }))
     .unwrap()
+}
+
+/// The pieces that `tokenizer` splits `text` into before its merges.
+fn split(tokenizer: &Tokenizer, text: &str) -> Vec<String> {
+    let mut pieces = PreTokenizedString::from(text);
+    let pre_tokenizer = tokenizer.encoder.get_pre_tokenizer().unwrap();
+    pre_tokenizer.pre_tokenize(&mut pieces).unwrap();
+    let splits = pieces.get_splits(OffsetReferential::Original, OffsetType::Byte);
+    let of = |(_, (from, to), _): &(_, (usize, usize), _)| text[*from..*to].to_owned();
+    splits.iter().map(of).collect()
+}
+
+/// GLM splits a number in threes from its start, an accent written apart from its letter, and what an
+/// apostrophe shortens, and keeps line ends with the marks in front of them.
+#[test]
+fn glm_splits_numbers_from_their_start() {
+    let glm = named("glm4", |_| {});
+    for (text, pieces) in [
+        ("1234567 12", &["123", "456", "7", " ", "12"][..]),
+        ("They'LL see", &["They", "'LL", " see"]),
+        ("cafe\u{301}s", &["cafe", "\u{301}s"]),
+        ("x = a;//\n  y", &["x", " =", " a", ";//\n", " ", " y"]),
+        ("中文abc", &["中文abc"]),
+    ] {
+        assert_eq!(split(&glm, text), pieces);
+    }
 }
 
 /// Mistral 5 splits a number in threes from its end, words before a capital that follows a small
 /// letter, and keeps slashes and line ends with the marks in front of them.
 #[test]
 fn mistral_splits_numbers_from_their_end_and_words_at_capitals() {
-    let mistral = mistral(|_| {});
-    let split = |text: &str| -> Vec<String> {
-        let mut pieces = PreTokenizedString::from(text);
-        let pre_tokenizer = mistral.encoder.get_pre_tokenizer().unwrap();
-        pre_tokenizer.pre_tokenize(&mut pieces).unwrap();
-        let splits = pieces.get_splits(OffsetReferential::Original, OffsetType::Byte);
-        let of = |(_, (from, to), _): &(_, (usize, usize), _)| text[*from..*to].to_owned();
-        splits.iter().map(of).collect()
-    };
+    let mistral = named("tekken-num3", |_| {});
+    let split = |text| split(&mistral, text);
     assert_eq!(
         split("1234567 12 123"),
         ["1", "234", "567", " ", "12", " ", "123"]
@@ -166,9 +185,9 @@ fn mistral_splits_numbers_from_their_end_and_words_at_capitals() {
     assert_eq!(split("中文abc"), ["中文abc"]);
 }
 
-/// Mistral 5 takes a piece that is a token as that token, where no merges lead to it.
+/// Mistral 5 and GLM take a piece that is a token as that token, where no merges lead to it.
 #[test]
-fn mistral_takes_a_piece_that_is_a_token_whole() {
+fn a_piece_that_is_a_token_is_taken_whole() {
     let unmerged = |m: &mut Vec<(&'static str, Value)>| {
         let mut tokens = VOCABULARY.tokens.clone();
         tokens.push("qzxj".into());
@@ -181,7 +200,9 @@ fn mistral_takes_a_piece_that_is_a_token_whole() {
         );
     };
     let whole = [TokenId(vocabulary_size())];
-    assert_eq!(mistral(unmerged).encode("qzxj").unwrap(), whole);
+    for name in ["tekken-num3", "glm4"] {
+        assert_eq!(named(name, unmerged).encode("qzxj").unwrap(), whole);
+    }
     let merged = Tokenizer::from_metadata(&metadata(unmerged)).unwrap();
     assert!(merged.encode("qzxj").unwrap().len() > 1);
 }

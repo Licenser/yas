@@ -31,6 +31,11 @@ const TEKKEN_NUM3: [&str; 1] = [
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ];
 
+/// The split that the `tokenizer.json` of GLM-5.4 makes before BPE, which GGUF names `glm4`.
+const GLM4: [&str; 1] = [
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
+
 /// What a vocabulary does to text before the merges of BPE.
 struct Before {
     /// The splits, one after another, into the pieces BPE takes each alone.
@@ -55,6 +60,10 @@ impl Before {
             "qwen35" => Self {
                 composes: true,
                 ..splits(&QWEN)
+            },
+            "glm4" => Self {
+                whole: true,
+                ..splits(&GLM4)
             },
             "tekken-num3" => Self {
                 whole: true,
