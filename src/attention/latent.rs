@@ -7,7 +7,7 @@ mod tests;
 use super::per_head::HeadOrder;
 use super::{AttentionKernels, Picks, or_null};
 use crate::backend::{AttendLatent, LatentForm};
-use crate::gpu::{Function, Gpu, GpuError, LaunchConfig, Slice, View};
+use crate::gpu::{Forms, Function, Gpu, GpuError, LaunchConfig, Slice, View, int8_row_bytes};
 use crate::ops::dot;
 use crate::products::Written;
 use crate::rows::int;
@@ -88,7 +88,7 @@ impl<'g> LatentKernels<'g> {
 
     /// Each of the `heads` heads of the tokens in `queries`, which stand from `start` on, attends over its token's keys
     /// of `keys` with its scores scaled by `scale`: its [`LATENT`] values, a token's heads one after another, in f16
-    /// where `halves`.
+    /// where what `reads` them takes that, with an int8 row a head where it takes plain ones and a merge writes them.
     ///
     /// # Errors
     ///
@@ -97,18 +97,18 @@ impl<'g> LatentKernels<'g> {
     /// # Panics
     ///
     /// When the heads are not whole blocks, or the queries, the keys or the picks are not those of the tokens.
-    pub fn attend(
+    pub(crate) fn attend(
         &self,
         queries: LatentQueries,
         keys: &LatentKeys,
         heads: usize,
         start: Position,
         scale: f32,
-        halves: bool,
+        reads: Forms,
     ) -> Result<Written, GpuError> {
         let tokens = queries.latents.len() / (heads * LATENT);
         let (form, part) = self.split(tokens * heads, keys.most(tokens, start));
-        self.attend_in(form, part, queries, keys, heads, start, scale, halves)
+        self.attend_in(form, part, queries, keys, heads, start, scale, reads)
     }
 
     /// The kernel for so many heads of tokens over up to `rows` keys each, and the keys of a part where the blocks for
@@ -137,7 +137,7 @@ impl<'g> LatentKernels<'g> {
         heads: usize,
         start: Position,
         scale: f32,
-        halves: bool,
+        reads: Forms,
     ) -> Result<Written, GpuError> {
         let tokens = queries.latents.len() / (heads * LATENT);
         let all = tokens * heads;
@@ -147,7 +147,7 @@ impl<'g> LatentKernels<'g> {
         let end = start.0 as usize + tokens;
         assert!(keys.rows.len() >= end * LATENT_KEY, "a key for each token");
         // SAFETY: a block writes the values of its heads, or the merge does from its parts.
-        let mut out = unsafe { Written::unwritten(self.gpu, all * LATENT, halves) }?;
+        let mut out = unsafe { Written::unwritten(self.gpu, all * LATENT, reads.halves) }?;
         if tokens == 0 {
             return Ok(out);
         }
@@ -155,6 +155,11 @@ impl<'g> LatentKernels<'g> {
         let mut parts = part
             // SAFETY: the merge reads the parts that hold keys of a token, which a block each writes.
             .map(|_| unsafe { self.gpu.unwritten::<f32>(all * most_parts * (LATENT + 2)) })
+            .transpose()?;
+        // TODO: round them in the launch of heads without parts too.
+        let mut rows = (parts.is_some() && reads.plain())
+            // SAFETY: the merge writes each head's row.
+            .then(|| unsafe { self.gpu.unwritten::<u8>(all * int8_row_bytes(LATENT)) })
             .transpose()?;
         let (lists, counts, slots) = keys.lists(tokens);
         let own = keys.own.map(|own| own.checked(tokens));
@@ -201,6 +206,7 @@ impl<'g> LatentKernels<'g> {
             or_null(&mut launch, lists);
             or_null(&mut launch, counts);
             launch.arg(&slots).arg(&start).arg(&reach).arg(&count);
+            or_null(&mut launch, rows.as_mut());
             let config = LaunchConfig {
                 grid_dim: (dim(tokens), dim(heads.div_ceil(8)), dim(LATENT / 32)),
                 block_dim: (MERGE_THREADS, 1, 1),
@@ -213,7 +219,10 @@ impl<'g> LatentKernels<'g> {
             })?;
         }
         drop(written);
-        Ok(out)
+        Ok(match (out, rows) {
+            (Written::Floats(floats), Some(rows)) => Written::Rounded(floats, rows),
+            (out, _) => out,
+        })
     }
 }
 

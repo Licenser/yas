@@ -111,10 +111,11 @@ KERNEL void attend_latent(Written out, __global const float* latents, int head_s
     }
 }
 
-// Block (token, eight heads, 32 dims), a warp a head: the softmax of the head's parts in order, into its row of `out`.
+// Block (token, eight heads, 32 dims), a warp a head: the softmax of the head's parts in order, into its row of `out`
+// and, given `rows`, into its plain int8 row there.
 KERNEL void merge_latent(Written out, __global const float* parts, int part, int most_parts,
                          __global const uint* lists, __global const int* counts, int stride, int start, int reach,
-                         int heads) {
+                         int heads, __global uchar* rows) {
     const int t = blockIdx_x, head = blockIdx_y * 8 + threadIdx_x / 32, d = 32 * blockIdx_z + LANE;
     if (head >= heads) {
         return;
@@ -122,5 +123,9 @@ KERNEL void merge_latent(Written out, __global const float* parts, int part, int
     const int seen = listed_of(t, lists, counts, stride, start) + reached_of(t, start, reach);
     const size_t at = (size_t)t * heads + head;
     __global const float* slots = parts + at * most_parts * part_floats(LATENT);
-    put(out, at * LATENT + d, merged(slots, (seen + part - 1) / part, LATENT, d, -INFINITY));
+    const float value = merged(slots, (seen + part - 1) / part, LATENT, d, -INFINITY);
+    put(out, at * LATENT + d, value);
+    if (rows != 0) {
+        round_group(value, rows + at * int8_row_bytes(LATENT), LATENT, d / 32, LANE);
+    }
 }

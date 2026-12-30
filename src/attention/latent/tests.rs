@@ -4,8 +4,9 @@ use super::{
 use crate::attention::Picks;
 use crate::attention::per_head::HeadOrder;
 use crate::fixture::{assert_close, values};
-use crate::gpu::{Each, Gpu};
+use crate::gpu::{Each, Forms, Gpu};
 use crate::products::Written;
+use crate::quant::Rounding;
 use crate::tokens::{Position, TokenCount};
 use half::f16;
 use std::sync::LazyLock;
@@ -101,17 +102,16 @@ fn ordered(packed: &[f32], tokens: usize, order: HeadOrder) -> Vec<f32> {
 
 fn floats(gpu: &Gpu, written: &Written) -> Vec<f32> {
     match written {
-        Written::Floats(floats) => gpu.download(floats).unwrap(),
+        Written::Floats(floats) | Written::Rounded(floats, _) => gpu.download(floats).unwrap(),
         Written::Halves(halves) => {
             let halves = gpu.download(halves).unwrap();
             halves.iter().map(|v| v.to_f32()).collect()
         }
-        Written::Rounded(..) => panic!("values without int8 rows"),
     }
 }
 
 /// Every kernel's heads are the host's: over all keys, over picked ones, and with those of a later run beside them,
-/// whole and in parts.
+/// whole and in parts, whose merge writes the int8 rows that rounding the heads gives.
 #[test]
 fn heads_attend_over_shared_latents_as_on_the_host() {
     let case = |tokens, start, picks, own| Case {
@@ -169,12 +169,12 @@ fn heads_attend_over_shared_latents_as_on_the_host() {
             };
             let forms = [&kernels.kernels.many, &kernels.kernels.few];
             let ways = [
-                (0, None, false),
-                (1, None, true),
-                (0, Some(64), false),
-                (1, Some(64), true),
+                (0, None, Forms::FLOATS),
+                (1, None, Forms::HALVES),
+                (0, Some(64), Forms::int8(Rounding::Plain)),
+                (1, Some(64), Forms::HALVES),
             ];
-            for (form, part, halves) in ways {
+            for (form, part, reads) in ways {
                 let order = [HeadOrder::ByToken, HeadOrder::ByHead][form];
                 let latents = gpu.upload(&ordered(&latents, tokens, order)).unwrap();
                 let queries = LatentQueries {
@@ -184,8 +184,15 @@ fn heads_attend_over_shared_latents_as_on_the_host() {
                 };
                 let at = Position(u32::try_from(start).unwrap());
                 let got =
-                    kernels.attend_in(forms[form], part, queries, &keys, HEADS, at, SCALE, halves);
-                let got = floats(gpu, &got.unwrap());
+                    kernels.attend_in(forms[form], part, queries, &keys, HEADS, at, SCALE, reads);
+                let got = got.unwrap();
+                assert_eq!(matches!(got, Written::Rounded(..)), reads.plain());
+                if let Written::Rounded(floats, rows) = &got {
+                    let want = gpu.rounded_to_int8(floats, LATENT).unwrap();
+                    let [rows, want] = [rows, &want].map(|rows| gpu.download(rows).unwrap());
+                    assert!(rows == want, "int8 rows of {case:?}");
+                }
+                let got = floats(gpu, &got);
                 assert_close(
                     &got,
                     &want,

@@ -291,6 +291,7 @@ impl Attention<'_> {
         let (by, to) = (self.turned(start), HeadsOut::packed(s.turned));
         k.prepare_heads_f32(&heads, from(s.plain()), by, &mut turned, to, 0, tokens)?;
         drop(heads);
+        // TODO: round the plain part to int8 in the launch that takes it out of the queries.
         let HeadProducts { rows, order } = w.to_latent.apply_on_gpu(gpu, &plain_part)?;
         drop(plain_part);
         let queries = LatentQueries {
@@ -299,9 +300,14 @@ impl Attention<'_> {
             turned: &turned,
         };
         // TODO: attend over the keys of a run of a long pass's tokens at a time: the heads take 260 KB a token.
-        let sums = (kernels.latent).attend(queries, keys, s.heads, start, s.scale(), false)?;
+        // TODO: read a long pass's sums in f16 where the matrices take them.
+        let reads = match w.from_latent.reads(gpu, tokens) {
+            reads if reads.halves => Forms::FLOATS,
+            reads => reads,
+        };
+        let sums = (kernels.latent).attend(queries, keys, s.heads, start, s.scale(), reads)?;
         drop((rows, turned));
-        let HeadProducts { rows, order } = w.from_latent.apply_on_gpu(gpu, &sums.into_floats())?;
+        let HeadProducts { rows, order } = w.from_latent.apply_on_gpu(gpu, sums.tokens())?;
         let rows = match order {
             HeadOrder::ByToken => rows,
             HeadOrder::ByHead => {

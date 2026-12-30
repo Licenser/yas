@@ -147,16 +147,17 @@ __device__ __forceinline__ void attend_latent_block(const Written& out, const fl
     }
 
 // The kernels on the tensor cores of `Arch`: attend_latent with 32 heads a block and with 16, and merge_latent, block
-// (token, eight heads, 32 dims): the softmax of the head's parts in order, into its row of `out`.
+// (token, eight heads, 32 dims): the softmax of the head's parts in order, into its row of `out` and, given `rows`, into
+// its plain int8 row there.
 #define ATTEND_LATENT(Arch)                                                                                      \
     ATTEND_LATENT_OF(Arch, attend_latent, 32)                                                                    \
     ATTEND_LATENT_OF(Arch, attend_latent_few, 16)                                                                \
     extern "C" __global__ void __launch_bounds__(256)                                                            \
         merge_latent(Written out, const float* parts, int part, int most_parts, const unsigned* lists,           \
-                     const int* counts, int stride, int start, int reach, int heads) {                           \
+                     const int* counts, int stride, int start, int reach, int heads, uint8_t* rows) {            \
         const LatentKeys all{nullptr, lists, counts, stride, start, nullptr, 0, reach};                          \
         attend_merge_block<Arch>(                                                                                \
             HeadGroups{{out.at}, heads, out.half}, parts,                                                        \
             [&](int token) { return all.listed(token) + all.reached(token); }, part, most_parts,                 \
-            [](int) { return -INFINITY; }, nullptr, heads, LATENT, 0, 0, nullptr, 0);                            \
+            [](int) { return -INFINITY; }, nullptr, heads, LATENT, 0, 0, rows, LATENT);                          \
     }

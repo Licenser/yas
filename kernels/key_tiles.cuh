@@ -59,8 +59,8 @@ struct HeadGroups {
 };
 
 // Block (token, eight heads, 32 dims), a warp a head: the softmax of the head's sink and its parts in order, turned
-// back and, when `round`, rounded to e4m3, into `out` or, given `rows`, into plain int8 rows of `cols` values. `counts`
-// gives a token's keys, and `sinks` a head's sink.
+// back and, when `round`, rounded to e4m3, into `out` where it has an address and, given `rows`, into plain int8 rows of
+// `cols` values. `counts` gives a token's keys, and `sinks` a head's sink.
 // TODO: let merge_groups in attention.cuh write int8 rows too, in place of a launch that rounds after it.
 template <Architecture Arch, typename Counts, typename Sinks>
 __device__ __forceinline__ void attend_merge_block(const HeadGroups& out, const float* parts, const Counts& counts,
@@ -125,9 +125,10 @@ __device__ __forceinline__ void attend_merge_block(const HeadGroups& out, const 
     if (round) {
         value = fp8<typename Arch::E4m3>(value);
     }
-    if (rows == nullptr) {
+    if (out.at[0] != nullptr) {
         out.put(token, head, head_dim, d, value);
-    } else {
+    }
+    if (rows != nullptr) {
         const size_t at = (static_cast<size_t>(token) * heads + head) * head_dim + d;
         round_group(value, rows + at / cols * int8_row_bytes(cols), cols, static_cast<int>(at % cols) / 32, lane);
     }

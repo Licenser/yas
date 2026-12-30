@@ -6,9 +6,10 @@ mod tests;
 use std::fmt;
 
 use crate::gpu::{
-    Buffer, FEW_TOKENS, Gpu, GpuError, GpuMatrix, MatrixTable, Roundings, Slice, TokenPicks,
-    int8_row_bytes,
+    Buffer, FEW_TOKENS, Forms, Gpu, GpuError, GpuMatrix, MatrixTable, Roundings, TokenPicks,
+    Tokens, int8_row_bytes,
 };
+use crate::products;
 use crate::threads::crew;
 use crate::weights::Weights;
 
@@ -165,6 +166,12 @@ impl<'a> HeadMatrices<'a> {
         }
     }
 
+    /// The forms in which its matrices read `tokens` tokens on `gpu`.
+    pub(crate) fn reads(&self, gpu: &Gpu, tokens: usize) -> Forms {
+        let each: Vec<&Weights> = self.each.iter().collect();
+        products::forms(gpu, &each, tokens)
+    }
+
     /// As [`HeadMatrices::apply`] on `gpu`, in the order that it multiplies as many tokens in.
     ///
     /// # Errors
@@ -174,14 +181,20 @@ impl<'a> HeadMatrices<'a> {
     /// # Panics
     ///
     /// When `x` is not whole tokens.
-    pub fn apply_on_gpu(&self, gpu: &Gpu, x: &Slice<f32>) -> Result<HeadProducts, GpuError> {
+    pub fn apply_on_gpu<'t>(
+        &self,
+        gpu: &Gpu,
+        x: impl Into<Tokens<'t>>,
+    ) -> Result<HeadProducts, GpuError> {
+        let x = x.into();
+        let floats = || x.floats().expect("heads in f32");
         let (heads, cols, rows) = (self.each.len(), self.cols(), self.rows());
         let tokens = x.len() / (heads * cols);
         assert_eq!(x.len(), tokens * heads * cols, "whole tokens");
         let matrices = self.each.iter().map(|matrix| matrix.matrix_on(gpu));
         let Some(matrices) = matrices.collect::<Option<Vec<&GpuMatrix>>>() else {
             let mut out = vec![0.0; tokens * heads * rows];
-            self.apply(&gpu.download(x)?, &mut out);
+            self.apply(&gpu.download(floats())?, &mut out);
             return Ok(HeadProducts {
                 rows: gpu.upload(&out)?,
                 order: HeadOrder::ByToken,
@@ -191,7 +204,7 @@ impl<'a> HeadMatrices<'a> {
         let mut out = unsafe { gpu.unwritten::<f32>(tokens * heads * rows) }?;
         if let Some(table) = (self.table.as_ref()).filter(|_| (1..=FEW_TOKENS).contains(&tokens)) {
             let roundings = Roundings::taken_by(matrices.iter().copied());
-            let rounded = roundings.each(|rounding| gpu.rounded(rounding, x, cols))?;
+            let rounded = roundings.each(|rounding| x.int8_rows(gpu, cols, rounding))?;
             let own = TokenPicks {
                 ids: &table.own[tokens - 1],
                 tokens,
@@ -207,7 +220,7 @@ impl<'a> HeadMatrices<'a> {
         }
         if gpu.multiplies_few(&matrices, tokens) {
             let roundings = Roundings::taken_by(matrices.iter().copied());
-            let rounded = roundings.each(|rounding| gpu.rounded(rounding, x, cols))?;
+            let rounded = roundings.each(|rounding| x.int8_rows(gpu, cols, rounding))?;
             let (row, to) = (int8_row_bytes(cols), &mut out.slice_mut(..));
             gpu.few_int8_products(&matrices, &rounded, row, tokens, to)?;
             return Ok(HeadProducts {
@@ -216,7 +229,7 @@ impl<'a> HeadMatrices<'a> {
             });
         }
         let form = gpu.form(&matrices, tokens);
-        let x = gpu.token_rows(&x.slice(..), cols, tokens * heads, form)?;
+        let x = gpu.token_rows(&floats().slice(..), cols, tokens * heads, form)?;
         let spans: Vec<(usize, usize)> = (0..heads).map(|head| (head * tokens, tokens)).collect();
         // TODO: have the int8 tiles take rows of 192 columns, as the kernels of a few tokens do.
         // TODO: have the kernels step over the other heads' rows in place of a list of 4 bytes a row.
