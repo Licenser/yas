@@ -227,6 +227,7 @@ pub fn decoder_of(kind: NumberFormat) -> Option<Decode> {
             });
         }),
         NumberFormat::PAIR1(_) => Some(stq::decode_rows),
+        NumberFormat::EXL3R(ring) => Some(ring.decoder()),
         NumberFormat::E8M0_E4M3 => Some(mxfp8::decoder_of_runs()),
         _ => WeightType::of(kind).map(decoder),
     }

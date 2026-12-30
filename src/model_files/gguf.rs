@@ -121,6 +121,7 @@ pub(super) fn parse_with(own: &[(u32, NumberFormat)], file: &[u8]) -> Result<Hea
             .map(|_| at.u64())
             .collect::<Result<Vec<_>, _>>()?;
         let id = at.u32()?;
+        // TODO: read rows of tables in EXL3 in a GGUF file of its own too: ids 181 to 188, by the bits of a step.
         let mut known = IDS.iter().chain(own);
         let Some(&(_, kind)) = known.find(|(known, _)| *known == id) else {
             return Err(GgufProblem::UnknownType { tensor: name, id });

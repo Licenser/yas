@@ -13,7 +13,7 @@ use super::{
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::Interleaved;
 use crate::quant::basalt::{Form, Part, Planes};
-use crate::quant::exl3::Bits;
+use crate::quant::exl3::{Bits, Ring};
 use crate::quant::packed::{Packed as PackedExpert, Side};
 use crate::quant::stq::Rate;
 use serde::Deserialize;
@@ -69,6 +69,10 @@ const PACKED: &str = "PACKED_DENSE";
 
 /// What the format of a matrix in EXL3 starts with, before the bits of two weights: its scales follow its tiles.
 const DENSE_EXL3: &str = "EXL3_K";
+
+/// What the format of a table's rows in EXL3 starts with, and what its id follows, before the bits of a step.
+const TABLE_EXL3: &str = "EXL3R_";
+const EXL3R: usize = 180;
 
 /// The mark of a header of 256 bytes between an expert's matrices and their scales, which tells their places: it comes
 /// after a number of four bytes for each matrix.
@@ -762,8 +766,6 @@ fn scales(
 
 impl Listed {
     /// The tensor under its `name`.
-    // TODO: read the rows of tables in EXL3 (`EXL3R_<bits>`), whose layout goes by their width and to which each head
-    // adds a bias of its own, `per_layer_token_embd.head_bias`; decode them on the CPU as other rows are.
     fn parsed(&self, name: String, sections: &Sections) -> Result<Parsed, AetherProblem> {
         if self.format.as_deref() == Some(PLANES) {
             return self.in_planes(name, sections);
@@ -772,6 +774,7 @@ impl Listed {
         let table = (self.type_id.and_then(rate_of)).map(NumberFormat::PAIR1);
         let mut known = IDS.iter().map(|(_, kind)| *kind).chain(own).chain(table);
         let known = match self.format.as_deref() {
+            _ if let Some(ring) = self.ring() => Some(NumberFormat::EXL3R(ring)),
             Some(RAW) => {
                 let fits = |kind: &NumberFormat| size(*kind, &self.shape) == Some(self.bytes);
                 [NumberFormat::F8_E4M3, NumberFormat::E8M0_E4M3]
@@ -821,6 +824,15 @@ impl Listed {
             bytes,
             held: Held::Planes(of),
         })
+    }
+
+    /// The rows of a table in EXL3.
+    fn ring(&self) -> Option<Ring> {
+        let bits = match self.format.as_deref() {
+            Some(format) => format.strip_prefix(TABLE_EXL3)?.parse().ok()?,
+            None => u8::try_from(self.type_id?.checked_sub(EXL3R)?).ok()?,
+        };
+        Ring::new(bits, *self.shape.first()?)
     }
 
     /// The bits of two weights of a matrix in EXL3.

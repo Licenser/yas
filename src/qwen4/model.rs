@@ -420,8 +420,10 @@ impl<'a> Model<'a> {
         let delta = Delta::new(gpu, config.delta, rules)?;
         let tensors = Tensors::new(files).with_loras(loras);
         let ngrams = Self::ngrams(&config);
-        let table = tensors.table(TABLE, config.ple.head_dim, ngrams.reach(0))?;
-        let mut table = LookupTable::new(table, config.ple.heads);
+        let p = &config.ple;
+        let heads = (p.ngram - 1) * p.heads;
+        let (table, biases) = tensors.table_of_heads(TABLE, p.head_dim, ngrams.reach(0), heads)?;
+        let mut table = LookupTable::new(table, p.heads).with_biases(biases);
         if !files.stays_unread() {
             lookup::begin(files, [&mut table]);
         }

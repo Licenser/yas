@@ -9,6 +9,7 @@ use crate::matrix::{Matrix, Table};
 use crate::model_files::NumberFormat;
 use crate::model_files::fixture::{model, spec};
 use crate::ngram::NgramKey;
+use crate::quant::exl3::Ring;
 use crate::rows::RowKernels;
 use crate::tokens::{Position, TokenId};
 use half::f16;
@@ -167,5 +168,43 @@ proptest! {
             embedding[token.0 as usize * width..][..width].to_vec()
         }).collect();
         prop_assert_eq!(embeddings(&matrix, given.over(Position::after(start), &tokens)), want);
+    }
+}
+
+/// Two rows of a real table in EXL3, which the first heads of its two lengths of n-grams read, and those heads' biases;
+/// and the rows with the biases from Basalt's converter, by `quant/testdata/generate_exl3.py`.
+const ROWS: &[u8] = include_bytes!("../quant/testdata/EXL3R_8.rows");
+const BIASES: &[u8] = include_bytes!("../quant/testdata/EXL3R_8.biases");
+const BIASED: &[u8] = include_bytes!("../quant/testdata/EXL3R_8.values");
+
+#[test]
+fn rows_take_the_biases_of_the_heads_that_read_them() {
+    let kind = NumberFormat::EXL3R(Ring::new(8, 160).unwrap());
+    let biases = BIASES.as_chunks().0.iter();
+    let biases = biases.map(|half| f16::from_le_bytes(*half).to_f32());
+    let table = Table::new(kind, &[160, 2], ROWS).unwrap();
+    let mut table = LookupTable::new(table, 1).with_biases(biases.collect());
+    let key = |length| Some(NgramKey { hash: 7, length });
+    let want = BIASED.as_chunks().0.iter();
+    let mut want: Vec<f32> = want.map(|value| f32::from_le_bytes(*value)).collect();
+    want.extend([0.0; 160]);
+    for room in [None, Some(1 << 20)] {
+        table.cache = room.map(|room| {
+            let cache = Cache::new(162, 1);
+            cache.resize(Bytes(room));
+            Arc::new(cache)
+        });
+        let lookup = Lookup {
+            index: 0,
+            table: &table,
+            rows: &[0, 1, usize::MAX],
+            keys: &[key(0), key(1), None],
+        };
+        // The second pass reads what the first brought into memory.
+        for pass in 0..2 {
+            let mut got = vec![0.0; lookup.values()];
+            reading_ahead(&[lookup], || lookup.decode(&mut got));
+            assert_eq!(got, want, "pass {pass}, a cache of {room:?} bytes");
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! The number formats that files hold tensors in.
 
 use crate::quant::basalt;
-use crate::quant::exl3::Bits;
+use crate::quant::exl3::{Bits, Ring};
 use crate::quant::packed::{Packed, Side, Torn};
 use crate::quant::stq::{Code, Rate};
 use crate::quant::weave;
@@ -100,6 +100,8 @@ macro_rules! number_formats {
             EXL3(Bits),
             /// A table's rows of 256 values: the weights of a tile in STQ, in its windows' order, then their scale.
             PAIR1(Rate),
+            /// A table's rows in EXL3, each of a block, to which each head of the n-grams adds biases of its own.
+            EXL3R(Ring),
         }
 
         impl NumberFormat {
@@ -111,6 +113,7 @@ macro_rules! number_formats {
                     Self::STQ(rate) => Layout { block: 256, bytes: rate.tile_bytes() },
                     Self::EXL3(bits) => Layout { block: 256, bytes: bits.tile_bytes() },
                     Self::PAIR1(rate) => Layout { block: 256, bytes: rate.row_bytes() },
+                    Self::EXL3R(ring) => Layout { block: ring.width(), bytes: ring.row_bytes() },
                 }
             }
 
@@ -122,6 +125,7 @@ macro_rules! number_formats {
                     Self::STQ(_) => "STQ",
                     Self::EXL3(_) => "EXL3",
                     Self::PAIR1(_) => "PAIR1",
+                    Self::EXL3R(_) => "EXL3R",
                 }
             }
         }
@@ -211,6 +215,7 @@ impl fmt::Display for NumberFormat {
         f.write_str(self.name())?;
         match self {
             Self::STQ(rate) | Self::PAIR1(rate) => write!(f, "_{}", rate.tile_bytes() / 2),
+            Self::EXL3R(ring) => write!(f, "_{}", ring.bits()),
             // The bits of a weight, a half after an underscore.
             Self::EXL3(bits) => match u8::from(*bits) {
                 two if two % 2 == 0 => write!(f, "_{}", two / 2),

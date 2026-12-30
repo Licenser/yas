@@ -5,6 +5,7 @@ use crate::lora::fixture::{Pair, settings, source, stored};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::fixture::{model, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Shape, Source, TensorRef};
+use crate::quant::exl3::Ring;
 use crate::quant::fixture::drawn_stq;
 use crate::quant::stq::Rate;
 use crate::weights::{Weights, read_in};
@@ -261,4 +262,54 @@ fn a_matrix_in_stq_reads_the_scales_beside_it() {
     let alone = model(&[], &[weight]);
     let missing = Tensors::new(&alone).weights("ffn.0.weight", 256, 128);
     assert!(matches!(missing, Err(TensorError::Missing(names)) if names == ["ffn.0.scales"]));
+}
+
+/// Rows in EXL3 are read with the biases of the heads that go with them, and named where a model has no use for them or
+/// reads no biases.
+#[test]
+fn rows_in_exl3_come_with_the_biases_of_their_heads() {
+    let kind = NumberFormat::EXL3R(Ring::new(8, 160).unwrap());
+    let biases: Vec<f32> = (0_u8..4).flat_map(|head| [f32::from(head); 160]).collect();
+    let held = [
+        ("t.weight", kind, vec![160, 3], vec![0; 3 * 162]),
+        (
+            "t.head_bias",
+            NumberFormat::F32,
+            vec![160, 4],
+            stored(NumberFormat::F32, &biases),
+        ),
+        ("alone.weight", kind, vec![160, 3], vec![0; 3 * 162]),
+        (
+            "plain.weight",
+            NumberFormat::F32,
+            vec![160, 3],
+            vec![0; 3 * 640],
+        ),
+    ];
+    let held = held.map(|(name, kind, dims, bytes)| (name, kind, Shape::from(dims), bytes));
+    let tensors = Tensors::found_by(Box::new(|name| {
+        let (_, kind, shape, bytes) = held.iter().find(|(known, ..)| *known == name)?;
+        Some(TensorRef {
+            kind: *kind,
+            shape,
+            source: Source::Mapped(bytes),
+        })
+    }));
+    let read = |name| tensors.table_of_heads(name, 160, 3, 4);
+    let (table, added) = read("t.weight").unwrap();
+    assert_eq!((table.rows(), added), (3, biases));
+    assert_eq!(read("plain.weight").unwrap().1, [0.0; 0]);
+    let why = |error: Option<TensorError>| error.unwrap().to_string();
+    assert_eq!(
+        why(read("alone.weight").err()),
+        "the model has no tensor alone.head_bias"
+    );
+    assert_eq!(
+        why(tensors.table("t.weight", 160, 3).err()),
+        "tensor t.weight is in EXL3R_8, whose rows lack biases that yas knows no tensor of for this model"
+    );
+    assert_eq!(
+        why(tensors.embedding("t.weight", 160).err()),
+        "tensor t.weight: EXL3R_8 values are looked up, not multiplied"
+    );
 }

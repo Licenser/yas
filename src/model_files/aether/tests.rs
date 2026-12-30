@@ -7,7 +7,7 @@ use crate::model_files::{
 };
 use crate::quant::basalt::{Form, Part};
 use crate::quant::dequantize;
-use crate::quant::exl3::{Bits, FACTOR};
+use crate::quant::exl3::{Bits, FACTOR, Ring};
 use crate::quant::fixture::{drawn_interleaved, drawn_nvfp4, drawn_packed};
 use crate::quant::packed::{Packed, Side};
 use crate::quant::stq::Rate;
@@ -219,6 +219,91 @@ fn a_file_of_basalts_is_read_as_aethers() {
     }
     let why = |version, parts| parse(&[&basalts(&sections, version, parts)]).err();
     assert_eq!(why(4, [0, 0]), Some(AetherProblem::Version(4)));
+}
+
+/// What the pack jabbatheduck/Qwen3.8-FN-EXL3-3.68 lists its table of n-grams as, and its heads' biases.
+const TABLE: &str = r#"{"type": "EXL3R_8", "type_id": 188, "shape": [160, 320001536],
+    "bytes": 51840248832, "offset": 5981282304}"#;
+const HEAD_BIAS: &str =
+    r#"{"type": "F16", "type_id": 1, "shape": [160, 16], "bytes": 5120, "offset": 5981274112}"#;
+
+/// Two rows of that table and the biases of the two heads that read them.
+const ROWS: &[u8] = include_bytes!("../../quant/testdata/EXL3R_8.rows");
+const BIASES: &[u8] = include_bytes!("../../quant/testdata/EXL3R_8.biases");
+
+/// A pack of those rows and biases, listed as there but for how many they are and where they lie, the table with its
+/// `changes`.
+fn with_table(changes: &[(&str, Json)]) -> Vec<(String, Vec<u8>)> {
+    let settings = json!({
+        "general.architecture": "made",
+        "made.embedding_length": WIDTH,
+        "made.expert_count": 3,
+        "made.expert_feed_forward_length": HIDDEN,
+    });
+    let mut sections = sections(&settings, &[], &[], &[]);
+    let listed = |entry: &str, rows: usize, bytes: &[u8], offset: usize| {
+        let mut entry: Json = serde_json::from_str(entry).unwrap();
+        entry["shape"][1] = json!(rows);
+        (entry["bytes"], entry["offset"]) = (json!(bytes.len()), json!(offset));
+        entry
+    };
+    let mut table = listed(TABLE, 2, ROWS, BIASES.len());
+    for (key, value) in changes {
+        table[key] = value.clone();
+    }
+    let biases = listed(HEAD_BIAS, 2, BIASES, 0);
+    let tensors = json!({
+        "per_layer_token_embd.weight": table,
+        "per_layer_token_embd.head_bias": biases,
+    });
+    sections.retain(|(name, _)| name != "meta");
+    let meta = json!({"gguf_kv": settings, "tensors": tensors}).to_string();
+    sections.push(("meta".to_owned(), meta.into_bytes()));
+    sections.push(("gguf".to_owned(), [BIASES, ROWS].concat()));
+    sections
+}
+
+#[test]
+fn a_table_in_exl3_is_read_as_a_pack_lists_it() {
+    let kind = NumberFormat::EXL3R(Ring::new(8, 160).unwrap());
+    assert_eq!(kind.to_string(), "EXL3R_8");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("made.basalt");
+    // An entry may lack the name of its format, which its id tells too.
+    for changes in [&[][..], &[("type", Json::Null)]] {
+        fs::write(&path, basalts(&with_table(changes), 2, [0, 0])).unwrap();
+        let model = ModelFiles::open(&path).unwrap();
+        for (name, kind, bytes) in [
+            ("weight", kind, ROWS),
+            ("head_bias", NumberFormat::F16, BIASES),
+        ] {
+            let got = model
+                .tensor(&format!("per_layer_token_embd.{name}"))
+                .unwrap();
+            assert_eq!((got.kind, got.shape.dims()), (kind, &[160, 2][..]));
+            assert!(got.mapped() == Some(bytes), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_table_in_exl3_of_no_known_rows_is_named() {
+    let name = || "per_layer_token_embd.weight".to_owned();
+    let why = |changes: &[(&str, Json)]| why(&with_table(changes));
+    let format = |format: &str| AetherProblem::Format {
+        name: name(),
+        format: format.to_owned(),
+    };
+    assert_eq!(why(&[("type", json!("EXL3R_9"))]), format("EXL3R_9"));
+    assert_eq!(why(&[("shape", json!([168, 2]))]), format("EXL3R_8"));
+    assert_eq!(
+        why(&[("type", Json::Null), ("type_id", json!(189))]),
+        format("type 189")
+    );
+    assert_eq!(
+        why(&[("shape", json!([160, 3]))]),
+        AetherProblem::Shape(name())
+    );
 }
 
 /// `sections` in two files of Basalt's, those that `later` names in the second.

@@ -1,3 +1,4 @@
+use super::exl3::Ring;
 use super::stq::Rate;
 use super::{QuantError, TURNED, WeightType, decoder_of, dequantize, rotate, weave};
 use crate::model_files::NumberFormat;
@@ -205,11 +206,13 @@ fn e4m3_values_of_all_ones_are_no_numbers() {
 #[test]
 fn types_that_no_place_multiplies_are_none_of_weights() {
     let rows = NumberFormat::PAIR1(Rate::new(48).unwrap());
+    let rings = NumberFormat::EXL3R(Ring::new(8, 160).unwrap());
     for kind in [
         NumberFormat::Q8_1,
         NumberFormat::I32,
         NumberFormat::F8_E4M3,
         rows,
+        rings,
     ] {
         assert_eq!(WeightType::of(kind), None);
     }

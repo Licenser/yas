@@ -53,6 +53,10 @@ pub enum TensorError {
     },
     #[error("tensor {0} is put together from others, where a file must hold it")]
     Made(String),
+    #[error(
+        "tensor {name} is in {kind}, whose rows lack biases that yas knows no tensor of for this model"
+    )]
+    Unbiased { name: String, kind: NumberFormat },
     #[error("tensor {name} holds {found} values, where integers belong")]
     Integers { name: String, found: NumberFormat },
     #[error("tensor {name} holds {value} at {index}, where {expected}")]
@@ -206,6 +210,35 @@ impl<'a> Tensors<'a> {
         cols: usize,
         reach: usize,
     ) -> Result<Table<'a>, TensorError> {
+        let kind = self.get(name)?.kind;
+        if matches!(kind, NumberFormat::EXL3R(_)) {
+            let name = name.to_owned();
+            return Err(TensorError::Unbiased { name, kind });
+        }
+        self.rows_of(name, cols, reach)
+    }
+
+    /// [`Tensors::table`], and what each of `heads` heads adds to the rows it reads, where the table's format leaves
+    /// that to them.
+    pub(crate) fn table_of_heads(
+        &self,
+        name: &str,
+        cols: usize,
+        reach: usize,
+        heads: usize,
+    ) -> Result<(Table<'a>, Vec<f32>), TensorError> {
+        let table = self.rows_of(name, cols, reach)?;
+        let biases = if matches!(self.get(name)?.kind, NumberFormat::EXL3R(_)) {
+            let stem = name.strip_suffix(".weight").unwrap_or(name);
+            self.floats(&format!("{stem}.head_bias"), &[cols, heads])?
+        } else {
+            Vec::new()
+        };
+        Ok((table, biases))
+    }
+
+    /// The table `name` of rows of `cols` values, `reach` of them or more.
+    fn rows_of(&self, name: &str, cols: usize, reach: usize) -> Result<Table<'a>, TensorError> {
         let rows = self.rows(name)?.unwrap_or(reach);
         let tensor = self.shaped(name, &[cols, rows])?;
         let table = Table::new(tensor.kind, tensor.shape.dims(), in_file(name, &tensor)?);

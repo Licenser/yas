@@ -152,6 +152,8 @@ pub struct LookupTable<'a> {
     on_disk: bool,
     /// The rows of the n-grams that text often has, where the table is on disk.
     cache: Option<Arc<Cache>>,
+    /// What each head of each length of n-grams adds to the rows it reads, where it adds something.
+    biases: Vec<f32>,
 }
 
 impl<'a> LookupTable<'a> {
@@ -163,7 +165,15 @@ impl<'a> LookupTable<'a> {
             heads,
             on_disk: true,
             cache: None,
+            biases: Vec::new(),
         }
+    }
+
+    /// The table, to whose rows each head adds its part of `biases`: a row for each length of n-grams, from the
+    /// shortest, and head.
+    #[must_use]
+    pub fn with_biases(self, biases: Vec<f32>) -> Self {
+        Self { biases, ..self }
     }
 
     /// How many values a row holds.
@@ -186,8 +196,19 @@ impl<'a> LookupTable<'a> {
         }
     }
 
-    /// Decodes into `out` the `rows` that the n-gram of `key` reads, one after another.
+    /// Writes into `out` the `rows` that the n-gram of `key` reads, one after another, with their heads' biases.
     fn decode(&self, key: NgramKey, rows: &[usize], out: &mut [f32]) {
+        self.decode_rows(key, rows, out);
+        if !self.biases.is_empty() {
+            let biases = &self.biases[usize::from(key.length) * out.len()..][..out.len()];
+            for (value, bias) in out.iter_mut().zip(biases) {
+                *value += bias;
+            }
+        }
+    }
+
+    /// Decodes into `out` the `rows` that the n-gram of `key` reads, one after another.
+    fn decode_rows(&self, key: NgramKey, rows: &[usize], out: &mut [f32]) {
         let (table, width) = (&self.table, self.table.cols());
         let held = |bytes: &[u8]| {
             let bytes = bytes.chunks_exact(table.row_len());
