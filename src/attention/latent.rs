@@ -114,6 +114,20 @@ impl<'g> LatentKernels<'g> {
         Ok(Self { gpu, kernels })
     }
 
+    /// Checks that blocks of the kernels share out `heads` heads a token evenly.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Shape`] when they do not.
+    pub fn takes(&self, heads: usize) -> Result<(), GpuError> {
+        let blocks = [&self.kernels.many, &self.kernels.few].map(|form| form.heads);
+        let whole = blocks.iter().all(|&block| heads.is_multiple_of(block));
+        GpuError::unless(
+            whole,
+            format_args!("{heads} heads over shared latents, in blocks of {blocks:?}"),
+        )
+    }
+
     /// Each of the `heads` heads of the tokens in `queries`, which stand from `start` on, attends over its token's keys
     /// of `keys` with its scores scaled by `scale`: its [`LATENT`] values, a token's heads one after another, in f16
     /// where what `reads` them takes that, with an int8 row a head where it takes plain ones and a merge writes them.

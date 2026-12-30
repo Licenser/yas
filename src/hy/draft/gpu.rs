@@ -46,6 +46,8 @@ impl<'a> OnGpu<'a> {
         let (sizes, indexer) = (&settings.stages.attention, &settings.stages.indexer);
         let takes = crate::hy::attention::gpu::takes(sizes, indexer);
         GpuError::unless(takes, format_args!("attention of {sizes:?}, {indexer:?}"))?;
+        let latent = LatentKernels::new(gpu)?;
+        (settings.stages.layers.iter()).try_for_each(|stage| latent.takes(stage.heads))?;
         let stages = weights.stages.iter().map(|stage| {
             Ok(StageOnGpu {
                 before: gpu.upload(&stage.before)?,
@@ -60,7 +62,7 @@ impl<'a> OnGpu<'a> {
             kernels: Kernels {
                 rows: RowKernels::new(gpu)?,
                 attention: AttentionKernels::new(gpu)?,
-                latent: LatentKernels::new(gpu)?,
+                latent,
                 index: IndexKernels::new(gpu)?,
             },
             stages: stages.collect::<Result<_, GpuError>>()?,

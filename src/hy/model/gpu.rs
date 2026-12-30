@@ -80,6 +80,8 @@ impl<'a> OnGpu<'a> {
         GpuError::unless(takes, format_args!("attention of {sizes:?}, {indexer:?}"))?;
         GpuError::unless(copies == COPIES, format_args!("{copies} streams a token"))?;
         RowKernels::routes(config.moe.experts, config.moe.used)?;
+        let latent = LatentKernels::new(gpu)?;
+        (config.layers.iter()).try_for_each(|layer| latent.takes(layer.heads))?;
         let each = |layer: &Layer| {
             Ok(LayerOnGpu {
                 attention: layer.around_attention.norms_on(gpu)?,
@@ -94,7 +96,7 @@ impl<'a> OnGpu<'a> {
             kernels: Kernels {
                 rows: RowKernels::new(gpu)?,
                 attention: AttentionKernels::new(gpu)?,
-                latent: LatentKernels::new(gpu)?,
+                latent,
                 index: IndexKernels::new(gpu)?,
             },
             layers: layers.iter().map(each).collect::<Result<_, GpuError>>()?,

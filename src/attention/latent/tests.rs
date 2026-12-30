@@ -213,6 +213,9 @@ fn cases() -> [Case; 13] {
 /// the heads gives.
 #[test]
 fn heads_attend_over_shared_latents_as_on_the_host() {
+    for kernels in KERNELS.each() {
+        assert!(kernels.takes(HEADS).is_ok() && kernels.takes(HEADS / 8).is_err());
+    }
     for (seed, case) in (0..).zip(cases()) {
         let Case { tokens, start, .. } = case;
         let end = start + tokens;
