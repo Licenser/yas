@@ -6,12 +6,13 @@ use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, ClusterReads,
     Clustered, Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Fp8Experts, Fp8Tiles,
     Index, IndexWide, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
-    RowShare, Rows, Scaled, ScoreBlock, Stq, Vision, Warps, WriteReads,
+    RowShare, Rows, Scaled, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::kernels::blackwell::{deepseek, delta, fp8, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
+use crate::quant::stq::Code;
 use crate::tokens::TokenCount;
 use std::ops::Range;
 
@@ -217,7 +218,6 @@ impl Backend for Blackwell {
             from_mxfp8: fp8::MXFP8_TO_FP8,
             multiply: fp8::FP8_GEMM,
             shared: DECODED_SHARED,
-            stq_many: fp8::STQ_MANY_IN_FP8,
             experts: Some(Fp8Experts {
                 mxfp8: Fp8Tiles {
                     kernel: fp8::FP8_GROUPED_MXFP8,
@@ -231,7 +231,6 @@ impl Backend for Blackwell {
                     shared: 2 * 128 * (96 + 80),
                     narrow: Some((fp8::FP8_GROUPED_MXFP4_NARROW, 2 * 128 * (32 + 80))),
                 },
-                from_stq: fp8::STQ_TO_MXFP8,
             }),
         })
     }
@@ -240,8 +239,16 @@ impl Backend for Blackwell {
         self.forms().stq()
     }
 
-    fn stq_many_in_half(&self) -> Option<Entry> {
-        self.forms().stq_many_in_half()
+    fn tile_sums(&self, code: Code) -> TileSums {
+        let [in_fp8, to_mxfp8] = match code {
+            Code::Stq(_) => [fp8::STQ_MANY_IN_FP8, fp8::STQ_TO_MXFP8],
+            Code::Exl3(_) => [fp8::EXL3_MANY_IN_FP8, fp8::EXL3_TO_MXFP8],
+        };
+        TileSums {
+            many_in_fp8: self.own.then_some(in_fp8),
+            to_mxfp8: self.own.then_some(to_mxfp8),
+            ..self.forms().tile_sums(code)
+        }
     }
 
     fn clustered(&self) -> Option<Clustered> {

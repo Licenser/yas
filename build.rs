@@ -92,9 +92,9 @@ const ARCHITECTURES: [(&str, &[&str]); 4] = [
 /// The builds of Blackwell's kernels with other sizes, for a run on a card to time beside those that yas runs, from
 /// `SIZES` 1 on: the sources of kernels that go by a size which the build changes.
 const RESIZED: [&[&str]; 3] = [
-    &["delta", "fp8", "index", "matrix", "stq"],
-    &["fp8", "index", "matrix", "stq"],
-    &["fp8", "stq"],
+    &["delta", "exl3", "fp8", "index", "matrix", "stq"],
+    &["exl3", "fp8", "index", "matrix", "stq"],
+    &["exl3", "fp8", "stq"],
 ];
 
 /// The variants of the OpenCL sources, and what the preprocessor defines for each.

@@ -6,7 +6,7 @@ use crate::model_files::{ModelFiles, NumberFormat, Order};
 use crate::progress::LoadProgress;
 use crate::quant::fixture::drawn_packed;
 use crate::quant::packed::{Packed, Side};
-use crate::quant::stq::Rate;
+use crate::quant::stq::{Code, Rate};
 use crate::shared::{Shared, share};
 use crate::weights::Weights;
 use crate::weights::plan::Plan;
@@ -158,7 +158,7 @@ fn only_loads_from_disk_tell_its_speed() {
 #[test]
 fn runs_share_experts_in_stq() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deepseek41/testdata/tiny.gguf");
-    let rate = Rate::new(24).unwrap();
+    let rate = Code::from(Rate::new(24).unwrap());
     let [tiles, scales] = rate.matrix_bytes([128, 128]);
     let memory = share().unwrap();
     let from_disk = [(); 2].map(|()| {

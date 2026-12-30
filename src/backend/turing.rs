@@ -5,14 +5,15 @@ use super::{
     DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8,
     Grouped, Index, IndexWide, Many, ManyReads, ManyRoutes, NearFrom, NormsHalf, OtherColumns,
     PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileForm,
-    Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats,
-    head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes, spread_row,
-    squared, wider, write_reads,
+    TileSums, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared,
+    floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes,
+    spread_row, squared, tile_sums, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
-use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows, stq};
+use crate::kernels::turing::{attention, deepseek, delta, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
+use crate::quant::stq::Code;
 use crate::tokens::TokenCount;
 use std::ops::Range;
 
@@ -518,8 +519,8 @@ impl Backend for Turing {
         Stq::TURING
     }
 
-    fn stq_many_in_half(&self) -> Option<Entry> {
-        Some(stq::STQ_MANY_IN_HALF)
+    fn tile_sums(&self, code: Code) -> TileSums {
+        tile_sums!(turing code, in_half)
     }
 
     fn clustered(&self) -> Option<Clustered> {

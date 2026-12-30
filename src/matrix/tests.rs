@@ -3,7 +3,7 @@ use crate::model_files::{NumberFormat, Order};
 use crate::quant::fixture::{drawn_packed, drawn_stq, head_of_trellis};
 use crate::quant::int8::{self, BLOCK, Q8Token};
 use crate::quant::packed::{Packed, Side};
-use crate::quant::stq::{Rate, Stq};
+use crate::quant::stq::{Code, Rate, Stq};
 use crate::quant::{TURNED, WeightType, dequantize};
 use crate::tokens::TokenCount;
 use half::{bf16, f16};
@@ -296,25 +296,24 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// A matrix in STQ gives the bits of its format's products, whole or summed task by task and finished then,
+    /// A matrix in STQ or EXL3 gives the bits of its format's products, whole or summed task by task and finished then,
     /// whether its scales lie apart from its tiles, as in a file, or right behind them, as in memory.
     #[test]
     fn a_matrix_in_stq_multiplies_wherever_its_scales_lie(
-        words in 12_u8..=32,
+        code in select(Code::all().collect::<Vec<_>>()),
         [cols, rows] in [1..3_usize, 1..4].prop_map(|runs| runs.map(|runs| runs * TURNED)),
         count in 1_usize..4,
         seed in any::<u64>(),
     ) {
-        let rate = Rate::new(2 * words).unwrap();
         let mut rng = StdRng::seed_from_u64(seed);
-        let [tiles, scales] = drawn_stq(1.0, rate, [cols, rows], &mut rng);
+        let [tiles, scales] = drawn_stq(1.0, code, [cols, rows], &mut rng);
         let x: Vec<f32> = (0..count * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let (of_cols, of_rows) = scales.split_at(2 * cols);
-        let stq = Stq::new(rate, [rows, cols], &tiles, [of_rows, of_cols]).unwrap();
+        let stq = Stq::new(code, [rows, cols], &tiles, [of_rows, of_cols]).unwrap();
         let mut want = vec![0.0; count * rows];
         stq.products(0, &stq.prepare(&x), &mut want);
 
-        let matrix = Matrix::stq(rate, [cols, rows], &tiles, &scales).unwrap();
+        let matrix = Matrix::stq(code, [cols, rows], &tiles, &scales).unwrap();
         prop_assert_eq!(matrix.size().0, tiles.len() + scales.len());
         prop_assert_eq!(matrix.parts().collect::<Vec<_>>(), [&tiles[..], &scales]);
         let placed = Resident::copy(matrix);

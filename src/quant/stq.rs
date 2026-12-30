@@ -1,6 +1,7 @@
 //! Decodes STQ, the format of experts in Aether's files: a matrix rotated and scaled on both sides, in tiles
 //! whose bits give two weights to each window of 16; and rows of tables, a tile each. The codebooks are sushi's,
-//! under its MIT licence in `third_party/sushi/LICENSE`.
+//! under its MIT licence in `third_party/sushi/LICENSE`. Matrices whose tiles are in [EXL3](super::exl3) decode and
+//! multiply here too.
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -12,6 +13,7 @@ mod sse41;
 #[cfg(test)]
 mod tests;
 
+use super::exl3::{self, Bits};
 use super::{TURNED, rotate};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
@@ -19,9 +21,10 @@ use product::Kernel;
 pub(crate) use product::time_kernels;
 pub use product::{TilesTimed, Tokens, Windows, compared};
 use serde::{Deserialize, Serialize};
+use std::mem::discriminant;
 
 /// Rows of a tile, and its columns.
-const SIDE: usize = 16;
+pub(super) const SIDE: usize = 16;
 
 /// How many rows are summed together: those of two tiles.
 pub const SUMMED: usize = 2 * SIDE;
@@ -73,12 +76,6 @@ impl Rate {
         self.tile_bytes() + size_of::<f16>()
     }
 
-    /// The bytes that a matrix of `rows` rows of `cols` weights takes: those of its tiles, and of its scales.
-    pub(crate) const fn matrix_bytes(self, [rows, cols]: [usize; 2]) -> [usize; 2] {
-        let tiles = rows / SIDE * (cols / SIDE);
-        [tiles * self.tile_bytes(), (rows + cols) * size_of::<f16>()]
-    }
-
     /// Every rate, each at its place.
     fn all() -> impl Iterator<Item = Self> {
         (Self::FEWEST..=Self::MOST).step_by(2).map(Self)
@@ -96,6 +93,110 @@ impl Rate {
 
     pub(crate) fn codebook(self) -> &'static Codebook {
         &CODEBOOKS[self.index()]
+    }
+}
+
+/// How the bits of a matrix's tiles give its weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Code {
+    #[serde(rename = "STQ")]
+    Stq(Rate),
+    #[serde(rename = "EXL3")]
+    Exl3(Bits),
+}
+
+impl From<Rate> for Code {
+    fn from(rate: Rate) -> Self {
+        Self::Stq(rate)
+    }
+}
+
+impl From<Bits> for Code {
+    fn from(bits: Bits) -> Self {
+        Self::Exl3(bits)
+    }
+}
+
+impl Code {
+    /// How many there are.
+    const COUNT: usize = CODEBOOKS.len() + Bits::ALL.len();
+
+    /// Every code, each at its place.
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        Rate::all().map(Self::Stq).chain(Bits::ALL.map(Self::Exl3))
+    }
+
+    /// A code of each family, whose codes the same kernels take.
+    pub(crate) fn families() -> [Self; 2] {
+        [Self::Stq(Rate(Rate::FEWEST)), Self::Exl3(Bits::ALL[0])]
+    }
+
+    /// Its place among all.
+    fn index(self) -> usize {
+        match self {
+            Self::Stq(rate) => rate.index(),
+            Self::Exl3(bits) => CODEBOOKS.len() + bits.index(),
+        }
+    }
+
+    /// Whether the same kernels take tiles in `other`.
+    pub(crate) fn is_like(self, other: Self) -> bool {
+        discriminant(&self) == discriminant(&other)
+    }
+
+    /// The bytes of a tile.
+    #[must_use]
+    pub const fn tile_bytes(self) -> usize {
+        match self {
+            Self::Stq(rate) => rate.tile_bytes(),
+            Self::Exl3(bits) => bits.tile_bytes(),
+        }
+    }
+
+    /// The bytes that a matrix of `rows` rows of `cols` weights takes: those of its tiles, and of its scales.
+    pub(crate) const fn matrix_bytes(self, [rows, cols]: [usize; 2]) -> [usize; 2] {
+        let tiles = rows / SIDE * (cols / SIDE);
+        [tiles * self.tile_bytes(), (rows + cols) * size_of::<f16>()]
+    }
+
+    /// Which tile of a matrix lies `down` tiles down and `right` ones to the right, where a row has `across`.
+    fn tile_at(self, [down, right]: [usize; 2], across: usize) -> usize {
+        match self {
+            // Two rows of tiles at a time, column by column, the upper tile before the lower.
+            Self::Stq(_) => 2 * (down / 2 * across + right) + down % 2,
+            Self::Exl3(_) => down * across + right,
+        }
+    }
+
+    /// The weights of a tile, row by row, from its bytes.
+    fn weights(self, bytes: &[u8]) -> [[f32; SIDE]; SIDE] {
+        match self {
+            Self::Stq(rate) => tile(rate, bytes, weight),
+            Self::Exl3(bits) => exl3::tile(bits, bytes, exl3::weight),
+        }
+    }
+
+    /// The weights of a tile in [`Code::unit`]s above [`Code::least`], row by row, from its bytes.
+    fn units(self, bytes: &[u8]) -> [[i32; SIDE]; SIDE] {
+        match self {
+            Self::Stq(rate) => tile(rate, bytes, units),
+            Self::Exl3(bits) => exl3::tile(bits, bytes, |level| level),
+        }
+    }
+
+    /// The weight of a unit, and that of none.
+    fn unit(self) -> f32 {
+        match self {
+            Self::Stq(_) => 1.0 / UNITS,
+            Self::Exl3(_) => exl3::UNIT,
+        }
+    }
+
+    fn least(self) -> f32 {
+        match self {
+            Self::Stq(_) => 0.0,
+            Self::Exl3(_) => exl3::LEAST,
+        }
     }
 }
 
@@ -173,7 +274,7 @@ const UNITS: f32 = 4096.0;
 
 /// The 16 bits of `tile` that end before bit `end`, counted from the highest of its first 32-bit word on;
 /// before the first word comes the last.
-fn window(tile: &[u8], end: usize) -> u16 {
+pub(super) fn window(tile: &[u8], end: usize) -> u16 {
     let (words, _) = tile.as_chunks::<4>();
     let last = (end - 1) / 32;
     let before = last.checked_sub(1).unwrap_or(words.len() - 1);
@@ -186,14 +287,18 @@ fn window(tile: &[u8], end: usize) -> u16 {
 /// What `of` makes of the halves of each weight of a tile, row by row, from its bytes.
 fn tile<T: Copy + Default>(rate: Rate, bytes: &[u8], of: fn(u32) -> T) -> [[T; SIDE]; SIDE] {
     let codebook = rate.codebook();
-    let mut weights = [[T::default(); SIDE]; SIDE];
-    for pair in 0..SIDE * SIDE / 2 {
-        let row = pair / 16 + 8 * (pair / 2 % 2);
-        let col = 2 * (pair / 4 % 4) + 8 * (pair % 2);
-        let halves = codebook.halves(window(bytes, rate.end(pair)));
-        weights[row][col..col + 2].copy_from_slice(&halves.map(of));
+    in_pairs(|pair| codebook.halves(window(bytes, rate.end(pair))).map(of))
+}
+
+/// The rows of a tile whose pairs of neighbours `pair` gives in the order of their bits.
+pub(super) fn in_pairs<T: Copy + Default>(pair: impl Fn(usize) -> [T; 2]) -> [[T; SIDE]; SIDE] {
+    let mut rows = [[T::default(); SIDE]; SIDE];
+    for number in 0..SIDE * SIDE / 2 {
+        let row = number / 16 + 8 * (number / 2 % 2);
+        let col = 2 * (number / 4 % 4) + 8 * (number % 2);
+        rows[row][col..col + 2].copy_from_slice(&pair(number));
     }
-    weights
+    rows
 }
 
 /// Decodes a table's rows, each the weights of a tile in the order of its windows and then the f16 they are scaled by.
@@ -254,12 +359,12 @@ pub enum StqError {
     },
 }
 
-/// A matrix in STQ.
+/// A matrix in STQ or EXL3.
 #[derive(Clone, Copy, Debug)]
 pub struct Stq<'a> {
-    rate: Rate,
+    code: Code,
     cols: usize,
-    /// Two rows of tiles at a time, column by column, the upper tile before the lower.
+    /// Tile after tile as [`Code::tile_at`] says.
     tiles: &'a [u8],
     /// The f16 that each row is scaled by, and those of the columns.
     row_scales: &'a [[u8; 2]],
@@ -274,18 +379,19 @@ impl<'a> Stq<'a> {
     /// [`StqError::Sides`] when a side is not whole runs of [`TURNED`], [`StqError::Length`] when bytes are not
     /// as many as the matrix takes.
     pub fn new(
-        rate: Rate,
+        code: impl Into<Code>,
         [rows, cols]: [usize; 2],
         tiles: &'a [u8],
         [row_scales, col_scales]: [&'a [u8]; 2],
     ) -> Result<Self, StqError> {
+        let code = code.into();
         let runs = |side: usize| side > 0 && side.is_multiple_of(TURNED);
         if !runs(rows) || !runs(cols) {
             return Err(StqError::Sides { rows, cols });
         }
         let tile_count = (rows / SIDE).saturating_mul(cols / SIDE);
         for (what, bytes, expected) in [
-            ("tiles", tiles, tile_count.saturating_mul(rate.tile_bytes())),
+            ("tiles", tiles, tile_count.saturating_mul(code.tile_bytes())),
             ("the scales of rows", row_scales, rows.saturating_mul(2)),
             ("the scales of columns", col_scales, cols.saturating_mul(2)),
         ] {
@@ -299,7 +405,7 @@ impl<'a> Stq<'a> {
             }
         }
         Ok(Self {
-            rate,
+            code,
             cols,
             tiles,
             row_scales: row_scales.as_chunks().0,
@@ -341,7 +447,7 @@ impl<'a> Stq<'a> {
             scale(token, self.col_scales);
         }
         rotate(&mut x);
-        Tokens::new(&x, self.cols)
+        Tokens::new(self.code, &x, self.cols)
     }
 
     /// Fills `out` with the products of the rows from `first` on with each of `tokens`, a row's products
@@ -355,7 +461,7 @@ impl<'a> Stq<'a> {
     }
 
     fn kernel(&self, tokens: &Tokens) -> Kernel {
-        product::kernel(self.rate, tokens.count())
+        product::kernel(self.code, tokens.count())
     }
 
     fn products_by(&self, kernel: Kernel, first: usize, tokens: &Tokens, out: &mut [f32]) {
@@ -378,10 +484,11 @@ impl<'a> Stq<'a> {
         let summed = SUMMED * tokens.count();
         let whole = first.is_multiple_of(SUMMED) && out.len().is_multiple_of(summed);
         assert!(whole, "whole runs of {SUMMED} rows");
-        let bytes = SUMMED / SIDE * (self.cols / SIDE) * self.rate.tile_bytes();
+        let bytes = SUMMED / SIDE * (self.cols / SIDE) * self.code.tile_bytes();
         let tiles = self.tiles.chunks_exact(bytes).skip(first / SUMMED);
         for (tiles, out) in tiles.zip(out.chunks_exact_mut(summed)) {
-            kernel(self.rate, tiles, tokens, out);
+            kernel(self.code, tiles, tokens, out);
+            tokens.add_least(out);
         }
     }
 
@@ -406,12 +513,14 @@ impl<'a> Stq<'a> {
     /// Writes the weights of every tile to their places in `out`.
     fn place_tiles(&self, out: &mut [f32]) {
         let across = self.cols / SIDE;
-        let tiles = self.tiles.chunks_exact(self.rate.tile_bytes());
-        for (number, bytes) in tiles.enumerate() {
-            let (pair, lower) = (number / 2, number % 2);
-            let (top, left) = (SIDE * (2 * (pair / across) + lower), SIDE * (pair % across));
-            for (row, weights) in (top..).zip(tile(self.rate, bytes, weight)) {
-                out[row * self.cols + left..][..SIDE].copy_from_slice(&weights);
+        let bytes = self.code.tile_bytes();
+        for (down, rows) in out.chunks_exact_mut(SIDE * self.cols).enumerate() {
+            for right in 0..across {
+                let at = self.code.tile_at([down, right], across) * bytes;
+                let weights = self.code.weights(&self.tiles[at..][..bytes]);
+                for (row, weights) in rows.chunks_exact_mut(self.cols).zip(weights) {
+                    row[SIDE * right..][..SIDE].copy_from_slice(&weights);
+                }
             }
         }
     }

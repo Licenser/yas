@@ -5,8 +5,9 @@ use crate::gpu::fp8::tests::{NORMAL, in_fp8, nearest, sharing};
 use crate::gpu::{FEW_TOKENS, Gpu, GpuMatrix, Slice, TokenPicks};
 use crate::matrix::Matrix;
 use crate::quant::TURNED;
+use crate::quant::exl3::Bits;
 use crate::quant::fixture::drawn_stq;
-use crate::quant::stq::{Rate, Stq};
+use crate::quant::stq::{Code, Rate, Stq};
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -19,15 +20,34 @@ use std::iter::repeat;
 /// What a row of products that no matrix gives holds before and after.
 const LEFT: f32 = 7.0;
 
-fn rate() -> impl Strategy<Value = Rate> {
-    select((0..=u8::MAX).filter_map(Rate::new).collect::<Vec<_>>())
+fn code() -> impl Strategy<Value = Code> {
+    select(Code::all().collect::<Vec<_>>())
+}
+
+/// Codes of one family.
+fn alike() -> impl Strategy<Value = Vec<Code>> {
+    let like = |family: Code| {
+        Code::all()
+            .filter(move |code| code.is_like(family))
+            .collect()
+    };
+    select(Code::families().map(like).to_vec())
+}
+
+/// STQ in `words` halves of words to a tile, and EXL3 with `bits` to two weights.
+fn stq(words: u8) -> Code {
+    Rate::new(words).unwrap().into()
+}
+
+fn exl3(bits: u8) -> Code {
+    Bits::new(bits).unwrap().into()
 }
 
 /// The weights of a matrix of `rows` rows of `cols` whose `scales` are those of its columns, then of its rows.
-fn decoded(rate: Rate, [rows, cols]: [usize; 2], [tiles, scales]: &[Vec<u8>; 2]) -> Vec<f32> {
+fn decoded(code: Code, [rows, cols]: [usize; 2], [tiles, scales]: &[Vec<u8>; 2]) -> Vec<f32> {
     let (of_cols, of_rows) = scales.split_at(cols * size_of::<f16>());
     let mut weights = vec![0.0; rows * cols];
-    let matrix = Stq::new(rate, [rows, cols], tiles, [of_rows, of_cols]).unwrap();
+    let matrix = Stq::new(code, [rows, cols], tiles, [of_rows, of_cols]).unwrap();
     matrix.decode(&mut weights);
     weights
 }
@@ -41,7 +61,7 @@ proptest! {
     #[test]
     fn products_are_those_of_the_decoded_weights(
         sides in [1_usize..4, 1_usize..4],
-        its in vec((rate(), 0_usize..3, 0_usize..45), 1..5),
+        its in vec((code(), 0_usize..3, 0_usize..45), 1..5),
         few in prop::option::of(1_usize..9),
         parts in 1..=MOST_PARTS,
         (form, least) in select(vec![(TileForm::Words, 1e-3), (TileForm::Halves, 2e-3)]),
@@ -57,9 +77,9 @@ proptest! {
         });
         let mut want = vec![LEFT; count * rows];
         let (mut drawn, mut spans, mut end) = (Vec::new(), Vec::new(), 0);
-        for &(rate, gap, tokens) in &its {
-            let parts = drawn_stq(1.0, rate, [cols, rows], rng);
-            let weights = decoded(rate, [rows, cols], &parts);
+        for &(code, gap, tokens) in &its {
+            let parts = drawn_stq(1.0, code, [cols, rows], rng);
+            let weights = decoded(code, [rows, cols], &parts);
             for row in end + gap..end + gap + tokens {
                 let token = listed.as_ref().map_or(row, |listed| listed[row] as usize);
                 let token = &x[token * cols..][..cols];
@@ -67,13 +87,13 @@ proptest! {
                     *out = weights.iter().zip(token).map(|(w, x)| w * x).sum();
                 }
             }
-            drawn.push((rate, parts));
+            drawn.push((code, parts));
             spans.push((end + gap, tokens));
             end += gap + tokens;
         }
         for gpu in each_architecture() {
             let matrices: Vec<GpuMatrix> = (drawn.iter())
-                .map(|(rate, [tiles, scales])| Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap())
+                .map(|(code, [tiles, scales])| Matrix::stq(*code, [cols, rows], tiles, scales).unwrap())
                 .map(|matrix| gpu.matrix(&matrix).unwrap())
                 .collect();
             let matrices: Vec<_> = matrices.iter().zip(spans.iter().copied()).collect();
@@ -102,7 +122,7 @@ proptest! {
     #[test]
     fn experts_add_what_their_steps_give(
         sides in [1_usize..4, 1_usize..4],
-        its in vec(([rate(), rate(), rate()], 1_usize..45), 1..4),
+        its in vec(([code(), code(), code()], 1_usize..45), 1..4),
         tokens in 1_usize..50,
         limit in select(vec![0.0_f32, 0.5]),
         parts in 1..=MOST_PARTS,
@@ -124,9 +144,9 @@ proptest! {
             }
         }
         let drawn: Vec<_> = (its.iter())
-            .map(|(rates, _)| {
+            .map(|(codes, _)| {
                 let shapes = [[dim, hidden], [dim, hidden], [hidden, dim]];
-                [0, 1, 2].map(|at| (rates[at], shapes[at], drawn_stq(0.1, rates[at], shapes[at], rng)))
+                [0, 1, 2].map(|at| (codes[at], shapes[at], drawn_stq(0.1, codes[at], shapes[at], rng)))
             })
             .collect();
         let count = of.len();
@@ -137,8 +157,8 @@ proptest! {
             .collect();
         let parts = Some(parts.min(hidden.min(dim) / CHUNK));
         for gpu in each_architecture() {
-            let matrix = |(rate, shape, [tiles, scales]): &(Rate, [usize; 2], [Vec<u8>; 2])| {
-                gpu.matrix(&Matrix::stq(*rate, *shape, tiles, scales).unwrap()).unwrap()
+            let matrix = |(code, shape, [tiles, scales]): &(Code, [usize; 2], [Vec<u8>; 2])| {
+                gpu.matrix(&Matrix::stq(*code, *shape, tiles, scales).unwrap()).unwrap()
             };
             let on_gpu: Vec<[GpuMatrix; 3]> = drawn.iter().map(|expert| expert.each_ref().map(matrix)).collect();
             let experts: Vec<_> = (on_gpu.iter().zip(&spans))
@@ -185,12 +205,15 @@ proptest! {
         }
     }
 
-    /// The matrices of any rates that a few tokens' picks name in each run of a table give the picks' rows, one a
-    /// token or one a pick, the very products they give by themselves, and zeros where a place has none.
+    /// The matrices of any rates in one format that a few tokens' picks name in each run of a table give the picks'
+    /// rows, one a token or one a pick, the very products they give by themselves, and zeros where a place has none.
     #[test]
     fn picked_products_are_those_of_the_matrices_named(
         sides in [1_usize..4, 1_usize..4],
-        places in vec(prop::option::weighted(0.8, rate()), 4..12),
+        (first, places) in alike().prop_flat_map(|codes| {
+            let first = Just(codes[0]);
+            (first, vec(prop::option::weighted(0.8, select(codes)), 4..12))
+        }),
         (runs, tokens, used) in (1_usize..3, 1..=FEW_TOKENS, 1_usize..5),
         one_row: bool,
         parts in 1..=MOST_PARTS,
@@ -200,9 +223,8 @@ proptest! {
         let rng = &mut StdRng::seed_from_u64(seed);
         let (span, count) = (places.len(), tokens * used);
         // One place always has a matrix, as a table holds one at least.
-        let first = Rate::new(48);
-        let rates = (0..runs * span).map(|place| if place == 0 { first } else { places[place % span] });
-        let drawn: Vec<_> = rates.map(|rate| Some((rate?, drawn_stq(1.0, rate?, [cols, rows], rng)))).collect();
+        let codes = (0..runs * span).map(|place| if place == 0 { Some(first) } else { places[place % span] });
+        let drawn: Vec<_> = codes.map(|code| Some((code?, drawn_stq(1.0, code?, [cols, rows], rng)))).collect();
         let picks: Vec<usize> = (0..tokens).flat_map(|_| sample(rng, span, used).into_vec()).collect();
         let ids: Vec<u32> = picks.iter().map(|&pick| u32::try_from(pick).unwrap()).collect();
         let per_row = if one_row { used } else { 1 };
@@ -210,8 +232,8 @@ proptest! {
         let listed: Vec<u32> = (0..runs * count).map(|at| u32::try_from(at % count / per_row).unwrap()).collect();
         let parts = Some(parts.min(cols / CHUNK));
         for gpu in each_architecture() {
-            let matrix = |(rate, [tiles, scales]): &(Rate, [Vec<u8>; 2])| {
-                gpu.matrix(&Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap()).unwrap()
+            let matrix = |(code, [tiles, scales]): &(Code, [Vec<u8>; 2])| {
+                gpu.matrix(&Matrix::stq(*code, [cols, rows], tiles, scales).unwrap()).unwrap()
             };
             let matrices: Vec<Option<GpuMatrix>> = drawn.iter().map(|drawn| drawn.as_ref().map(matrix)).collect();
             let matrices: Vec<Option<&GpuMatrix>> = matrices.iter().map(Option::as_ref).collect();
@@ -269,25 +291,26 @@ fn weights_of_a_few_tokens_round_to_those_of_many() {
 }
 
 /// Sums in f16 of tokens whose sums f16 holds are near those in f32, and where it does not hold them they are those in
-/// f32, bit for bit, in narrow tiles and in wide ones.
+/// f32, bit for bit, in each form of the tiles.
 #[test]
 fn sums_in_f16_are_near_those_in_f32_or_the_same() {
     let shape @ [rows, cols] = [TURNED, 2 * TURNED];
     let rng = &mut StdRng::seed_from_u64(3);
-    let drawn = [42, 44].map(|words| {
-        let rate = Rate::new(words).unwrap();
-        (rate, drawn_stq(1.0, rate, [cols, rows], rng))
-    });
+    let codes = [42, 44].map(stq).into_iter();
+    let codes = codes.chain([8, 10, 12, 14, 16].map(exl3));
+    let drawn: Vec<_> = codes
+        .map(|code| (code, drawn_stq(1.0, code, [cols, rows], rng)))
+        .collect();
     let signs: Vec<f32> = (0..MANY * cols)
         .map(|_| if rng.random() { 1.0 } else { -1.0 })
         .collect();
     let bits = |sums: &[f32]| sums.iter().map(|sum| sum.to_bits()).collect::<Vec<_>>();
     for gpu in each_architecture() {
-        if gpu.stq_many_in_half().unwrap().is_none() {
-            continue;
-        }
-        for (rate, [tiles, scales]) in &drawn {
-            let matrix = Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap();
+        for (code, [tiles, scales]) in &drawn {
+            if gpu.tile_sums(*code).unwrap().many_in_half.is_none() {
+                continue;
+            }
+            let matrix = Matrix::stq(*code, [cols, rows], tiles, scales).unwrap();
             let matrix = gpu.matrix(&matrix).unwrap();
             let sums = |form, size: f32| {
                 let tokens = signs.iter().map(|sign| f16::from_f32(size * sign));
@@ -316,9 +339,9 @@ fn sums_in_f16_are_near_those_in_f32_or_the_same() {
     }
 }
 
-/// In FP8 a piece's sums are those of the values nearest to its weights times 2^15 and to its tokens over the powers of two
-/// that their columns share, in narrow tiles and in wide ones, however the columns are split or decoded first: tokens of a
-/// single 1 tell the weights.
+/// In FP8 a piece's sums are those of the values nearest to its weights times 2^15 in STQ and 2^3 in EXL3 and to its
+/// tokens over the powers of two that their columns share, in each form of the tiles, however the columns are split or
+/// decoded first: tokens of a single 1 tell the weights.
 #[test]
 fn sums_in_fp8_are_those_of_the_nearest_weights_and_tokens() {
     for gpu in own_in_fp8() {
@@ -340,10 +363,12 @@ fn sums_in_fp8(gpu: &Gpu) {
         tokens.extend((0..cols).map(|_| f16::from_f32(most * rng.random_range(-1.0..1.0))));
     }
     let on_gpu = gpu.upload(&tokens).unwrap();
-    for (words, parts) in [(24, 1), (42, 3), (44, 1), (64, 3)] {
-        let rate = Rate::new(words).unwrap();
-        let [tiles, scales] = drawn_stq(1.0, rate, [cols, rows], rng);
-        let matrix = Matrix::stq(rate, [cols, rows], &tiles, &scales).unwrap();
+    let in_stq = [(24, 1), (42, 3), (44, 1), (64, 3)].map(|(words, parts)| (stq(words), parts));
+    let in_exl3 = [(2, 1), (7, 3), (10, 1), (12, 3), (14, 1), (16, 3)];
+    let in_exl3 = in_exl3.map(|(bits, parts)| (exl3(bits), parts));
+    for (code, parts) in in_stq.into_iter().chain(in_exl3) {
+        let [tiles, scales] = drawn_stq(1.0, code, [cols, rows], rng);
+        let matrix = Matrix::stq(code, [cols, rows], &tiles, &scales).unwrap();
         let matrix = gpu.matrix(&matrix).unwrap();
         let all = [(&matrix, (0, cols + others))];
         let added = |sums: &Slice<f32>, parts: usize| -> Vec<f64> {
@@ -371,7 +396,7 @@ fn sums_in_fp8(gpu: &Gpu) {
                 .unwrap();
             added(&sums, 1)
         });
-        // The kernels' sums are of the weights times 2^12.
+        // The kernels' sums are of STQ's weights times 2^12.
         let weight = |row: usize, col: usize| nearest(8.0 * stored[col * rows + row]);
         for (t, token) in tokens.chunks(cols).enumerate() {
             let wide: Vec<f64> = token.iter().map(|v| v.to_f64()).collect();
@@ -392,7 +417,7 @@ fn sums_in_fp8(gpu: &Gpu) {
                     };
                     assert!(
                         (got - want).abs() <= within,
-                        "{words} half words, decoded first {first}, token {t}, row {row}: {got} against {want}"
+                        "{code:?}, decoded first {first}, token {t}, row {row}: {got} against {want}"
                     );
                 }
             }
@@ -418,50 +443,55 @@ fn matrices_decoded_first_keep_to_their_tokens() {
     let tokens: Vec<f16> = (0..count * cols)
         .map(|_| f16::from_f32(rng.random_range(-1.0..1.0)))
         .collect();
-    let drawn = [24, 44, 42, 64].map(|words| {
-        let rate = Rate::new(words).unwrap();
-        (rate, drawn_stq(1.0, rate, [cols, rows], rng))
-    });
+    let codes = [
+        [stq(24), stq(44), stq(42), stq(64)],
+        [stq(24), exl3(12), exl3(16), stq(64)],
+        [exl3(7), stq(44), exl3(12), exl3(14)],
+    ];
+    let drawn =
+        codes.map(|codes| codes.map(|code| (code, drawn_stq(1.0, code, [cols, rows], rng))));
     for gpu in own_in_fp8() {
         let kernels = gpu.fp8().unwrap().expect("products in FP8");
         if kernels.experts.is_none() {
             continue;
         }
         let on_gpu = gpu.upload(&tokens).unwrap();
-        let matrices = drawn.each_ref().map(|(rate, [tiles, scales])| {
-            let matrix = Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap();
-            gpu.matrix(&matrix).unwrap()
-        });
-        let all: Vec<_> = matrices.iter().zip(spans).collect();
-        let launches = gpu.stq_launches(Some(TileForm::Fp8)).unwrap();
-        let split = launches.split(&all, shape).unwrap();
-        let want = launches.multiply(&split, &on_gpu, shape, 1).unwrap();
-        let got = launches
-            .multiply_decoded(kernels, &all, (&on_gpu, count), shape)
-            .unwrap();
-        let [want, got] = [want, got].map(|sums| gpu.download(&sums).unwrap());
-        for row in 0..count {
-            let [want, got] = [&want, &got].map(|sums| &sums[row * rows..][..rows]);
-            if !spans
-                .iter()
-                .any(|&(first, its)| (first..first + its).contains(&row))
-            {
+        for drawn in &drawn {
+            let matrices = drawn.each_ref().map(|(code, [tiles, scales])| {
+                let matrix = Matrix::stq(*code, [cols, rows], tiles, scales).unwrap();
+                gpu.matrix(&matrix).unwrap()
+            });
+            let all: Vec<_> = matrices.iter().zip(spans).collect();
+            let launches = gpu.stq_launches(Some(TileForm::Fp8)).unwrap();
+            let split = launches.split(&all, shape).unwrap();
+            let want = launches.multiply(&split, &on_gpu, shape, 1).unwrap();
+            let got = launches
+                .multiply_decoded(kernels, &all, (&on_gpu, count), shape)
+                .unwrap();
+            let [want, got] = [want, got].map(|sums| gpu.download(&sums).unwrap());
+            for row in 0..count {
+                let [want, got] = [&want, &got].map(|sums| &sums[row * rows..][..rows]);
+                if !spans
+                    .iter()
+                    .any(|&(first, its)| (first..first + its).contains(&row))
+                {
+                    assert!(
+                        got.iter().all(|sum| sum.is_nan()),
+                        "row {row} is no token's"
+                    );
+                    continue;
+                }
+                let off: f32 = got
+                    .iter()
+                    .zip(want)
+                    .map(|(got, want)| (got - want).powi(2))
+                    .sum();
+                let all: f32 = want.iter().map(|want| want.powi(2)).sum();
                 assert!(
-                    got.iter().all(|sum| sum.is_nan()),
-                    "row {row} is no token's"
+                    off.sqrt() < 1e-4 * all.sqrt(),
+                    "token {row}: off by {off} of {all}"
                 );
-                continue;
             }
-            let off: f32 = got
-                .iter()
-                .zip(want)
-                .map(|(got, want)| (got - want).powi(2))
-                .sum();
-            let all: f32 = want.iter().map(|want| want.powi(2)).sum();
-            assert!(
-                off.sqrt() < 1e-4 * all.sqrt(),
-                "token {row}: off by {off} of {all}"
-            );
         }
     }
 }
@@ -470,13 +500,13 @@ fn matrices_decoded_first_keep_to_their_tokens() {
 #[cfg(feature = "cuda")]
 mod dependents {
     use super::super::{BUSY, BUSY_MANY, CHUNK, FEW, ROWS, Spanned, by_piece};
-    use super::decoded;
+    use super::{decoded, exl3, stq};
     use crate::gpu::fixture::{Own, own_with_stand_ins};
     use crate::gpu::{FEW_TOKENS, GpuMatrix, TokenPicks};
     use crate::matrix::Matrix;
     use crate::quant::TURNED;
     use crate::quant::fixture::drawn_stq;
-    use crate::quant::stq::Rate;
+    use crate::quant::stq::Code;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
 
@@ -490,9 +520,10 @@ mod dependents {
         own_with_stand_ins().filter(|gpu| gpu.backend().starts_dependents())
     }
 
-    /// Tiles of 21 words of 32 bits, the most that the sums take in their form for narrow tiles, and of 22.
-    fn rates() -> [Rate; 2] {
-        [42, 44].map(|words| Rate::new(words).unwrap())
+    /// Tiles that the sums take in their form for narrow tiles, and those that they take in their form for wide ones,
+    /// in each format.
+    fn codes() -> [[Code; 2]; 2] {
+        [[42, 44].map(stq), [8, 12].map(exl3)]
     }
 
     /// The pieces that fill `multiprocessors` with blocks of a kernel of which `busy` keep one busy.
@@ -516,112 +547,118 @@ mod dependents {
         off.sqrt() < 1e-3 * all.sqrt()
     }
 
-    /// `stq_few` and `stq_many` launched as dependents, with narrow tiles and wide ones, give the products of the
-    /// decoded weights.
+    /// The sums of few tokens and of many launched as dependents, with narrow tiles and wide ones, give the products of
+    /// the decoded weights.
     #[test]
     fn products_of_dependents_are_those_of_the_decoded_weights() {
         for gpu in early() {
-            let (gpu, [rows, cols]) = (&*gpu, SIDES);
-            let rng = &mut StdRng::seed_from_u64(1);
-            let drawn = rates().map(|rate| (rate, drawn_stq(1.0, rate, [cols, rows], rng)));
-            let weights = (drawn.each_ref()).map(|(rate, parts)| decoded(*rate, SIDES, parts));
-            let matrices = drawn.each_ref().map(|(rate, [tiles, scales])| {
-                let matrix = Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap();
-                gpu.matrix(&matrix).unwrap()
-            });
-            // A token a piece for `stq_few`, then `FEW + 1` a piece for `stq_many`, the matrices in turn.
-            let pieces = [(BUSY, 1), (BUSY_MANY, FEW + 1)]
-                .map(|(busy, tokens)| (filling(gpu.multiprocessors(), busy), busy, tokens));
-            let (mut spans, mut count) = (Vec::new(), 0);
-            for (pieces, _, tokens) in pieces {
-                for piece in 0..pieces {
-                    spans.push((piece % 2, (count, tokens)));
-                    count += tokens;
+            for codes in codes() {
+                let (gpu, [rows, cols]) = (&*gpu, SIDES);
+                let rng = &mut StdRng::seed_from_u64(1);
+                let drawn = codes.map(|code| (code, drawn_stq(1.0, code, [cols, rows], rng)));
+                let weights = (drawn.each_ref()).map(|(code, parts)| decoded(*code, SIDES, parts));
+                let matrices = drawn.each_ref().map(|(code, [tiles, scales])| {
+                    let matrix = Matrix::stq(*code, [cols, rows], tiles, scales).unwrap();
+                    gpu.matrix(&matrix).unwrap()
+                });
+                // A token a piece for the sums of few, then `FEW + 1` a piece for those of many, the matrices in turn.
+                let pieces = [(BUSY, 1), (BUSY_MANY, FEW + 1)]
+                    .map(|(busy, tokens)| (filling(gpu.multiprocessors(), busy), busy, tokens));
+                let (mut spans, mut count) = (Vec::new(), 0);
+                for (pieces, _, tokens) in pieces {
+                    for piece in 0..pieces {
+                        spans.push((piece % 2, (count, tokens)));
+                        count += tokens;
+                    }
                 }
-            }
-            let spanned: Vec<Spanned> = (spans.iter())
-                .map(|&(matrix, span)| (&matrices[matrix], span))
-                .collect();
-            let x: Vec<f32> = (0..count * cols)
-                .map(|_| rng.random_range(-1.0..1.0))
-                .collect();
-            let on_gpu = gpu.upload(&x).unwrap();
-            let mut out = gpu.zeros(count * rows).unwrap();
-            let kernels = gpu.stq_launches(None).unwrap();
-            // SAFETY: the test's work is on the work's queue alone.
-            let untracked = unsafe { gpu.untracked() };
-            for (pieces, busy, _) in pieces {
-                assert!(kernels.ahead(by_piece(pieces, rows, PARTS), busy));
-            }
-            (kernels.products(Some(PARTS), &spanned, (&on_gpu, None), &mut out)).unwrap();
-            drop(untracked);
-            let got = gpu.download(&out).unwrap();
-            for &(matrix, (first, tokens)) in &spans {
-                for token in first..first + tokens {
-                    let want = products(&weights[matrix], &x[token * cols..][..cols]);
-                    assert!(near(&got[token * rows..][..rows], &want), "token {token}");
+                let spanned: Vec<Spanned> = (spans.iter())
+                    .map(|&(matrix, span)| (&matrices[matrix], span))
+                    .collect();
+                let x: Vec<f32> = (0..count * cols)
+                    .map(|_| rng.random_range(-1.0..1.0))
+                    .collect();
+                let on_gpu = gpu.upload(&x).unwrap();
+                let mut out = gpu.zeros(count * rows).unwrap();
+                let kernels = gpu.stq_launches(None).unwrap();
+                // SAFETY: the test's work is on the work's queue alone.
+                let untracked = unsafe { gpu.untracked() };
+                for (pieces, busy, _) in pieces {
+                    assert!(kernels.ahead(by_piece(pieces, rows, PARTS), busy));
+                }
+                (kernels.products(Some(PARTS), &spanned, (&on_gpu, None), &mut out)).unwrap();
+                drop(untracked);
+                let got = gpu.download(&out).unwrap();
+                for &(matrix, (first, tokens)) in &spans {
+                    for token in first..first + tokens {
+                        let want = products(&weights[matrix], &x[token * cols..][..cols]);
+                        assert!(near(&got[token * rows..][..rows], &want), "token {token}");
+                    }
                 }
             }
         }
     }
 
-    /// `stq_few_picked` launched as a dependent gives each pick the products of the decoded weights of its matrix,
+    /// The sums of picks launched as a dependent give each pick the products of the decoded weights of its matrix,
     /// narrow tiles or wide ones, and zeros where it names a gap.
     #[test]
     fn picked_products_of_dependents_are_those_of_the_decoded_weights() {
         for gpu in early() {
-            let (gpu, [rows, cols]) = (&*gpu, SIDES);
-            let rng = &mut StdRng::seed_from_u64(2);
-            // Each token picks every place of a run, the second of which is a gap.
-            let [narrow, wide] = rates().map(Some);
-            let places = [narrow, None, wide, narrow];
-            let (span, tokens) = (places.len(), FEW_TOKENS);
-            let count = tokens * span;
-            let runs = filling(gpu.multiprocessors(), BUSY).div_ceil(count);
-            let drawn: Vec<_> = (0..runs * span)
-                .map(|place| {
-                    places[place % span].map(|rate| (rate, drawn_stq(1.0, rate, [cols, rows], rng)))
-                })
-                .collect();
-            let weights: Vec<_> = (drawn.iter())
-                .map(|drawn| (drawn.as_ref()).map(|(rate, parts)| decoded(*rate, SIDES, parts)))
-                .collect();
-            let matrix = |(rate, [tiles, scales]): &(Rate, [Vec<u8>; 2])| {
-                gpu.matrix(&Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap())
-                    .unwrap()
-            };
-            let matrices: Vec<Option<GpuMatrix>> = (drawn.iter())
-                .map(|drawn| drawn.as_ref().map(matrix))
-                .collect();
-            let matrices: Vec<Option<&GpuMatrix>> = matrices.iter().map(Option::as_ref).collect();
-            let table = gpu.matrix_table(&matrices, None).unwrap();
-            let picks: Vec<usize> = (0..count).map(|at| (at / span + at) % span).collect();
-            let ids: Vec<u32> = (picks.iter())
-                .map(|&pick| u32::try_from(pick).unwrap())
-                .collect();
-            let x: Vec<f32> = (0..tokens * cols)
-                .map(|_| rng.random_range(-1.0..1.0))
-                .collect();
-            let (ids, on_gpu) = (&gpu.upload(&ids).unwrap(), &gpu.upload(&x).unwrap());
-            let named = TokenPicks {
-                ids,
-                tokens,
-                per_row: span,
-                awaited: false,
-            };
-            let mut out = gpu.upload(&vec![super::LEFT; runs * count * rows]).unwrap();
-            let kernels = gpu.stq_launches(None).unwrap();
-            // SAFETY: the test's work is on the work's queue alone.
-            let untracked = unsafe { gpu.untracked() };
-            assert!(kernels.ahead(by_piece(runs * count, rows, PARTS), BUSY));
-            (kernels.picked(Some(PARTS), &table, named, on_gpu, runs, &mut out)).unwrap();
-            drop(untracked);
-            let got = gpu.download(&out).unwrap();
-            for (at, got) in got.chunks_exact(rows).enumerate() {
-                let token = &x[at % count / span * cols..][..cols];
-                match &weights[at / count * span + picks[at % count]] {
-                    Some(weights) => assert!(near(got, &products(weights, token)), "pick {at}"),
-                    None => assert!(got.iter().all(|&x| x == 0.0), "pick {at} of a gap"),
+            for codes in codes() {
+                let (gpu, [rows, cols]) = (&*gpu, SIDES);
+                let rng = &mut StdRng::seed_from_u64(2);
+                // Each token picks every place of a run, the second of which is a gap.
+                let [narrow, wide] = codes.map(Some);
+                let places = [narrow, None, wide, narrow];
+                let (span, tokens) = (places.len(), FEW_TOKENS);
+                let count = tokens * span;
+                let runs = filling(gpu.multiprocessors(), BUSY).div_ceil(count);
+                let drawn: Vec<_> = (0..runs * span)
+                    .map(|place| {
+                        places[place % span]
+                            .map(|code| (code, drawn_stq(1.0, code, [cols, rows], rng)))
+                    })
+                    .collect();
+                let weights: Vec<_> = (drawn.iter())
+                    .map(|drawn| (drawn.as_ref()).map(|(code, parts)| decoded(*code, SIDES, parts)))
+                    .collect();
+                let matrix = |(code, [tiles, scales]): &(Code, [Vec<u8>; 2])| {
+                    gpu.matrix(&Matrix::stq(*code, [cols, rows], tiles, scales).unwrap())
+                        .unwrap()
+                };
+                let matrices: Vec<Option<GpuMatrix>> = (drawn.iter())
+                    .map(|drawn| drawn.as_ref().map(matrix))
+                    .collect();
+                let matrices: Vec<Option<&GpuMatrix>> =
+                    matrices.iter().map(Option::as_ref).collect();
+                let table = gpu.matrix_table(&matrices, None).unwrap();
+                let picks: Vec<usize> = (0..count).map(|at| (at / span + at) % span).collect();
+                let ids: Vec<u32> = (picks.iter())
+                    .map(|&pick| u32::try_from(pick).unwrap())
+                    .collect();
+                let x: Vec<f32> = (0..tokens * cols)
+                    .map(|_| rng.random_range(-1.0..1.0))
+                    .collect();
+                let (ids, on_gpu) = (&gpu.upload(&ids).unwrap(), &gpu.upload(&x).unwrap());
+                let named = TokenPicks {
+                    ids,
+                    tokens,
+                    per_row: span,
+                    awaited: false,
+                };
+                let mut out = gpu.upload(&vec![super::LEFT; runs * count * rows]).unwrap();
+                let kernels = gpu.stq_launches(None).unwrap();
+                // SAFETY: the test's work is on the work's queue alone.
+                let untracked = unsafe { gpu.untracked() };
+                assert!(kernels.ahead(by_piece(runs * count, rows, PARTS), BUSY));
+                (kernels.picked(Some(PARTS), &table, named, on_gpu, runs, &mut out)).unwrap();
+                drop(untracked);
+                let got = gpu.download(&out).unwrap();
+                for (at, got) in got.chunks_exact(rows).enumerate() {
+                    let token = &x[at % count / span * cols..][..cols];
+                    match &weights[at / count * span + picks[at % count]] {
+                        Some(weights) => assert!(near(got, &products(weights, token)), "pick {at}"),
+                        None => assert!(got.iter().all(|&x| x == 0.0), "pick {at} of a gap"),
+                    }
                 }
             }
         }

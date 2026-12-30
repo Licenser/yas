@@ -31,8 +31,8 @@ pub(super) struct Table {
 
 impl Table {
     /// The table of `copies` on `gpu`, when there are some and the GPU multiplies a single token with
-    /// them in int8, whatever their types, or in STQ at any rates, all of one shape; `gap` holds the zeros of every
-    /// table, grown where short.
+    /// them in int8, whatever their types, or in STQ or EXL3 at any rates, all of one shape; `gap` holds the zeros of
+    /// every table, grown where short.
     ///
     /// # Errors
     ///
@@ -196,7 +196,7 @@ impl Table {
 /// Rows one after another, as the matrices of a [`MatrixTable`] read them.
 enum Rows<'t> {
     Int8(EachRounding<Int8Rows<'t>>),
-    /// For matrices in STQ.
+    /// For matrices in STQ or EXL3.
     Floats(&'t Slice<f32>),
 }
 

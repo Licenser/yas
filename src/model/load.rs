@@ -564,7 +564,7 @@ impl Architecture {
 }
 
 /// What a model of `files` can do of [`Asked::f16_products`]: its f16, BF16, MXFP8 and HC8 matrices multiply whole
-/// passes so, and those in STQ sum so, but the routers score in f32 and tokens look up rows of the embeddings.
+/// passes so, and those in STQ and EXL3 sum so, but the routers score in f32 and tokens look up rows of the embeddings.
 fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     let multiplies = |(name, tensor): (&str, TensorRef)| {
         matches!(
@@ -574,21 +574,25 @@ fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
                 | NumberFormat::MXFP8
                 | NumberFormat::HC8
                 | NumberFormat::STQ(_)
+                | NumberFormat::EXL3(_)
         ) && multiplies_passes(name, tensor)
     };
     if files.any(|file| file.tensors().any(multiplies)) {
         Answer::Acts
     } else {
-        Answer::Cannot("the model has no matrices in f16, BF16, MXFP8, HC8 or STQ but its routers")
+        Answer::Cannot(
+            "the model has no matrices in f16, BF16, MXFP8, HC8, STQ or EXL3 but its routers",
+        )
     }
 }
 
-/// What a model of `files` can do of [`Asked::fp8_products`]: its matrices in STQ, those that an Ada or Blackwell card
-/// multiplies long passes with in f16, and the experts in types that a Blackwell card multiplies together in FP8, multiply
-/// so, but the routers, whose picks f16 decides to the bit, and the experts in other types, which take int8 tiles.
+/// What a model of `files` can do of [`Asked::fp8_products`]: its matrices in STQ and EXL3, those that an Ada or
+/// Blackwell card multiplies long passes with in f16, and the experts in types that a Blackwell card multiplies
+/// together in FP8, multiply so, but the routers, whose picks f16 decides to the bit, and the experts in other types,
+/// which take int8 tiles.
 fn fp8_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     let multiplies = |(name, tensor): (&str, TensorRef)| {
-        let in_stq = matches!(tensor.kind, NumberFormat::STQ(_));
+        let in_stq = tensor.kind.code().is_some();
         let kind = WeightType::of(tensor.kind);
         let multiplies = if of_experts(name) {
             multiplies_experts_in_fp8
@@ -601,7 +605,7 @@ fn fp8_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
         Answer::Acts
     } else {
         Answer::Cannot(
-            "the model has no matrices in STQ, no experts in MXFP8 or MXFP4, and none but its routers that an Ada or Blackwell card multiplies in f16",
+            "the model has no matrices in STQ or EXL3, no experts in MXFP8 or MXFP4, and none but its routers that an Ada or Blackwell card multiplies in f16",
         )
     }
 }

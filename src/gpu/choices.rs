@@ -118,8 +118,8 @@ pub enum Choice {
         rows: u32,
         columns: u32,
     },
-    /// Products in STQ, each matrix with tokens of its own, for each power of two of tokens' rows: of one matrix, or of
-    /// several of which the highest rate is `kind`.
+    /// Products in STQ or EXL3, each matrix with tokens of its own, for each power of two of tokens' rows: of one
+    /// matrix, or of several of which the highest rate is `kind`.
     StqProducts {
         launched: Launched,
         #[serde(rename = "type")]

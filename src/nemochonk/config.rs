@@ -86,7 +86,7 @@ pub struct MoeSizes {
     pub scale: f32,
     /// What the router's bias is added to.
     pub biased: Biased,
-    /// Whether the file holds routed experts in STQ.
+    /// Whether the file holds routed experts in STQ or EXL3.
     pub in_stq: bool,
 }
 

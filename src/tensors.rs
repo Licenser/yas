@@ -165,9 +165,9 @@ impl<'a> Tensors<'a> {
     fn to_place(&self, name: &str, cols: usize, rows: usize) -> Result<Matrix<'a>, TensorError> {
         let tensor = self.shaped(name, &[cols, rows])?;
         match (tensor.kind, tensor.source) {
-            (NumberFormat::STQ(rate), Source::Mapped(tiles)) => {
+            (kind, Source::Mapped(tiles)) if let Some(code) = kind.code() => {
                 let scales = self.scales(name, cols + rows)?;
-                Matrix::stq(rate, [cols, rows], tiles, scales).map_err(undecodable(name))
+                Matrix::stq(code, [cols, rows], tiles, scales).map_err(undecodable(name))
             }
             (kind, Source::Ordered(order, bytes)) => {
                 Matrix::ordered(order, kind, tensor.shape.dims(), bytes).map_err(undecodable(name))
@@ -176,7 +176,7 @@ impl<'a> Tensors<'a> {
         }
     }
 
-    /// The `count` f16 that scale the matrix `name` in STQ, which a file holds beside its `weight`.
+    /// The `count` f16 that scale the matrix `name` in STQ or EXL3, which a file holds beside its `weight`.
     fn scales(&self, name: &str, count: usize) -> Result<&'a [u8], TensorError> {
         let name = format!("{}scales", name.strip_suffix("weight").unwrap_or(name));
         let tensor = self.shaped(&name, &[count])?;

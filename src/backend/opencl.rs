@@ -6,11 +6,13 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
     DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Index, IndexWide, Many,
     ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows,
-    ScoreBlock, Stq, Vision, Warps, WriteReads, floats, kib, levels, reads, rotated, write_reads,
+    ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads, floats, kib, levels, reads, rotated,
+    tile_sums, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::quant::WeightType;
+use crate::quant::stq::Code;
 use crate::tokens::TokenCount;
 use std::ops::Range;
 
@@ -254,9 +256,9 @@ macro_rules! opencl_backend {
                 Stq::$groups
             }
 
-            fn stq_many_in_half(&self) -> Option<Entry> {
-                // TODO: sum STQ in f16, for yas to time where it is allowed, once the kernels multiply in f16.
-                None
+            fn tile_sums(&self, code: Code) -> TileSums {
+                // TODO: sum STQ and EXL3 in f16, for yas to time where it is allowed, once the kernels multiply in f16.
+                tile_sums!($variant code)
             }
 
             fn clustered(&self) -> Option<Clustered> {

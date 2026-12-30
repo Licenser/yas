@@ -1,5 +1,5 @@
 use super::product::{self, Kernel, Rounding, portable, rounded, rounding_in};
-use super::{Rate, SIDE, Stq, StqError, Tokens, UNITS, tile, weight};
+use super::{Code, Rate, SIDE, Stq, StqError, Tokens, UNITS, tile, weight};
 use crate::instructions::Runnable;
 use crate::model_files::NumberFormat;
 use crate::quant::{TURNED, dequantize};
@@ -17,15 +17,19 @@ const HALVES: &[u8] = include_bytes!("../testdata/STQ.halves");
 const ROWS: &[u8] = include_bytes!("../testdata/PAIR1.rows");
 const ROW_VALUES: &[u8] = include_bytes!("../testdata/PAIR1.values");
 
-/// Every kernel that this CPU runs, the portable one first.
-fn kernels() -> Vec<Kernel> {
+/// Every kernel for tiles in `code` that this CPU runs, the portable one first.
+fn kernels(code: Code) -> Vec<Kernel> {
     let sets = Runnable::all().iter().copied();
-    let kernels = sets.flat_map(product::kernels);
+    let kernels = sets.flat_map(|on| product::kernels(on, code));
     kernels.map(|(_, kernel)| *kernel).collect()
 }
 
 fn rates() -> impl Iterator<Item = Rate> {
     (0..=u8::MAX).filter_map(Rate::new)
+}
+
+fn code() -> impl Strategy<Value = Code> {
+    select(Code::all().collect::<Vec<_>>())
 }
 
 fn half(bytes: &[u8], at: usize) -> f32 {
@@ -77,7 +81,7 @@ fn rows_of_a_table_decode_bit_for_bit_as_aether_decodes_them() {
 /// The bytes of a matrix, and the place of a weight in it.
 #[derive(Clone, Debug)]
 struct Case {
-    rate: Rate,
+    code: Code,
     rows: usize,
     cols: usize,
     tiles: Vec<u8>,
@@ -92,13 +96,12 @@ fn scales(count: usize) -> impl Strategy<Value = Vec<u8>> {
 }
 
 fn case() -> impl Strategy<Value = Case> {
-    let rate = proptest::sample::select(rates().collect::<Vec<_>>());
     let sides = (1_usize..3).prop_map(|runs| runs * TURNED);
-    (rate, sides.clone(), sides).prop_flat_map(|(rate, rows, cols)| {
-        let bytes = rows * cols / (SIDE * SIDE) * rate.tile_bytes();
+    (code(), sides.clone(), sides).prop_flat_map(|(code, rows, cols)| {
+        let bytes = rows * cols / (SIDE * SIDE) * code.tile_bytes();
         let parts = (vec(any::<u8>(), bytes), scales(rows), scales(cols));
         (parts, (0..rows, 0..cols)).prop_map(move |((tiles, row_scales, col_scales), at)| Case {
-            rate,
+            code,
             rows,
             cols,
             tiles,
@@ -110,34 +113,39 @@ fn case() -> impl Strategy<Value = Case> {
 }
 
 /// The tiles of two rows across a run.
-fn tiles() -> impl Strategy<Value = (Rate, Vec<u8>)> {
-    let rate = proptest::sample::select(rates().collect::<Vec<_>>());
-    rate.prop_flat_map(|rate| {
-        (
-            Just(rate),
-            vec(any::<u8>(), 2 * TURNED / SIDE * rate.tile_bytes()),
-        )
+fn tiles() -> impl Strategy<Value = (Code, Vec<u8>)> {
+    code().prop_flat_map(|code| {
+        let bytes = 2 * TURNED / SIDE * code.tile_bytes();
+        (Just(code), vec(any::<u8>(), bytes))
     })
+}
+
+/// Which tile of a matrix of `cols` columns holds the weight at `row` and `col`: those of two rows of tiles lie side by
+/// side in STQ, column by column, and those of a row one after another in EXL3.
+fn tile_of(code: Code, [row, col]: [usize; 2], cols: usize) -> usize {
+    let (row, col, across) = (row / SIDE, col / SIDE, cols / SIDE);
+    match code {
+        Code::Stq(_) => 2 * (row / 2 * across + col) + row % 2,
+        Code::Exl3(_) => row * across + col,
+    }
 }
 
 impl Case {
     fn matrix(&self) -> Result<Stq<'_>, StqError> {
         let scales = [&self.row_scales[..], &self.col_scales];
-        Stq::new(self.rate, [self.rows, self.cols], &self.tiles, scales)
+        Stq::new(self.code, [self.rows, self.cols], &self.tiles, scales)
     }
 
-    /// The runs of rows and columns that hold the weight at `at`, before they are rotated and scaled: the tiles
-    /// of two rows of tiles lie side by side, column by column.
+    /// The runs of rows and columns that hold the weight at `at`, before they are rotated and scaled.
     fn stored(&self) -> Vec<[f32; TURNED]> {
         let (row, col) = self.at;
         let (top, left) = (row / TURNED * TURNED, col / TURNED * TURNED);
-        let bytes = self.rate.tile_bytes();
+        let bytes = self.code.tile_bytes();
         let mut run = vec![[0.0; TURNED]; TURNED];
         for i in (0..TURNED).step_by(SIDE) {
             for j in (0..TURNED).step_by(SIDE) {
-                let (row, col) = ((top + i) / SIDE, (left + j) / SIDE);
-                let number = 2 * (row / 2 * (self.cols / SIDE) + col) + row % 2;
-                let weights = tile(self.rate, &self.tiles[number * bytes..][..bytes], weight);
+                let number = tile_of(self.code, [top + i, left + j], self.cols);
+                let weights = self.code.weights(&self.tiles[number * bytes..][..bytes]);
                 for (to, weights) in run[i..].iter_mut().zip(weights) {
                     to[j..j + SIDE].copy_from_slice(&weights);
                 }
@@ -179,31 +187,44 @@ proptest! {
         prop_assert!((got - want).abs() < 1e-4, "got {got}, want {want}");
     }
 
-    /// A token of a single one gives its input's weights before they are rounded to f16.
+    /// A weight is its units rounded to the f16 that it is stored as.
     #[test]
-    fn kernels_multiply_the_weights((rate, tiles) in tiles()) {
-        let one_at = |col: usize| (0..TURNED).map(move |i| f32::from(u8::from(i == col)));
-        let ones: Vec<f32> = (0..TURNED).flat_map(one_at).collect();
-        let tokens = Tokens::new(&ones, TURNED);
-        let mut weights = vec![0.0; 2 * SIDE * TURNED];
-        for (number, bytes) in tiles.chunks_exact(rate.tile_bytes()).enumerate() {
-            for (row, tile) in tile(rate, bytes, weight).iter().enumerate() {
-                let row = number % 2 * SIDE + row;
-                weights[row * TURNED + number / 2 * SIDE..][..SIDE].copy_from_slice(tile);
+    fn units_round_to_the_weights((code, tiles) in tiles()) {
+        for bytes in tiles.chunks_exact(code.tile_bytes()) {
+            let (units, weights) = (code.units(bytes), code.weights(bytes));
+            for (&units, weight) in units.as_flattened().iter().zip(weights.as_flattened()) {
+                // STQ stores a weight over `UNITS`.
+                let stored = if let Code::Stq(_) = code { UNITS } else { 1.0 };
+                let value = (code.unit() * f32::from(i16::try_from(units).unwrap()) + code.least()) / stored;
+                let value = f16::from_f32(value).to_f32() * stored;
+                // Either zero is the same weight.
+                prop_assert_eq!((value + 0.0).to_bits(), (weight + 0.0).to_bits());
             }
-        }
-        for kernel in kernels() {
-            let mut out = vec![f32::NAN; weights.len()];
-            kernel(rate, &tiles, &tokens, &mut out);
-            for value in &mut out {
-                let units = (*value * UNITS).round();
-                *value = f16::from_f32(units / UNITS / UNITS).to_f32() * UNITS;
-            }
-            prop_assert_eq!(&out, &weights);
         }
     }
 
-    /// Products are those of the decoded weights, but for the rounding of tokens to 13 bits and of weights to
+    /// A token of a single one gives its input's weights before they are rounded to f16.
+    #[test]
+    fn kernels_multiply_the_weights((code, tiles) in tiles()) {
+        let one_at = |col: usize| (0..TURNED).map(move |i| f32::from(u8::from(i == col)));
+        let ones: Vec<f32> = (0..TURNED).flat_map(one_at).collect();
+        let tokens = Tokens::new(code, &ones, TURNED);
+        let bytes = code.tile_bytes();
+        for kernel in kernels(code) {
+            let mut out = vec![f32::NAN; 2 * SIDE * TURNED];
+            kernel(code, &tiles, &tokens, &mut out);
+            tokens.add_least(&mut out);
+            for (at, got) in out.iter().enumerate() {
+                let (row, col) = (at / TURNED, at % TURNED);
+                let number = tile_of(code, [row, col], TURNED);
+                let units = code.units(&tiles[number * bytes..][..bytes])[row % SIDE][col % SIDE];
+                let want = code.unit() * f32::from(i16::try_from(units).unwrap()) + code.least();
+                prop_assert!((got - want).abs() < 1e-5, "{got} for {want} at {row}, {col}");
+            }
+        }
+    }
+
+    /// Products are those of the decoded weights, but for the rounding of tokens to integers and of weights to
     /// f16, and every kernel gives the same ones.
     #[test]
     fn products_are_those_of_the_decoded_weights(
@@ -224,7 +245,7 @@ proptest! {
             out
         };
         let got = products(portable);
-        for kernel in kernels() {
+        for kernel in kernels(case.code) {
             prop_assert_eq!(&got, &products(kernel));
         }
         let (mut off, mut all) = (0.0, 0.0);
@@ -252,11 +273,15 @@ proptest! {
 
     /// Every rounding gives a run the same values and the same scale, one of zeros too.
     #[test]
-    fn runs_are_rounded_alike(run in vec(-1.0_f32..1.0, TURNED), size in select(vec![0.0, 1e-30, 1.0, 1e30])) {
+    fn runs_are_rounded_alike(
+        code in code(),
+        run in vec(-1.0_f32..1.0, TURNED),
+        size in select(vec![0.0, 1e-30, 1.0, 1e30]),
+    ) {
         let run: Vec<f32> = run.iter().map(|x| x * size).collect();
         let by = |round: Rounding| {
             let mut values = [i16::MIN; TURNED];
-            let scale = round(run.as_array().unwrap(), &mut values);
+            let scale = round(code, run.as_array().unwrap(), &mut values);
             (values, scale.to_bits())
         };
         for on in Runnable::all() {

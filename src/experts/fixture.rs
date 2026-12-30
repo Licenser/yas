@@ -77,8 +77,8 @@ fn drawn_with(
     for e in 0..=experts {
         let shapes = [(hidden, dim), (hidden, dim), (dim, hidden)];
         for (m, (kind, (rows, cols))) in kinds(e).into_iter().zip(shapes).enumerate() {
-            let bytes = if let NumberFormat::STQ(rate) = kind {
-                let [tiles, scales] = drawn_stq(0.01, rate, [cols, rows], &mut rng);
+            let bytes = if let Some(code) = kind.code() {
+                let [tiles, scales] = drawn_stq(0.01, code, [cols, rows], &mut rng);
                 let dims = [(cols + rows) as u64];
                 let name = format!("{e}.{m}.scales");
                 tensors.push(spec(&name, NumberFormat::F16, &dims, scales));
@@ -185,15 +185,15 @@ pub(super) fn decoded(tensor: &Spec) -> Spec {
     spec(&tensor.name, NumberFormat::F32, &tensor.dims, data)
 }
 
-/// The layer in `file` with its matrices in STQ decoded to `F32` ones.
+/// The layer in `file` with its matrices in STQ and EXL3 decoded to `F32` ones.
 pub(super) fn stq_decoded(file: &ModelFiles) -> &'static ModelFiles {
     let (settings, mut tensors) = parts(file);
     for tensor in &mut tensors {
-        if let NumberFormat::STQ(rate) = tensor.kind {
+        if let Some(code) = tensor.kind.code() {
             let sides = [1, 0].map(|dim| usize::try_from(tensor.dims[dim]).unwrap());
             let scales = file.tensor(&format!("{}.scales", tensor.name)).unwrap();
             let (of_cols, of_rows) = scales.mapped().unwrap().split_at(2 * sides[1]);
-            let stq = Stq::new(rate, sides, &tensor.data, [of_rows, of_cols]).unwrap();
+            let stq = Stq::new(code, sides, &tensor.data, [of_rows, of_cols]).unwrap();
             let mut values = vec![0.0; sides[0] * sides[1]];
             stq.decode(&mut values);
             tensor.data = values.into_iter().flat_map(f32::to_le_bytes).collect();
@@ -215,10 +215,10 @@ pub(super) fn layer_of(gguf: &ModelFiles, used: usize, activation: Activation) -
         let tensor = gguf.tensor(name).unwrap();
         let dims = tensor.shape.dims();
         let matrix = match (tensor.kind, tensor.source) {
-            (NumberFormat::STQ(rate), Source::Mapped(tiles)) => {
+            (kind, Source::Mapped(tiles)) if let Some(code) = kind.code() => {
                 let sides = [0, 1].map(|dim| usize::try_from(dims[dim]).unwrap());
                 let scales = gguf.tensor(&format!("{name}.scales")).unwrap();
-                Matrix::stq(rate, sides, tiles, scales.mapped().unwrap())
+                Matrix::stq(code, sides, tiles, scales.mapped().unwrap())
             }
             (kind, Source::Ordered(order, bytes)) => Matrix::ordered(order, kind, dims, bytes),
             (kind, _) => Matrix::new(kind, dims, tensor.mapped().unwrap()),

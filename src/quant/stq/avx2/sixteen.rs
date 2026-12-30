@@ -1,8 +1,8 @@
 //! The products with 16 windows of a tile in a vector, each step done for a run of tiles.
 
 use super::super::product::{ACROSS, Tokens};
-use super::super::{CODEBOOKS, Codebook, Rate, SIDE, UNITS};
-use super::{halves, rows};
+use super::super::{CODEBOOKS, Code, Codebook, Rate, SIDE};
+use super::{exl3, halves, rows};
 use std::arch::x86_64::{
     __m256i, _mm_insert_epi32, _mm_loadu_si128, _mm_slli_si128, _mm256_add_epi16, _mm256_add_epi32,
     _mm256_add_ps, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cvtepi32_ps,
@@ -21,6 +21,9 @@ const WINDOWS_OF: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
 
 /// A vector for each group of a row of tiles and of the row below, by the tiles across a run.
 type Vectors<T> = [[T; 2 * GROUPS]; ACROSS];
+
+/// Room for the windows of a run, of which tiles in STQ take half.
+type Room = [__m256i; 2 * 2 * GROUPS * ACROSS];
 
 /// Where the windows of a tile lie: a group's come from 16 bytes of the tile, or from 16 for its first eight windows
 /// and 16 for its others.
@@ -107,19 +110,18 @@ pub(in crate::quant::stq) static WINDOWS: [Windows; CODEBOOKS.len()] = {
 
 /// Fills `out` with the products of two rows of tiles with `tokens`.
 #[target_feature(enable = "avx2")]
-pub(super) fn products(rate: Rate, tiles: &[u8], tokens: &Tokens, out: &mut [f32]) {
-    let decoder = Decoder::of(rate);
+pub(super) fn products(code: Code, tiles: &[u8], tokens: &Tokens, out: &mut [f32]) {
+    let decoder = AnyDecoder::of(code);
     let count = tokens.count();
     let zero = _mm256_setzero_si256();
     let mut sums = vec![[_mm256_setzero_ps(); 2 * GROUPS]; count];
     let mut totals = vec![[zero; 2 * GROUPS]; count];
     // Each step is done for a whole run before the next, as a tile's next step would wait for the last.
-    let mut windows = [[zero; 2 * GROUPS]; ACROSS];
+    let mut windows: Room = [zero; _];
     let mut weights = [[[zero; 2]; 2 * GROUPS]; ACROSS];
-    let runs = tiles.chunks_exact(2 * ACROSS * rate.tile_bytes());
-    for (run, tiles) in runs.enumerate() {
+    for run in 0..tokens.cols() / (ACROSS * SIDE) {
         totals.fill([zero; 2 * GROUPS]);
-        decoder.extract(tiles, &mut windows);
+        decoder.extract(tiles, run, &mut windows);
         if let [totals] = &mut totals[..] {
             for (inputs, _) in tokens.runs(run) {
                 decoder.multiply(&windows, inputs, totals);
@@ -131,7 +133,7 @@ pub(super) fn products(rate: Rate, tiles: &[u8], tokens: &Tokens, out: &mut [f32
             }
         }
         for (((_, scale), totals), sums) in tokens.runs(run).zip(&totals).zip(&mut sums) {
-            let scale = _mm256_set1_ps(scale / UNITS);
+            let scale = _mm256_set1_ps(scale * code.unit());
             for (sum, &total) in sums.iter_mut().zip(totals) {
                 *sum = _mm256_add_ps(*sum, _mm256_mul_ps(_mm256_cvtepi32_ps(total), scale));
             }
@@ -143,6 +145,58 @@ pub(super) fn products(rate: Rate, tiles: &[u8], tokens: &Tokens, out: &mut [f32
             let [upper, lower] = rows(sum);
             out[row * count + token] = upper;
             out[(row + GROUPS) * count + token] = lower;
+        }
+    }
+}
+
+/// What turns the windows of tiles in a code into weights.
+enum AnyDecoder {
+    Stq(Decoder),
+    Exl3(exl3::Decoder),
+}
+
+impl AnyDecoder {
+    #[target_feature(enable = "avx2")]
+    fn of(code: Code) -> Self {
+        match code {
+            Code::Stq(rate) => Self::Stq(Decoder::of(rate)),
+            Code::Exl3(bits) => Self::Exl3(exl3::Decoder::of(bits)),
+        }
+    }
+
+    /// Fills `windows` with those of run `run` of two rows of `tiles`.
+    #[target_feature(enable = "avx2")]
+    fn extract(&self, tiles: &[u8], run: usize, windows: &mut Room) {
+        match self {
+            Self::Stq(decoder) => {
+                let bytes = 2 * ACROSS * decoder.rate.tile_bytes();
+                let (windows, _) = windows.as_chunks_mut();
+                decoder.extract(&tiles[run * bytes..][..bytes], &mut windows[0]);
+            }
+            Self::Exl3(decoder) => decoder.extract(tiles, run, windows),
+        }
+    }
+
+    /// Fills `weights` with those of `windows` in units.
+    #[target_feature(enable = "avx2")]
+    fn decode(&self, windows: &Room, weights: &mut Vectors<[__m256i; 2]>) {
+        match self {
+            Self::Stq(decoder) => decoder.decode(&windows.as_chunks().0[0], weights),
+            Self::Exl3(decoder) => decoder.decode(windows, weights.as_flattened_mut()),
+        }
+    }
+
+    /// Adds the products of the weights of `windows` with a token's `inputs` to `totals`.
+    #[target_feature(enable = "avx2")]
+    fn multiply(
+        &self,
+        windows: &Room,
+        inputs: &[[i16; SIDE]; ACROSS],
+        totals: &mut [__m256i; 2 * GROUPS],
+    ) {
+        match self {
+            Self::Stq(decoder) => decoder.multiply(&windows.as_chunks().0[0], inputs, totals),
+            Self::Exl3(decoder) => decoder.multiply(windows, inputs, totals),
         }
     }
 }
@@ -182,7 +236,7 @@ impl Decoder {
     /// Fills `windows` with those of `tiles`, two rows of a run.
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    fn extract(&self, tiles: &[u8], windows: &mut Vectors<__m256i>) {
+    fn extract(&self, tiles: &[u8], windows: &mut [__m256i; 2 * GROUPS * ACROSS]) {
         let Windows {
             whole,
             starts,
@@ -191,7 +245,7 @@ impl Decoder {
             lifts,
         } = self.windows;
         let tiles = tiles.chunks_exact(self.rate.tile_bytes());
-        for (tile, windows) in tiles.zip(windows.as_flattened_mut().as_chunks_mut::<GROUPS>().0) {
+        for (tile, windows) in tiles.zip(windows.as_chunks_mut::<GROUPS>().0) {
             let pick = |group: usize, part: usize| {
                 // SAFETY: a tile holds 16 bytes from each start on, and each table 32.
                 let (mut from, begins, ends) = unsafe {
@@ -227,9 +281,13 @@ impl Decoder {
     /// Fills `weights` with the first of each of `windows` and the second, in units.
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    fn decode(&self, windows: &Vectors<__m256i>, weights: &mut Vectors<[__m256i; 2]>) {
+    fn decode(
+        &self,
+        windows: &[__m256i; 2 * GROUPS * ACROSS],
+        weights: &mut Vectors<[__m256i; 2]>,
+    ) {
         let weights = weights.as_flattened_mut().iter_mut();
-        for (weights, &windows) in weights.zip(windows.as_flattened()) {
+        for (weights, &windows) in weights.zip(windows) {
             *weights = self.weights(self.products(windows));
         }
     }
@@ -239,11 +297,10 @@ impl Decoder {
     #[target_feature(enable = "avx2")]
     fn multiply(
         &self,
-        windows: &Vectors<__m256i>,
+        windows: &[__m256i; 2 * GROUPS * ACROSS],
         inputs: &[[i16; SIDE]; ACROSS],
         totals: &mut [__m256i; 2 * GROUPS],
     ) {
-        let windows = windows.as_flattened();
         // A group's steps wait on each other, so the first of the next group run beside them.
         let mut next = self.products(windows[0]);
         for (across, inputs) in inputs.iter().enumerate() {
@@ -307,10 +364,10 @@ fn multiply(
     }
 }
 
-/// `total` and the products of the `first` and the `second` weights of 16 windows with the inputs `x` and `y`.
+/// `total` and the products of the `first` and the `second` weights of 16 pairs with the inputs `x` and `y`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn add(total: __m256i, [first, second]: [__m256i; 2], [x, y]: [__m256i; 2]) -> __m256i {
+pub(super) fn add(total: __m256i, [first, second]: [__m256i; 2], [x, y]: [__m256i; 2]) -> __m256i {
     let both = _mm256_add_epi32(_mm256_madd_epi16(first, x), _mm256_madd_epi16(second, y));
     _mm256_add_epi32(total, both)
 }

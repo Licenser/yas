@@ -39,11 +39,12 @@ const SIZES: [(u8, &str); 3] = [
 ];
 
 /// What no run of this program measures, on any card and on a Blackwell card.
-const NEVER: [&str; 6] = [
+const NEVER: [&str; 7] = [
     "tiles of other than 128 rows, and spread rows with several blocks to a multiprocessor of other counts than yas's",
     "DeepSeek's attention with other tiles, and its index with other batches",
     "the patches of pictures",
     "STQ at rates between those timed (24, 32, 40, 48, 56 and 64 words a tile)",
+    "EXL3 at bits between those timed (2, 3, 4, 5, 6 and 8 a weight)",
     "Qwen4's stream reads, routing and DeepSeek's own attention by themselves: only a model's profile times them",
     "several cards together, and experts that lie in RAM, unless a model that was profiled needs them",
 ];

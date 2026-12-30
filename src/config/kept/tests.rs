@@ -2,6 +2,7 @@ use super::{Kept, New, TimedModel};
 use crate::backend::ReadShape;
 use crate::gpu::{Choice, Identity, Kind, Launched, Ranked, Soonest, TileShape, Way, Written};
 use crate::quant::WeightType;
+use crate::quant::exl3::Bits;
 use crate::quant::stq::Rate;
 use crate::tokens::TokenCount;
 use std::collections::BTreeMap;
@@ -26,7 +27,7 @@ fn card(name: &str, driver: &str, build: &str) -> Identity {
     }
 }
 
-/// The soonest forms of one matrix of each of `rows` rows, and of as many in STQ.
+/// The soonest forms of one matrix of each of `rows` rows, and of as many in STQ and in EXL3.
 fn timed(rows: &[u32]) -> BTreeMap<TileShape, Soonest> {
     let of = |rows: u32, launched, kind| {
         let shape = TileShape {
@@ -44,10 +45,12 @@ fn timed(rows: &[u32]) -> BTreeMap<TileShape, Soonest> {
         let forms = toml::Value::try_from(forms).unwrap();
         (shape, forms.try_into().unwrap())
     };
-    let in_stq = Kind::Stq(Rate::new(42).unwrap());
+    let in_stq = Kind::Stq(Rate::new(42).unwrap().into());
+    let in_exl3 = Kind::Stq(Bits::new(12).unwrap().into());
     let kinds = [
         (Launched::Alone, Kind::Rows(WeightType::S8_K)),
         (Launched::Together, in_stq),
+        (Launched::Together, in_exl3),
     ];
     let of_all = |&rows: &u32| kinds.map(|(launched, kind)| of(rows, launched, kind));
     rows.iter().flat_map(of_all).collect()

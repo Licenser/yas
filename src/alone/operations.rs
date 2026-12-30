@@ -13,6 +13,7 @@ use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::nemochonk::streams::{Read, TokenStreams, Write};
 use crate::quant::WeightType;
+use crate::quant::exl3::Bits;
 use crate::quant::fixture::{drawn, drawn_stq};
 use crate::quant::stq::Rate;
 use crate::rows::RowKernels;
@@ -167,6 +168,9 @@ const AS_FLOATS: [NumberFormat; 5] = [
 /// The rates of STQ timed, by their words a tile.
 const RATES: [u8; 6] = [32, 48, 24, 40, 56, 64];
 
+/// The bits of two weights in EXL3 timed.
+const BITS: [u8; 6] = [12, 8, 6, 4, 10, 16];
+
 /// Every type of weights, those of most files first.
 fn kinds() -> Vec<NumberFormat> {
     let mut kinds = FIRST.to_vec();
@@ -175,6 +179,11 @@ fn kinds() -> Vec<NumberFormat> {
             .into_iter()
             .filter_map(Rate::new)
             .map(NumberFormat::STQ),
+    );
+    kinds.extend(
+        BITS.into_iter()
+            .filter_map(Bits::new)
+            .map(NumberFormat::EXL3),
     );
     let all = WeightType::ALL.iter().map(|kind| kind.format());
     kinds.extend(all.filter(|kind| !FIRST.contains(kind)));
@@ -201,10 +210,11 @@ impl Operation {
     ///
     /// # Panics
     ///
-    /// When no tile in STQ takes 32 words.
+    /// When no tile in STQ takes 32 words, or no two weights in EXL3 take 12 bits.
     #[cfg(test)]
     pub fn small() -> Vec<Self> {
         let stq = NumberFormat::STQ(Rate::new(32).expect("a rate"));
+        let exl3 = NumberFormat::EXL3(Bits::new(12).expect("bits of two weights"));
         let kinds = [
             NumberFormat::Q4_K,
             NumberFormat::Q5_K,
@@ -212,6 +222,7 @@ impl Operation {
             NumberFormat::MXFP4,
             NumberFormat::BF16,
             stq,
+            exl3,
         ];
         let mut all = Vec::new();
         for kind in kinds {
@@ -503,15 +514,15 @@ fn within(len: usize, bound: f32, rng: &mut StdRng) -> Vec<f32> {
 struct DrawnMatrix {
     kind: NumberFormat,
     shape: [usize; 2],
-    /// Its blocks, or the tiles and scales of one in STQ.
+    /// Its blocks, or the tiles and scales of one in STQ or EXL3.
     bytes: [Vec<u8>; 2],
 }
 
 impl DrawnMatrix {
     fn new(kind: NumberFormat, shape @ [rows, columns]: [usize; 2], rng: &mut StdRng) -> Self {
-        let bytes = match kind {
-            NumberFormat::STQ(rate) => drawn_stq(1.0, rate, [columns, rows], rng),
-            kind => [drawn(kind, rows, columns, rng), Vec::new()],
+        let bytes = match kind.code() {
+            Some(code) => drawn_stq(1.0, code, [columns, rows], rng),
+            None => [drawn(kind, rows, columns, rng), Vec::new()],
         };
         Self { kind, shape, bytes }
     }
@@ -519,9 +530,9 @@ impl DrawnMatrix {
     /// `count` of it on `gpu`, each in memory of its own.
     fn on(&self, gpu: &Gpu, count: usize) -> Result<Vec<GpuMatrix>, GpuError> {
         let ([rows, columns], [bytes, scales]) = (self.shape, &self.bytes);
-        let matrix = match self.kind {
-            NumberFormat::STQ(rate) => Matrix::stq(rate, [columns, rows], bytes, scales),
-            kind => Matrix::new(kind, &[columns as u64, rows as u64], bytes),
+        let matrix = match self.kind.code() {
+            Some(code) => Matrix::stq(code, [columns, rows], bytes, scales),
+            None => Matrix::new(self.kind, &[columns as u64, rows as u64], bytes),
         };
         let matrix = matrix.expect("a matrix of whole blocks");
         repeat_with(|| gpu.matrix(&matrix)).take(count).collect()

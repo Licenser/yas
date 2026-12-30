@@ -12,9 +12,8 @@ use super::{
     INT8_WIDE, Kernel, Kind, Lane, ProductsTo, Slice, int8_row_bytes, stq_product_bytes,
 };
 use crate::backend::{Backend, Grouped, Levels, Many, TileForm};
-use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
-use crate::quant::stq::Rate;
+use crate::quant::stq::Code;
 use crate::quickest::turns::Turns;
 use crate::quickest::{Compared, WayTimes};
 use half::f16;
@@ -41,14 +40,15 @@ static SCATTERED: LazyLock<Vec<u8>> = LazyLock::new(|| {
     bytes
 });
 
-/// Random f16 below 2 that stand-ins for the tokens of matrices in STQ repeat, whose sums f16 holds as a model's.
+/// Random f16 below 2 that stand-ins for the tokens of matrices in STQ and EXL3 repeat, whose sums f16 holds as a
+/// model's.
 static SCATTERED_HALVES: LazyLock<Vec<f16>> = LazyLock::new(|| {
     let (pairs, _) = SCATTERED.as_chunks::<2>();
     let below_two = |&bytes| f16::from_bits(u16::from_ne_bytes(bytes) & 0xBFFF);
     pairs.iter().map(below_two).collect()
 });
 
-/// Tiles of 128 tokens in a launch, of all its matrices together, or pieces of 32 where those are in STQ.
+/// Tiles of 128 tokens in a launch, of all its matrices together, or pieces of 32 where those are in STQ or EXL3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TileCount(pub u32);
@@ -65,7 +65,7 @@ impl TileCount {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TileShape {
     pub launched: Launched,
-    /// The rate that takes the most bytes, for launches of matrices in STQ at several.
+    /// The code that takes the most bytes, for launches of matrices in STQ or EXL3 in several.
     #[serde(rename = "type")]
     pub kind: Kind,
     pub rows: u32,
@@ -90,11 +90,11 @@ impl TileShape {
         })
     }
 
-    /// Of launches of matrices of `rows` rows of `columns` weights in STQ, at up to `rate`.
-    pub(super) const fn in_stq(rate: Rate, [rows, columns]: [u32; 2]) -> Self {
+    /// Of launches of matrices of `rows` rows of `columns` weights whose tiles are in codes like `code`, the largest.
+    pub(super) const fn in_stq(code: Code, [rows, columns]: [u32; 2]) -> Self {
         Self {
             launched: Launched::Together,
-            kind: Kind::Stq(rate),
+            kind: Kind::Stq(code),
             rows,
             columns,
             // Launches split the columns by their count of blocks.
@@ -122,7 +122,7 @@ impl TileShape {
     /// Bytes of one of the matrices.
     fn bytes(&self) -> usize {
         let layout = match self.kind {
-            Kind::Stq(rate) => NumberFormat::STQ(rate),
+            Kind::Stq(code) => code.into(),
             Kind::Rows(kind) => kind.format(),
         }
         .layout();
@@ -299,8 +299,8 @@ pub(super) fn begins_wider(
     tiles > 1 && rows.div_ceil(INT8_ROWS) * tiles >= rounds * multiprocessors
 }
 
-/// Whether launches of matrices in STQ take `form`: with sums in f16 or products in FP8, which differ slightly, where the
-/// GPU has a kernel of them and is allowed it, `in_half` and `in_fp8`.
+/// Whether launches of matrices in STQ or EXL3 take `form`: with sums in f16 or products in FP8, which differ slightly,
+/// where the GPU has a kernel of them and is allowed it, `in_half` and `in_fp8`.
 const fn stq_takes(form: TileForm, in_half: bool, in_fp8: bool) -> bool {
     match form {
         TileForm::Words => true,
@@ -324,11 +324,14 @@ const TIMED_BY: u32 = 4;
 
 /// The mark of the kernels of `backend` that forms are timed of, and of how they are timed.
 pub(super) fn build_of(backend: &dyn Backend) -> String {
-    let build = backend.product(WeightType::Q8_0).build();
-    match backend.fp8() {
-        Some(fp8) => format!("{TIMED_BY} {build} {}", fp8.stq_many.module.build()),
-        None => format!("{TIMED_BY} {build}"),
+    let sums = Code::families().map(|code| backend.tile_sums(code));
+    let of_tiles = (sums.iter()).flat_map(|sums| [Some(sums.many), sums.many_in_fp8]);
+    let mut mark = format!("{TIMED_BY} {}", backend.product(WeightType::Q8_0).build());
+    for entry in of_tiles.flatten() {
+        mark.push(' ');
+        mark.push_str(entry.module.build());
     }
+    mark
 }
 
 /// Matrices of a shape and tokens for them, all of random bytes, which timed launches multiply.
@@ -393,10 +396,14 @@ impl Gpu {
 
     /// Whether the GPU has a kernel for launches of `shape` in `form`, which it may take.
     fn has_form(&self, shape: &TileShape, form: TileForm) -> bool {
-        let Kind::Rows(kind) = shape.kind else {
-            let in_half = self.f16_products && self.backend().stq_many_in_half().is_some();
-            let in_fp8 = self.fp8_products && self.backend().fp8().is_some();
-            return stq_takes(form, in_half, in_fp8);
+        let kind = match shape.kind {
+            Kind::Rows(kind) => kind,
+            Kind::Stq(code) => {
+                let sums = self.backend().tile_sums(code);
+                let in_half = self.f16_products && sums.many_in_half.is_some();
+                let in_fp8 = self.fp8_products && sums.many_in_fp8.is_some();
+                return stq_takes(form, in_half, in_fp8);
+            }
         };
         let Some(int8) = self.levels_of(kind).map(|levels| &levels.int8) else {
             return false;
@@ -424,9 +431,9 @@ impl Gpu {
     /// Has the forms of launches of `matrix`, or of several like it as `launched` says, timed between answers, where such
     /// launches are in tiles of several forms and these were not timed.
     pub(crate) fn expect_tiles(&self, launched: Launched, matrix: &GpuMatrix) {
-        if let Kind::Stq(rate) = matrix.kind {
+        if let Kind::Stq(code) = matrix.kind {
             let sides = [matrix.rows, matrix.cols].map(i32::unsigned_abs);
-            let shape = TileShape::in_stq(rate, sides);
+            let shape = TileShape::in_stq(code, sides);
             if self.has_forms(&shape) {
                 self.tiles().expect(shape);
             }
@@ -558,7 +565,7 @@ impl Gpu {
         Ok(work.took()?.map(|took| took / launches))
     }
 
-    /// [`Gpu::time_tile`] for matrices in STQ, a piece of tokens to each tile.
+    /// [`Gpu::time_tile`] for matrices in STQ or EXL3, a piece of tokens to each tile.
     fn time_pieces(
         &self,
         shape: &TileShape,

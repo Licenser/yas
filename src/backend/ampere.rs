@@ -5,13 +5,14 @@ use super::{
     DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few, FewBlocks, Fp8,
     Grouped, IQ3_S_TABLES, Index, IndexWide, Many, ManyReads, ManyRoutes, NearFrom, NormsHalf,
     OtherColumns, PickedTokens, Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows,
-    ScoreBlock, Stq, TileForm, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit,
-    float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
-    spread_by_8_bytes, spread_row, squared, wider, write_reads,
+    ScoreBlock, Stq, TileForm, TileSums, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix,
+    few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
+    row_and_tiles, spread_by_8_bytes, spread_row, squared, tile_sums, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::quant::WeightType;
+use crate::quant::stq::Code;
 use crate::tokens::TokenCount;
 use std::ops::Range;
 
@@ -509,8 +510,8 @@ macro_rules! forms {
                 Stq::$group
             }
 
-            fn stq_many_in_half(&self) -> Option<Entry> {
-                Some(crate::kernels::$kernels::stq::STQ_MANY_IN_HALF)
+            fn tile_sums(&self, code: Code) -> TileSums {
+                tile_sums!($kernels code, in_half)
             }
 
             fn clustered(&self) -> Option<Clustered> {

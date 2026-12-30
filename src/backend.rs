@@ -34,6 +34,7 @@ pub(crate) use turing::Turing;
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::quant::WeightType;
+use crate::quant::stq::Code;
 use crate::tokens::TokenCount;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -141,11 +142,11 @@ pub(crate) trait Backend: Sync {
     /// The products of matrices and tokens rounded to FP8, in place of those in f16, where the architecture has them.
     fn fp8(&self) -> Option<Fp8>;
 
-    /// The products of matrices in STQ.
+    /// The steps before and after the products of matrices in STQ and EXL3.
     fn stq(&self) -> Stq;
 
-    /// [`Stq::stq_many`] with its sums in f16, where the architecture has it: they differ slightly from those in f32.
-    fn stq_many_in_half(&self) -> Option<Entry>;
+    /// The products of matrices whose tiles are in codes like `code`.
+    fn tile_sums(&self, code: Code) -> TileSums;
 
     /// The kernels that run in clusters of blocks, where the architecture has them.
     fn clustered(&self) -> Option<Clustered>;
@@ -224,7 +225,7 @@ pub(crate) struct Counts {
     pub(crate) splits: usize,
     /// The tiles of floats that each multiprocessor may take before tiles of more tokens go in their place.
     pub(crate) float_tiles: usize,
-    /// The least tokens of a matrix in STQ that is decoded before its products where some are.
+    /// The least tokens of a matrix in STQ or EXL3 that is decoded before its products where some are.
     // TODO: time other counts on a Blackwell card.
     pub(crate) stq_decoded_from: usize,
     /// The blocks a multiprocessor from which a kernel starts beside those before it, else as many as fill it.
@@ -739,19 +740,78 @@ group! {
 }
 
 group! {
-    /// The kernels of `kernels/stq.cuh`.
+    /// The kernels of `kernels/stq.cuh` but the sums of products, for matrices in any code.
     Stq in stq {
         stq_prepare,
-        stq_few,
-        stq_many,
         stq_finish,
         stq_turn,
         stq_add,
         stq_prepare_picked,
-        stq_few_picked,
         stq_finish_picked,
     }
 }
+
+/// The kernels that sum the products of tiles in the codes of one family with tokens.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TileSums<K = Entry> {
+    /// For up to 8 tokens a matrix.
+    pub(crate) few: K,
+    /// For up to 32.
+    pub(crate) many: K,
+    /// `few` for a token of each pick from a table.
+    pub(crate) few_picked: K,
+    /// `many` with its sums in f16, where the architecture has it: they differ slightly from those in f32.
+    pub(crate) many_in_half: Option<K>,
+    /// `many` for tokens rounded by [`Fp8::from_half`], its weights rounded too.
+    pub(crate) many_in_fp8: Option<K>,
+    /// Decodes matrices to MXFP8, for [`Fp8Experts::mxfp8`] with tokens that [`Stq::stq_prepare`] prepared.
+    pub(crate) to_mxfp8: Option<K>,
+}
+
+impl TileSums {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<TileSums<L>, E> {
+        Ok(TileSums {
+            few: load(self.few)?,
+            many: load(self.many)?,
+            few_picked: load(self.few_picked)?,
+            many_in_half: self.many_in_half.map(&load).transpose()?,
+            many_in_fp8: self.many_in_fp8.map(&load).transpose()?,
+            to_mxfp8: self.to_mxfp8.map(&load).transpose()?,
+        })
+    }
+}
+
+/// The [`TileSums`] for tiles in `$code` that the modules of `$kernels` hold, with `many_in_half` where asked.
+macro_rules! tile_sums {
+    ($kernels:ident $code:expr) => {
+        match $code {
+            Code::Stq(_) => tile_sums!(@of $kernels stq),
+            Code::Exl3(_) => tile_sums!(@of $kernels exl3),
+        }
+    };
+    ($kernels:ident $code:expr, in_half) => {
+        match $code {
+            Code::Stq(_) => tile_sums!(@of $kernels stq in_half),
+            Code::Exl3(_) => tile_sums!(@of $kernels exl3 in_half),
+        }
+    };
+    (@of $kernels:ident $source:ident $($half:ident)?) => { pastey::paste! {
+        TileSums {
+            few: crate::kernels::$kernels::$source::[<$source:upper _FEW>],
+            many: crate::kernels::$kernels::$source::[<$source:upper _MANY>],
+            few_picked: crate::kernels::$kernels::$source::[<$source:upper _FEW_PICKED>],
+            many_in_half: tile_sums!(@half $kernels $source $($half)?),
+            many_in_fp8: None,
+            to_mxfp8: None,
+        }
+    }};
+    (@half $kernels:ident $source:ident) => { None };
+    (@half $kernels:ident $source:ident in_half) => { pastey::paste! {
+        Some(crate::kernels::$kernels::$source::[<$source:upper _MANY_IN_HALF>])
+    }};
+}
+use tile_sums;
 
 /// The kernels that read `Qwen4`'s streams in one launch whose blocks wait for each other, through
 /// projections of one shape and pair of types.
@@ -1569,15 +1629,15 @@ pub(crate) struct Levels<K = Entry> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TileForm {
-    /// In tiles of 128 tokens, or of 32 for a matrix in STQ, a lane loading the words of its fragments.
+    /// In tiles of 128 tokens, or of 32 for a matrix in STQ or EXL3, a lane loading the words of its fragments.
     Words,
     /// As [`TileForm::Words`], a warp loading its fragments by `ldmatrix`.
     Ldmatrix,
     /// In tiles of 256 tokens.
     Wider,
-    /// As [`TileForm::Words`] for a matrix in STQ, with sums in f16.
+    /// As [`TileForm::Words`] for a matrix in STQ or EXL3, with sums in f16.
     Halves,
-    /// As [`TileForm::Words`] for a matrix in STQ, with weights and tokens in FP8.
+    /// As [`TileForm::Words`] for a matrix in STQ or EXL3, with weights and tokens in FP8.
     Fp8,
 }
 
@@ -1983,8 +2043,6 @@ pub(crate) struct Fp8<K = Entry> {
     /// As [`Many::Decoded`] multiplies.
     pub(crate) multiply: K,
     pub(crate) shared: u32,
-    /// [`Stq::stq_many`] for tokens rounded by `from_half`, its weights rounded too.
-    pub(crate) stq_many: K,
     pub(crate) experts: Option<Fp8Experts<K>>,
 }
 
@@ -1993,8 +2051,6 @@ pub(crate) struct Fp8<K = Entry> {
 pub(crate) struct Fp8Experts<K = Entry> {
     pub(crate) mxfp8: Fp8Tiles<K>,
     pub(crate) mxfp4: Fp8Tiles<K>,
-    /// Decodes matrices in STQ to MXFP8, for the first with tokens that [`Stq::stq_prepare`] prepared.
-    pub(crate) from_stq: K,
 }
 
 /// One of [`Fp8Experts`], with the tokens of its tiles and the bytes of shared memory that a block takes, and where there
@@ -2040,7 +2096,6 @@ impl Fp8 {
             Ok(Fp8Experts {
                 mxfp8: tiles(experts.mxfp8)?,
                 mxfp4: tiles(experts.mxfp4)?,
-                from_stq: load(experts.from_stq)?,
             })
         };
         Ok(Fp8 {
@@ -2050,7 +2105,6 @@ impl Fp8 {
             from_mxfp8: load(self.from_mxfp8)?,
             multiply: sharing(self.multiply, self.shared)?,
             shared: self.shared,
-            stq_many: load(self.stq_many)?,
         })
     }
 }

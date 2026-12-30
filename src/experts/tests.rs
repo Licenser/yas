@@ -21,6 +21,7 @@ use crate::model_files::{ModelFiles, NumberFormat};
 use crate::ops::sigmoid;
 use crate::pass::length::SLACK;
 use crate::quant::WeightType;
+use crate::quant::exl3::Bits;
 use crate::quant::stq::Rate;
 use crate::rows::{Biased, RowKernels, Score};
 use crate::threads::crew;
@@ -1350,13 +1351,15 @@ thread_local! {
         Laid::new(file, layer_in(file, 2, 0.5), [], Settings::default(), |_| MEMORY)
     };
 
-    /// As [`IN_MEMORY`], in STQ at several rates, whose sums are finished in runs of several tasks, or some of each.
+    /// As [`IN_MEMORY`], in STQ and EXL3 at several rates, whose sums are finished in runs of several tasks, or some of
+    /// each.
     static STQ_IN_MEMORY: Laid<'static> = {
         let kind = |words: usize| NumberFormat::STQ(Rate::new(u8::try_from(words).unwrap()).unwrap());
         let file = drawn_hidden(24, [256, 512], |e| {
             let [gate, up, down] = [24 + 2 * e, 40, 64 - 2 * e].map(kind);
             let rows = NumberFormat::IQ2_XXS;
-            [[gate, up, down], [gate, rows, down], [rows, up, rows], [rows, rows, down]][e % 4]
+            let [k4, k6] = [8, 12].map(|bits| NumberFormat::EXL3(Bits::new(bits).unwrap()));
+            [[gate, up, down], [gate, rows, k6], [rows, up, rows], [k6, k4, k6], [k4, rows, down]][e % 5]
         });
         Laid::new(file, layer_in(file, 2, 0.5), [], Settings::default(), |_| MEMORY)
     };

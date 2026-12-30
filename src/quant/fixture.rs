@@ -1,6 +1,6 @@
 //! Matrices of every type for the tests, encoded from values or drawn at random.
 
-use super::stq::Rate;
+use super::stq::Code;
 #[cfg(test)]
 use super::{WeightType, decoder, trellis};
 use crate::model_files::NumberFormat;
@@ -59,7 +59,8 @@ fn scales(kind: NumberFormat) -> &'static [usize] {
         | NumberFormat::Q8_F32
         | NumberFormat::T4_K
         | NumberFormat::T5_K
-        | NumberFormat::STQ(_) => &[],
+        | NumberFormat::STQ(_)
+        | NumberFormat::EXL3(_) => &[],
         other => panic!("no scales known for {other:?}"),
     }
 }
@@ -201,15 +202,15 @@ pub fn drawn_interleaved(
     [blocks, held]
 }
 
-/// The tiles of a matrix of `rows` rows of `cols` weights in STQ at `rate`, drawn from `rng`, and the scales
+/// The tiles in `code` of a matrix of `rows` rows of `cols` weights, drawn from `rng`, and the scales
 /// of its columns and then of its rows, whose products lie within `bound` but for a few powers of two.
 pub fn drawn_stq(
     bound: f32,
-    rate: Rate,
+    code: impl Into<Code>,
     [cols, rows]: [usize; 2],
     rng: &mut StdRng,
 ) -> [Vec<u8>; 2] {
-    let tiles = drawn(NumberFormat::STQ(rate), rows, cols, rng);
+    let tiles = drawn(NumberFormat::from(code.into()), rows, cols, rng);
     let scales = drawn_within(bound.sqrt(), NumberFormat::F16, 1, cols + rows, rng);
     [tiles, scales]
 }

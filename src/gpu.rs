@@ -76,7 +76,7 @@ use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
     Backend, BulkRows, Common, Counts, Few, Floats, Fp8, GROUPED_TOKENS, Grouped, Holding, InOrder,
     Int8, Levels, Many, Product, ROW_FORMS, RowForm, RowShare, SpreadPicked, Stq, TILE_TOKENS,
-    TileForm,
+    TileForm, TileSums,
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
@@ -85,7 +85,7 @@ use crate::kernels::{Entry, Kernel, Loader};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::probes;
-use crate::quant::stq::Rate;
+use crate::quant::stq::Code;
 use crate::quant::{Rounding, WeightType};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
@@ -519,10 +519,11 @@ pub struct Gpu {
     bulk: Vec<Option<BulkRows<Kernel>>>,
     /// What multiplies a prompt's experts with a few tokens each.
     experts_few: ExpertsFewKernels,
-    /// What multiplies matrices in STQ, loaded with the first of them.
+    /// What prepares tokens for matrices in STQ and EXL3 and finishes their sums, loaded with the first of them.
     stq: OnceLock<Stq<Function>>,
-    /// [`Backend::stq_many_in_half`].
-    stq_many_in_half: OnceLock<Option<Function>>,
+    /// [`Backend::tile_sums`] of STQ, and of EXL3, loaded with the first matrix in each.
+    stq_sums: OnceLock<TileSums<Kernel>>,
+    exl3_sums: OnceLock<TileSums<Kernel>>,
     common: Common<Function>,
     /// The architecture of the kernels loaded.
     architecture: Architecture,
@@ -1327,13 +1328,13 @@ struct PickedLaunch<'a> {
 }
 
 /// Matrices of one shape that the GPU multiplies a single token with in int8, by their addresses on the
-/// GPU, for a kernel of each type to pick among there, or matrices in STQ of one shape.
+/// GPU, for a kernel of each type to pick among there, or matrices of one shape in STQ or in EXL3.
 pub(crate) struct MatrixTable {
-    /// The types that kernels of their own multiply, none for matrices in STQ.
+    /// The types that kernels of their own multiply, none for matrices in STQ or EXL3.
     kinds: Vec<OfKind>,
     /// Its matrices of the [`MIXED`] types, where it has several of those.
     mixed: Option<MixedTable>,
-    /// Its matrices where they are in STQ.
+    /// Its matrices where they are in STQ or EXL3.
     stq: Option<stq::Listed>,
     rows: i32,
     cols: i32,
@@ -1422,7 +1423,7 @@ impl MixedMatrix {
 }
 
 impl MatrixTable {
-    /// The types there are, with the bytes of a matrix of each, none for matrices in STQ.
+    /// The types there are, with the bytes of a matrix of each, none for matrices in STQ or EXL3.
     fn types(&self) -> impl Iterator<Item = (WeightType, usize)> {
         let own = self.kinds.iter().map(|of| (of.kind, of.bytes));
         own.chain(self.mixed.iter().flat_map(MixedTable::types))
@@ -1443,7 +1444,7 @@ impl MatrixTable {
         self.cols.unsigned_abs() as usize
     }
 
-    /// Whether its matrices are in STQ, for [`Gpu::picked_stq_products`].
+    /// Whether its matrices are in STQ or EXL3, for [`Gpu::picked_stq_products`].
     pub(crate) fn is_in_stq(&self) -> bool {
         self.stq.is_some()
     }
@@ -1461,11 +1462,11 @@ impl MatrixTable {
         own.chain(mixed).sum::<usize>() + in_stq
     }
 
-    /// Whether `matrix` is of the table's shape and one of its types, or in STQ as the others.
+    /// Whether `matrix` is of the table's shape and one of its types, or in STQ or EXL3 as the others.
     pub(crate) fn takes(&self, matrix: &GpuMatrix) -> bool {
         let kind = match matrix.kind {
             Kind::Rows(kind) => self.types().any(|(of, _)| of == kind),
-            Kind::Stq(_) => self.is_in_stq(),
+            Kind::Stq(code) => (self.stq.as_ref()).is_some_and(|stq| stq.code().is_like(code)),
         };
         (matrix.rows, matrix.cols) == (self.rows, self.cols) && kind
     }
@@ -2048,7 +2049,8 @@ impl Gpu {
             bulk,
             experts_few,
             stq: OnceLock::new(),
-            stq_many_in_half: OnceLock::new(),
+            stq_sums: OnceLock::new(),
+            exl3_sums: OnceLock::new(),
             common,
             architecture,
             own,
@@ -2069,8 +2071,8 @@ impl Gpu {
     }
 
     /// The GPU, whose passes may, if `allowed`, multiply f16 and BF16 matrices in f16 from the count of tokens at
-    /// which that outruns the tiles in f32, and sum the products of those in STQ in f16 where that is timed sooner:
-    /// the products then differ slightly.
+    /// which that outruns the tiles in f32, and sum the products of those in STQ and EXL3 in f16 where that is timed
+    /// sooner: the products then differ slightly.
     #[must_use]
     pub fn with_f16_products(mut self, allowed: bool) -> Self {
         self.f16_products = allowed;
@@ -2662,12 +2664,17 @@ impl Gpu {
         })
     }
 
-    /// Whether [`Gpu::matrix_table`] takes `matrices`: those that [`Gpu::multiplies_singles`] takes, or ones in
-    /// STQ of one shape.
+    /// Whether [`Gpu::matrix_table`] takes `matrices`: those that [`Gpu::multiplies_singles`] takes, or ones of one
+    /// shape in STQ or in EXL3.
     pub(crate) fn picks_among(&self, matrices: &[&GpuMatrix]) -> bool {
+        // TODO: a table for each, where a layer has some in STQ and some in EXL3.
         let in_stq = |first: &&GpuMatrix| {
-            let alike = |m: &&GpuMatrix| (m.rows, m.cols) == (first.rows, first.cols);
-            matrices.iter().all(|m| m.is_in_stq() && alike(m))
+            let alike = |m: &&GpuMatrix| match (m.kind, first.kind) {
+                (Kind::Stq(code), Kind::Stq(firsts)) => code.is_like(firsts),
+                _ => false,
+            };
+            let shaped = |m: &&GpuMatrix| (m.rows, m.cols) == (first.rows, first.cols);
+            matrices.iter().all(|m| shaped(m) && alike(m))
         };
         self.multiplies_singles(matrices) || matrices.first().is_some_and(in_stq)
     }
@@ -3030,7 +3037,7 @@ impl Gpu {
     }
 
     /// The table of `matrices`, of one shape that the GPU multiplies a single token with in int8, for
-    /// [`Gpu::picked_int8_products`] to pick among on the GPU, or in STQ, for [`Gpu::picked_stq_products`]. The
+    /// [`Gpu::picked_int8_products`] to pick among on the GPU, or in STQ or EXL3, for [`Gpu::picked_stq_products`]. The
     /// products of each that is none are zeros: multiplied in int8, `gap` stands for it, zeros at least as many
     /// as a matrix of the smallest type has bytes.
     ///
@@ -3050,9 +3057,10 @@ impl Gpu {
         let there: Vec<&GpuMatrix> = matrices.iter().copied().flatten().collect();
         let first = *there.first().expect("a matrix for the table");
         assert!(self.picks_among(&there), "matrices of one shape to pick");
-        let stq = (first.is_in_stq())
-            .then(|| stq::Listed::of(self, matrices.len()))
-            .transpose()?;
+        let stq = match first.kind {
+            Kind::Stq(code) => Some(stq::Listed::of(self, code, matrices.len())?),
+            Kind::Rows(_) => None,
+        };
         let of_kind = |kind| there.iter().find(|matrix| matrix.kind() == Some(kind));
         let bytes = MIXED.map(|kind| Some(of_kind(kind)?.at.len()));
         let mixed = (bytes.iter().flatten().count() > 1)
@@ -3618,7 +3626,7 @@ impl Gpu {
         }
     }
 
-    /// [`Gpu::grouped`] over the tokens' floats: those in STQ together, each other matrix in the launches it
+    /// [`Gpu::grouped`] over the tokens' floats: those in STQ and EXL3 together, each other matrix in the launches it
     /// takes alone.
     ///
     /// # Errors
@@ -5257,9 +5265,10 @@ impl Gpu {
         let (format, rows, cols) = (matrix.kind(), matrix.rows(), matrix.cols());
         let no_kernel = || GpuError::Shape(format!("matrices in {format}"));
         let too_large = || GpuError::TooLarge { rows, cols };
-        let kind = if let NumberFormat::STQ(rate) = format {
+        let kind = if let Some(code) = format.code() {
             self.stq_kernels()?;
-            Kind::Stq(rate)
+            self.tile_sums(code)?;
+            Kind::Stq(code)
         } else {
             Kind::Rows(WeightType::of(format).ok_or_else(no_kernel)?)
         };
@@ -5809,12 +5818,11 @@ fn nanoseconds(ms: f32) -> u64 {
 
 /// How a matrix in GPU memory holds its weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
 pub enum Kind {
-    /// In STQ: its tiles, then the scales of its columns and of its rows.
-    #[serde(rename = "STQ")]
-    Stq(Rate),
+    /// In STQ or EXL3: its tiles, then the scales of its columns and of its rows.
+    Stq(Code),
     /// Row after row, each of blocks of one type.
-    #[serde(untagged)]
     Rows(WeightType),
 }
 
@@ -6068,7 +6076,7 @@ impl GpuMatrix {
     ///
     /// # Panics
     ///
-    /// When it is in STQ, whose rows lie together.
+    /// When it is in STQ or EXL3, whose rows lie together.
     fn row_type(&self) -> WeightType {
         self.kind().expect("a matrix of rows of their own")
     }
@@ -6077,11 +6085,11 @@ impl GpuMatrix {
     pub(crate) fn format(&self) -> NumberFormat {
         match self.kind {
             Kind::Rows(kind) => kind.format(),
-            Kind::Stq(rate) => NumberFormat::STQ(rate),
+            Kind::Stq(code) => code.into(),
         }
     }
 
-    /// Whether it is in STQ.
+    /// Whether it is in STQ or EXL3.
     pub(crate) fn is_in_stq(&self) -> bool {
         matches!(self.kind, Kind::Stq(_))
     }
@@ -6167,7 +6175,9 @@ impl GpuMatrix {
         let tokens = x.len() / cols;
         assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
         let Some(kind) = self.kind() else {
-            let x = x.floats().expect("tokens in f32 for a matrix in STQ");
+            let x = x
+                .floats()
+                .expect("tokens in f32 for a matrix in STQ or EXL3");
             return gpu.stq_products(&[(self, (0, tokens))], x, None, out);
         };
         let in_full = matches!(x, Tokens::Full(_)) && self.holds_floats(gpu);

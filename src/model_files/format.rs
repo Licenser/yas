@@ -1,8 +1,9 @@
 //! The number formats that files hold tensors in.
 
 use crate::quant::basalt;
+use crate::quant::exl3::Bits;
 use crate::quant::packed::{Packed, Side, Torn};
-use crate::quant::stq::Rate;
+use crate::quant::stq::{Code, Rate};
 use crate::quant::weave;
 use serde::{Serialize, Serializer};
 use std::fmt;
@@ -95,6 +96,8 @@ macro_rules! number_formats {
             $($name,)+
             /// The tiles of a matrix in STQ, 16 rows of 16 columns each, whose scales lie apart.
             STQ(Rate),
+            /// The same in EXL3.
+            EXL3(Bits),
             /// A table's rows of 256 values: the weights of a tile in STQ, in its windows' order, then their scale.
             PAIR1(Rate),
         }
@@ -106,16 +109,18 @@ macro_rules! number_formats {
                 match self {
                     $(Self::$name => Layout { block: $block, bytes: $bytes },)+
                     Self::STQ(rate) => Layout { block: 256, bytes: rate.tile_bytes() },
+                    Self::EXL3(bits) => Layout { block: 256, bytes: bits.tile_bytes() },
                     Self::PAIR1(rate) => Layout { block: 256, bytes: rate.row_bytes() },
                 }
             }
 
-            /// Its name, which every rate shares.
+            /// Its name, which every rate of STQ shares, and every count of bits of EXL3.
             #[must_use]
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$name => stringify!($name),)+
                     Self::STQ(_) => "STQ",
+                    Self::EXL3(_) => "EXL3",
                     Self::PAIR1(_) => "PAIR1",
                 }
             }
@@ -169,6 +174,26 @@ number_formats! {
     T5_K 256 240,
 }
 
+impl NumberFormat {
+    /// The code of its tiles, where a matrix in it is of tiles.
+    pub(crate) const fn code(self) -> Option<Code> {
+        match self {
+            Self::STQ(rate) => Some(Code::Stq(rate)),
+            Self::EXL3(bits) => Some(Code::Exl3(bits)),
+            _ => None,
+        }
+    }
+}
+
+impl From<Code> for NumberFormat {
+    fn from(code: Code) -> Self {
+        match code {
+            Code::Stq(rate) => Self::STQ(rate),
+            Code::Exl3(bits) => Self::EXL3(bits),
+        }
+    }
+}
+
 /// By its name.
 impl Serialize for NumberFormat {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -181,6 +206,11 @@ impl fmt::Display for NumberFormat {
         f.write_str(self.name())?;
         match self {
             Self::STQ(rate) | Self::PAIR1(rate) => write!(f, "_{}", rate.tile_bytes() / 2),
+            // The bits of a weight, a half after an underscore.
+            Self::EXL3(bits) => match u8::from(*bits) {
+                two if two % 2 == 0 => write!(f, "_{}", two / 2),
+                two => write!(f, "_{}_5", two / 2),
+            },
             _ => Ok(()),
         }
     }

@@ -127,7 +127,7 @@ pub struct Moe {
     pub scale: f32,
     /// Whether a token's routing weights are scaled to sum to one first.
     pub normalize: bool,
-    /// Whether the file holds routed experts in STQ.
+    /// Whether the file holds routed experts in STQ or EXL3.
     pub in_stq: bool,
 }
 

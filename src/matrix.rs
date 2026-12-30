@@ -12,7 +12,7 @@ use crate::model_files::{NumberFormat, Order};
 use crate::ops::dots;
 use crate::probes;
 use crate::quant::int8::{self, Products, Q8Blocks, Q8Token};
-use crate::quant::stq::{self, Rate, Stq, StqError};
+use crate::quant::stq::{self, Code, Stq, StqError};
 use crate::quant::{Decode, TURNED, WeightType, decoder_of};
 use crate::quickest::{Compared, Quickest};
 use crate::threads::crew;
@@ -90,7 +90,7 @@ thread_local! {
 }
 
 /// Tokens as a matrix multiplies them: quantized to 8 bits where its kind has an integer product,
-/// rotated and scaled for the one matrix where that is in STQ, else as they are.
+/// rotated and scaled for the one matrix where that is in STQ or EXL3, else as they are.
 #[derive(Debug)]
 pub enum Tokens<'x> {
     Quantized(Vec<Q8Token>),
@@ -193,12 +193,12 @@ pub struct Table<'a> {
     bytes: &'a [u8],
 }
 
-/// Weights that multiply tokens: the rows of a [`Table`], or a matrix in STQ.
+/// Weights that multiply tokens: the rows of a [`Table`], or a matrix in STQ or EXL3.
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {
     layout: Layout,
     bytes: &'a [u8],
-    /// The scales of a matrix in STQ while they lie apart from its tiles, as in a file.
+    /// The scales of a matrix in STQ or EXL3 while they lie apart from its tiles, as in a file.
     scales: &'a [u8],
     order: Order,
 }
@@ -216,8 +216,8 @@ struct Layout {
 enum Form {
     /// Row after row, each decoded and multiplied by itself.
     Rows(Rows),
-    /// In STQ: its tiles, then the scales of its columns and of its rows.
-    Stq(Rate),
+    /// In STQ or EXL3: its tiles, then the scales of its columns and of its rows.
+    Stq(Code),
 }
 
 /// How a matrix's rows are laid out in its bytes, and how they multiply.
@@ -234,7 +234,7 @@ impl Layout {
     fn size(&self) -> Bytes {
         Bytes(match self.form {
             Form::Rows(rows) => self.rows * rows.row_bytes,
-            Form::Stq(rate) => rate.matrix_bytes([self.rows, self.cols]).iter().sum(),
+            Form::Stq(code) => code.matrix_bytes([self.rows, self.cols]).iter().sum(),
         })
     }
 
@@ -465,20 +465,21 @@ impl<'a> Matrix<'a> {
         Self::ordered(order, kind, &[cols as u64, rows as u64], bytes)
     }
 
-    /// The matrix of `rows` rows of `cols` weights in STQ whose file holds its `tiles` and, elsewhere, the
+    /// The matrix of `rows` rows of `cols` weights in STQ or EXL3 whose file holds its `tiles` and, elsewhere, the
     /// `scales` of its columns and then of its rows.
     ///
     /// # Errors
     ///
     /// [`MatrixError::Stq`] when they are not those of such a matrix.
     pub fn stq(
-        rate: Rate,
+        code: impl Into<Code>,
         [cols, rows]: [usize; 2],
         tiles: &'a [u8],
         scales: &'a [u8],
     ) -> Result<Self, MatrixError> {
-        stq_of(rate, [rows, cols], tiles, scales)?;
-        let form = Form::Stq(rate);
+        let code = code.into();
+        stq_of(code, [rows, cols], tiles, scales)?;
+        let form = Form::Stq(code);
         Ok(Self {
             layout: Layout { rows, cols, form },
             bytes: tiles,
@@ -576,7 +577,7 @@ impl<'a> Matrix<'a> {
     ///
     /// # Panics
     ///
-    /// When it is in STQ, whose rows decode together.
+    /// When it is in STQ or EXL3, whose rows decode together.
     #[must_use]
     pub fn table(&self) -> Table<'a> {
         debug_assert_eq!(self.order, Order::Blocks, "rows of blocks");
@@ -610,7 +611,7 @@ impl<'a> Matrix<'a> {
     pub fn kind(&self) -> NumberFormat {
         match self.layout.form {
             Form::Rows(rows) => rows.kind.format(),
-            Form::Stq(rate) => NumberFormat::STQ(rate),
+            Form::Stq(code) => code.into(),
         }
     }
 
@@ -716,7 +717,7 @@ impl<'a> Matrix<'a> {
         let cols = self.layout.cols;
         assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
         match self.layout.form {
-            Form::Stq(rate) => Tokens::Rotated(self.as_stq(rate).prepare(x)),
+            Form::Stq(code) => Tokens::Rotated(self.as_stq(code).prepare(x)),
             Form::Rows(rows) if rows.products.is_some() => {
                 let token = |x| Q8Token::of(rows.kind, x);
                 Tokens::Quantized(x.chunks_exact(cols).map(token).collect())
@@ -747,15 +748,15 @@ impl<'a> Matrix<'a> {
         }
     }
 
-    /// Its tiles and scales, those of a matrix in STQ at `rate`.
-    fn as_stq(&self, rate: Rate) -> Stq<'a> {
+    /// Its tiles and scales, those of a matrix in STQ or EXL3 whose tiles are in `code`.
+    fn as_stq(&self, code: Code) -> Stq<'a> {
         let sides = [self.layout.rows, self.layout.cols];
-        let [tiles, _] = rate.matrix_bytes(sides);
+        let [tiles, _] = code.matrix_bytes(sides);
         let (tiles, scales) = match self.scales {
             [] => self.bytes.split_at(tiles),
             scales => (self.bytes, scales),
         };
-        stq_of(rate, sides, tiles, scales).expect("a matrix's own tiles and scales")
+        stq_of(code, sides, tiles, scales).expect("a matrix's own tiles and scales")
     }
 
     /// Fills `out` with the products of the rows from `first` on with each of `tokens`, a row's
@@ -786,8 +787,8 @@ impl<'a> Matrix<'a> {
     ///
     /// When the rows run past the matrix's, or are not whole runs of those that are finished together.
     pub fn finish(&self, first: usize, count: usize, out: &mut [f32]) {
-        if let Form::Stq(rate) = self.layout.form {
-            self.as_stq(rate).finish(first, count, out);
+        if let Form::Stq(code) = self.layout.form {
+            self.as_stq(code).finish(first, count, out);
         }
     }
 
@@ -806,8 +807,8 @@ impl<'a> Matrix<'a> {
             "rows of the matrix"
         );
         let (products, row_bytes) = match (self.layout.form, tokens) {
-            (Form::Stq(rate), Tokens::Rotated(tokens)) => {
-                return self.as_stq(rate).sums(first, tokens, out);
+            (Form::Stq(code), Tokens::Rotated(tokens)) => {
+                return self.as_stq(code).sums(first, tokens, out);
             }
             (Form::Rows(rows), _) => (rows.products, rows.row_bytes),
             (Form::Stq(_), _) => panic!("tokens prepared for another matrix"),
@@ -902,15 +903,15 @@ impl<'a> Matrix<'a> {
     }
 }
 
-/// The matrix in STQ of `tiles` and of `scales`, those of its columns before those of its rows.
+/// The matrix in STQ or EXL3 of `tiles` and of `scales`, those of its columns before those of its rows.
 fn stq_of<'a>(
-    rate: Rate,
+    code: Code,
     [rows, cols]: [usize; 2],
     tiles: &'a [u8],
     scales: &'a [u8],
 ) -> Result<Stq<'a>, StqError> {
     let (of_cols, of_rows) = scales.split_at(scales.len().min(cols * size_of::<f16>()));
-    Stq::new(rate, [rows, cols], tiles, [of_rows, of_cols])
+    Stq::new(code, [rows, cols], tiles, [of_rows, of_cols])
 }
 
 impl fmt::Debug for Table<'_> {

@@ -783,7 +783,7 @@ impl<'a> Expert<'a> {
         self.matrices.iter_mut()
     }
 
-    /// Whether its matrices are on `gpu`, one of them or more in STQ.
+    /// Whether its matrices are on `gpu`, one of them or more in STQ or EXL3.
     fn is_in_stq(&self, gpu: &Gpu) -> bool {
         (self.matrices_on(gpu)).is_some_and(|m| m.iter().any(|matrix| matrix.is_in_stq()))
     }
@@ -1218,8 +1218,8 @@ impl Early<'_> {
 }
 
 impl PicksByExpert {
-    /// Adds to each token's row of `out` what its picks give for its row of `x`, the experts' `matrices` all in STQ
-    /// and their activation [`Activation::SwiGlu`] with `limit`.
+    /// Adds to each token's row of `out` what its picks give for its row of `x`, the experts' `matrices` all in STQ or
+    /// EXL3 and their activation [`Activation::SwiGlu`] with `limit`.
     fn run_in_stq(
         &self,
         gpu: &Gpu,
@@ -2073,7 +2073,7 @@ impl<'a> Moe<'a> {
         let tokens = x.len() / self.width();
         let arrives = |id: ExpertId| coming.and_then(|coming| coming.get(id));
         let on = |id: ExpertId| arrives(id).or_else(|| spread.here(id));
-        // A chunk's experts on the GPU run together, and so do a single token's in STQ.
+        // A chunk's experts on the GPU run together, and so do a single token's in STQ or EXL3.
         let at_once = |expert: &Expert| tokens > 1 || expert.is_in_stq(gpu);
         let (together, rest): (Vec<&[Pick]>, Vec<&[Pick]>) =
             (groups.iter()).partition(|group| on(group[0].0).is_some_and(at_once));

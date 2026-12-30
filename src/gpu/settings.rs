@@ -67,7 +67,7 @@ pub enum Setting {
     MultiplyFloatsInTiles,
     /// Tiles of floats that each multiprocessor may take, before tiles of more tokens go in their place.
     TilesOfFloatsAMultiprocessor,
-    /// A matrix in STQ is decoded once for all its tokens, in place of as it multiplies.
+    /// A matrix in STQ or EXL3 is decoded once for all its tokens, in place of as it multiplies.
     DecodeStqMatricesOnce,
     /// Levels of a width that int8 kernels do not take are multiplied in tiles, in place of a warp to each row.
     MultiplyLevelsInF32Tiles,

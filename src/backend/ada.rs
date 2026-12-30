@@ -9,12 +9,13 @@ use super::{
     Ampere, AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
     Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, ManyReads,
     ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock,
-    Stq, Vision, Warps, WriteReads,
+    Stq, TileSums, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
-use crate::kernels::ada::{deepseek, matrix, stq};
+use crate::kernels::ada::{deepseek, exl3, matrix, stq};
 use crate::quant::WeightType;
+use crate::quant::stq::Code;
 use crate::tokens::TokenCount;
 use std::ops::Range;
 
@@ -156,9 +157,8 @@ impl Backend for Ada {
             from_mxfp8: matrix::MXFP8_TO_FP8,
             multiply: matrix::FP8_GEMM,
             shared: DECODED_SHARED,
-            stq_many: stq::STQ_MANY_IN_FP8,
             // TODO: multiply MXFP8 and MXFP4 experts together in FP8, their rows rounded to a power of two each, and
-            // matrices in STQ decoded so.
+            // matrices in STQ and EXL3 decoded so.
             experts: None,
         })
     }
@@ -167,8 +167,15 @@ impl Backend for Ada {
         Ampere.stq()
     }
 
-    fn stq_many_in_half(&self) -> Option<Entry> {
-        Ampere.stq_many_in_half()
+    fn tile_sums(&self, code: Code) -> TileSums {
+        let in_fp8 = match code {
+            Code::Stq(_) => stq::STQ_MANY_IN_FP8,
+            Code::Exl3(_) => exl3::EXL3_MANY_IN_FP8,
+        };
+        TileSums {
+            many_in_fp8: self.own.then_some(in_fp8),
+            ..Ampere.tile_sums(code)
+        }
     }
 
     fn clustered(&self) -> Option<Clustered> {

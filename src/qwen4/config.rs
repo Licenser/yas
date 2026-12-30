@@ -81,7 +81,7 @@ pub struct MoeSizes {
     pub used: usize,
     pub hidden: usize,
     pub shared_hidden: usize,
-    /// Whether the file holds routed experts in STQ.
+    /// Whether the file holds routed experts in STQ or EXL3.
     pub in_stq: bool,
 }
 

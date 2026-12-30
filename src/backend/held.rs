@@ -6,11 +6,12 @@ use super::{
     AttendHeld, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered, Common,
     Counts, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, Many,
     ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows,
-    ScoreBlock, Stq, Vision, Warps, WriteReads,
+    ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
 };
 use crate::gpu::{At, Bytes, Case, Held, Setting, TimedOn};
 use crate::kernels::Entry;
 use crate::quant::WeightType;
+use crate::quant::stq::Code;
 use crate::tokens::TokenCount;
 use std::ops::Range;
 
@@ -208,7 +209,7 @@ impl Backend for Holding {
         fn qwen4() -> Qwen4;
         fn vision() -> Vision;
         fn stq() -> Stq;
-        fn stq_many_in_half() -> Option<Entry>;
+        fn tile_sums(code: Code) -> TileSums;
         fn clustered() -> Option<Clustered>;
         fn in_bulk(kind: WeightType) -> Option<BulkRows>;
         fn many_routes() -> ManyRoutes;

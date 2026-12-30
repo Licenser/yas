@@ -14,7 +14,7 @@ use crate::model_files::fixture::{model, parts, spec};
 use crate::model_files::{Metadata, ModelFiles, NumberFormat, TensorRef, Value};
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::progress::LoadProgress;
-use crate::quant::stq::Rate;
+use crate::quant::stq::{Code, Rate};
 use crate::tokens::{TokenCount, TokenId};
 use crate::vision::fixture::tiny_for;
 use crate::{deepseek41, nemochonk, qwen4};
@@ -542,8 +542,8 @@ fn a_model_keeps_the_cache_in_the_precision_asked_for() {
     }
 }
 
-/// A model with a matrix in f16, BF16, MXFP8, HC8 or STQ for whole passes multiplies it in f16 where asked to; one with
-/// such routers or embeddings alone does not.
+/// A model with a matrix in f16, BF16, MXFP8, HC8, STQ or EXL3 for whole passes multiplies it in f16 where asked to;
+/// one with such routers or embeddings alone does not.
 #[test]
 fn f16_products_need_a_matrix_that_can_multiply_in_f16() {
     let holding = |name: &str, kind: NumberFormat, dims: &[u64]| {
@@ -552,8 +552,9 @@ fn f16_products_need_a_matrix_that_can_multiply_in_f16() {
         let bytes = vec![0; values / layout.block * layout.bytes];
         f16_products([&model(&[], &[spec(name, kind, dims, bytes)])].into_iter())
     };
-    let none =
-        Answer::Cannot("the model has no matrices in f16, BF16, MXFP8, HC8 or STQ but its routers");
+    let none = Answer::Cannot(
+        "the model has no matrices in f16, BF16, MXFP8, HC8, STQ or EXL3 but its routers",
+    );
     for kind in [
         NumberFormat::F16,
         NumberFormat::BF16,
@@ -572,12 +573,13 @@ fn f16_products_need_a_matrix_that_can_multiply_in_f16() {
         holding("blk.0.ffn_up_shexp.weight", NumberFormat::F32, &[64, 4]),
         none
     );
-    let in_stq = NumberFormat::STQ(Rate::new(42).unwrap());
-    assert_eq!(holding("ffn.0.weight", in_stq, &[256, 128]), Answer::Acts);
+    for coded in Code::families().map(NumberFormat::from) {
+        assert_eq!(holding("ffn.0.weight", coded, &[256, 128]), Answer::Acts);
+    }
 }
 
-/// A matrix in STQ, a dense one that an Ada card multiplies long passes with in f16, or an expert in MXFP8 or MXFP4 can
-/// multiply them in FP8; other experts, routers, embeddings and matrices for int8 tiles alone cannot.
+/// A matrix in STQ or EXL3, a dense one that an Ada card multiplies long passes with in f16, or an expert in MXFP8 or
+/// MXFP4 can multiply them in FP8; other experts, routers, embeddings and matrices for int8 tiles alone cannot.
 #[cfg(feature = "cuda")]
 #[test]
 fn fp8_products_need_a_matrix_that_multiplies_in_f16() {
@@ -603,8 +605,9 @@ fn fp8_products_need_a_matrix_that_multiplies_in_f16() {
     }
     assert!(!acts("blk.0.ffn_up_shexp.weight", NumberFormat::MXFP4));
     assert!(acts("blk.0.ffn_up_exps.weight", NumberFormat::MXFP4));
-    let in_stq = NumberFormat::STQ(Rate::new(42).unwrap());
-    assert!(acts("blk.0.ffn_up_exps.weight", in_stq));
+    for coded in Code::families().map(NumberFormat::from) {
+        assert!(acts("blk.0.ffn_up_exps.weight", coded));
+    }
 }
 
 /// The weights fit up to the last byte that the pass on the first card and the spare memory of the others

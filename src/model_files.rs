@@ -502,10 +502,10 @@ impl ModelFiles {
         self.tensors.names()
     }
 
-    /// Whether some of the tensors are in STQ.
+    /// Whether some of the tensors are in STQ or EXL3.
     pub(crate) fn in_stq(&self) -> bool {
         let mut kinds = self.tensors.0.values().map(|placed| placed.kind);
-        kinds.any(|kind| matches!(kind, NumberFormat::STQ(_)))
+        kinds.any(|kind| kind.code().is_some())
     }
 
     /// Every tensor, by name, in no particular order.

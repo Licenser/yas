@@ -1,6 +1,7 @@
 //! Decodes ggml's quantized blocks to f32: the plain reference that fast kernels are checked against.
 
 pub mod basalt;
+pub mod exl3;
 pub(crate) mod grids;
 mod halves;
 pub mod int8;
