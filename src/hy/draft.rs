@@ -369,6 +369,11 @@ impl<'a> Drafter<'a> {
         let mut plan = Plan::new(files);
         let placed = plan_weights(&mut plan, gpu, weights.matrices_mut(), Cut::Rows)?;
         placed.settle(&mut plan.read()?);
+        if let Some(gpu) = gpu {
+            for stage in &mut weights.stages {
+                stage.attention.ready_on(gpu)?;
+            }
+        }
         Ok(Self {
             settings,
             weights,
