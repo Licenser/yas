@@ -1108,11 +1108,14 @@ __device__ __forceinline__ void packed_ahead(const typename Levels::Block* w, co
         return 64 * (lane + (halvings == 0 ? 0 : static_cast<int>(__brev(n) >> (32 - halvings))) * lanes);
     };
     float kept[HALVINGS][1] = {}, sums[1] = {0.0f};
-    int n = 0, next = first(0);
+    // A lane past the row's last step has no words in any turn.
+    int next = first(0), n = next < cols ? 0 : each;
     struct {
         typename Levels::Words words;
     } coming;
-    Levels::load(blocks, next, coming.words);
+    if (n < each) {
+        Levels::load(blocks, next, coming.words);
+    }
 #pragma unroll 1
     while (n < each) {
         const int col = next;
