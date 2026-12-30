@@ -1,11 +1,11 @@
-//! Reads Aether's container: a table of named sections, among them the settings and a list of tensors as
-//! JSON, a list of the tensors that are floats, and the experts with a list of their formats.
+//! Reads the container of Aether and Basalt: a table of named sections, among them the settings and a list of tensors
+//! as JSON, a list of the tensors that are floats, and the experts with a list of their formats.
 
 mod deepseek41;
 mod mistral5;
 
 use super::gguf::{self, IDS};
-use super::{Header, Held, NumberFormat, Order, Parsed, Shape, Value};
+use super::{Header, Held, NumberFormat, Order, Parsed, RowScales, Shape, Value};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::Interleaved;
 use crate::quant::basalt::Part;
@@ -18,9 +18,15 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Once;
 
-/// The bytes a file starts with, and the version of the container that yas reads.
+/// The bytes a file of Aether's starts with, and the version of the container that yas reads.
 pub(super) const MAGIC: &[u8] = b"AETHERMF";
 const VERSION: u32 = 2;
+
+/// The bytes a file of Basalt's starts with, and the version that also tells which of a model's files it is and how
+/// many follow the first, in the bytes from `PART` on.
+pub(super) const BASALT: &[u8] = b"BASALTMF";
+const PARTED: u32 = 3;
+const PART: usize = 24;
 
 /// The bytes of the header, of each entry of the table after it, and of the name an entry starts with.
 const HEADER: usize = 64;
@@ -69,7 +75,7 @@ const BARE: &str = "# layer gu_type d_type offset blob_bytes";
 /// The section of the hyper-connections' copies in 8 bits: what it starts with, the version of its table that yas
 /// reads, the bytes of the table's header and of an entry, and those of an entry's name.
 const COPIES: &str = "hc8";
-const COPIES_MAGIC: &[u8] = b"AETHERH8";
+const COPIES_MAGIC: [&[u8]; 2] = [b"AETHERH8", b"BASALTH8"];
 const COPIES_VERSION: u32 = 1;
 const COPIES_HEADER: usize = 16;
 const COPY: usize = 160;
@@ -79,11 +85,13 @@ const COPY_NAME: usize = 128;
 const ENCODER: &str = "vision/mmproj";
 const DRAFTER: &str = "dspark/gguf";
 
-/// What is wrong with a file of Aether's.
+/// What is wrong with a file of Aether's or Basalt's.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AetherProblem {
-    #[error("the container is of version {0}, and yas reads {VERSION}")]
+    #[error("the container is of version {0}, which yas does not read")]
     Version(u32),
+    #[error("the model lies in several files, which yas does not read from this container")]
+    Parts,
     #[error("the file has {has} of its {of} bytes")]
     Short { has: u64, of: u64 },
     #[error("the file ends inside {0}")]
@@ -226,9 +234,11 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
             read.push(listed.section);
         }
     }
+    let listed = tensors.len();
     if let Some(head) = meta.head_i8 {
         let lies = (&*head.section, &*head.scale);
-        tensors.push(head.levels.parsed(HEAD.to_owned(), lies, &sections)?);
+        let levels = head.levels.parsed(HEAD.to_owned(), lies, &sections)?;
+        stand(&mut tensors, listed, levels);
         read.push(head.section);
     }
     if let Some(Connections {
@@ -238,10 +248,13 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     }) = meta.hc_fp8
     {
         for (name, connection) in connections {
-            tensors.push(connection.parsed(name, (&section, &scale), &sections)?);
+            let connection = connection.parsed(name, (&section, &scale), &sections)?;
+            stand(&mut tensors, listed, connection);
         }
         read.push(section);
     }
+    // Those that `dense` holds in BF16 too are the indexers', which Basalt decodes with those.
+    // TODO: multiply a prompt's tokens with the indexers' 8-bit rows, as Basalt does.
     if sections.find("dense.index").is_some() {
         floats(&sections, meta.dense_i8.as_ref(), &mut tensors)?;
         read.extend(meta.dense_i8.map(|dense| dense.section));
@@ -352,8 +365,13 @@ impl<'a> Sections<'a> {
         let cut = || AetherProblem::Truncated("its table of sections".to_owned());
         let header = file.get(..HEADER).ok_or_else(cut)?;
         let version = u32_at(header, 8);
-        if version != VERSION {
+        let parted = header.starts_with(BASALT) && version == PARTED;
+        if version != VERSION && !parted {
             return Err(AetherProblem::Version(version));
+        }
+        // TODO: read a model's other files, as Basalt's of DeepSeek-V4.1-Flash 1214 has.
+        if parted && header[PART..PART + 2] != [0, 0] {
+            return Err(AetherProblem::Parts);
         }
         let (has, of) = (file.len() as u64, u64_at(header, 16));
         if has < of {
@@ -494,12 +512,16 @@ impl Levels {
         let Some((bytes, scales)) = levels.zip(scales) else {
             return Err(AetherProblem::Truncated(format!("`{name}`")));
         };
+        let [own, padded] = [size_of::<f32>(); 2];
         Ok(Parsed {
             name,
             kind,
             shape: Shape::from(dims.to_vec()),
             bytes,
-            held: Held::Levels { scales },
+            held: Held::Levels {
+                scales,
+                row: RowScales { own, padded },
+            },
         })
     }
 }
@@ -612,6 +634,16 @@ impl Packed {
     }
 }
 
+/// Puts `tensor` among `tensors`, instead of the one of its name if the first `listed` have one: a file that holds a
+/// tensor in two forms runs in the one apart from its list, as in the engine it is made for.
+fn stand(tensors: &mut Vec<Parsed>, listed: usize, tensor: Parsed) {
+    let mut own = tensors[..listed].iter_mut();
+    match own.find(|own| own.name == tensor.name) {
+        Some(own) => *own = tensor,
+        None => tensors.push(tensor),
+    }
+}
+
 /// Adds to `tensors` the floats that lie apart from them, and of the matrices `dense` those that the index of the floats
 /// says lie elsewhere.
 fn floats(
@@ -636,13 +668,14 @@ fn floats(
         };
         let name = name.to_owned();
         let kind = match kind {
-            0 if tensors[..listed].iter().any(|tensor| tensor.name == name) => continue,
             0 => {
                 let found = dense.and_then(|dense| Some((dense, dense.tensors.get(&name)?)));
-                let Some((dense, levels)) = found else {
+                if let Some((dense, levels)) = found {
+                    let levels = levels.parsed(name, (&dense.section, &dense.scale), sections)?;
+                    stand(tensors, listed, levels);
+                } else if tensors[..listed].iter().all(|tensor| tensor.name != name) {
                     return Err(AetherProblem::Elsewhere(name));
-                };
-                tensors.push(levels.parsed(name, (&dense.section, &dense.scale), sections)?);
+                }
                 continue;
             }
             2 => NumberFormat::F32,
@@ -657,13 +690,14 @@ fn floats(
         if size(kind, &dims) != Some(bytes) {
             return Err(AetherProblem::Shape(name));
         }
-        tensors.push(tensor(name, kind, &dims, (&within, start))?);
+        let tensor = tensor(name, kind, &dims, (&within, start))?;
+        stand(tensors, listed, tensor);
     }
     Ok(())
 }
 
 /// The model's hyper-connections in 8 bits, whose section holds each one's rows of levels and then their f16 scales,
-/// one for each 32 levels, if it has a table that yas reads.
+/// one for each 32 levels and a row's padded to a multiple of 8, if it has a table that yas reads.
 fn copies(sections: &Sections) -> Result<Option<Vec<Parsed>>, AetherProblem> {
     let Some(within) = sections.find(COPIES) else {
         return Ok(None);
@@ -671,7 +705,8 @@ fn copies(sections: &Sections) -> Result<Option<Vec<Parsed>>, AetherProblem> {
     let section = &sections.file[within.clone()];
     let cut = || AetherProblem::Truncated(format!("the table of `{COPIES}`"));
     let header = section.get(..COPIES_HEADER).ok_or_else(cut)?;
-    if !header.starts_with(COPIES_MAGIC) || u32_at(header, 8) != COPIES_VERSION {
+    let known = COPIES_MAGIC.iter().any(|magic| header.starts_with(magic));
+    if !known || u32_at(header, 8) != COPIES_VERSION {
         return Ok(None);
     }
     let count = u32_at(header, 12) as usize;
@@ -688,9 +723,14 @@ fn copies(sections: &Sections) -> Result<Option<Vec<Parsed>>, AetherProblem> {
         }
         let [rows, cols, scales] = [0, 4, 8].map(|at| u64::from(u32_at(entry, COPY_NAME + at)));
         let (kind, dims) = (NumberFormat::Q8_0, [cols, rows]);
-        if size(kind, &dims).is_none() || scales * kind.layout().block as u64 != cols {
+        let own = cols / kind.layout().block as u64;
+        if size(kind, &dims).is_none() || scales != own.next_multiple_of(8) {
             return Err(AetherProblem::Shape(name));
         }
+        let of_row = |scales| size(NumberFormat::F16, &[scales]);
+        let Some((own, padded)) = of_row(own).zip(of_row(scales)) else {
+            return Err(AetherProblem::Shape(name));
+        };
         let start = usize::try_from(u64_at(entry, COPY_NAME + 16)).ok();
         let levels = start.and_then(|start| part(&within, start, size(NumberFormat::I8, &dims)?));
         let of_scales = levels.as_ref().and_then(|levels| {
@@ -705,7 +745,10 @@ fn copies(sections: &Sections) -> Result<Option<Vec<Parsed>>, AetherProblem> {
             kind,
             shape: Shape::from(dims.to_vec()),
             bytes,
-            held: Held::Levels { scales: of_scales },
+            held: Held::Levels {
+                scales: of_scales,
+                row: RowScales { own, padded },
+            },
         });
     }
     Ok(Some(copies))

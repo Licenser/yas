@@ -140,6 +140,15 @@ fn why(sections: &[(String, Vec<u8>)]) -> AetherProblem {
     parse(&file(sections)).err().unwrap()
 }
 
+/// The file of `sections` as Basalt writes it, in `version` of the container and as part `part` with `more` after it.
+fn basalts(sections: &[(String, Vec<u8>)], version: u8, [part, more]: [u8; 2]) -> Vec<u8> {
+    let mut file = file(sections);
+    file[..8].copy_from_slice(b"BASALTMF");
+    file[8] = version;
+    [file[24], file[25]] = [part, more];
+    file
+}
+
 /// Every tensor comes with its shape and bytes wherever the file holds it, an expert's under its layer and
 /// number, and the settings with the chat template that lies apart from them.
 #[test]
@@ -171,6 +180,53 @@ fn a_file_gives_its_settings_and_tensors() {
         settings.str("tokenizer.chat_template").unwrap(),
         "{{ messages }}"
     );
+}
+
+/// A file of Basalt's holds what one of Aether's does, in either version of the container; one in parts says so.
+#[test]
+fn a_file_of_basalts_is_read_as_aethers() {
+    let (sections, held) = model();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("made.basalt");
+    for version in [2, 3] {
+        fs::write(&path, basalts(&sections, version, [0, 0])).unwrap();
+        let model = ModelFiles::open(&path).unwrap();
+        assert_eq!(model.tensors().count(), held.len());
+        for tensor in &held {
+            let got = model.tensor(&tensor.name).unwrap();
+            assert!(got.mapped() == Some(&tensor.data), "{}", tensor.name);
+        }
+    }
+    let why = |version, parts| parse(&basalts(&sections, version, parts)).err();
+    assert_eq!(why(4, [0, 0]), Some(AetherProblem::Version(4)));
+    assert_eq!(why(3, [0, 1]), Some(AetherProblem::Parts));
+    assert_eq!(why(3, [1, 0]), Some(AetherProblem::Parts));
+}
+
+/// A tensor that a file holds in two forms is the one apart from its list of tensors: among the floats, or as the head
+/// in rows of 8-bit levels.
+#[test]
+fn a_tensor_in_two_forms_is_the_one_apart_from_the_list() {
+    let (mut sections, held) = model();
+    let line = "\ntoken_embd.weight 0 4 0 512 0 512 256 1 0 0 1 0 0 0 0 0 0 0\n";
+    let of_floats = file(&edited(&sections, "dense.index", "\n", line));
+    let (_, meta) = (sections.iter_mut().find(|(name, _)| name == "meta")).unwrap();
+    let mut told: Json = serde_json::from_slice(meta).unwrap();
+    told["head_i8"] =
+        json!({"section": "head", "in": WIDTH, "out": 1, "scales_offset": WIDTH, "scale": "fp32"});
+    *meta = told.to_string().into_bytes();
+    let row = usize::try_from(WIDTH).unwrap() + size_of::<f32>();
+    sections.push(("head".to_owned(), vec![1; row]));
+    for (file, name, kind) in [
+        (of_floats, "token_embd.weight", NumberFormat::BF16),
+        (file(&sections), "output.weight", NumberFormat::Q8_F32),
+    ] {
+        let read = parse(&file).unwrap().tensors;
+        assert_eq!(read.len(), held.len());
+        let mut found = read.iter().filter(|tensor| tensor.name == name);
+        assert_eq!(found.next().unwrap().kind, kind);
+        assert!(found.next().is_none());
+    }
 }
 
 /// A file is given the template of the chat format that it names, or of its model where it names none, unless it holds
@@ -233,15 +289,11 @@ fn headed(head: &Json, levels: &[u8], apart: usize, scales: &[f32]) -> Vec<u8> {
     file(&edited(&sections, "dense.index", "\n", line))
 }
 
-/// A section of 8-bit copies in a table of `version`: each a name, its rows and columns, the f16 a row and its bytes.
-fn copied(version: u32, copies: &[(&str, [u32; 3], &[u8])]) -> Vec<u8> {
+/// A section of 8-bit copies in a table of `version` that starts with `magic`: each a name, its rows and columns, the
+/// f16 a row and its bytes.
+fn copied(magic: &[u8], version: u32, copies: &[(&str, [u32; 3], &[u8])]) -> Vec<u8> {
     let count = u32::try_from(copies.len()).unwrap();
-    let mut table = [
-        &b"AETHERH8"[..],
-        &version.to_le_bytes(),
-        &count.to_le_bytes(),
-    ]
-    .concat();
+    let mut table = [magic, &version.to_le_bytes(), &count.to_le_bytes()].concat();
     let mut data = Vec::new();
     for (name, [rows, cols, scales], bytes) in copies {
         let start = (16 + 160 * copies.len() + data.len()) as u64;
@@ -253,6 +305,38 @@ fn copied(version: u32, copies: &[(&str, [u32; 3], &[u8])]) -> Vec<u8> {
         data.extend(*bytes);
     }
     [table, data].concat()
+}
+
+/// A row's scales in a copy may be padded to a multiple of 8, and each level has the scale of its 32 still.
+#[test]
+fn the_padding_of_a_copys_scales_is_passed_over() {
+    const NAME: &str = "blk.0.hc_attn_up.weight";
+    let (rows, cols) = (3, 320);
+    let mut rng = StdRng::seed_from_u64(46);
+    let levels: Vec<u8> = (0..rows * cols).map(|_| rng.random()).collect();
+    let scales: Vec<[f16; 10]> = (0..rows)
+        .map(|_| [(); 10].map(|()| f16::from_f32(rng.random_range(0.001..0.1))))
+        .collect();
+    let padded = |row: &[f16; 10]| [&row[..], &[f16::NAN; 6]].concat();
+    let held = scales.iter().flat_map(padded).flat_map(f16::to_le_bytes);
+    let bytes: Vec<u8> = levels.iter().copied().chain(held).collect();
+    let (sections, _) = model();
+    let line = format!("\n{NAME} 0 4 0 1920 0 1920 320 3 0 0 1 0 0 0 0 0 0 0\n");
+    let mut sections = edited(&sections, "dense.index", "\n", &line);
+    let copy = copied(b"BASALTH8", 1, &[(NAME, [3, 320, 16], &bytes)]);
+    sections.push(("hc8".to_owned(), copy));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("padded.basalt");
+    fs::write(&path, basalts(&sections, 2, [0, 0])).unwrap();
+    let mut model = ModelFiles::open(&path).unwrap();
+    assert_eq!(model.take_rounded(), 1);
+    let got = model.tensor(NAME).unwrap();
+    let mut values = vec![0.0; rows * cols];
+    dequantize(got.kind, &got.bytes(), &mut values).unwrap();
+    for (at, (value, level)) in values.iter().zip(&levels).enumerate() {
+        let scale = scales[at / cols][at % cols / 32].to_f32();
+        assert_eq!(*value, f32::from(level.cast_signed()) * scale);
+    }
 }
 
 /// The copies in 8 bits stand for the model's own tensors once asked for, each level times the scale of its 32,
@@ -279,7 +363,10 @@ fn copies_in_8_bits_stand_for_their_tensors_when_asked() {
     ];
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copied.aether");
-    fs::write(&path, holding(copied(1, &both))).unwrap();
+    let [aethers, basalts] = [b"AETHERH8", b"BASALTH8"];
+    let of_basalts = parse(&holding(copied(basalts, 1, &both))).unwrap();
+    assert_eq!(of_basalts.rounded.len(), 1);
+    fs::write(&path, holding(copied(aethers, 1, &both))).unwrap();
     let mut model = ModelFiles::open(&path).unwrap();
     assert!(model.holds_rounded());
     assert_eq!(model.tensor(NAME).unwrap().kind, NumberFormat::BF16);
@@ -298,13 +385,13 @@ fn copies_in_8_bits_stand_for_their_tensors_when_asked() {
         );
     }
     let read = |section| parse(&holding(section));
-    assert!(read(copied(2, &both)).unwrap().rounded.is_empty());
+    assert!(read(copied(aethers, 2, &both)).unwrap().rounded.is_empty());
     let padded = [(NAME, [3, 256, 16], &bytes[..])];
     assert_eq!(
-        read(copied(1, &padded)).err(),
+        read(copied(aethers, 1, &padded)).err(),
         Some(AetherProblem::Shape(NAME.to_owned()))
     );
-    let whole = copied(1, &both[..1]);
+    let whole = copied(aethers, 1, &both[..1]);
     for len in [17, whole.len() - 1] {
         let cut = read(whole[..len].to_vec()).err();
         assert!(

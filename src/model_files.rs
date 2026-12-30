@@ -20,7 +20,7 @@ pub use aether::AetherProblem;
 pub use bits::BitsPerWeight;
 pub use format::{Layout, NumberFormat, Order};
 pub use gguf::GgufProblem;
-use listing::{From as Origin, Placed, Recipe, Span};
+use listing::{From as Origin, Placed, Recipe, RowScales, Span};
 pub use listing::{Listing, MakeError, Source, TensorRef, Unmade};
 pub use metadata::{Metadata, MetadataError, Value};
 pub use names::NamesError;
@@ -768,7 +768,7 @@ struct Container {
 }
 
 /// The containers yas reads.
-const CONTAINERS: [Container; 3] = [
+const CONTAINERS: [Container; 4] = [
     Container {
         name: "GGUF",
         magic: b"GGUF",
@@ -782,6 +782,11 @@ const CONTAINERS: [Container; 3] = [
     Container {
         name: "Aether",
         magic: aether::MAGIC,
+        read: |_, file| Ok(aether::parse(file)?),
+    },
+    Container {
+        name: "Basalt",
+        magic: aether::BASALT,
         read: |_, file| Ok(aether::parse(file)?),
     },
 ];
@@ -852,7 +857,10 @@ enum Held {
     /// Its blocks.
     Blocks(Order),
     /// The 8-bit levels of its rows alone, of which each of `scales` counts for as many in turn.
-    Levels { scales: Range<usize> },
+    Levels {
+        scales: Range<usize>,
+        row: RowScales,
+    },
     /// The FP8 codes of its rows, which are read in BF16, each row under one of `scales`.
     Fp8 { scales: Range<usize> },
     /// The words of its blocks, those of many rows in turn.
@@ -867,10 +875,11 @@ impl Parsed {
         let bytes = span(self.bytes);
         let from = match self.held {
             Held::Blocks(order) => Origin::file(bytes, order),
-            Held::Levels { scales } => Origin::Made(Recipe::Scaled {
+            Held::Levels { scales, row } => Origin::Made(Recipe::Scaled {
                 kind,
                 levels: bytes,
                 scales: span(scales),
+                row,
             }),
             Held::Fp8 { scales } => Origin::Made(Recipe::Fp8 {
                 codes: bytes,

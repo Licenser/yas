@@ -51,6 +51,7 @@ pub(super) enum Recipe {
         kind: NumberFormat,
         levels: Span,
         scales: Span,
+        row: RowScales,
     },
     /// The BF16 values of rows of FP8 `codes`, each row under one of the BF16 `scales`.
     Fp8 { codes: Span, scales: Span },
@@ -68,6 +69,13 @@ pub(super) enum Recipe {
         held: Span,
         rows: Vec<Range<usize>>,
     },
+}
+
+/// The bytes of a row's scales, and those with the padding after them.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowScales {
+    pub(super) own: usize,
+    pub(super) padded: usize,
 }
 
 impl fmt::Debug for Recipe {
@@ -183,7 +191,8 @@ impl Unmade<'_> {
                 kind,
                 levels,
                 scales,
-            } => scaled(*kind, at(levels), at(scales)),
+                row,
+            } => scaled(*kind, at(levels), at(scales), *row),
             Recipe::Fp8 { codes, scales } => halved(at(codes), at(scales)),
             Recipe::Regrouped {
                 held,
@@ -197,12 +206,15 @@ impl Unmade<'_> {
 }
 
 /// The blocks of `kind`, each a scale and then 8-bit levels, of `levels`, as many of them in turn under each of
-/// `scales`.
-fn scaled(kind: NumberFormat, levels: &[u8], scales: &[u8]) -> Vec<u8> {
+/// `scales`, which lie as `row` tells.
+fn scaled(kind: NumberFormat, levels: &[u8], scales: &[u8], row: RowScales) -> Vec<u8> {
     let layout = kind.layout();
-    let scales = scales.chunks_exact(layout.bytes - layout.block);
+    let scale = layout.bytes - layout.block;
+    let rows = scales.chunks_exact(row.padded);
+    let run = levels.len() / (rows.len() * row.own / scale);
+    let scales = rows.flat_map(|scales| scales[..row.own].chunks_exact(scale));
     let mut blocks = Vec::with_capacity(levels.len() / layout.block * layout.bytes);
-    for (run, scale) in levels.chunks_exact(levels.len() / scales.len()).zip(scales) {
+    for (run, scale) in levels.chunks_exact(run).zip(scales) {
         for levels in run.chunks_exact(layout.block) {
             blocks.extend_from_slice(scale);
             blocks.extend_from_slice(levels);

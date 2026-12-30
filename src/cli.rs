@@ -142,8 +142,8 @@ pub struct Serving {
     #[command(flatten)]
     settings: Settings,
 
-    /// The name of an installed model, or a model's file in GGUF or Strata's container, its first part
-    /// when it is split; the server answers with a model only when one is given.
+    /// The name of an installed model, or a model's file in GGUF or a container of Strata, Aether or Basalt, its
+    /// first part when it is split; the server answers with a model only when one is given.
     #[arg(env = "YAS_MODEL")]
     model: Option<PathBuf>,
 
@@ -205,7 +205,7 @@ pub enum Manage {
     /// name `yas run --lora` adds it to a model of its family.
     Add {
         name: ModelName,
-        /// The model's file, in GGUF or Strata's container, its first part when it is split.
+        /// The model's file, in GGUF or a container of Strata, Aether or Basalt, its first part when it is split.
         #[arg(long, required_unless_present = "lora_family")]
         model: Option<PathBuf>,
         #[command(flatten)]
@@ -402,8 +402,8 @@ pub(crate) enum Scissors {
     /// where yas times that sooner, and on a Blackwell card those in MXFP8 and MXFP4. The products change by about 4% of
     /// their usual size on an Ada card, 3% where the file holds FP8 (MXFP8), against 0.03% in f16.
     Fp8,
-    /// Runs the hyper-connections of an Aether file in the copies rounded to 8 bits that it holds, instead of its own
-    /// BF16.
+    /// Runs the hyper-connections of an Aether or Basalt file in the copies rounded to 8 bits that it holds, instead of
+    /// its own.
     Connections,
 }
 
