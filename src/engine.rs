@@ -248,6 +248,12 @@ impl Engine {
         stats
     }
 
+    /// Has the experts' totals in the stats told as of the last answer, once the engine has had a moment to look.
+    pub fn look_at_experts(&self) {
+        self.board.look_at_experts();
+        self.looked();
+    }
+
     /// Where the engine's experts are and how hot, hottest first by `heat`, as of the last answer
     /// once it has had a moment to look.
     #[must_use]

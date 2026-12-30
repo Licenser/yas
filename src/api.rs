@@ -399,9 +399,11 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
     }
 }
 
-/// What the engine has counted and measured of its answers.
+/// What the engine has counted and measured of its answers. Asking looks at the experts, whose totals are in it.
 async fn stats(State(api): State<Arc<Api>>) -> Result<Json<Stats>, ApiError> {
-    Ok(Json(api.engine()?.stats()))
+    let engine = api.engine()?;
+    engine.look_at_experts();
+    Ok(Json(engine.stats()))
 }
 
 /// How far the model's load has come.

@@ -865,6 +865,11 @@ impl Board {
         }
     }
 
+    /// Has the experts told again once an answer has changed them, as somebody looks at their totals.
+    pub fn look_at_experts(&self) {
+        self.state().placement.look();
+    }
+
     /// What the board holds now; somebody looks at all of it but the experts from now on.
     #[must_use]
     pub fn stats(&self) -> Stats {
@@ -874,15 +879,10 @@ impl Board {
         let gpus = state.gpus.look().clone();
         let lanes = state.lanes.look().clone();
         let plan = state.plan.look().clone();
-        // Read without looking: a stats request must not count as a look at the experts.
-        let placement = state
-            .placement
-            .last
-            .as_ref()
-            .map(|placement| placement.spread());
+        let placement = state.placement.last.clone();
         let (answers, tokens) = (state.answers, state.tokens);
         let ended = answers.finished.0 + answers.cut.0;
-        Stats {
+        let held = Stats {
             uptime: Seconds(self.started.elapsed().as_secs()),
             answers: Answers {
                 in_flight: AnswerCount(answers.asked.0.saturating_sub(ended)),
@@ -905,7 +905,13 @@ impl Board {
             lanes,
             plan,
             told: state.told,
-            placement,
+            placement: None,
+        };
+        drop(state);
+        // Counted with the state let go of, as the experts are sorted.
+        Stats {
+            placement: placement.map(|placement| placement.spread()),
+            ..held
         }
     }
 }

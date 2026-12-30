@@ -19,9 +19,9 @@ use crate::prompt::pictures::tests::sight;
 use crate::prompt::{Prompt, Prompter};
 use crate::sampler::Recommended;
 use crate::server::runtime;
-use crate::stats::Stretch;
 use crate::stats::fixture::placement;
 use crate::stats::scale::NAMES;
+use crate::stats::{Measured, Stretch, Wanted};
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
 use crate::tools::fixture::CALLS;
@@ -965,6 +965,33 @@ async fn stats_count_the_jobs_the_queue_took_and_turned_away() {
     assert_eq!(status, StatusCode::OK);
     let counted = json!({"asked": 1, "finished": 0, "cut": 0, "turned_away": 1, "in_flight": 1});
     assert_eq!(json_of(&body)["answers"], counted);
+}
+
+/// Asking for the stats has the experts told again after an answer, as their totals are among them.
+#[tokio::test]
+async fn asking_for_the_stats_looks_at_the_experts() {
+    let (engine, _jobs) = handle(1000, 1);
+    let board = Arc::clone(engine.board());
+    board.gpus(Vec::new());
+    board.placement(placement());
+    board.lanes(Lanes::default());
+    board.plan(None);
+    board.record(Measured {
+        prompt: TokenCount(1),
+        kept: TokenCount(0),
+        read: None,
+        decode: None,
+        finish: None,
+        drafted: TokenCount(0),
+        drafts_kept: TokenCount(0),
+        sampling: None,
+        drafting: None,
+    });
+    assert_eq!(board.wanted(), None);
+    let (status, _) = call(app(loaded(engine)), stats()).await;
+    assert_eq!(status, StatusCode::OK);
+    board.gpus(Vec::new());
+    assert_eq!(board.wanted(), Some(Wanted::Experts));
 }
 
 #[tokio::test]
