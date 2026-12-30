@@ -60,6 +60,25 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     }
 }
 
+/// Each value of a group's key: its tokens' values of `keys`, each token `head_dim` of them,
+/// weighed by a softmax of their `scores`.
+#[must_use]
+pub fn pool(keys: &[f32], scores: &[f32], head_dim: usize) -> Vec<f32> {
+    let slots = keys.len() / head_dim;
+    (0..head_dim)
+        .map(|d| {
+            let scores = || (0..slots).map(|s| scores[s * head_dim + d]);
+            let max = scores().fold(f32::NEG_INFINITY, f32::max);
+            let total: f32 = scores().map(|s| (s - max).exp()).sum();
+            let weights = scores().map(|s| (s - max).exp() / total);
+            (0..slots)
+                .zip(weights)
+                .map(|(s, w)| keys[s * head_dim + d] * w)
+                .sum()
+        })
+        .collect()
+}
+
 /// The sum of what `of` makes of each of `values`.
 fn sum(values: &[f32], of: impl Fn(f32) -> f32) -> f32 {
     let mut lanes = [0.0_f32; LANES];

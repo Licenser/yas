@@ -1,4 +1,4 @@
-use super::{HyperConnection, Mix, RUN, Step, collapse, expand_and_collapse};
+use super::{HyperConnection, Mix, Step, collapse, expand_and_collapse};
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::{COEFFICIENTS, Kernels};
@@ -7,6 +7,7 @@ use crate::gpu::{Each, Gpu, Slice, architecture};
 use crate::matrix::{Matrix, Resident};
 use crate::model_files::NumberFormat;
 use crate::ops::rms_norm;
+use crate::stream_parts::RUN;
 use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
 use proptest::prelude::*;

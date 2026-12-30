@@ -8,6 +8,7 @@ mod tests;
 
 pub use ngram::{Match, Ngrams};
 
+use crate::attention::or_null;
 use crate::backend::{ManyRoutes, Rows};
 use crate::experts::activation::Activation;
 use crate::gpu::{
@@ -709,6 +710,50 @@ impl<'g> RowKernels<'g> {
             Ok(())
         })?;
         Ok(rows)
+    }
+
+    /// Each group of `ratio` rows of `keys`, `width` floats a row, pooled into one row, value by
+    /// value, weighed by a softmax of the group's `scores` for that value, to which `places` adds a row for each place in
+    /// a group.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `keys` and `scores` differ in length or are not whole groups, or `places` is not one.
+    pub fn pool_groups(
+        &self,
+        keys: &View<f32>,
+        scores: &View<f32>,
+        places: Option<&Slice<f32>>,
+        width: usize,
+        ratio: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let whole = places.is_none_or(|places| places.len() == width * ratio);
+        assert!(whole, "a row a place");
+        let groups = keys.len() / (width * ratio);
+        assert!(
+            keys.len() == groups * width * ratio && scores.len() == keys.len(),
+            "whole groups"
+        );
+        // SAFETY: pool_groups writes each value, a thread each.
+        let mut out = unsafe { self.gpu.unwritten(groups * width) }?;
+        let sizes = [width, groups, ratio].map(int);
+        let mut launch = self.gpu.launcher(&self.functions.pool_groups);
+        launch.arg(keys).arg(scores);
+        or_null(&mut launch, places);
+        launch.arg(&mut out);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        self.gpu.timed(c"pool_groups", 0, || {
+            // SAFETY: a thread reads a value of each row of its group and writes it pooled.
+            unsafe { launch.launch(spread(groups * width)) }?;
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// A next-token layer's input rows: each token's row of `embedded` normed by `norms[0]` beside each

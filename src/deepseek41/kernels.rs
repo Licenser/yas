@@ -16,12 +16,10 @@ use crate::products::Written;
 use crate::quant::WeightType;
 use crate::rows::{Norm, RowKernels, THREADS, int, spread};
 use crate::sequence::window_slots;
+pub(crate) use crate::stream_parts::COPIES;
 use crate::tokens::{Position, TokenCount};
 use crate::weights::Weights;
 use std::ops::Range;
-
-/// The copies of a token's residual stream the kernels are written for.
-pub const COPIES: usize = 4;
 
 /// The coefficients of a token's hyper-connection: pre, post, then comb by source and target.
 pub const COEFFICIENTS: usize = (2 + COPIES) * COPIES;
@@ -707,44 +705,6 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch(spread(n)) }?;
             Ok(())
         })
-    }
-
-    /// Each group of `ratio` rows of `keys`, `width` floats a row, pooled into one row, value by
-    /// value, weighed by a softmax of the group's `scores` for that value.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
-    ///
-    /// # Panics
-    ///
-    /// When `keys` and `scores` differ in length or are not whole groups.
-    pub fn pool_groups(
-        &self,
-        keys: &View<f32>,
-        scores: &View<f32>,
-        width: usize,
-        ratio: usize,
-    ) -> Result<Buffer<f32>, GpuError> {
-        let groups = keys.len() / (width * ratio);
-        assert!(
-            keys.len() == groups * width * ratio && scores.len() == keys.len(),
-            "whole groups"
-        );
-        // SAFETY: pool_groups writes each value, a thread each.
-        let mut out = unsafe { self.gpu.unwritten(groups * width) }?;
-        let sizes = [width, groups, ratio].map(int);
-        let mut launch = self.gpu.launcher(&self.functions.pool_groups);
-        launch.arg(keys).arg(scores).arg(&mut out);
-        for size in &sizes {
-            launch.arg(size);
-        }
-        self.gpu.timed(c"pool_groups", 0, || {
-            // SAFETY: a thread reads a value of each row of its group and writes it pooled.
-            unsafe { launch.launch(spread(groups * width)) }?;
-            Ok(())
-        })?;
-        Ok(out)
     }
 
     /// The `k` index keys with the highest `scores` that each token sees, in key order, into its

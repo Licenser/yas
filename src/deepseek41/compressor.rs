@@ -9,7 +9,7 @@ use crate::deepseek41::kernels::{Kernels, Turn};
 use crate::deepseek41::rope::{GpuTables, Rope};
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{Buffer, GpuError, Tokens};
-use crate::ops::rms_norm;
+use crate::ops::{pool, rms_norm};
 use crate::products;
 use crate::rows::Norm;
 use crate::sequence::{Part, Walk};
@@ -165,7 +165,7 @@ impl<'a> Compressor<'a> {
             let whole = keys.whole();
             let latents = (!whole.is_empty()).then(|| {
                 let (keys, scores) = (keys.rows(whole.clone()), scores.rows(whole));
-                kernels.pool_groups(&keys, &scores, width, ratio)
+                kernels.rows.pool_groups(&keys, &scores, None, width, ratio)
             });
             let latents = latents.transpose()?;
             keys.keep(gpu)?;
@@ -250,22 +250,4 @@ impl<'a> Compressor<'a> {
         self.rope.at(first).apply(&mut key[tail..]);
         Compressed { latent, key }
     }
-}
-
-/// Each value of a group's key: its tokens' values of `keys`, each token `head_dim` of them,
-/// weighed by a softmax of their `scores`.
-fn pool(keys: &[f32], scores: &[f32], head_dim: usize) -> Vec<f32> {
-    let slots = keys.len() / head_dim;
-    (0..head_dim)
-        .map(|d| {
-            let scores = || (0..slots).map(|s| scores[s * head_dim + d]);
-            let max = scores().fold(f32::NEG_INFINITY, f32::max);
-            let total: f32 = scores().map(|s| (s - max).exp()).sum();
-            let weights = scores().map(|s| (s - max).exp() / total);
-            (0..slots)
-                .zip(weights)
-                .map(|(s, w)| keys[s * head_dim + d] * w)
-                .sum()
-        })
-        .collect()
 }

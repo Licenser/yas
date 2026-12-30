@@ -69,6 +69,7 @@ pub mod settings;
 pub mod shared;
 pub mod stats;
 pub mod stop;
+mod stream_parts;
 pub mod tensors;
 pub mod threads;
 mod timings;

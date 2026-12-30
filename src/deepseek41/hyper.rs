@@ -14,6 +14,7 @@ use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 use crate::ops::sigmoid;
 use crate::rows::THREADS;
+use crate::stream_parts;
 use crate::weights::Weights;
 use std::ptr;
 
@@ -306,17 +307,9 @@ pub fn expand_and_collapse(
         eps,
     };
     step.check(output, streams);
-    let (collapsed, parts) = step.parts(output, streams, None, run(step.tokens(), false))?;
+    let (collapsed, parts) = step.parts(output, streams, None, 1)?;
     Ok(step.finish(&parts, collapsed, false)?.into_floats())
 }
-
-/// Columns of a token's streams a block of `hyper_post_parts` takes, one a thread of its
-/// `PART_WARPS` warps.
-// TODO: time fewer for one token, for more blocks: at most 0.02 ms a token less on an A40.
-const PART_COLUMNS: usize = 128;
-
-/// Most tokens a block of `hyper_post_parts` takes, the kernels' `PART_RUN`.
-const RUN: usize = 96;
 
 /// The sums a part of a token's columns gives besides the projection, as the kernels'
 /// `PART_SQUARES`.
@@ -368,7 +361,7 @@ impl Step<'_> {
     ) -> Result<(TokenFloats, Buffer<f32>, T), GpuError> {
         self.check(output, streams);
         let (project, constants) = next.on_gpu(self.kernels);
-        let run = run(self.tokens(), true);
+        let run = stream_parts::run(self.tokens());
         let (collapsed, parts) = self.parts(output, streams, Some(project), run)?;
         let mix = || self.mix(&parts, next, constants);
         let (mixes, (collapsed, made)) = self.kernels.gpu.beside(mix, || {
@@ -414,10 +407,9 @@ impl Step<'_> {
         projected: Option<&GpuMatrix>,
         run: usize,
     ) -> Result<(Buffer<f32>, Parts), GpuError> {
-        assert!((1..=RUN).contains(&run), "a block takes 1 to {RUN} tokens");
         let gpu = self.kernels.gpu;
         let (dim, tokens) = (self.weight.len(), self.tokens());
-        let count = dim.div_ceil(PART_COLUMNS);
+        let count = stream_parts::count(dim);
         let stride = PART_SQUARES + projected.map_or(0, |_| COEFFICIENTS);
         // SAFETY: hyper_post_parts writes each token's collapse and each part's sums.
         let (mut collapsed, mut sums) = unsafe {
@@ -426,7 +418,7 @@ impl Step<'_> {
                 gpu.unwritten(tokens * count * stride)?,
             )
         };
-        let [n, count, stride, all, run] = [dim, count, stride, tokens, run].map(int);
+        let [n, count, stride, all, each] = [dim, count, stride, tokens, run].map(int);
         let null = 0_u64;
         let mut launch = gpu.launcher(&self.kernels.functions.hyper_post_parts);
         match output {
@@ -444,20 +436,8 @@ impl Step<'_> {
             .arg(&mut sums)
             .arg(&n)
             .arg(&all)
-            .arg(&run);
-        let config = LaunchConfig {
-            grid_dim: (
-                count.cast_unsigned(),
-                all.cast_unsigned().div_ceil(run.cast_unsigned()),
-                1,
-            ),
-            block_dim: (
-                u32::try_from(PART_COLUMNS).expect("a block fits in u32"),
-                1,
-                1,
-            ),
-            shared_mem_bytes: 0,
-        };
+            .arg(&each);
+        let config = stream_parts::blocks(dim, tokens, run);
         gpu.timed(c"hyper_post_parts", 0, || {
             // SAFETY: a block reads its tokens' outputs, when given, their coefficients and, when
             // given, its columns of the projection's rows; reads and writes its columns of the
@@ -552,17 +532,6 @@ impl Step<'_> {
             Ok(())
         })?;
         Ok(mixes)
-    }
-}
-
-/// Tokens a block of `hyper_post_parts` takes in a step of `tokens`: with a projection a quarter
-/// of them, from 4 up to [`RUN`], so that few tokens spread over the GPU and many read the
-/// projection's columns once for many; without, one.
-fn run(tokens: usize, projected: bool) -> usize {
-    if projected {
-        (tokens / 4).clamp(4, RUN)
-    } else {
-        1
     }
 }
 

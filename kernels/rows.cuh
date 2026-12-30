@@ -936,6 +936,35 @@ extern "C" __global__ void __launch_bounds__(256) likeliest_shares(const float* 
     }
 }
 
+// Pools each group of `ratio` rows of `keys`, `width` floats a row, into a row of `out`, value by value:
+// weighed by a softmax of the group's `scores` for that value, to which `places`, where given, adds a row for each place in
+// a group, as the host pools. A thread a value.
+extern "C" __global__ void pool_groups(const float* keys, const float* scores, const float* places, float* out,
+                                       int width, int groups, int ratio) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(groups) * width) {
+        return;
+    }
+    const size_t at = i / width * ratio * width + i % width;
+    const auto score = [&](int s) {
+        const float own = scores[at + static_cast<size_t>(s) * width];
+        return places != nullptr ? own + places[static_cast<size_t>(s) * width + i % width] : own;
+    };
+    float most = -INFINITY;
+    for (int s = 0; s < ratio; ++s) {
+        most = fmaxf(most, score(s));
+    }
+    float total = 0.0f;
+    for (int s = 0; s < ratio; ++s) {
+        total += expf(score(s) - most);
+    }
+    float pooled = 0.0f;
+    for (int s = 0; s < ratio; ++s) {
+        pooled += keys[at + static_cast<size_t>(s) * width] * (expf(score(s) - most) / total);
+    }
+    out[i] = pooled;
+}
+
 // Block (stream, token): the gate of an n-gram embedding on one of a token's `copies` streams, `dim` values each, from
 // how far the stream's key, rows of `key_stride` floats a token, matches it, both scaled to a root mean square of one.
 // Where `key_weight` is null, `weight` weighs each product and `scale` the sum; else the two norm the stream and its key

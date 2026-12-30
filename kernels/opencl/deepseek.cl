@@ -5,9 +5,8 @@
 #include "halves.h"
 #include "parts.h"
 #include "select.h"
+#include "stream_parts.h"
 
-// The copies of a token's residual stream.
-#define COPIES 4
 // A token's coefficients: COPIES pre, COPIES post, then comb by source copy and target copy.
 #define COEFFICIENTS ((2 + COPIES) * COPIES)
 
@@ -25,33 +24,6 @@ typedef struct {
 // The sums a part of a token's columns gives with a projection.
 #define PART_SUMS (PART_SQUARES + COEFFICIENTS)
 
-// Most tokens a block of `hyper_post_parts` takes, and the warps of its blocks.
-#define PART_RUN 96
-#define PART_WARPS 4
-
-// Lanes `half` apart give each other the half of their first 2 `half` values that the other keeps, and add what
-// they get to the half they keep.
-inline void swap_halves(float* v, int lane, int half_) {
-    const bool upper = (lane & half_) != 0;
-    for (int k = 0; k < half_; ++k) {
-        const float send = upper ? v[k] : v[k + half_];
-        const float keep = upper ? v[k + half_] : v[k];
-        v[k] = keep + shfl_xor_f(send, half_);
-    }
-}
-
-// The sum over the warp of value `lane` of each lane's 32, in lane `lane`: each step adds the partial sums
-// `warp_sum` adds at that step, so every sum has its bits.
-inline float warp_sums(float* v) {
-    const int lane = LANE;
-    swap_halves(v, lane, 16);
-    swap_halves(v, lane, 8);
-    swap_halves(v, lane, 4);
-    swap_halves(v, lane, 2);
-    swap_halves(v, lane, 1);
-    return v[0];
-}
-
 // For the `run` tokens from token blockIdx.y * run on, up to `tokens`, a column a thread from column blockIdx.x *
 // blockDim.x on: adds its sublayer output `f` to its streams `x` as its coefficients `c` give, unless `f` is null;
 // writes the streams' collapse by `c`'s pre into `out`, not yet normalized; and writes the part's sums into
@@ -64,8 +36,8 @@ KERNEL void hyper_post_parts(__global const float* restrict f, __global float* r
                              int run) {
     // A token's sums by warp, in one of two halves, so that the warps write a token's sums while others still
     // read the token's before.
-    __local float partial[2][PART_WARPS][32];
-    __local float ks[PART_RUN][COEFFICIENTS];
+    __local float partial[2][STREAM_WARPS][32];
+    __local float ks[STREAM_RUN][COEFFICIENTS];
     const int begin = blockIdx_y * run, end = min(tokens, begin + run);
     for (int i = threadIdx_x; i < (end - begin) * COEFFICIENTS; i += blockDim_x) {
         ks[i / COEFFICIENTS][i % COEFFICIENTS] = c[(size_t)begin * COEFFICIENTS + i];
@@ -152,43 +124,16 @@ KERNEL void hyper_post_parts(__global const float* restrict f, __global float* r
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         // Each warp adds up its share of the sums over the warps.
-        const int each = (sums + PART_WARPS - 1) / PART_WARPS, i = warp * each + lane;
+        const int each = (sums + STREAM_WARPS - 1) / STREAM_WARPS, i = warp * each + lane;
         if (lane < each && i < sums) {
             float total = 0.0f;
-            for (int from = 0; from < PART_WARPS; ++from) {
+            for (int from = 0; from < STREAM_WARPS; ++from) {
                 total += partial[side][from][i];
             }
             parts[((size_t)token * gridDim_x + blockIdx_x) * sums + i] = total;
         }
     }
 #undef FETCH
-}
-
-// Parts a thread of `hyper_finish` and `hyper_mix` loads at once.
-#define PARTS_AHEAD 8
-
-// Sum `i` of the `count` parts of `stride` sums each, in eight neighbouring lanes, each adding every eighth part;
-// the threads past the first `wanted` sums add nothing.
-inline float parts_sum(__global const float* parts, int count, int stride, int wanted) {
-    const int i = threadIdx_x / 8, eighth = threadIdx_x % 8;
-    float total = 0.0f;
-    if (i < wanted) {
-        // Several parts load at once, then add up in order.
-        for (int first = eighth; first < count; first += 8 * PARTS_AHEAD) {
-            float ahead[PARTS_AHEAD];
-            for (int j = 0; j < PARTS_AHEAD; ++j) {
-                const int p = first + 8 * j;
-                ahead[j] = p < count ? parts[p * stride + i] : 0.0f;
-            }
-            for (int j = 0; j < PARTS_AHEAD; ++j) {
-                total += ahead[j];
-            }
-        }
-    }
-    total += shfl_xor_f(total, 1);
-    total += shfl_xor_f(total, 2);
-    total += shfl_xor_f(total, 4);
-    return total;
 }
 
 // For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: normalizes its collapse in `out`
@@ -640,31 +585,6 @@ KERNEL void write_fours(__global uchar* out, __global const float* x, ulong n, i
         row[width / 2 + d / 16] =
             (uchar)(scale < 1.0f / 64.0f ? (uint)(512.0f * scale) : (as_uint(scale) >> 20) - (120 << 3));
     }
-}
-
-// Pools each group of `ratio` rows of `keys`, `width` floats a row, into a row of `out`, value by value: weighed
-// by a softmax of the group's `scores` for that value, as the host pools. A thread a value.
-KERNEL void pool_groups(__global const float* keys, __global const float* scores, __global float* out, int width,
-                        int groups, int ratio) {
-    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
-    if (i >= (size_t)groups * width) {
-        return;
-    }
-    const size_t at = i / width * ratio * width + i % width;
-    float most = -INFINITY;
-    for (int s = 0; s < ratio; ++s) {
-        most = fmax(most, scores[at + (size_t)s * width]);
-    }
-    float total = 0.0f;
-    for (int s = 0; s < ratio; ++s) {
-        total += exp(scores[at + (size_t)s * width] - most);
-    }
-    float pooled = 0.0f;
-    for (int s = 0; s < ratio; ++s) {
-        const size_t slot = at + (size_t)s * width;
-        pooled += keys[slot] * (exp(scores[slot] - most) / total);
-    }
-    out[i] = pooled;
 }
 
 // As the shared `index_pick`, among the rows of the token's `candidate_counts[t]` blocks of `block` rows in its

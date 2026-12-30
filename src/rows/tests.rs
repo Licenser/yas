@@ -19,7 +19,7 @@ use crate::gpu::{
 use crate::logits::{Logits, Needs};
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
-use crate::ops::{rms_norm, sigmoid};
+use crate::ops::{pool, rms_norm, sigmoid};
 use crate::quant::Rounding;
 use crate::sampler::greedy;
 use crate::tokens::TokenId;
@@ -364,6 +364,34 @@ fn means_between_two_floats_round_as_on_the_host() {
             let got = kernels.normed_rows(&x, &norm, false).unwrap();
             let got = gpu.download(got.floats()).unwrap();
             assert_eq!(bits(&got), bits(&want), "{n} floats a row");
+        }
+    }
+}
+
+/// Each group of rows pools into one as on the host, by its scores alone or with those of the places in a group.
+#[test]
+fn groups_pool_by_the_scores_of_their_rows_and_places() {
+    let (width, ratio, groups) = (128, 4, 5);
+    let len = groups * ratio * width;
+    let (keys, scores) = (values(31, len, 2.0), values(32, len, 3.0));
+    let places = values(33, ratio * width, 3.0);
+    for gpu in in_turn() {
+        let kernels = kernels_of(gpu.architecture());
+        let on_gpu = [&keys, &scores, &places].map(|floats| gpu.upload(floats).unwrap());
+        let [on_keys, on_scores, on_places] = &on_gpu;
+        for placed in [false, true] {
+            let scores: Vec<f32> = (scores.iter().zip(places.iter().cycle()))
+                .map(|(score, place)| if placed { score + place } else { *score })
+                .collect();
+            let group = ratio * width;
+            let want: Vec<f32> = (keys.chunks(group).zip(scores.chunks(group)))
+                .flat_map(|(keys, scores)| pool(keys, scores, width))
+                .collect();
+            let (keys, scores) = (on_keys.slice(..), on_scores.slice(..));
+            let places = placed.then_some(&**on_places);
+            let got = kernels.pool_groups(&keys, &scores, places, width, ratio);
+            let got = gpu.download(&got.unwrap()).unwrap();
+            assert_close(&got, &want, 1e-5, "pooled groups");
         }
     }
 }

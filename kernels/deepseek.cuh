@@ -13,9 +13,8 @@
 #include "key_tiles.cuh"
 #include "reduce.cuh"
 #include "select.cuh"
+#include "stream_parts.cuh"
 
-// The copies of a token's residual stream.
-constexpr int COPIES = 4;
 // A token's coefficients: COPIES pre, COPIES post, then comb by source copy and target copy.
 constexpr int COEFFICIENTS = (2 + COPIES) * COPIES;
 
@@ -33,182 +32,59 @@ constexpr int PART_SQUARES = 2;
 // The sums a part of a token's columns gives with a projection.
 constexpr int PART_SUMS = PART_SQUARES + COEFFICIENTS;
 
-// Most tokens a block of `hyper_post_parts` takes, and the warps of its blocks.
-// TODO: time a few tokens in warps of their own: one after another, each further one takes a launch 0.5 us on an A40.
-constexpr int PART_RUN = 96, PART_WARPS = 4;
-
-// Lanes HALF apart give each other the half of their first 2 HALF values that the other keeps, and
-// add what they get to the half they keep.
-template <int HALF>
-__device__ __forceinline__ void swap_halves(float (&v)[32], int lane) {
-    const bool upper = (lane & HALF) != 0;
-#pragma unroll
-    for (int k = 0; k < HALF; ++k) {
-        const float send = upper ? v[k] : v[k + HALF];
-        const float keep = upper ? v[k + HALF] : v[k];
-        v[k] = keep + __shfl_xor_sync(0xffffffffu, send, HALF);
-    }
-}
-
-// The sum over the warp of value `lane` of each lane's 32, in lane `lane`: each step adds the
-// partial sums `warp_sum` adds at that step, so every sum has its bits.
-__device__ __forceinline__ float warp_sums(float (&v)[32]) {
-    const int lane = threadIdx.x % 32;
-    swap_halves<16>(v, lane);
-    swap_halves<8>(v, lane);
-    swap_halves<4>(v, lane);
-    swap_halves<2>(v, lane);
-    swap_halves<1>(v, lane);
-    return v[0];
-}
-
 // For the `run` tokens from token blockIdx.y * run on, up to `tokens`, a column a thread from column
 // blockIdx.x * blockDim.x on: adds its sublayer output `f` to its streams `x` as its coefficients `c`
 // give, unless `f` is null; writes the streams' collapse by `c`'s pre into `out`, not yet
 // normalized; and writes the part's sums into `parts`: the squares of the collapse and of the
 // streams, then, unless `project` is null, the streams' product with each of its COEFFICIENTS rows
 // of COPIES * n floats. A token's sums are the same bits whatever run of tokens its block takes.
-extern "C" __global__ void __launch_bounds__(PART_WARPS * 32, 3)
+extern "C" __global__ void __launch_bounds__(STREAM_WARPS * 32, 3)
     hyper_post_parts(const float* __restrict__ f, float* __restrict__ x, const float* __restrict__ c,
                      const float* __restrict__ project, float* __restrict__ out, float* __restrict__ parts,
                      int n, int tokens, int run) {
-    // A token's sums by warp, in one of two halves, so that the warps write a token's sums while
-    // others still read the token's before.
-    __shared__ float partial[2][PART_WARPS][32];
-    __shared__ float ks[PART_RUN][COEFFICIENTS];
-    const int begin = blockIdx.y * run, end = min(tokens, begin + run);
-    for (int i = threadIdx.x; i < (end - begin) * COEFFICIENTS; i += blockDim.x) {
-        ks[i / COEFFICIENTS][i % COEFFICIENTS] = c[static_cast<size_t>(begin) * COEFFICIENTS + i];
-    }
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    const bool on = j < n;
-    // The projection's rows go out first, so their reads overlap the streams'; a column past `n`
-    // reads column 0 and weighs it by its zero streams.
-    const int at = on ? j : 0;
-    float w[COEFFICIENTS][COPIES] = {};
-    if (project != nullptr) {
+    const int sums = project != nullptr ? PART_SUMS : PART_SQUARES;
+    const auto turn = [](const float* k, float added, float(&r)[COPIES]) {
+        float mixed[COPIES];
 #pragma unroll
-        for (int i = 0; i < COEFFICIENTS; ++i) {
+        for (int target = 0; target < COPIES; ++target) {
+            mixed[target] = added * k[COPIES + target];
 #pragma unroll
-            for (int s = 0; s < COPIES; ++s) {
-                w[i][s] = project[(static_cast<size_t>(i) * COPIES + s) * n + at];
+            for (int source = 0; source < COPIES; ++source) {
+                mixed[target] += r[source] * k[2 * COPIES + COPIES * source + target];
             }
         }
-    }
-    // The next token's streams and output load while the block sums this one's.
-    float r_next[COPIES] = {}, f_next = 0.0f;
-    const auto fetch = [&](int token) {
-        if (on) {
-            const float* streams = x + static_cast<size_t>(token) * COPIES * n;
 #pragma unroll
-            for (int s = 0; s < COPIES; ++s) {
-                r_next[s] = streams[s * n + j];
-            }
-            if (f != nullptr) {
-                f_next = f[static_cast<size_t>(token) * n + j];
-            }
+        for (int s = 0; s < COPIES; ++s) {
+            r[s] = mixed[s];
         }
     };
-    fetch(begin);
-    __syncthreads();
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int sums = project != nullptr ? PART_SUMS : PART_SQUARES;
-    for (int token = begin, half = 0; token < end; ++token, half ^= 1) {
-        const float* k = ks[token - begin];
-        float* streams = x + static_cast<size_t>(token) * COPIES * n;
-        float r[COPIES];
-#pragma unroll
-        for (int s = 0; s < COPIES; ++s) {
-            r[s] = r_next[s];
-        }
-        const float out_j = f_next;
-        if (token + 1 < end) {
-            fetch(token + 1);
-        }
-        if (on && f != nullptr) {
-            float mixed[COPIES];
-#pragma unroll
-            for (int target = 0; target < COPIES; ++target) {
-                mixed[target] = out_j * k[COPIES + target];
-#pragma unroll
-                for (int source = 0; source < COPIES; ++source) {
-                    mixed[target] += r[source] * k[2 * COPIES + COPIES * source + target];
-                }
-            }
+    stream_parts<COEFFICIENTS, COEFFICIENTS>(f, x, c, project, COEFFICIENTS, parts, n, tokens, run, sums, turn,
+        [&](int token, int j, const float* k, const float(&r)[COPIES], const float(&w)[COEFFICIENTS][COPIES],
+            float* partial) {
+            const int lane = threadIdx.x % 32;
+            float a = 0.0f, squares = 0.0f;
 #pragma unroll
             for (int s = 0; s < COPIES; ++s) {
-                r[s] = mixed[s];
-                streams[s * n + j] = r[s];
+                a += r[s] * k[s];
+                squares += r[s] * r[s];
             }
-        }
-        float a = 0.0f, squares = 0.0f;
+            if (j < n) {
+                out[static_cast<size_t>(token) * n + j] = a;
+            }
+            if (project != nullptr) {
+                float v[32] = {a * a, squares};
 #pragma unroll
-        for (int s = 0; s < COPIES; ++s) {
-            a += r[s] * k[s];
-            squares += r[s] * r[s];
-        }
-        if (on) {
-            out[static_cast<size_t>(token) * n + j] = a;
-        }
-        if (project != nullptr) {
-            float v[32] = {a * a, squares};
-#pragma unroll
-            for (int i = 0; i < COEFFICIENTS; ++i) {
-                float product = 0.0f;
-#pragma unroll
-                for (int s = 0; s < COPIES; ++s) {
-                    product += w[i][s] * r[s];
+                for (int i = 0; i < COEFFICIENTS; ++i) {
+                    v[PART_SQUARES + i] = projected(w[i], r);
                 }
-                v[PART_SQUARES + i] = product;
+                partial[lane] = warp_sums(v);
+            } else {
+                const float collapsed = warp_sum(a * a), all = warp_sum(squares);
+                if (lane < PART_SQUARES) {
+                    partial[lane] = lane == 0 ? collapsed : all;
+                }
             }
-            partial[half][warp][lane] = warp_sums(v);
-        } else {
-            const float collapsed = warp_sum(a * a), all = warp_sum(squares);
-            if (lane < PART_SQUARES) {
-                partial[half][warp][lane] = lane == 0 ? collapsed : all;
-            }
-        }
-        __syncthreads();
-        // Each warp adds up its share of the sums over the warps.
-        const int each = (sums + PART_WARPS - 1) / PART_WARPS, i = warp * each + lane;
-        if (lane < each && i < sums) {
-            float total = 0.0f;
-#pragma unroll
-            for (int from = 0; from < PART_WARPS; ++from) {
-                total += partial[half][from][i];
-            }
-            parts[(static_cast<size_t>(token) * gridDim.x + blockIdx.x) * sums + i] = total;
-        }
-    }
-}
-
-// Parts a thread of `hyper_finish` and `hyper_mix` loads at once.
-constexpr int PARTS_AHEAD = 8;
-
-// Sum `i` of the `count` parts of `stride` sums each, in eight neighbouring lanes, each adding every eighth part; the
-// threads past the first `wanted` sums add nothing.
-__device__ __forceinline__ float parts_sum(const float* parts, int count, int stride, int wanted) {
-    const int i = threadIdx.x / 8, eighth = threadIdx.x % 8;
-    float total = 0.0f;
-    if (i < wanted) {
-        // Several parts load at once, then add up in order.
-        for (int first = eighth; first < count; first += 8 * PARTS_AHEAD) {
-            float ahead[PARTS_AHEAD];
-#pragma unroll
-            for (int j = 0; j < PARTS_AHEAD; ++j) {
-                const int p = first + 8 * j;
-                ahead[j] = p < count ? parts[p * stride + i] : 0.0f;
-            }
-#pragma unroll
-            for (int j = 0; j < PARTS_AHEAD; ++j) {
-                total += ahead[j];
-            }
-        }
-    }
-    total += __shfl_xor_sync(0xffffffffu, total, 1);
-    total += __shfl_xor_sync(0xffffffffu, total, 2);
-    total += __shfl_xor_sync(0xffffffffu, total, 4);
-    return total;
+        });
 }
 
 // For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: normalizes its collapse in `out`
@@ -593,31 +469,6 @@ __device__ __forceinline__ void write_fours_block(uint8_t* out, const float* x, 
     if (d % 16 == 0) {
         row[width / 2 + d / 16] = static_cast<uint8_t>(Arch::E4m3::code(scale));
     }
-}
-
-// Pools each group of `ratio` rows of `keys`, `width` floats a row, into a row of `out`, value by value:
-// weighed by a softmax of the group's `scores` for that value, as the host pools. A thread a value.
-extern "C" __global__ void pool_groups(const float* keys, const float* scores, float* out, int width, int groups,
-                                       int ratio) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= static_cast<size_t>(groups) * width) {
-        return;
-    }
-    const size_t at = i / width * ratio * width + i % width;
-    float most = -INFINITY;
-    for (int s = 0; s < ratio; ++s) {
-        most = fmaxf(most, scores[at + static_cast<size_t>(s) * width]);
-    }
-    float total = 0.0f;
-    for (int s = 0; s < ratio; ++s) {
-        total += expf(scores[at + static_cast<size_t>(s) * width] - most);
-    }
-    float pooled = 0.0f;
-    for (int s = 0; s < ratio; ++s) {
-        const size_t slot = at + static_cast<size_t>(s) * width;
-        pooled += keys[slot] * (expf(scores[slot] - most) / total);
-    }
-    out[i] = pooled;
 }
 
 // The rows of a token's candidate blocks, in order: row i is in its (i / block)-th block.
