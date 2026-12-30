@@ -1346,6 +1346,7 @@ impl<'a> State<'a> {
             let spans: Vec<Bytes> = here
                 .map(|(&(row, id), _)| Slot::span(self.layer(row).routed.sizes(id).each()))
                 .collect();
+            // TODO: join neighbouring slots for a hotter, larger expert: none of Aether's holds one of DeepSeek's drafter.
             slots.push(card.gpu.slots(&spans)?.into_iter());
         }
         let mut placing = Placing {
