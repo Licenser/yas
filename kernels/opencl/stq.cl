@@ -1,41 +1,7 @@
 // Products of matrices in STQ with tokens, each scaled, rotated and halved for its matrix. A tile of 16 x 16 weights
 // is 128 windows of 16 bits, each two neighbouring weights: a lane decodes four and multiplies them as f32.
 
-// TODO: time these kernels on an Arc card.
-#include "common.h"
-
-// Rows a work-group multiplies, two of tiles, and the columns whose tiles it holds at once.
-#define STQ_ROWS 32
-#define STQ_CHUNK 64
-
-// Row `row` of the tokens or of the products, and the address of the f16 that scale its values.
-typedef struct {
-    ulong scales;
-    uint row;
-} StqRow;
-
-// A matrix and its tokens, rows `first` to `first + count` of the prepared ones and of the products.
-typedef struct {
-    // The address of its tiles: two rows of them at a time, column by column, the upper tile before the lower.
-    ulong tiles;
-    uint first, count;
-    // 32-bit words of a tile. A window's product with `factor` holds two f16 under the first mask, whose sum is its
-    // first weight, and after a turn to the left two under the second mask, whose sum is the other.
-    uint words, factor, turn, masks[2];
-} StqPiece;
-
-// `values` times their f16 at the address `scales`, from the one of value `at` on.
-inline float4 stq_scaled(float4 values, ulong scales, int at) {
-    return values * vload_half4(0, (__global const half*)scales + at);
-}
-
-// The piece of pick `pick`, a token's of its own: each run of `count` picks takes from the next `span` matrices of
-// `table`, pieces of a token each, or of none where there is no matrix, those that `ids` names.
-inline StqPiece stq_picked(__global const StqPiece* table, __global const uint* ids, uint pick, int count, int span) {
-    StqPiece piece = table[pick / count * span + ids[pick % count]];
-    piece.first = pick;
-    return piece;
-}
+#include "tiles.h"
 
 // The address of the f16 that scale the columns of the piece's matrix, before those that scale its rows.
 inline ulong stq_scales(const StqPiece* piece, int rows, int cols) {
@@ -188,87 +154,29 @@ inline float2 stq_weights(const StqPiece* piece, uint window) {
     return (values.xz + values.yw) * 4096.0f;
 }
 
-// Work-group (32 rows, part of the columns, piece): the sums of the rows' stored weights with up to 8 of the piece's
-// tokens, from its `eight` on, over every `parts`-th chunk of columns, a part's `stride` floats after another's.
-inline void stq_sums(const StqPiece* piece, uint eight, __global const ushort* x, __global float* out, int rows,
-                     int cols, int parts, ulong stride, __local uint* chunk) {
-    const int part = blockIdx_x % parts, two_rows = blockIdx_x / parts, lane = threadIdx_x, g = lane / 4, t = lane % 4;
-    const int words = piece->words, count = min(piece->count - eight, 8u);
-    const size_t first = (size_t)piece->first + eight;
-    __global const uint4* tiles = (__global const uint4*)piece->tiles;
-    // Two windows at a time end in one word of a tile or start in the word before, which for the first is the last.
-    int low[2], high[2], down[4];
-    for (int j = 0; j < 4; ++j) {
-        const int end = (4 * lane + j + 1) * words / 4, last = ((4 * lane + (j | 1) + 1) * words / 4 - 1) / 32;
-        low[j / 2] = last;
-        high[j / 2] = last == 0 ? words - 1 : last - 1;
-        down[j] = 32 * (last + 1) - end;
-    }
-    // Of rows g, g + 8, g + 16 and g + 24.
-    float sums[4][8] = {{0.0f}};
-    for (int col = part * STQ_CHUNK; col < cols; col += parts * STQ_CHUNK) {
-        // The 16 bytes of a chunk's tiles, as many as a tile has halves of words.
-        const int quads = 2 * words;
-        __global const uint4* from = tiles + ((size_t)two_rows * (cols / STQ_CHUNK) + col / STQ_CHUNK) * quads;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        for (int k = lane; k < quads; k += 32) {
-            vstore4(from[k], k, chunk);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        for (int s = 0; s < STQ_CHUNK / 16; ++s) {
-            // Each token's inputs of columns 2 t, 2 t + 1, 2 t + 8 and 2 t + 9 of the tile.
-            float4 inputs[8];
-            for (int token = 0; token < 8; ++token) {
-                __global const half* row = (__global const half*)(x + (first + min(token, count - 1)) * cols);
-                inputs[token] = vload_half4(0, row + col + s / 2 * 32 + 8 * t + s % 2 * 4);
-            }
-            for (int h = 0; h < 2; ++h) {
-                __local const uint* tile = chunk + (2 * s + h) * words;
-                for (int r = 0; r < 2; ++r) {
-                    const ulong bits = (ulong)tile[high[r]] << 32 | tile[low[r]];
-                    const float4 weights = (float4)(stq_weights(piece, (uint)(bits >> down[2 * r]) & 0xFFFFu),
-                                                    stq_weights(piece, (uint)(bits >> down[2 * r + 1]) & 0xFFFFu));
-                    for (int token = 0; token < 8; ++token) {
-                        sums[2 * h + r][token] += dot(weights, inputs[token]);
-                    }
-                }
-            }
-        }
-    }
-    __global float* to = out + part * stride + two_rows * STQ_ROWS + g;
-    for (int token = 0; token < 8; ++token) {
-        for (int r = 0; r < 4; ++r) {
-            float sum = sums[r][token];
-            sum += shfl_xor_f(sum, 1);
-            sum += shfl_xor_f(sum, 2);
-            if (token / 2 == t && token < count) {
-                to[(first + token) * rows + 8 * r] = sum;
-            }
-        }
-    }
-}
+// A chunk's tiles lie one after another, column by column.
+#define CHUNK_WORDS 256
+#define CHUNK_START(two_rows, at, across, quads) ((size_t)two_rows * (across) + at) * quads
+#define CHUNK_PLACE(k, across, quads) k
+#define CHUNK_TILE(h, s) (2 * s + h)
 
-// The sums of pieces of up to 32 tokens, whatever their rates, eight at a time. `ahead` is read by the CUDA kernels.
-#define STQ_SUMS(name)                                                                                                 \
-    KERNEL_HOLDING void name(__global const StqPiece* pieces, __global const ushort* x, __global float* out, int rows, \
-                             int cols, int parts, ulong stride, int ahead) {                                           \
-        __local uint chunk[256];                                                                                       \
-        const StqPiece piece = pieces[blockIdx_y];                                                                     \
-        for (uint eight = 0; eight < piece.count; eight += 8) {                                                        \
-            stq_sums(&piece, eight, x, out, rows, cols, parts, stride, chunk);                                         \
-        }                                                                                                              \
+// Two windows at a time end in one word of a tile or start in the word before, which for the first is the last.
+#define TILE_WINDOWS(lane, words)                                                                               \
+    int low[2], high[2], down[4];                                                                               \
+    for (int j = 0; j < 4; ++j) {                                                                               \
+        const int end = (4 * lane + j + 1) * words / 4, last = ((4 * lane + (j | 1) + 1) * words / 4 - 1) / 32; \
+        low[j / 2] = last;                                                                                      \
+        high[j / 2] = last == 0 ? words - 1 : last - 1;                                                         \
+        down[j] = 32 * (last + 1) - end;                                                                        \
     }
 
-STQ_SUMS(stq_few)
-STQ_SUMS(stq_many)
+#define TILE_WEIGHTS(weights, piece, tile, r)                                                    \
+    const ulong bits = (ulong)tile[high[r]] << 32 | tile[low[r]];                                \
+    const float4 weights = (float4)(stq_weights(piece, (uint)(bits >> down[2 * r]) & 0xFFFFu),   \
+                                    stq_weights(piece, (uint)(bits >> down[2 * r + 1]) & 0xFFFFu));
 
-// The sums of the picks that have a matrix.
-KERNEL_HOLDING void stq_few_picked(__global const StqPiece* table, __global const uint* ids, __global const ushort* x,
-                                   __global float* out, int rows, int cols, int parts, ulong stride, int count,
-                                   int span, int ahead) {
-    __local uint chunk[256];
-    const StqPiece piece = stq_picked(table, ids, blockIdx_y, count, span);
-    if (piece.count > 0) {
-        stq_sums(&piece, 0, x, out, rows, cols, parts, stride, chunk);
-    }
-}
+#include "tile_sums.h"
+
+PIECE_SUMS(stq_few)
+PIECE_SUMS(stq_many)
+PICKED_SUMS(stq_few_picked)
