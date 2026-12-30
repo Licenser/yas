@@ -2,6 +2,7 @@
 //! as JSON, a list of the tensors that are floats, and the experts with a list of their formats.
 
 mod deepseek41;
+mod dflash2;
 mod mistral5;
 mod mtp;
 
@@ -144,6 +145,7 @@ struct Meta {
     head_i8: Option<Head>,
     dense_i8: Option<Dense>,
     hc_fp8: Option<Connections>,
+    dflash2: Option<Json>,
     /// The settings of the release that the model was made from, as it states them.
     params: Option<Json>,
 }
@@ -341,6 +343,7 @@ pub(super) fn parse(files: &[&[u8]]) -> Result<Header, AetherProblem> {
     }
     let [mut encoder, drafter] = [(ENCODER, "image encoder"), (DRAFTER, "drafter")]
         .map(|(section, what)| within(&sections, section, what, &mut read));
+    let drafter = drafter.or_else(|| beside(meta.dflash2, &sections, &mut read));
     let template = template(&sections, &meta.gguf_kv)?;
     let architecture = meta.gguf_kv.get("general.architecture");
     let architecture = architecture.and_then(Json::as_str).map(str::to_owned);
@@ -369,6 +372,14 @@ pub(super) fn parse(files: &[&[u8]]) -> Result<Header, AetherProblem> {
         drafter: drafter.map(Box::new),
         ..Header::default()
     })
+}
+
+// TODO: read the drafter of a `dmtp` section, which Basalt takes before this one on a single card.
+/// The drafter that `listed` tells of, whose section is then among the `read`.
+fn beside(listed: Option<Json>, sections: &Sections, read: &mut Vec<String>) -> Option<Header> {
+    let (header, section) = dflash2::beside(listed?, sections)?;
+    read.push(section);
+    Some(header)
 }
 
 /// The chat template of a file whose `settings` hold none: the one in its section, or else the one of the

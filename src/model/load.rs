@@ -8,15 +8,16 @@ pub(crate) mod tests;
 
 pub use lack::{Kind, Lack};
 
-use super::Model;
 use super::asked::{
     self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, Note, Roundings,
 };
+use super::{Model, Network};
 use crate::attention::kept::Precision;
 use crate::config::TimedModel;
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
 use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
+use crate::drafting::dflash2::{self, Dflash2};
 use crate::engine::{Counted, Encoding, Holding, Learned, name};
 use crate::experts::limits::SPARE;
 use crate::experts::places::{Places, Settings};
@@ -34,6 +35,7 @@ use crate::progress::{LoadProgress, Phase};
 use crate::prompt::pictures::Sight;
 use crate::quant::WeightType;
 use crate::qwen4;
+use crate::qwen4::memory::Drafted;
 use crate::settings;
 use crate::tensors::of_experts;
 use crate::tokens::{PictureTokens, TokenCount};
@@ -233,6 +235,9 @@ impl Architecture {
     /// The architecture, its next-token layer that of the file `drafter` where it drafts with one, which has to continue
     /// the model's layers.
     fn drafted_by(self, drafter: &ModelFiles) -> Result<Self, LoadError> {
+        if self.reads_blocks_of(drafter) {
+            return Ok(self);
+        }
         let joined = match self {
             Self::Qwen4(config) => config.with_next_of(drafter.metadata()).map(Self::Qwen4),
             Self::NemoChonk(config) => {
@@ -289,6 +294,13 @@ impl Architecture {
         }
     }
 
+    /// Whether the file `drafter` holds a network beside the model that drafts blocks of tokens for it, and no next-token
+    /// layer.
+    // TODO: DFlash 2 for Mistral 5 Nano, once a drafter of its is published.
+    fn reads_blocks_of(&self, drafter: &ModelFiles) -> bool {
+        matches!(self, Self::Qwen4(_)) && dflash2::Settings::are_in(drafter.metadata())
+    }
+
     /// What the model can do of what may be asked of it, with the drafter in `drafter`, if any, and its answer
     /// on [`Asked::f16_products`] and [`Asked::fp8_products`].
     fn answers(
@@ -319,7 +331,8 @@ impl Architecture {
             }
             Self::Qwen4(config) => {
                 let mmproj = shown(config.ple.picture.is_some());
-                drafting_itself(config.next.is_some(), mmproj, [halves, fp8])
+                let beside = drafter.is_some_and(|files| self.reads_blocks_of(files));
+                drafting_itself(config.next.is_some() || beside, mmproj, [halves, fp8])
             }
             Self::NemoChonk(config) => {
                 drafting_itself(config.next, shown(config.picture.is_some()), [halves, fp8])
@@ -363,7 +376,15 @@ impl Architecture {
                 let settings = drafter_settings(&own, config).inspect_err(told);
                 settings.is_ok().then_some(own)
             }
-            Self::Qwen4(_) | Self::NemoChonk(_) => None,
+            // Its own next-token layer drafts where there is one: a step with it takes less time.
+            Self::Qwen4(config) => {
+                let config =
+                    (config.next.is_none()).then_some([config.layers.len(), config.dim])?;
+                let told = |err: &_| tracing::warn!("the model decodes without its drafter: {err}");
+                let settings = dflash2::Settings::from_metadata(own.metadata(), config);
+                settings.inspect_err(told).is_ok().then_some(own)
+            }
+            Self::NemoChonk(_) => None,
         }
     }
 
@@ -396,7 +417,10 @@ impl Architecture {
         path: &Path,
         drafter: ModelFiles,
     ) -> Result<Option<ModelFiles>, LoadError> {
-        let Some(layer) = self.next_layer() else {
+        let Some(layer) = self
+            .next_layer()
+            .filter(|_| !self.reads_blocks_of(&drafter))
+        else {
             return Ok(Some(drafter));
         };
         (files.replace(path, &format!("blk.{layer}."))).map_err(LoadError::DrafterFile)?;
@@ -483,7 +507,7 @@ impl Architecture {
         loras: Option<&'a Loras>,
         drafting: Drafting<'a>,
         places: Arc<Places<'a>>,
-    ) -> Result<(Model<'a>, Option<Drafter<'a>>), LoadError> {
+    ) -> Result<(Model<'a>, Option<Network<'a>>), LoadError> {
         match self {
             Self::DeepSeek(config) => {
                 // The drafter loads first, so the model places the experts of both in the room it
@@ -502,13 +526,32 @@ impl Architecture {
                 let model =
                     deepseek41::model::Model::load_among(files, loras, config, PASS, places);
                 let model = model.map_err(|err| LoadError::weights("model", files, err))?;
-                Ok((Model::DeepSeek(Box::new(model)), drafter))
+                Ok((
+                    Model::DeepSeek(Box::new(model)),
+                    drafter.map(|it| Network::DeepSeek(Box::new(it))),
+                ))
             }
             Self::Qwen4(config) => {
-                let (config, own) = (config.clone(), drafting.own);
-                let model = qwen4::model::Model::load_among(files, loras, config, own, places)
+                // The drafter loads first, so the experts are placed in the room it leaves.
+                let sizes = [config.layers.len(), config.dim, vocabulary(files)];
+                let drafter = (drafting.drafter)
+                    .map(|(file, card)| {
+                        Dflash2::load(file, card, sizes)
+                            .map_err(|err| LoadError::weights("drafter", file, err))
+                    })
+                    .transpose()?;
+                let by = match &drafter {
+                    Some(drafter) => Drafted::Beside(drafter.handed()),
+                    None if drafting.own => Drafted::Next,
+                    None => Drafted::No,
+                };
+                let config = config.clone();
+                let model = qwen4::model::Model::load_among(files, loras, config, by, places)
                     .map_err(|err| LoadError::weights("model", files, err))?;
-                Ok((Model::Qwen4(Box::new(model)), None))
+                Ok((
+                    Model::Qwen4(Box::new(model)),
+                    drafter.map(|it| Network::Dflash2(Box::new(it))),
+                ))
             }
             Self::NemoChonk(config) => {
                 let (config, own) = (config.clone(), drafting.own);
@@ -651,7 +694,7 @@ pub struct Cards(pub Vec<Gpu>);
 /// A loaded model, and what the engine serves it with.
 pub struct Loaded<'a> {
     pub model: Model<'a>,
-    pub drafter: Option<Drafter<'a>>,
+    pub drafter: Option<Network<'a>>,
     /// What encodes the pictures that the model is shown.
     pub encoding: Option<Encoding<'a>>,
     pub holding: Holding,
@@ -705,7 +748,11 @@ impl Opened {
             Some(Drafts {
                 from: DraftSource::File(path),
                 ..
-            }) => Some(ModelFiles::open(path).map_err(LoadError::DrafterFile)?),
+            }) => {
+                let mut file = ModelFiles::open(path).map_err(LoadError::DrafterFile)?;
+                // A model's file stands for the drafter that it holds.
+                Some(file.take_drafter().unwrap_or(file))
+            }
             Some(_) => architecture.own_drafter(files.take_drafter()),
             None => None,
         };

@@ -10,7 +10,6 @@ use super::{
 };
 use crate::calls::CallLog;
 use crate::chat::ChatTemplate;
-use crate::deepseek41::model::draft::Drafter;
 use crate::drafting::DraftCounts;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Picks};
@@ -18,6 +17,7 @@ use crate::generate::Answered;
 use crate::gpu::{Bytes, GpuError, full_after, own_of_each_architecture};
 use crate::logits::{Logits, Needs};
 use crate::lookup::given::Given;
+use crate::model::Network;
 use crate::model::fixture::{
     BEGIN, CONTEXT, END, QWEN4, Tiny, deepseek41, deepseek41_files, drafts_of, each_of, ids,
     on_each, on_each_counting, thinker,
@@ -2206,7 +2206,7 @@ fn answers_go_by_plans_from_their_first_step_on() {
 /// [`the_experts_are_told_between_answers_while_somebody_looks`] with the model of `tiny`.
 fn told_while_somebody_looks<'d, 'a>(tiny: &'d mut Tiny<'a>) {
     let Tiny { model, drafter, .. } = tiny;
-    let drafter: Option<&'d Drafter<'a>> = drafter.as_ref();
+    let drafter: Option<&'d Network<'a>> = drafter.as_ref();
     let all: Vec<usize> = model.places().places().iter().map(Vec::len).collect();
     let layers = all.len();
     let board = Arc::default();

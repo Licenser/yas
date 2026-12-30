@@ -2,6 +2,7 @@
 
 use super::{Model, Sequence};
 use crate::deepseek41::model::draft::Drafter;
+use crate::drafting::dflash2::Dflash2;
 use crate::drafting::{self, DraftCounts, DraftTook, Pass};
 use crate::gpu::{Bytes, GpuError};
 use crate::logits::{Logits, Needs};
@@ -9,10 +10,17 @@ use crate::payoff::{Chooser, Phase};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::{nemochonk, qwen4};
 
+/// A network beside a model that drafts for it.
+pub enum Network<'a> {
+    DeepSeek(Box<Drafter<'a>>),
+    Dflash2(Box<Dflash2<'a>>),
+}
+
 /// A conversation's decoding with the drafts of what drafts for its model.
 pub enum Drafting<'d, 'a> {
     DeepSeek(drafting::Drafting<&'d Drafter<'a>>),
     Qwen4(drafting::Drafting<qwen4::draft::NextToken>),
+    Dflash2(drafting::Drafting<&'d Dflash2<'a>>),
     NemoChonk(drafting::Drafting<nemochonk::draft::NextToken>),
 }
 
@@ -20,6 +28,7 @@ pub enum Drafting<'d, 'a> {
 pub enum SavedDrafting<'d, 'a> {
     DeepSeek(drafting::SavedDrafting<&'d Drafter<'a>>),
     Qwen4(drafting::SavedDrafting<qwen4::draft::NextToken>),
+    Dflash2(drafting::SavedDrafting<&'d Dflash2<'a>>),
     NemoChonk(drafting::SavedDrafting<nemochonk::draft::NextToken>),
 }
 
@@ -29,6 +38,7 @@ macro_rules! of {
         match $drafting {
             Self::DeepSeek($it) => $does,
             Self::Qwen4($it) => $does,
+            Self::Dflash2($it) => $does,
             Self::NemoChonk($it) => $does,
         }
     };
@@ -40,6 +50,7 @@ macro_rules! beside {
         match ($drafting, $model, $sequence) {
             (Self::DeepSeek($it), Model::DeepSeek($model), Sequence::DeepSeek($sequence)) => $does,
             (Self::Qwen4($it), Model::Qwen4($model), Sequence::Qwen4($sequence)) => $does,
+            (Self::Dflash2($it), Model::Qwen4($model), Sequence::Qwen4($sequence)) => $does,
             (Self::NemoChonk($it), Model::NemoChonk($model), Sequence::NemoChonk($sequence)) => {
                 $does
             }
@@ -54,14 +65,20 @@ impl<'d, 'a> Drafting<'d, 'a> {
     #[must_use]
     pub fn of(
         model: &Model,
-        drafter: Option<&'d Drafter<'a>>,
+        drafter: Option<&'d Network<'a>>,
         chooser: Chooser,
         context: TokenCount,
     ) -> Option<Self> {
         // TODO: draft copies of the text for models without a drafter too.
         match model {
-            Model::DeepSeek(_) => {
-                drafter.map(|it| Self::DeepSeek(drafting::Drafting::new(it, chooser, context)))
+            Model::DeepSeek(_) => match drafter? {
+                Network::DeepSeek(it) => Some(Self::DeepSeek(drafting::Drafting::new(
+                    it, chooser, context,
+                ))),
+                Network::Dflash2(_) => None,
+            },
+            Model::Qwen4(_) if let Some(Network::Dflash2(it)) = drafter => {
+                Some(Self::Dflash2(drafting::Drafting::new(it, chooser, context)))
             }
             Model::Qwen4(model) => model.drafts().then(|| {
                 let own = qwen4::draft::NextToken;
@@ -82,6 +99,7 @@ impl Drafting<'_, '_> {
         match self {
             Self::DeepSeek(drafting) => Self::DeepSeek(drafting.fresh()),
             Self::Qwen4(drafting) => Self::Qwen4(drafting.fresh()),
+            Self::Dflash2(drafting) => Self::Dflash2(drafting.fresh()),
             Self::NemoChonk(drafting) => Self::NemoChonk(drafting.fresh()),
         }
     }
@@ -186,6 +204,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
         match self {
             Self::DeepSeek(drafting) => drafting.save().map(SavedDrafting::DeepSeek),
             Self::Qwen4(drafting) => drafting.save().map(SavedDrafting::Qwen4),
+            Self::Dflash2(drafting) => drafting.save().map(SavedDrafting::Dflash2),
             Self::NemoChonk(drafting) => drafting.save().map(SavedDrafting::NemoChonk),
         }
     }
@@ -207,6 +226,7 @@ impl<'d, 'a> SavedDrafting<'d, 'a> {
         match self {
             Self::DeepSeek(saved) => saved.restore().map(Drafting::DeepSeek),
             Self::Qwen4(saved) => saved.restore().map(Drafting::Qwen4),
+            Self::Dflash2(saved) => saved.restore().map(Drafting::Dflash2),
             Self::NemoChonk(saved) => saved.restore().map(Drafting::NemoChonk),
         }
     }

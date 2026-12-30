@@ -23,6 +23,7 @@ use crate::qwen4::draft::NextToken;
 use crate::qwen4::fixture::{
     FLOATS, HALVES, LEVELS, LONG_VOCAB, STEPS, VOCAB, among, apart, keeping, tiny, tiny_with,
 };
+use crate::qwen4::memory::Drafted;
 use crate::qwen4::moe::{Gates, Output};
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
@@ -349,6 +350,7 @@ fn writes_as_the_host(model: &Model, tokens: usize, picks: Option<usize>) {
             injections: Injections::after(rank, up(&projected)),
         }),
         begun: None,
+        tapped: None,
     };
     let read = |streams: &mut Streams| {
         let read = model.read_on(streams, hyper, forms, None).unwrap();
@@ -1090,7 +1092,7 @@ fn a_lora_the_model_cannot_take_on_is_refused_by_the_tensor() {
             let (lora, _) = adapted(&gguf, 1, |tensor| tensor == name);
             let loras = Loras::open(&[lora], ARCHITECTURE).unwrap();
             let places = Places::new([gpu], Settings::default()).unwrap();
-            let model = Model::load_among(&gguf, Some(&loras), config.clone(), false, places);
+            let model = Model::load_among(&gguf, Some(&loras), config.clone(), Drafted::No, places);
             let error = model.map(drop).unwrap_err().to_string();
             let fault = format!("changes {name}, which yas cannot change");
             assert!(error.contains(&fault), "{error}, not {fault}");

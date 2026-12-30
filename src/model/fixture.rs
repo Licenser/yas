@@ -1,6 +1,6 @@
 //! A tiny model of each architecture, for tests of what serves any model.
 
-use super::{Drafting, Model};
+use super::{Drafting, Model, Network};
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model as DeepSeek;
 use crate::deepseek41::model::draft::{Drafter, vocabulary};
@@ -28,7 +28,7 @@ pub(crate) struct Tiny<'a> {
     name: String,
     pub(crate) model: Model<'a>,
     /// The drafter of a model that has no drafts of its own.
-    pub(crate) drafter: Option<Drafter<'a>>,
+    pub(crate) drafter: Option<Network<'a>>,
     /// How many layers the model has, those of what drafts beside it left out.
     layers: usize,
     /// How many experts a token picks in each of them.
@@ -44,7 +44,7 @@ pub(crate) const READS: Plan = Plan::Count(3);
 /// The drafting of `model` beside `drafter`, each step as far as [`READS`], or none `with_drafts` unset.
 pub(crate) fn drafts_of<'d, 'a>(
     model: &Model,
-    drafter: Option<&'d Drafter<'a>>,
+    drafter: Option<&'d Network<'a>>,
     with_drafts: bool,
 ) -> Option<Drafting<'d, 'a>> {
     let drafting = || Drafting::of(model, drafter, Chooser::Always(READS), CONTEXT);
@@ -122,7 +122,7 @@ pub(crate) fn deepseek41<'a>([tiny, draft]: &'a [Reference; 2], gpus: &'a [Gpu])
     Tiny {
         name: format!("DeepSeek's model on {place:?}"),
         model: Model::DeepSeek(Box::new(model)),
-        drafter: Some(drafter),
+        drafter: Some(Network::DeepSeek(Box::new(drafter))),
         layers: config.layers.len(),
         used: config.moe.used,
         rounding: 0.0,

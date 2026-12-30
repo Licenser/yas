@@ -6,6 +6,6 @@ pub mod draft;
 #[cfg(test)]
 pub(crate) mod fixture;
 pub mod kernels;
-mod memory;
+pub(crate) mod memory;
 pub mod model;
 pub mod moe;

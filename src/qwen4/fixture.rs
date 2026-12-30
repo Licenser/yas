@@ -8,6 +8,7 @@ use crate::matrix::Matrix;
 use crate::model_files::fixture::{Drawing, model, parts, spec};
 use crate::model_files::{ModelFiles, NumberFormat, Value};
 use crate::qwen4::config::{ARCHITECTURE, Config, Mixer};
+use crate::qwen4::memory::Drafted;
 use crate::qwen4::model::Model;
 
 /// What a made model's matrices are stored as.
@@ -347,7 +348,8 @@ pub fn among<'a>(
         ..Settings::default()
     };
     let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
-    Model::load_among(gguf, None, config, drafts, places).unwrap()
+    let drafted = if drafts { Drafted::Next } else { Drafted::No };
+    Model::load_among(gguf, None, config, drafted, places).unwrap()
 }
 
 /// The model of `gguf` on `gpu`, which keeps its keys and values in `kept`.
@@ -355,5 +357,5 @@ pub fn keeping<'a>(gguf: &'a ModelFiles, gpu: &'a Gpu, kept: Precision) -> Model
     let mut config = Config::from_metadata(gguf.metadata()).unwrap();
     config.attention.kept = kept;
     let places = Places::new([gpu], Settings::default()).unwrap();
-    Model::load_among(gguf, None, config, true, places).unwrap()
+    Model::load_among(gguf, None, config, Drafted::Next, places).unwrap()
 }

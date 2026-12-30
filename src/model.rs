@@ -20,7 +20,7 @@ pub use crate::pass::Zeros;
 use crate::qwen4;
 use crate::stats::ExpertCount;
 use crate::tokens::{Position, TokenCount, TokenId};
-pub use drafting::{Drafting, SavedDrafting};
+pub use drafting::{Drafting, Network, SavedDrafting};
 use std::ops::Range;
 
 /// A loaded model of one of the architectures yas runs.

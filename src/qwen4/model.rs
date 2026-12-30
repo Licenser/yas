@@ -45,7 +45,7 @@ use crate::qwen4::kernels::{
     BlockOutput, Kernels, MoeParts, Projections, ReadWith, Route, RoutedRead, Source, Write,
     is_at_once,
 };
-use crate::qwen4::memory;
+use crate::qwen4::memory::{self, Drafted};
 use crate::qwen4::moe::{self, FEW, Gates, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
@@ -230,6 +230,8 @@ pub struct Model<'a> {
     ple: Ple<'a>,
     layers: Vec<Layer<'a>>,
     next: Option<Next<'a>>,
+    /// What drafts for it, that layer or a network beside it.
+    drafted: Drafted,
     /// Where its routed experts lie, and those of the networks beside it.
     places: Arc<Places<'a>>,
     head: Hyper<'a>,
@@ -365,7 +367,7 @@ pub(crate) const TABLE: &str = "per_layer_token_embd.weight";
 /// The GPU memory that the longest pass of the model `config` describes and its sequence take, with
 /// drafts.
 pub(crate) fn room(config: &Config) -> Bytes {
-    memory::lengths(config, true, *passes(config.context).end()).room()
+    memory::lengths(config, Drafted::Next, *passes(config.context).end()).room()
 }
 
 impl<'a> Model<'a> {
@@ -387,12 +389,13 @@ impl<'a> Model<'a> {
         };
         let mut config = Config::from_metadata(files.metadata())?;
         config.moe.in_stq = files.in_stq();
-        Self::load_among(files, None, config, drafts, Places::new(gpus, settings)?)
+        let drafted = if drafts { Drafted::Next } else { Drafted::No };
+        Self::load_among(files, None, config, drafted, Places::new(gpus, settings)?)
     }
 
     /// The model `config` describes in `files`, changed by `loras`: its weights read onto the first GPU
-    /// of `places`, those of its next-token layer too where `drafts` and the model has one, and its
-    /// experts among `places`, which it places with those of every network that joined them before.
+    /// of `places`, those of its next-token layer too where that is what is `drafted` with and the model has one,
+    /// and its experts among `places`, which it places with those of every network that joined them before.
     ///
     /// # Errors
     ///
@@ -402,7 +405,7 @@ impl<'a> Model<'a> {
         files: &'a ModelFiles,
         loras: Option<&'a Loras>,
         config: Config,
-        drafts: bool,
+        drafted: Drafted,
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
         let gpu = places.first().ok_or(LoadError::NoGpu)?;
@@ -427,11 +430,16 @@ impl<'a> Model<'a> {
             .collect::<Result<Vec<_>, LoadError>>()?;
         let embedding = tensors.embedding("token_embd.weight", config.dim)?;
         let vocab = embedding.rows();
-        let next = match config.next.filter(|_| drafts) {
+        let next = match config.next.filter(|_| drafted == Drafted::Next) {
             Some(mixer) => Some(Self::next(&tensors, &config, mixer, gpu, &few)?),
             None => None,
         };
+        let drafted = match drafted {
+            Drafted::Next if next.is_none() => Drafted::No,
+            drafted => drafted,
+        };
         let mut model = Self {
+            drafted,
             ngrams,
             ple: Self::ple(&tensors, &config, gpu)?,
             head: Self::hyper(&tensors, &config, "output_hc", false, gpu)?,
@@ -721,7 +729,7 @@ impl<'a> Model<'a> {
         for (row, layer) in self.layers.iter_mut().chain(next).enumerate() {
             places.join(files, row, &mut layer.moe.routed, runs[row]);
         }
-        let (config, drafts) = (self.config.clone(), self.next.is_some());
+        let (config, drafted) = (self.config.clone(), self.drafted);
         let looked_up = self.ple.key.cols();
         let mut plan = Plan::new(files);
         // The weights every token needs take their memory before the experts measure theirs.
@@ -733,9 +741,9 @@ impl<'a> Model<'a> {
             self.rough = RoughHead::of(gpu, &self.output, ROUGH_IDS)?;
         }
         let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
-        let room = |pass| memory::lengths(&config, drafts, pass).room();
+        let room = |pass| memory::lengths(&config, drafted, pass).room();
         let pass = places.longest_pass(gpu, passes(config.context), room, plan.in_memory())?;
-        let lengths = memory::lengths(&config, drafts, pass);
+        let lengths = memory::lengths(&config, drafted, pass);
         let blocks = Blocks {
             gpu,
             pass: lengths.longest(0, config.context),
@@ -903,7 +911,7 @@ impl<'a> Model<'a> {
 
     /// How long its passes are.
     fn lengths(&self) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
-        memory::lengths(&self.config, self.next.is_some(), self.pass).within(self.room)
+        memory::lengths(&self.config, self.drafted, self.pass).within(self.room)
     }
 
     /// A sequence that holds no tokens yet.
@@ -940,6 +948,16 @@ impl<'a> Model<'a> {
     /// The GPU that runs it.
     pub(crate) const fn gpu(&self) -> &Gpu {
         self.gpu
+    }
+
+    /// The matrix whose products are the logits.
+    pub(crate) const fn output(&self) -> &Weights<'a> {
+        &self.output
+    }
+
+    /// The embedding of each of `tokens`.
+    pub(crate) fn embedded(&self, tokens: &[TokenId]) -> Result<Buffer<f32>, GpuError> {
+        lookup::embeddings_on_gpu(self.gpu, &self.embedding, tokens.into())
     }
 
     /// Whether it has the next-token layer, which drafts the token after the next.
@@ -1017,8 +1035,32 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         needs: Needs,
     ) -> Result<Logits, GpuError> {
-        let mut rows = self.forward_rows(tokens, sequence, false, needs)?;
+        let mut rows = self.forward_rows(tokens, sequence, (false, needs), None)?;
         Ok(rows.pop().unwrap_or_default())
+    }
+
+    /// [`Model::forward_for`] or, where `each`, [`Model::forward_each`], which hands the rows that `taps` asks for to
+    /// what drafts beside the model.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`], and when the model was loaded without room for the rows.
+    pub(crate) fn forward_tapped(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        (each, needs): (bool, Needs),
+        taps: &mut Taps,
+    ) -> Result<Vec<Logits>, GpuError> {
+        assert!(
+            matches!(self.drafted, Drafted::Beside(_)),
+            "room for the rows"
+        );
+        self.forward_rows(tokens, sequence, (each, needs), Some(taps))
     }
 
     /// Runs `tokens` through the model after the sequence's earlier tokens, as
@@ -1041,7 +1083,7 @@ impl<'a> Model<'a> {
         let mut rest = tokens;
         while !rest.is_empty() {
             let (pass, after) = self.next_pass(rest, sequence);
-            logits.extend(self.forward_rows(pass, sequence, true, needs)?);
+            logits.extend(self.forward_rows(pass, sequence, (true, needs), None)?);
             rest = after;
         }
         Ok(logits)
@@ -1070,20 +1112,20 @@ impl<'a> Model<'a> {
     }
 
     /// Runs `tokens` in as few passes as fit; the logits after the last token, or after each token of
-    /// the last pass where `each`, as far as `needs` says.
+    /// the last pass where `each`, as far as `needs` says; the rows that `taps` asks for go to its reader.
     fn forward_rows(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
-        each: bool,
-        needs: Needs,
+        logits: (bool, Needs),
+        taps: Option<&mut Taps>,
     ) -> Result<Vec<Logits>, GpuError> {
         if !self.table.on_disk() {
-            return self.run_passes(tokens, sequence, each, needs);
+            return self.run_passes(tokens, sequence, logits, taps);
         }
         let hashes = (self.ngrams).hash(tokens, &mut sequence.parts().notes.lookback.clone());
         lookup::reading_ahead(&[self.lookup(&hashes)], || {
-            self.run_passes(tokens, sequence, each, needs)
+            self.run_passes(tokens, sequence, logits, taps)
         })
     }
 
@@ -1102,8 +1144,8 @@ impl<'a> Model<'a> {
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
-        each: bool,
-        needs: Needs,
+        (each, needs): (bool, Needs),
+        mut taps: Option<&mut Taps>,
     ) -> Result<Vec<Logits>, GpuError> {
         if tokens.is_empty() {
             return Ok(Vec::new());
@@ -1117,7 +1159,15 @@ impl<'a> Model<'a> {
         while !rest.is_empty() {
             let mut held = self.hold(self.rows(), last.len(), sequence)?;
             let reaches = self.reaches(each, last.len(), rest.len());
-            let streams = self.pass(last, sequence, &mut held, reaches, false, false)?;
+            let asks = Asks {
+                reaches,
+                back: false,
+                few: false,
+                tapped: self.tapped(taps.as_deref(), last.len(), rest.len())?,
+            };
+            let at = sequence.next();
+            let (streams, tapped) = self.pass(last, sequence, &mut held, asks)?;
+            Taps::hand_out(taps.as_deref_mut(), tapped, at)?;
             self.keep_for_next(last, &streams, sequence, false)?;
             held.end()?;
             (last, rest) = self.next_pass(rest, sequence);
@@ -1129,7 +1179,14 @@ impl<'a> Model<'a> {
         // A pass whose every row the caller reads can be taken back after its first token.
         let back = each && few && last.len() > 1;
         let reaches = self.reaches(each, last.len(), 0);
-        let streams = self.pass(last, sequence, &mut held, reaches, back, few)?;
+        let asks = Asks {
+            reaches,
+            back,
+            few,
+            tapped: self.tapped(taps.as_deref(), last.len(), 0)?,
+        };
+        let at = sequence.next();
+        let (streams, tapped) = self.pass(last, sequence, &mut held, asks)?;
         probes::head_start();
         let width = self.config.hyper.copies * self.config.dim;
         let rows = if each { last.len() } else { 1 };
@@ -1139,6 +1196,7 @@ impl<'a> Model<'a> {
         let logits = (self.output).apply_on_gpu(self.gpu, x.tokens())?;
         // The logits go over while the host readies the experts for the next pass.
         let logits = (self.kernels.rows).queue_logits(&logits, rows, needs)?;
+        Taps::hand_out(taps, tapped, at)?;
         // Queued behind the logits, as only later tokens wait for it.
         self.keep_for_next(last, &streams, sequence, back)?;
         held.end()?;
@@ -1150,6 +1208,29 @@ impl<'a> Model<'a> {
         probes::head_done();
         probes::forward_done(tokens.len());
         Ok(logits)
+    }
+
+    /// Room for the rows that `taps` asks for of a pass of `tokens` tokens, `ahead` more of the forward after them:
+    /// none where the reader wants later ones alone.
+    fn tapped(
+        &self,
+        taps: Option<&Taps>,
+        tokens: usize,
+        ahead: usize,
+    ) -> Result<Option<Tapped>, GpuError> {
+        let wanted = |taps: &Taps| tokens.min(taps.tokens.saturating_sub(ahead));
+        let Some((taps, count)) = taps.map(|taps| (taps, wanted(taps))).filter(|to| to.1 > 0)
+        else {
+            return Ok(None);
+        };
+        let width = taps.layers.len() * self.config.dim;
+        Ok(Some(Tapped {
+            layers: taps.layers.to_vec(),
+            mixed: taps.mixed,
+            first: tokens - count,
+            // SAFETY: each of the layers writes its part of every row.
+            rows: unsafe { self.gpu.unwritten(count * width) }?,
+        }))
     }
 
     /// By layer, how many of a pass of `tokens` tokens, `ahead` more of the forward after them, run
@@ -1346,19 +1427,22 @@ impl<'a> Model<'a> {
         self.settled(streams)
     }
 
-    /// Runs one pass of `tokens`, at least one, as `reaches` says, which can be taken `back` inside, its
-    /// experts where `held` has them, each layer's work up to its routes captured into its graph in a
-    /// forward of a `few` tokens; the streams of all of them.
+    /// Runs one pass of `tokens`, at least one, as `asks` says, its experts where `held` has them; the streams of all of
+    /// them, and the rows for what drafts beside the model.
     fn pass(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
         held: &mut Held<'_, 'a>,
-        reaches: Vec<Reach>,
-        back: bool,
-        few: bool,
-    ) -> Result<Buffer<f32>, GpuError> {
+        asks: Asks,
+    ) -> Result<(Buffer<f32>, Option<Tapped>), GpuError> {
         let (gpu, config, count) = (self.gpu, &self.config, tokens.len());
+        let Asks {
+            reaches,
+            back,
+            few,
+            tapped,
+        } = asks;
         self.catch_up(sequence)?;
         sequence.begin(Some(gpu), tokens, back)?;
         let start = sequence.next().0 as usize;
@@ -1388,13 +1472,17 @@ impl<'a> Model<'a> {
             back,
             captures,
             parts,
-            streams: streams.into(),
+            streams: Streams {
+                tapped,
+                ..streams.into()
+            },
         };
         let graphs = graphs.as_deref_mut();
         pass::run(gpu, &mut pass, &mut looked_up, held, graphs)?;
+        let tapped = pass.streams.tapped.take();
         let streams = self.settled(pass.streams)?;
         sequence.read_to(Position::after(start + count));
-        Ok(streams)
+        Ok((streams, tapped))
     }
 
     /// The `count` tokens from position `start` on, of a sequence with the rows of `given`.
@@ -1478,7 +1566,7 @@ impl<'a> Model<'a> {
         };
         probes::mixer_start(mixer, layer.number, count);
         let forms = layer.mix.reads(self.gpu, count);
-        let Read { x, injections, .. } = self.read_on(streams, &layer.before_mix, forms, None)?;
+        let Read { x, injections, .. } = self.read_for_mix(layer, streams, forms)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), state, span)?;
         let (gpu, k, copies) = (self.gpu, &self.kernels, self.config.hyper.copies);
         // The write goes with the products, unless the experts' read adds it.
@@ -1506,6 +1594,37 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    /// The read of the `streams` ahead of the first part of `layer` in `forms`, which leaves what drafts beside the
+    /// model its row of each token.
+    fn read_for_mix(
+        &self,
+        layer: &Layer<'a>,
+        streams: &mut Streams,
+        forms: Forms,
+    ) -> Result<Read<Formed>, GpuError> {
+        let (rows, dim) = (&self.kernels.rows, self.config.dim);
+        let Some((mut tapped, nth)) = streams.tapped_at(layer.number) else {
+            return self.read_on(streams, &layer.before_mix, forms, None);
+        };
+        let (stride, first) = (tapped.layers.len() * dim, tapped.first);
+        let read = if tapped.mixed {
+            let forms = forms | Forms::FLOATS;
+            let read = self.read_on(streams, &layer.before_mix, forms, None)?;
+            let x = read.x.floats().slice(first * dim..);
+            rows.mean_streams(&x, 1, dim, &mut tapped.rows.slice_mut(nth * dim..), stride)?;
+            read
+        } else {
+            self.settle(streams)?;
+            let copies = self.config.hyper.copies;
+            let entering = streams.rows.slice(first * copies * dim..);
+            let mut to = tapped.rows.slice_mut(nth * dim..);
+            rows.mean_streams(&entering, copies, dim, &mut to, stride)?;
+            self.read_on(streams, &layer.before_mix, forms, None)?
+        };
+        streams.tapped = Some(tapped);
+        Ok(read)
+    }
+
     /// [`Model::mix_block`] as far as later tokens read it, where nothing reads what it writes to the
     /// streams.
     fn keep_block(
@@ -1525,7 +1644,7 @@ impl<'a> Model<'a> {
         let count = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
         probes::mixer_start(c"attention", layer.number, count);
         let forms = products::forms(self.gpu, &attention.keeping(), count);
-        let Read { x, .. } = self.read_on(streams, &layer.before_mix, forms, None)?;
+        let Read { x, .. } = self.read_for_mix(layer, streams, forms)?;
         self.keep_rows(attention, rows, x.tokens(), span)?;
         probes::mixer_done(layer.number);
         Ok(())
@@ -1782,6 +1901,7 @@ impl<'a> Model<'a> {
                     injections: Injections::after(hyper.rank, injections),
                 }),
                 begun: None,
+                tapped: None,
             };
             self.read_many(&mut streams, &read.norm, by, forms)?;
             rows = Some(streams.rows);
@@ -2302,6 +2422,70 @@ struct Streams {
     write: Option<Waiting>,
     /// That read, begun before the products of the write.
     begun: Option<Begun>,
+    /// What the layers leave of them for a network that drafts beside the model.
+    tapped: Option<Tapped>,
+}
+
+impl Streams {
+    /// What `layer` leaves a row of each token in, as which of its layers.
+    fn tapped_at(&mut self, layer: usize) -> Option<(Tapped, usize)> {
+        let nth = self
+            .tapped
+            .as_ref()?
+            .layers
+            .iter()
+            .position(|&at| at == layer)?;
+        Some((self.tapped.take()?, nth))
+    }
+}
+
+/// Reads the rows of the tokens from a position on.
+pub(crate) type Reader<'t> = dyn FnMut(Buffer<f32>, Position) -> Result<(), GpuError> + 't;
+
+/// The rows that a network beside the model reads of its passes.
+pub(crate) struct Taps<'t> {
+    /// The layers whose inputs they are of, each token's one after another.
+    pub layers: &'t [usize],
+    /// Whether they are what the first part of a layer reads, else the means of a token's streams.
+    pub mixed: bool,
+    /// The most tokens of a forward it reads the rows of, the last ones.
+    pub tokens: usize,
+    pub reader: &'t mut Reader<'t>,
+}
+
+impl Taps<'_> {
+    /// Hands `tapped`, of a pass whose first token stands `at`, to the reader of `taps`.
+    fn hand_out(
+        taps: Option<&mut Self>,
+        tapped: Option<Tapped>,
+        at: Position,
+    ) -> Result<(), GpuError> {
+        let Some((taps, tapped)) = taps.zip(tapped) else {
+            return Ok(());
+        };
+        (taps.reader)(tapped.rows, Position::after(at.0 as usize + tapped.first))
+    }
+}
+
+/// The rows of a pass for a network that drafts beside the model.
+struct Tapped {
+    layers: Vec<usize>,
+    mixed: bool,
+    /// The first token of the pass that has rows.
+    first: usize,
+    /// Those of each token, a layer's after the other's.
+    rows: Buffer<f32>,
+}
+
+/// How a pass runs.
+struct Asks {
+    /// By layer, how many of its tokens run through it.
+    reaches: Vec<Reach>,
+    /// Whether it can be taken back inside.
+    back: bool,
+    /// Whether it is of a few tokens, each layer's work up to its routes captured into its graph.
+    few: bool,
+    tapped: Option<Tapped>,
 }
 
 /// A block's output, and what weighs its write.
@@ -2369,6 +2553,7 @@ impl From<Buffer<f32>> for Streams {
             rows,
             write: None,
             begun: None,
+            tapped: None,
         }
     }
 }

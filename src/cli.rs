@@ -281,8 +281,9 @@ pub struct Parts {
     chat_template: Option<PathBuf>,
 
     /// A drafter's file, whose drafts of the tokens to come the model reads ahead; for Qwen4 and
-    /// Mistral 5 one with the model's next-token layer. Without one, a model drafts with that layer or
-    /// the drafter in its own file, where it holds one.
+    /// Mistral 5 one with the model's next-token layer, for Qwen4 a `DFlash 2` drafter's too. A model's file
+    /// stands for the drafter in it. Without one, a model drafts with that layer or the drafter in its own
+    /// file, where it holds one.
     #[arg(long, env = "YAS_DRAFTER")]
     drafter: Option<PathBuf>,
 

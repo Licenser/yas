@@ -1,4 +1,4 @@
-use super::{state_bytes, token_bytes};
+use super::{Drafted, state_bytes, token_bytes};
 use crate::attention::kept::Precision;
 use crate::gpu::own_of_each_architecture;
 use crate::logits::Needs;
@@ -53,7 +53,10 @@ fn a_sequence_holds_what_is_counted_for_its_states() {
                 assert!(sequence.mark(Some(&gpu)).unwrap());
             }
             let rows = sequence.room() * model.config().row_bytes(true).0;
-            let (held, counted) = (sequence.bytes().0, state_bytes(model.config(), true) + rows);
+            let (held, counted) = (
+                sequence.bytes().0,
+                state_bytes(model.config(), Drafted::Next) + rows,
+            );
             let what = format!("{:?}, {kept:?}: {held} of {counted}", gpu.architecture());
             assert!(held <= counted + LISTS, "{what}");
             assert!(held > counted / 2, "{what}");

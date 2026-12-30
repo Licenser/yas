@@ -13,19 +13,48 @@ use crate::pass::length::{LEAST_CONTEXT, Lengths};
 use crate::sequence::MARKS;
 use half::f16;
 
-/// How long passes are on a GPU that runs the model `config` describes, with its next-token layer
-/// where `next`, in room for one of `pass` tokens.
+/// What drafts for a model, as far as its passes and sequences leave it room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drafted {
+    /// Nothing.
+    No,
+    /// The model's own next-token layer.
+    Next,
+    /// A network beside the model.
+    Beside(Handed),
+}
+
+/// What a model hands a network that drafts beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handed {
+    /// How many layers it hands out a row of for a token.
+    pub layers: usize,
+    /// The most tokens of a pass that it hands out rows of, the last ones.
+    pub tokens: usize,
+    /// What the network keeps of a sequence.
+    pub kept: Bytes,
+}
+
+/// How long passes are on a GPU that runs the model `config` describes, with what is `drafted` for it, in room
+/// for one of `pass` tokens.
 pub(super) fn lengths(
     config: &Config,
-    next: bool,
+    drafted: Drafted,
     pass: usize,
 ) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
-    let (token, states) = (token_bytes(config, next), state_bytes(config, next));
+    let next = drafted == Drafted::Next;
+    let (token, states) = (token_bytes(config, next), state_bytes(config, drafted));
     let row = config.row_bytes(next).0;
+    let row_of = config.dim * size_of::<f32>();
+    let handed = move |tokens: usize| match drafted {
+        // The rows it hands out, and those it makes in f32 for that.
+        Drafted::Beside(to) => (tokens.min(to.tokens) * to.layers + tokens) * row_of,
+        Drafted::No | Drafted::Next => 0,
+    };
     Lengths::new(
         pass,
         LEAST_CONTEXT.min(config.context),
-        move |tokens| Bytes(tokens * token + states),
+        move |tokens| Bytes(tokens * token + handed(tokens) + states),
         move |held| Bytes(held * row),
     )
 }
@@ -64,9 +93,10 @@ fn token_bytes(config: &Config, next: bool) -> usize {
     (floats(streams) + layer).max(floats(3 * streams) + taken.max(floats(dim) + copies * pair))
 }
 
-/// GPU memory of the states a sequence carries and its marks keep, and with the `next`-token layer
-/// the trunk's rows it reads later and the steps of a pass that can be taken back inside.
-fn state_bytes(config: &Config, next: bool) -> usize {
+/// GPU memory of the states a sequence carries and its marks keep, and with what is `drafted` for it the steps of
+/// a pass that can be taken back inside, and what the network that drafts keeps, or the trunk's rows it reads later.
+fn state_bytes(config: &Config, drafted: Drafted) -> usize {
+    let next = drafted == Drafted::Next;
     let count = |mixers: &mut dyn Iterator<Item = &Mixer>| {
         mixers.filter(|&&mixer| mixer == Mixer::Delta).count()
     };
@@ -75,12 +105,18 @@ fn state_bytes(config: &Config, next: bool) -> usize {
     let streams = config.hyper.copies * config.dim;
     let rows = history_rows(config) + if next { KEPT } else { 0 };
     let state = config.delta.state_bytes();
-    let steps = if next {
-        config.delta.steps_bytes(FEW)
-    } else {
+    let steps = if drafted == Drafted::No {
         0
+    } else {
+        config.delta.steps_bytes(FEW)
     };
-    (1 + MARKS) * ((trunk + drafting) * state + rows * streams * size_of::<f32>()) + trunk * steps
+    let beside = match drafted {
+        Drafted::Beside(to) => (1 + MARKS) * to.kept.0,
+        Drafted::No | Drafted::Next => 0,
+    };
+    beside
+        + (1 + MARKS) * ((trunk + drafting) * state + rows * streams * size_of::<f32>())
+        + trunk * steps
 }
 
 /// Rows of the streams' width that the per-layer embedding's convolution reads of earlier tokens.
