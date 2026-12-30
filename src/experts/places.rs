@@ -998,13 +998,34 @@ impl<'a> Places<'a> {
     }
 
     /// The fastest place each expert lies in, by the row of its layer.
+    ///
+    /// A card that holds the expert comes first. Otherwise it is host memory when that holds it, and
+    /// disk when it does not: the same split the load log writes as "in memory" and "on disk".
     #[must_use]
     pub fn places(&self) -> Vec<Vec<PlaceId>> {
         let state = self.state();
         let memory = state.cards.len();
+        let disk = memory + 1;
         state.by_row(|row, layer| {
             (0..layer.routed.count())
-                .map(|id| PlaceId(state.card_with((row, ExpertId(id))).unwrap_or(memory)))
+                .map(|id| {
+                    let expert = (row, ExpertId(id));
+                    PlaceId(match state.card_with(expert) {
+                        Some(card) => card,
+                        None if state.backed(expert) == Backed::Yes => memory,
+                        None => disk,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// The bytes each expert takes of a place in memory, by the row of its layer.
+    #[must_use]
+    pub fn expert_bytes(&self) -> Vec<Vec<Bytes>> {
+        self.state().by_row(|_, layer| {
+            (0..layer.routed.count())
+                .map(|id| layer.needs(ExpertId(id)))
                 .collect()
         })
     }

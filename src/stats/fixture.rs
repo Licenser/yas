@@ -14,6 +14,7 @@ pub fn placement() -> Placement {
             vec![first, host, first, second],
             vec![first, host, host, first],
         ],
+        sizes: Vec::new(),
         profile: Some(vec![vec![0.1, 0.2, 0.3, 0.4], vec![0.25, 0.25, 0.5, 0.0]]),
         session: vec![vec![0.0, 0.0, 1.0, 0.0], vec![0.0; 4]],
         steps: vec![vec![0.0, 0.0, 1.0, 0.0], vec![0.0; 4]],

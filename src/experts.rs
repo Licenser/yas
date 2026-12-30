@@ -76,7 +76,7 @@ pub struct ExpertId(pub usize);
 /// An expert: the row of its layer in a profile, and its id there.
 pub(crate) type Owner = (usize, ExpertId);
 
-/// A place experts lie in: the GPUs in the order of `--gpu`, then the host's memory as the last.
+/// A place experts lie in: the GPUs in the order of `--gpu`, then the host's memory, then disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
 pub struct PlaceId(pub usize);

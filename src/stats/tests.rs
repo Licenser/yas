@@ -105,6 +105,7 @@ fn an_answer_is_counted_with_its_tokens_and_speeds() {
         "lanes": null,
         "plan": null,
         "experts_version": 0,
+        "placement": null,
     });
     assert_eq!(said(&board), expected);
 }
@@ -409,20 +410,23 @@ fn experts_lie_in_their_places_sections_hottest_first() {
         "heats": ["profile", "session", "steps", "passes"],
         "scale": NAMES,
         "places": [
-            {"kind": "card", "name": "GPU 3", "experts": 4, "share_ppm": 325_000},
-            {"kind": "card", "name": "GPU 0", "experts": 1, "share_ppm": 200_000},
-            {"kind": "memory", "name": "Host", "experts": 3, "share_ppm": 475_000},
+            {"kind": "card", "name": "GPU 3", "experts": 4, "bytes": 0, "share_ppm": 325_000},
+            {"kind": "card", "name": "GPU 0", "experts": 1, "bytes": 0, "share_ppm": 200_000},
+            {"kind": "memory", "name": "Host", "experts": 3, "bytes": 0, "share_ppm": 475_000},
+            {"kind": "disk", "name": "Disk", "experts": 0, "bytes": 0, "share_ppm": 0},
         ],
         "layers": [
             [
                 {"experts": [2, 0], "shares_ppm": [300_000, 100_000], "steps": [4, 3], "share_ppm": 400_000},
                 {"experts": [3], "shares_ppm": [400_000], "steps": [4], "share_ppm": 400_000},
                 {"experts": [1], "shares_ppm": [200_000], "steps": [3], "share_ppm": 200_000},
+                {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0},
             ],
             [
                 {"experts": [0, 3], "shares_ppm": [250_000, 0], "steps": [4, 0], "share_ppm": 250_000},
                 {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0},
                 {"experts": [2, 1], "shares_ppm": [500_000, 250_000], "steps": [4, 4], "share_ppm": 750_000},
+                {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0},
             ],
         ],
     });
@@ -438,7 +442,7 @@ fn the_sessions_heat_orders_experts_by_their_picks_since_the_load() {
     let shares: Vec<&Value> = (told["places"].as_array().unwrap().iter())
         .map(|section| &section["share_ppm"])
         .collect();
-    assert_eq!(shares, [1_000_000, 0, 0]);
+    assert_eq!(shares, [1_000_000, 0, 0, 0]);
     let first = json!({"experts": [2, 0], "shares_ppm": [1_000_000, 0], "steps": [5, 0], "share_ppm": 1_000_000});
     assert_eq!(told["layers"][0][0], first);
     assert_eq!(told["layers"][1][2]["experts"], json!([1, 2]));
@@ -472,6 +476,7 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
     let bare = Placement {
         cards: Vec::new(),
         places: vec![vec![PlaceId(0); 3]],
+        sizes: vec![vec![Bytes(10), Bytes(20), Bytes(30)]],
         profile: None,
         session: vec![vec![0.5, 0.0, 0.5]],
         steps: vec![vec![0.0; 3]],
@@ -485,8 +490,10 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
             json!(["session", "steps", "passes"]),
             "{asked:?}"
         );
-        let host =
-            json!([{"kind": "memory", "name": "Host", "experts": 3, "share_ppm": 1_000_000}]);
+        let host = json!([
+            {"kind": "memory", "name": "Host", "experts": 3, "bytes": 60, "share_ppm": 1_000_000},
+            {"kind": "disk", "name": "Disk", "experts": 0, "bytes": 0, "share_ppm": 0},
+        ]);
         assert_eq!(told["places"], host, "{asked:?}");
         assert_eq!(
             told["layers"][0][0]["experts"],
@@ -494,6 +501,29 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
             "{asked:?}"
         );
     }
+}
+
+/// A disk place is not folded into the host: its experts and bytes are their own section and summary.
+#[test]
+fn experts_on_disk_are_not_counted_as_host_memory() {
+    let mut placed = placement();
+    placed.places[0][1] = PlaceId(3);
+    placed.sizes = vec![
+        vec![Bytes(4), Bytes(8), Bytes(1), Bytes(2)],
+        vec![Bytes(3); 4],
+    ];
+    let told = serde_json::to_value(placed.experts(Telling(1), None)).unwrap();
+    let disk = &told["places"][3];
+    assert_eq!(disk["kind"], "disk");
+    assert_eq!(disk["experts"], 1);
+    assert_eq!(disk["bytes"], 8);
+    assert_eq!(told["places"][2]["experts"], 2);
+    let board = Board::new();
+    board.placement(placed);
+    let summary = said(&board)["placement"].clone();
+    assert_eq!(summary["disk"], json!({"experts": 1, "bytes": 8}));
+    assert_eq!(summary["memory"]["experts"], 2);
+    assert_eq!(summary["gpus"][0]["ordinal"], 3);
 }
 
 /// The board gives the experts it was told last, and counts its tellings for the stats, by
@@ -549,6 +579,7 @@ fn placements() -> impl Strategy<Value = Placement> {
             places: (layers.iter())
                 .map(|layer| layer.iter().map(|expert| expert.0).collect())
                 .collect(),
+            sizes: Vec::new(),
             profile: Some(layers.iter().map(|layer| shares(layer, |e| e.1)).collect()),
             session: layers.iter().map(|layer| shares(layer, |e| e.2)).collect(),
             steps: layers.iter().map(|layer| shares(layer, |e| e.3)).collect(),
@@ -572,7 +603,7 @@ proptest! {
     ) {
         let told = placement.experts(Telling(1), Some(heat));
         prop_assert_eq!(told.heat, heat);
-        let sections = placement.cards.len() + 1;
+        let sections = placement.cards.len() + 2;
         let shares = match heat {
             Heat::Profile => placement.profile.as_ref().unwrap(),
             Heat::Session => &placement.session,
