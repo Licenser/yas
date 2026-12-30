@@ -2,7 +2,7 @@
 
 use super::ThoroughError;
 use super::parts::Folder;
-use crate::gpu::Ordinal;
+use crate::gpu::{Ordinal, Way};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -36,10 +36,31 @@ impl Card {
 #[derive(Debug, Default, Deserialize)]
 pub struct Profiled {
     pub model: Option<Weights>,
+    #[serde(default)]
+    pub gpus: Vec<Chosen>,
     pub decoding: Vec<Decoded>,
     pub reading: Vec<Reads>,
     #[serde(default)]
     pub kernels: Vec<Passes>,
+}
+
+/// What a card's launches had to choose from.
+#[derive(Debug, Deserialize)]
+pub struct Chosen {
+    pub choices: Vec<Raced>,
+}
+
+/// A choice whose ways were timed, and the way that its launches take since.
+#[derive(Debug, Deserialize)]
+pub struct Raced {
+    pub choice: String,
+    pub ways: Vec<Ran>,
+    pub takes: Way,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Ran {
+    pub way: Way,
 }
 
 #[derive(Debug, Deserialize)]

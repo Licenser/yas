@@ -8,6 +8,7 @@ use super::ThoroughError;
 use super::kernel_tests::{Outcome, Tested};
 use super::measured::{Build, BuildTimes, Card, Decoded, Profiled, Speed, Timed, lines, one};
 use super::parts::{Folder, Part};
+use crate::gpu::Way;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -212,6 +213,22 @@ impl Profiled {
             .collect()
     }
 
+    /// How many choices of launches had a way that yas has for Ada or Blackwell cards alone, and how many take it, by the
+    /// choice and the way.
+    fn newer_ways(&self) -> BTreeMap<(&str, Way), [usize; 2]> {
+        let mut all = BTreeMap::new();
+        for raced in self.gpus.iter().flat_map(|gpu| &gpu.choices) {
+            for way in raced.ways.iter().map(|ran| ran.way) {
+                if way.is_of_newer_cards() {
+                    let [had, take] = all.entry((&*raced.choice, way)).or_insert([0; 2]);
+                    *had += 1;
+                    *take += usize::from(raced.takes == way);
+                }
+            }
+        }
+        all
+    }
+
     /// The milliseconds a token that each kernel takes of the steps without drafts.
     fn kernels(&self) -> BTreeMap<&str, f64> {
         let steps = self
@@ -236,6 +253,19 @@ impl Profiled {
 #[expect(clippy::cast_precision_loss)]
 fn count(n: usize) -> f64 {
     n as f64
+}
+
+/// `way` as the profile writes it.
+fn named(way: Way) -> String {
+    let named = serde_json::to_value(way).unwrap_or_default();
+    format!("`{}`", named.as_str().unwrap_or_default())
+}
+
+/// The sums of the first and of the second numbers of `pairs`.
+fn sums<'p>(pairs: impl IntoIterator<Item = &'p [usize; 2]>) -> [usize; 2] {
+    (pairs.into_iter()).fold([0; 2], |[first, second], pair| {
+        [first + pair[0], second + pair[1]]
+    })
 }
 
 impl Runs {
@@ -375,6 +405,24 @@ impl Runs {
                     at + 1
                 ),
             };
+        }
+        for (run, with) in [(&self.own, ""), (&self.in_fp8, " with `--fp8-products`")] {
+            let ways = run.as_ref().map_or_default(Profiled::newer_ways);
+            if ways.is_empty() {
+                continue;
+            }
+            let [had, take] = sums(ways.values());
+            let each: Vec<_> = (ways.iter())
+                .map(|((choice, way), [had, take])| {
+                    format!("{take} of {had} of `{choice}` {}", named(*way))
+                })
+                .collect();
+            let _ = writeln!(
+                text,
+                "- Launches{with} take a way that yas has for newer cards alone in {take} of the {had} choices that have \
+                 one: {}.",
+                each.join(", ")
+            );
         }
         text.push('\n');
         text + &self.kernels()
@@ -921,6 +969,14 @@ fn findings(
                 percent(Some(most)),
             ));
         }
+        let newer = runs.own.as_ref().map(Profiled::newer_ways);
+        let [had, take] = newer.map_or([0; 2], |ways| sums(ways.values()));
+        if had > 0 {
+            all.push(format!(
+                "Model {n}: launches take a way that yas has for newer cards alone in {take} of the {had} choices that \
+                 have one; the model's speeds say nothing of the others."
+            ));
+        }
         let answers = runs.answers();
         if !answers.is_empty() {
             let same = answers.iter().filter(|(.., apart)| apart.is_none()).count();
@@ -942,22 +998,22 @@ fn findings(
         all.push(format!("{passed} of {ran} tests of single kernels passed."));
     }
     let strays = Strays::of(operations);
-    let sums = |build, reference| {
+    let cases = |build, reference| {
         let all = against(operations, build, reference, &strays);
         let all = all.iter().map(|(_, of)| [of.sooner, of.cases, of.later]);
         all.fold([0; 3], |sums, of| [0, 1, 2].map(|at| sums[at] + of[at]))
     };
-    let [sooner, cases, later] = sums(Build::Own, Build::Shared);
-    if cases > 0 {
+    let [sooner, of, later] = cases(Build::Own, Build::Shared);
+    if of > 0 {
         let mut told = format!(
-            "By themselves, yas's own kernels were sooner than the shared ones in {sooner} of {cases} operations and \
+            "By themselves, yas's own kernels were sooner than the shared ones in {sooner} of {of} operations and \
              later in {later}, by more than equal builds differ."
         );
-        let [sooner, cases, later] = sums(Build::OwnAgain, Build::Own);
-        if cases > 0 {
+        let [sooner, of, later] = cases(Build::OwnAgain, Build::Own);
+        if of > 0 {
             let _ = write!(
                 told,
-                " Chance alone gives {sooner} sooner and {later} later of {cases}: that many had yas's own build timed \
+                " Chance alone gives {sooner} sooner and {later} later of {of}: that many had yas's own build timed \
                  against itself."
             );
         }

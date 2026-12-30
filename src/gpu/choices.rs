@@ -353,6 +353,11 @@ pub enum Way {
 }
 
 impl Way {
+    /// Whether only the kernels that yas has for Ada or Blackwell cards alone go this way.
+    pub(crate) const fn is_of_newer_cards(self) -> bool {
+        matches!(self, Self::InBulk | Self::InCluster | Self::DecodedToFp8)
+    }
+
     /// The ways of [`Choice::FirstChunk`].
     pub(super) const FIRST_CHUNK: [Self; 3] =
         [Self::TokensFirst, Self::ChunkFirst, Self::PlainChunkFirst];

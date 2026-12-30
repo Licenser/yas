@@ -197,6 +197,35 @@ fn the_report_tells_all_that_is_there() {
     assert_eq!(csv(&folder).unwrap().lines().count(), 2);
 }
 
+/// The report tells how many choices take a way of newer cards, of those that had one.
+#[test]
+fn the_ways_of_newer_cards_that_a_model_takes_are_counted() {
+    let place = tempfile::tempdir().unwrap();
+    let folder = Folder::at(&place.path().join("run"), Vec::new()).unwrap();
+    let raced = |ways: &[&str], takes: &str| {
+        let ways: Vec<_> = ways
+            .iter()
+            .map(|way| json!({"way": way, "milliseconds": [1.0]}))
+            .collect();
+        json!({"choice": "few_tokens", "tokens": 1, "ways": ways, "takes": takes})
+    };
+    let mut told = profile(10.0, 5.0, [1, 2, 3]);
+    told["gpus"] = json!([{"choices": [
+        raced(&["spread", "in_bulk"], "in_bulk"),
+        raced(&["spread", "in_bulk"], "spread"),
+        raced(&["spread", "warp_a_row"], "spread"),
+    ]}]);
+    fs::create_dir(folder.path("model-1")).unwrap();
+    fs::write(folder.path("model-1/own.json"), told.to_string()).unwrap();
+    let text = of(&folder, &[]).unwrap();
+    for part in [
+        "Model 1: launches take a way that yas has for newer cards alone in 1 of the 2 choices",
+        "1 of 2 of `few_tokens` `in_bulk`",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
 /// The report on a card that has no kernels of its own compares none, and names no option that would turn them off.
 #[test]
 fn a_card_without_kernels_of_its_own_is_told_alone() {
