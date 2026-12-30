@@ -33,8 +33,8 @@ const BEFORE: usize = 256;
 const LONGEST: Duration = Duration::from_millis(300);
 
 /// The most passes of one count of tokens: what they leave untimed, as launches that few passes have, stays as it is.
-/// How a prompt's experts are taken and the blocks for each such way are timed one after another, in up to 168 passes.
-const MOST: usize = 176;
+/// How a prompt's experts are taken and the blocks for each such way are timed one after another, in up to 294 passes.
+const MOST: usize = 300;
 
 /// The part of a pass that a choice must save by its launches' own times for whole passes to tell: less is lost in what
 /// they stray by.

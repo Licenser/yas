@@ -320,7 +320,7 @@ fn holds(soonest: &Soonest, counts: &[(TileCount, Vec<TileForm>)]) -> bool {
 }
 
 /// How forms and ways are timed, by a number that goes up with each change that makes times taken before it wrong.
-const TIMED_BY: u32 = 2;
+const TIMED_BY: u32 = 3;
 
 /// The mark of the kernels of `backend` that forms are timed of, and of how they are timed.
 pub(super) fn build_of(backend: &dyn Backend) -> String {

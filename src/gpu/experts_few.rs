@@ -364,9 +364,9 @@ impl Gpu {
             rows: largest.rows.unsigned_abs(),
             columns: largest.cols.unsigned_abs(),
             halves: matches!(sums, Sums::Halves),
-            pieces: way.and_then(piece_tokens),
+            experts: way,
         };
-        // TODO: find why blocks take 101 us in their race and 129 after it: Q6_K, 512 x 2048, 16 tokens (A40).
+        // TODO: time the experts without room in these with them: Q5_0, 512 x 2048, 256 tokens, 197 us for 187 (A40).
         let begun = Way::of_block(blocks.warps, blocks.at_a_time());
         let runs = |way: Way| {
             let named = way.block().and_then(|(warps, at)| blocks.of(warps, at));

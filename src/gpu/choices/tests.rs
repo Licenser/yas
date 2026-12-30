@@ -316,10 +316,10 @@ fn a_choice_within_another_is_timed_first() {
     );
 }
 
-/// Experts taken whole and in pieces find blocks of their own each before the race of how to take them goes on, so that
-/// pieces win which are only sooner in other blocks than whole experts.
+/// Each way of taking experts finds blocks of its own before the race of these ways goes on, so that a way wins which
+/// is only sooner in other blocks than the rest, and each has its soonest blocks after it.
 #[test]
-fn experts_in_pieces_find_blocks_of_their_own() {
+fn each_way_of_taking_experts_finds_blocks_of_its_own() {
     let kind = Kind::Rows(WeightType::Q4_K);
     let experts = Choice::PromptExperts {
         kind,
@@ -327,18 +327,17 @@ fn experts_in_pieces_find_blocks_of_their_own() {
         columns: 2048,
         halves: false,
     };
+    let begun = Way::SpreadFirst;
     let blocks_of = |way: Way| Choice::PromptBlocks {
         kind,
         rows: 512,
         columns: 2048,
         halves: false,
-        pieces: match way {
-            Way::PiecesOf16Tokens => Some(TokenCount(16)),
-            Way::PiecesOf32Tokens => Some(TokenCount(32)),
-            _ => None,
-        },
+        experts: (way != begun).then_some(way),
     };
-    let (experts, begun, first) = (of(experts, 512), Way::SpreadFirst, Way::Warps4Of256Columns);
+    let ways = experts.ways();
+    let soonest = |way: Way| Way::BLOCKS[ways.iter().position(|&other| other == way).unwrap()];
+    let (experts, first) = (of(experts, 512), soonest(begun));
     let mut choices = Choices {
         trial: Some(Trial::default()),
         ..Choices::default()
@@ -348,25 +347,18 @@ fn experts_in_pieces_find_blocks_of_their_own() {
         let (way, outer) = choices.now(experts, begun, |_| true);
         let (block, inner) = choices.now(of(blocks_of(way), 512), first, |_| true);
         choices.trial.as_mut().unwrap().runs = false;
-        let took = match (way, block) {
-            (Way::PiecesOf16Tokens, Way::Warps8Of256Columns) => 90,
-            (Way::PiecesOf16Tokens | Way::PiecesOf32Tokens, _) => 110,
-            (_, Way::Warps4Of256Columns) => 100,
-            _ => 120,
-        };
         let Some(at) = inner.or(outer) else {
             break;
         };
-        choices.time(at, 1, Duration::from_micros(took));
+        let least = if way == Way::UpTo32Tokens { 90 } else { 100 };
+        let more = if block == soonest(way) { 0 } else { 20 };
+        choices.time(at, 1, Duration::from_micros(least + more));
     }
     choices.end_trial();
-    let way = choices.way(experts, begun, |_| true);
-    assert_eq!(way, Way::PiecesOf16Tokens);
-    for (way, blocks) in [(way, Way::Warps8Of256Columns), (begun, first)] {
-        assert_eq!(
-            choices.way(of(blocks_of(way), 512), first, |_| true),
-            blocks
-        );
+    assert_eq!(choices.way(experts, begun, |_| true), Way::UpTo32Tokens);
+    for &way in ways {
+        let blocks = choices.way(of(blocks_of(way), 512), first, |_| true);
+        assert_eq!(blocks, soonest(way), "{way:?}");
     }
 }
 

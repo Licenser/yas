@@ -157,7 +157,7 @@ pub enum Choice {
         rows: u32,
         columns: u32,
     },
-    /// The blocks of those that take blocks of a few tokens, for experts taken whole or in `pieces` of up to so many.
+    /// The blocks of those that take blocks of a few tokens, for each way `experts` are taken: none for the backend's.
     PromptBlocks {
         #[serde(rename = "type")]
         kind: Kind,
@@ -165,7 +165,7 @@ pub enum Choice {
         columns: u32,
         halves: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pieces: Option<TokenCount>,
+        experts: Option<Way>,
     },
     /// The write into `streams` streams a token of `columns` floats before `reads` reads of them, the output of a
     /// second block `beside` it or not.
