@@ -144,8 +144,7 @@ impl Saved {
         match self {
             Self::DeepSeek(saved) => saved.marks(),
             Self::Qwen4(saved) => saved.marks(),
-            Self::NemoChonk(saved) => saved.marks(),
-            Self::Glm(saved) => saved.marks(),
+            Self::NemoChonk(saved) | Self::Glm(saved) => saved.marks(),
         }
     }
 
@@ -155,8 +154,7 @@ impl Saved {
         match self {
             Self::DeepSeek(saved) => saved.bytes(),
             Self::Qwen4(saved) => saved.bytes(),
-            Self::NemoChonk(saved) => saved.bytes(),
-            Self::Glm(saved) => saved.bytes(),
+            Self::NemoChonk(saved) | Self::Glm(saved) => saved.bytes(),
         }
     }
 }

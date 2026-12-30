@@ -16,7 +16,7 @@ const TOLERANCE: f32 = 1e-3;
 static MODEL: LazyLock<Model<'static>> = LazyLock::new(|| {
     let (files, config) = &*TINY;
     let places = Places::new(&[], Settings::default()).unwrap();
-    Model::load_among(files, None, config.clone(), places).unwrap()
+    Model::load_among(files, None, config.clone(), false, places).unwrap()
 });
 
 /// The logits after each of `tokens`, fed in runs of `lengths` tokens, the last of them again until none are left.

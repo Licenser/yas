@@ -2,6 +2,7 @@
 //! token after them.
 
 mod gpu;
+mod next;
 #[cfg(test)]
 mod tests;
 
@@ -9,8 +10,9 @@ use self::gpu::OnGpu;
 use super::attention::{Attention, Picks, Run};
 use super::config::{Config, LayerRun};
 use super::gate::Gate;
-use super::load::Reader;
+use super::load::{Next, Reader};
 use super::memory::{self, Remembered, Saved, Sequence};
+use crate::drafting::next_token::NextNotes;
 use crate::experts::placement::{Cut, plan_weights};
 use crate::experts::places::{Held, Lending, Places};
 use crate::experts::{Expert, Moe};
@@ -33,6 +35,7 @@ use crate::weights::Weights;
 use crate::weights::plan::{Plan, ReadError};
 use std::ops::Range;
 use std::sync::Arc;
+use yas_plan::model::LayerType;
 
 /// Why a GLM-5.4 model cannot be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -58,7 +61,9 @@ pub(crate) fn room(config: &Config) -> Bytes {
 pub struct Model<'a> {
     config: Config,
     embedding: Resident,
+    /// The layers of the trunk, and the next-token layer after them, where it has one.
     layers: Vec<Layer<'a>>,
+    next: Option<Next<'a>>,
     /// That of each round of the layers that run twice.
     gates: Vec<Gate>,
     /// The norm before the logits, and what gives them.
@@ -173,7 +178,8 @@ fn add(update: &[f32], x: &mut [f32]) {
 }
 
 impl<'a> Model<'a> {
-    /// The model in `files`, which `config` describes, changed by `loras`, its experts among `places`.
+    /// The model in `files`, which `config` describes, changed by `loras`, its experts among `places`; with its next-token
+    /// layer where it `drafts`, has one and runs on a GPU.
     ///
     /// # Errors
     ///
@@ -181,15 +187,18 @@ impl<'a> Model<'a> {
     pub fn load_among(
         files: &'a ModelFiles,
         loras: Option<&'a Loras>,
-        config: Config,
+        mut config: Config,
+        drafts: bool,
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
+        // TODO: draft on the host too.
+        config.next &= drafts && places.first().is_some();
         let tensors = &Tensors::new(files).with_loras(loras);
         let reader = Reader {
             tensors,
             config: &config,
         };
-        let mut layers = reader.layers()?;
+        let (mut layers, mut next) = (reader.layers()?, reader.next()?);
         let gates = reader.gates()?;
         let norm = tensors.floats("output_norm.weight", &[config.dim])?;
         let embedding = tensors.embedding("token_embd.weight", config.dim)?;
@@ -203,12 +212,17 @@ impl<'a> Model<'a> {
             let (moe, _) = layers[run.layer].experts_mut();
             places.join(files, row, moe, config.runs(row));
         }
+        if let Some(layer) = layers.last_mut().filter(|_| config.next) {
+            let row = config.routed().count();
+            places.join(files, row, layer.experts_mut().0, config.runs(row));
+        }
         let gpu = places.first();
-        let on = |gpu| OnGpu::new(gpu, &config, &layers, &gates, &norm);
+        let on = |gpu| OnGpu::new(gpu, &config, &layers, &gates, &norm, next.as_ref());
         let mut on_gpu = gpu.map(on).transpose()?;
         let mut plan = Plan::new(files);
         let embedding = plan.memory(embedding);
-        let dense = layers.iter_mut().flat_map(Layer::weights_mut);
+        let pair = next.iter_mut().map(|next| &mut next.pair);
+        let dense = layers.iter_mut().flat_map(Layer::weights_mut).chain(pair);
         // The weights every token needs take their memory before the experts measure theirs.
         let dense = plan_weights(&mut plan, gpu, dense.chain([&mut head]), Cut::Rows)?;
         if let Some(on_gpu) = &mut on_gpu {
@@ -241,6 +255,7 @@ impl<'a> Model<'a> {
             config,
             embedding,
             layers,
+            next,
             gates,
             norm,
             head,
@@ -260,15 +275,16 @@ impl<'a> Model<'a> {
         &self.config
     }
 
-    /// The rows of its experts in the order of a pass, those of second runs among them.
+    /// The rows of its experts in the order of a pass, those of second runs among them, the next-token layer's the last.
     fn rows(&self) -> Range<usize> {
-        0..self.config.routed().count()
+        0..self.config.routed().count() + usize::from(self.next.is_some())
     }
 
     /// A conversation that holds no tokens yet.
     #[must_use]
     pub fn sequence(&self) -> Sequence {
-        Sequence::new(Remembered::new(&self.config), self.context()).on(self.gpu())
+        let held = Remembered::new(&self.config, NextNotes::new(None));
+        Sequence::new(held, self.context()).on(self.gpu())
     }
 
     /// The GPU that runs its layers, if one does.
@@ -347,7 +363,13 @@ impl<'a> Model<'a> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy the keys back; the sequence is then of no use.
     pub fn cut(&self, sequence: &mut Sequence, to: Position) -> Result<bool, GpuError> {
-        Ok(sequence.cut(self.gpu(), to)?.is_some() || to == sequence.next())
+        let Some(kept) = sequence.cut(self.gpu(), to)? else {
+            return Ok(to == sequence.next());
+        };
+        if self.next.is_some() {
+            sequence.parts_mut().notes.passed(&kept);
+        }
+        Ok(true)
     }
 
     /// The most tokens a conversation holds, prompt and answer together.
@@ -503,9 +525,17 @@ impl Config {
 }
 
 impl Family for Config {
-    /// A row is a run of a layer with experts, which come after the dense layers.
+    /// A row is a run of a layer with experts, which come after the dense layers. The next-token layer's, after them,
+    /// runs again for each draft, and on no token as a prompt is read.
     fn runs(&self, row: usize) -> Runs {
+        if row == self.routed().count() {
+            return Runs {
+                steps: LayerType::Looped,
+                reads: TokenCount(0),
+            };
+        }
         let dense = self.layers.iter().filter(|layer| !layer.routed).count();
-        Runs::of(&self.keeps(), Rows::Last, dense + row)
+        let rows = Rows::read_after(false, self.next);
+        Runs::of(&self.keeps(), rows, dense + row)
     }
 }

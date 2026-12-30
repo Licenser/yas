@@ -11,6 +11,7 @@ use crate::glm::attention::Run;
 use crate::glm::attention::gpu::{self, Kernels, Lists, Norms};
 use crate::glm::config::{Config, LayerRun};
 use crate::glm::gate::GateOnGpu;
+use crate::glm::load::Next;
 use crate::glm::memory::{self, LayerRows, Sequence};
 use crate::gpu::{Buffer, Bytes, Formed, Forms, Gpu, GpuError};
 use crate::index::IndexKernels;
@@ -28,10 +29,14 @@ use crate::tokens::{Position, TokenId};
 /// What the model has on the GPU that runs its layers, beside its matrices.
 pub(super) struct OnGpu<'a> {
     pub gpu: &'a Gpu,
-    kernels: Kernels<'a>,
+    pub kernels: Kernels<'a>,
+    /// Those of each layer, a next-token layer's the last.
     layers: Vec<LayerOnGpu>,
     gates: Vec<GateOnGpu>,
-    head: Read,
+    /// The norms of the next-token layer's pairs, of a token's embedding and of the trunk's row before it.
+    pub next: Option<[Buffer<f32>; 2]>,
+    /// How the head reads what the last layer leaves.
+    pub head: Read,
     /// Adds an update to a token's row.
     add: Write,
     /// The numbers from none on, by which a few tokens' picked experts are summed in order.
@@ -63,6 +68,7 @@ impl<'a> OnGpu<'a> {
         layers: &[Layer],
         gates: &[crate::glm::gate::Gate],
         norm: &[f32],
+        next: Option<&Next>,
     ) -> Result<Self, GpuError> {
         let sizes = &config.attention;
         GpuError::unless(gpu::takes(sizes), format_args!("attention of {sizes:?}"))?;
@@ -96,6 +102,9 @@ impl<'a> OnGpu<'a> {
                 .iter()
                 .map(|gate| gate.on(gpu))
                 .collect::<Result<_, _>>()?,
+            next: next
+                .map(|next| Ok::<_, GpuError>([gpu.upload(&next.enorm)?, gpu.upload(&next.hnorm)?]))
+                .transpose()?,
             head: read(norm)?,
             add: Write(gpu.upload(&[1.0, 1.0])?),
             in_order: gpu.upload(&in_order)?,
@@ -161,7 +170,8 @@ impl<'a> Model<'a> {
         };
         let mut held = (self.places).pass(Some(on_gpu.gpu), self.rows(), tokens, Some(lending))?;
         if tokens <= STEP_TOKENS {
-            held.ready(self.config.routed().map(|run| self.moe(run)))?;
+            let runs = self.config.routed().chain(self.config.next_run());
+            held.ready(runs.map(|run| self.moe(run)))?;
         }
         Ok(held)
     }
@@ -194,6 +204,7 @@ impl<'a> Model<'a> {
         // SAFETY: a pass of a few tokens reads copies of experts once their markers are reached, and
         // copies only into slots.
         let _untracked = few.then(|| unsafe { gpu.untracked() });
+        self.catch_up(on_gpu, sequence)?;
         sequence.begin(Some(gpu), tokens, rows == Rows::Each)?;
         let start = sequence.next();
         let x =
@@ -203,41 +214,44 @@ impl<'a> Model<'a> {
         let captures = few && gpu.captures();
         let mut graphs = captures.then(|| on_gpu.graphs.of(count));
         let order: Vec<LayerRun> = self.config.order().collect();
-        let mut pass = Pass {
-            model: self,
-            on_gpu,
-            dense: order
-                .iter()
-                .take_while(|run| !self.config.layers[run.layer].routed)
-                .count(),
-            last_read: self.last_read(&order),
-            reaches: reaches(&self.config.keeps(), rows, count, ahead),
-            order: &order,
-            start,
-            rows: &mut sequence.parts_mut().layers,
-            lists: Lists::new(self.layers.len()),
-            before: None,
-            streams: TokenStreams::new(x, self.config.dim),
-        };
+        let read_after = Rows::read_after(rows == Rows::Each, self.next.is_some());
+        let reaches = reaches(&self.config.keeps(), read_after, count, ahead);
+        let kept = &mut sequence.parts_mut().layers;
+        let mut pass = Pass::new(self, on_gpu, (&order, reaches), (x, start), kept);
         let mut none = LookedUp::new(gpu, held.lane(), []);
         pass::run(gpu, &mut pass, &mut none, &mut held, graphs.as_deref_mut())?;
-        if ahead > 0 && rows == Rows::Last {
+        let after = Position::after(start.0 as usize + count);
+        let silent = ahead > 0 && rows == Rows::Last;
+        if silent && self.next.is_none() {
             held.end()?;
-            sequence.read_to(Position::after(start.0 as usize + count));
+            sequence.read_to(after);
             return Ok(Vec::new());
         }
         pass.end_round(order.len())?;
+        if silent {
+            let x = pass.streams.settled(kernels)?;
+            self.keep_for_next(on_gpu, tokens, &x, None, sequence, false)?;
+            held.end()?;
+            sequence.read_to(after);
+            return Ok(Vec::new());
+        }
         probes::head_start();
         let x = pass.streams.settled(kernels)?;
         let first = rows.first(count);
         let read = gpu.suffix(&x, first * self.config.dim)?;
-        let forms = self.head.reads(gpu, count - first);
+        let whole = first == 0 && self.next.is_some();
+        let kept = if whole { Forms::FLOATS } else { Forms::NONE };
+        let forms = self.head.reads(gpu, count - first) | kept;
         let read = on_gpu.head.of(kernels, &read, forms)?;
         let logits = self.head.apply_on_gpu(gpu, read.tokens())?;
         // The logits go over while the host readies the experts for the next pass.
         let logits = kernels.queue_logits(&logits, count - first, needs)?;
+        // Queued behind the logits, as only later tokens wait for it.
+        let normed = whole.then(|| read.floats());
+        let back = rows == Rows::Each && few && count > 1;
+        self.keep_for_next(on_gpu, tokens, &x, normed, sequence, back)?;
         held.end()?;
-        sequence.read_to(Position::after(start.0 as usize + count));
+        sequence.read_to(after);
         let logits = logits.read()?;
         probes::head_done();
         Ok(logits)
@@ -254,7 +268,7 @@ impl<'a> Model<'a> {
 }
 
 /// A layer queued up to its routes: its routed experts' work.
-enum Waiting<'g> {
+pub(super) enum Waiting<'g> {
     /// The routes on their way to the host, and the rows the experts run.
     Routed { early: Early<'g>, x: Formed },
     /// The picks of a few tokens, of which the GPU runs those it holds by itself, and the shared expert's output.
@@ -265,7 +279,7 @@ enum Waiting<'g> {
 }
 
 /// A pass through the layers of `model` on the GPU of `on_gpu`.
-struct Pass<'p, 'a> {
+pub(super) struct Pass<'p, 'a> {
     model: &'p Model<'a>,
     on_gpu: &'p OnGpu<'a>,
     /// The layers in its order, and how many without experts come first.
@@ -286,6 +300,32 @@ struct Pass<'p, 'a> {
 }
 
 impl<'p, 'a> Pass<'p, 'a> {
+    /// The pass of the tokens `x`, which stand from `start` on, through the layers of `order` as far as its reaches say, for
+    /// a conversation that keeps `rows`.
+    pub fn new(
+        model: &'p Model<'a>,
+        on_gpu: &'p OnGpu<'a>,
+        (order, reaches): (&'p [LayerRun], Vec<Reach>),
+        (x, start): (Buffer<f32>, Position),
+        rows: &'p mut [LayerRows],
+    ) -> Self {
+        let layers = &model.layers;
+        let dense = |run: &&LayerRun| matches!(layers[run.layer].feed, Feed::Dense(_));
+        Self {
+            model,
+            on_gpu,
+            dense: order.iter().take_while(dense).count(),
+            last_read: model.last_read(order),
+            order,
+            reaches,
+            start,
+            rows,
+            lists: Lists::new(layers.len()),
+            before: None,
+            streams: TokenStreams::new(x, model.config.dim),
+        }
+    }
+
     /// Whether a round of layers ends before place `at` of the order or begins there.
     fn turns(&self, at: usize) -> bool {
         self.model.config.looped.as_ref().is_some_and(|looped| {

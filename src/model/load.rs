@@ -233,7 +233,8 @@ impl Architecture {
         match &mut self {
             Self::Qwen4(config) if !held => (config.next, config.unused) = (None, 0),
             Self::NemoChonk(config) => config.next &= held,
-            Self::Qwen4(_) | Self::DeepSeek(_) | Self::Glm(_) => {}
+            Self::Glm(config) => config.next &= held,
+            Self::Qwen4(_) | Self::DeepSeek(_) => {}
         }
         self
     }
@@ -249,7 +250,8 @@ impl Architecture {
             Self::NemoChonk(config) => {
                 (config.with_next_of(drafter.metadata())).map(Self::NemoChonk)
             }
-            Self::DeepSeek(_) | Self::Glm(_) => return Ok(self),
+            Self::Glm(config) => config.with_next_of(drafter.metadata()).map(Self::Glm),
+            Self::DeepSeek(_) => return Ok(self),
         };
         joined.map_err(|err| LoadError::weights("drafter", drafter, err))
     }
@@ -297,9 +299,10 @@ impl Architecture {
     /// The number of the next-token layer, where the model can have one: that after its own.
     fn next_layer(&self) -> Option<usize> {
         match self {
-            Self::DeepSeek(_) | Self::Glm(_) => None,
+            Self::DeepSeek(_) => None,
             Self::Qwen4(config) => Some(config.layers.len()),
             Self::NemoChonk(config) => Some(config.layers.len()),
+            Self::Glm(config) => Some(config.layers.len()),
         }
     }
 
@@ -502,7 +505,7 @@ impl Architecture {
             },
             Self::Glm(config) => Routed {
                 layers: config.routed().count(),
-                beside: Some(0),
+                beside: Some(usize::from(config.next)),
                 experts: config.moe.experts,
                 widest: config.moe.experts,
             },
@@ -590,7 +593,8 @@ impl Architecture {
                 Ok((Model::NemoChonk(Box::new(model)), None))
             }
             Self::Glm(config) => {
-                let model = glm::model::Model::load_among(files, loras, config.clone(), places)
+                let (config, own) = (config.clone(), drafting.own);
+                let model = glm::model::Model::load_among(files, loras, config, own, places)
                     .map_err(|err| LoadError::weights("model", files, err))?;
                 Ok((Model::Glm(Box::new(model)), None))
             }

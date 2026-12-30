@@ -13,8 +13,18 @@ use std::ops::Range;
 /// The `general.architecture` of GLM-5.4's GGUFs, which prefixes its settings.
 pub const ARCHITECTURE: &str = "glm-loop";
 
+/// The `general.architecture` of the files that hold a next-token layer for it alone, whose settings are those of a model
+/// without the loop.
+const DRAFTER_ARCHITECTURE: &str = "glm-dsa";
+
 /// The epsilon of the index keys' layer norm, which the architecture fixes.
 const INDEX_EPS: f32 = 1e-6;
+
+/// What a next-token layer is made of.
+pub const NEXT: Layer = Layer {
+    indexes: true,
+    routed: true,
+};
 
 /// The shape and settings of a GLM-5.4 model.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +42,8 @@ pub struct Config {
     pub moe: MoeSizes,
     pub layers: Vec<Layer>,
     pub looped: Option<Loop>,
+    /// Whether a next-token layer follows them, [`NEXT`].
+    pub next: bool,
     /// GPU memory that a token's product takes beside its input and output with the widest matrix of the file's layers
     /// in STQ or EXL3 but the experts', 0 without one.
     pub dense_in_tiles: usize,
@@ -156,7 +168,7 @@ impl Config {
     /// [`ConfigError`] when a setting is missing, malformed or outside what the engine runs.
     pub fn from_metadata(metadata: &Metadata) -> Result<Self, ConfigError> {
         let read = &Settings::new(metadata, ARCHITECTURE, &[]);
-        let layers = layers(read)?;
+        let (layers, next) = layers(read)?;
         Ok(Self {
             dim: read.size("embedding_length")?,
             context: read.size("context_length")?,
@@ -168,16 +180,51 @@ impl Config {
             looped: looped(read, &layers)?,
             dense_in_tiles: 0,
             layers,
+            next,
         })
     }
 
-    /// The layer whose picks `layer` attends over: the last that picks, up to itself.
+    /// The settings with the next-token layer of the file that `drafter` describes.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] when the file has no such layer, or it does not continue the model's.
+    pub fn with_next_of(self, drafter: &Metadata) -> Result<Self, ConfigError> {
+        let architecture = match drafter.str("general.architecture")? {
+            ARCHITECTURE => ARCHITECTURE,
+            _ => DRAFTER_ARCHITECTURE,
+        };
+        let read = &Settings::new(drafter, architecture, &[]);
+        let counted = read.optional("nextn_predict_layers", Settings::size)?;
+        let counts = counted.is_some_and(|count| count > 0);
+        read.check("nextn_predict_layers", counts, "must count a layer")?;
+        let (layers, next) = layers(read)?;
+        let continued = layers == self.layers;
+        read.check("block_count", continued, "must continue the model's layers")?;
+        let dim = read.size("embedding_length")?;
+        read.check("embedding_length", dim == self.dim, "must be the model's")?;
+        if attention(read)? != self.attention
+            || indexer(read)? != self.indexer
+            || moe(read)? != self.moe
+        {
+            return Err(ConfigError::Layer {
+                layer: self.layers.len(),
+                reason: "a next-token layer must be of the sizes of the model's layers",
+            });
+        }
+        Ok(Self { next, ..self })
+    }
+
+    /// The layer whose picks `layer` attends over: the last that picks, up to itself, as a next-token layer does.
     ///
     /// # Panics
     ///
     /// When the model has no such layer.
     #[must_use]
     pub fn picked_by(&self, layer: usize) -> usize {
+        if self.next && layer == self.layers.len() {
+            return layer;
+        }
         let picks = self.layers[..=layer]
             .iter()
             .rposition(|layer| layer.indexes);
@@ -190,7 +237,16 @@ impl Config {
         self.order().filter(routed)
     }
 
-    /// The layers in the order a pass runs them.
+    /// The run of the next-token layer, where one follows the others.
+    #[must_use]
+    pub fn next_run(&self) -> Option<LayerRun> {
+        self.next.then_some(LayerRun {
+            layer: self.layers.len(),
+            again: false,
+        })
+    }
+
+    /// The layers in the order a pass runs them, without a next-token layer.
     pub fn order(&self) -> impl Iterator<Item = LayerRun> + Clone + use<> {
         let count = self.layers.len();
         let looped = self.looped.as_ref().map(|looped| looped.layers.clone());
@@ -204,7 +260,7 @@ impl Config {
 }
 
 impl KeepsRows for Config {
-    fn kept(&self, _drafts: bool) -> impl Iterator<Item = KeptRows> {
+    fn kept(&self, drafts: bool) -> impl Iterator<Item = KeptRows> {
         let row = |dim, form| KeptRows {
             per: 1,
             heads: 1,
@@ -213,8 +269,10 @@ impl KeepsRows for Config {
         };
         let keys = row(self.attention.key(), Form::Halves);
         let index = row(self.indexer.head_dim, Form::Floats);
-        let each = move |layer: &Layer| [Some(keys), layer.indexes.then_some(index)];
-        self.layers.iter().flat_map(each).flatten()
+        let each = move |layer: Layer| [Some(keys), layer.indexes.then_some(index)];
+        let next = (drafts && self.next).then_some(NEXT);
+        let layers = self.layers.iter().copied().chain(next);
+        layers.flat_map(each).flatten()
     }
 }
 
@@ -298,26 +356,33 @@ fn moe(read: &Settings) -> Result<MoeSizes, ConfigError> {
     })
 }
 
-fn layers(read: &Settings) -> Result<Vec<Layer>, ConfigError> {
-    // TODO: draft with a next-token layer, which files of their own hold.
+/// The layers of the trunk, and whether a next-token layer follows them.
+fn layers(read: &Settings) -> Result<(Vec<Layer>, bool), ConfigError> {
+    let after = read.optional("nextn_predict_layers", Settings::size)?;
+    let after = after.unwrap_or(0);
+    read.check("nextn_predict_layers", after <= 1, "must be at most one")?;
     let (count, dense) = (
         read.size("block_count")?,
         read.size("leading_dense_block_count")?,
     );
+    read.check("block_count", count > after, "must leave a layer")?;
+    let trunk = count - after;
     read.check(
         "leading_dense_block_count",
-        dense < count,
+        dense < trunk,
         "must leave a layer with experts",
     )?;
     let name = "attention.indexer.types";
     let indexes = read.bools(name)?;
-    read.check(name, indexes.len() == count, "must cover every layer")?;
+    let covered = (trunk..=count).contains(&indexes.len());
+    read.check(name, covered, "must cover every layer")?;
     read.check(name, indexes[0], "must have the first layer pick its rows")?;
     let layer = |(l, indexes)| Layer {
         indexes,
         routed: l >= dense,
     };
-    Ok(indexes.into_iter().enumerate().map(layer).collect())
+    let layers = indexes.into_iter().take(trunk).enumerate().map(layer);
+    Ok((layers.collect(), after > 0))
 }
 
 /// The layers that run twice, if any do.

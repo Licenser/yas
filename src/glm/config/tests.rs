@@ -7,6 +7,24 @@ type Changes<'a> = &'a [(&'a str, Option<Value>)];
 
 /// GLM-5.4's metadata as its GGUFs carry it, with `changes` applied; `None` removes.
 fn glm(changes: Changes) -> Metadata {
+    of("glm-loop", changes)
+}
+
+/// The metadata of a file that holds a next-token layer for it alone, with `changes` applied.
+fn drafter(changes: Changes) -> Metadata {
+    let own = [
+        ("block_count", Some(Value::U32(79))),
+        ("nextn_predict_layers", Some(Value::U32(1))),
+        ("loop.start", None),
+        ("loop.end", None),
+        ("loop.count", None),
+        ("attention.sliding_window", None),
+    ];
+    of("glm-dsa", &[&own, changes].concat())
+}
+
+/// GLM-5.4's settings under the name `architecture`, with `changes` applied.
+fn of(architecture: &str, changes: Changes) -> Metadata {
     let sizes = [
         ("block_count", 78),
         ("context_length", 1_048_576),
@@ -53,8 +71,12 @@ fn glm(changes: Changes) -> Metadata {
         all.retain(|(held, _)| held != name);
         all.extend(value.clone().map(|value| (*name, value)));
     }
-    let named = |(name, value)| (format!("glm-loop.{name}"), value);
-    all.into_iter().map(named).collect()
+    let named = |(name, value)| (format!("{architecture}.{name}"), value);
+    let general = (
+        "general.architecture".to_owned(),
+        Value::String(architecture.into()),
+    );
+    all.into_iter().map(named).chain([general]).collect()
 }
 
 fn read(changes: Changes) -> Result<Config, ConfigError> {
@@ -101,6 +123,47 @@ fn a_position_keeps_a_key_a_layer_and_index_keys() {
         config.kept_bytes(false, 1),
         Bytes(78 * 576 * 2 + 21 * 128 * 4)
     );
+}
+
+/// A drafter's file adds a layer that picks its own rows after the others, and what a position keeps for it.
+#[test]
+fn a_drafters_file_gives_the_next_token_layer() {
+    let model = read(&[]).unwrap();
+    let drafting = model.clone().with_next_of(&drafter(&[])).unwrap();
+    assert_eq!((model.next_run(), model.picked_by(77)), (None, 74));
+    let next = LayerRun {
+        layer: 78,
+        again: false,
+    };
+    assert_eq!(
+        (drafting.next_run(), drafting.picked_by(78)),
+        (Some(next), 78)
+    );
+    assert!(drafting.order().eq(model.order()));
+    let kept = Bytes(79 * 576 * 2 + 22 * 128 * 4);
+    assert_eq!(drafting.kept_bytes(true, 1), kept);
+    assert_eq!(drafting.kept_bytes(false, 1), model.kept_bytes(true, 1));
+}
+
+/// A drafter's file is refused where it has no next-token layer, or one that does not continue the model's layers.
+#[test]
+fn a_drafter_of_another_model_is_refused() {
+    let model = read(&[]).unwrap();
+    let size = |name, value| (name, Some(Value::U32(value)));
+    for (change, named) in [
+        (("nextn_predict_layers", None), "nextn_predict_layers"),
+        (size("nextn_predict_layers", 2), "nextn_predict_layers"),
+        (size("block_count", 78), "block_count"),
+        (size("leading_dense_block_count", 4), "block_count"),
+        (size("embedding_length", 4096), "embedding_length"),
+        (size("attention.q_lora_rank", 1024), "layer 78"),
+        (size("attention.indexer.top_k", 1024), "layer 78"),
+        (size("expert_used_count", 4), "layer 78"),
+    ] {
+        let refused = model.clone().with_next_of(&drafter(&[change]));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(named), "{named}: {refused}");
+    }
 }
 
 /// Settings that the engine does not run are refused by their names.

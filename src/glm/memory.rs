@@ -1,11 +1,12 @@
 //! What a conversation with GLM-5.4 keeps between its passes.
 
-use super::config::{Config, Layer};
+use super::config::{Config, Layer, NEXT};
 use crate::attention::kept::KeepsRows;
+use crate::drafting::next_token::{KEPT, NextNotes, NextRows};
 use crate::experts;
-use crate::gpu::{Bytes, GpuError, int8_row_bytes};
+use crate::gpu::{Bytes, GpuError, int8_row_bytes, product_bytes};
 use crate::pass::length::{LEAST_CONTEXT, Lengths};
-use crate::sequence::{self, MARKS, Part, Parts, STEP, Walk, window_slots};
+use crate::sequence::{self, MARKS, Part, Parts, Walk, window_slots};
 use half::f16;
 
 /// What a layer keeps of a conversation.
@@ -20,18 +21,19 @@ pub struct LayerRows {
 }
 
 /// What a conversation keeps.
-#[derive(Debug)]
 pub struct Remembered {
+    /// That of each layer, a next-token layer's the last.
     pub layers: Vec<LayerRows>,
-    /// What lies in host memory alone: nothing.
-    pub notes: (),
+    /// The trunk's rows that the next-token layer has yet to read, where the model has one.
+    pub next: Option<NextRows>,
+    pub notes: NextNotes,
 }
 
 /// A conversation's tokens as the model keeps them.
 pub type Sequence = sequence::Sequence<Remembered>;
 
 /// A conversation in host memory, with its marks.
-pub type Saved = sequence::Saved<()>;
+pub type Saved = sequence::Saved<NextNotes>;
 
 /// How long passes are on a GPU that runs the model `config` describes, in room for one of `pass` tokens.
 pub(super) fn lengths(
@@ -39,7 +41,7 @@ pub(super) fn lengths(
     pass: usize,
 ) -> Lengths<impl Fn(usize) -> Bytes + use<>, impl Fn(usize) -> Bytes + use<>> {
     let (token, states) = (token_bytes(config), state_bytes(config));
-    let row = config.kept_bytes(false, 1).0;
+    let row = config.kept_bytes(config.next, 1).0;
     Lengths::new(
         pass,
         LEAST_CONTEXT.min(config.context),
@@ -49,7 +51,8 @@ pub(super) fn lengths(
 }
 
 /// GPU memory a token of a pass takes: its row, that before a round of layers, the lists of the layers whose picks a
-/// second round reads, and what the widest part of a layer holds beside them.
+/// second round reads, and what the widest part of a layer holds beside them, or a next-token layer that takes in the
+/// trunk's row.
 fn token_bytes(config: &Config) -> usize {
     let floats = |count: usize| count * size_of::<f32>();
     // Rows with their int8 rows, as reads and norms write them.
@@ -70,62 +73,90 @@ fn token_bytes(config: &Config) -> usize {
     let attention = both(dim) + both(a.rank) + floats(a.key()) + own + queries.max(sums).max(index);
     let network = |hidden: usize| both(dim) + 2 * both(hidden) + floats(dim);
     let routed = experts::token_bytes(dim, m.hidden, m.used, m.in_stq) + both(dim) + floats(dim);
-    let widest = [attention, network(config.dense), network(m.hidden), routed];
+    // The trunk's row twice, then the pair with the row made of it, or that row and its attention.
+    let pair = floats(2 * dim) + both(2 * dim) + product_bytes(dim, 2 * dim);
+    let next = if config.next {
+        floats(2 * dim) + pair.max(floats(dim) + attention)
+    } else {
+        0
+    };
+    let widest = [
+        attention,
+        network(config.dense),
+        network(m.hidden),
+        routed,
+        next,
+    ];
     let widest = widest.into_iter().max().unwrap_or(0);
     2 * floats(dim) + lists * list + widest + config.dense_in_tiles
 }
 
-/// GPU memory of the windows of second runs that a conversation carries and its marks keep.
+/// GPU memory of the windows of second runs that a conversation carries and its marks keep, and of the trunk's rows that
+/// a next-token layer reads later.
 fn state_bytes(config: &Config) -> usize {
     let looped = config.looped.as_ref();
     let windows = looped.map_or(0, |looped| {
         looped.layers.len() * window_slots(looped.window)
     });
-    (1 + MARKS) * windows * config.attention.key() * size_of::<f16>()
+    let windows = windows * config.attention.key() * size_of::<f16>();
+    let next = usize::from(config.next) * KEPT * config.dim * size_of::<f32>();
+    (1 + MARKS) * (windows + next)
 }
 
 impl Remembered {
-    /// Of no tokens yet, for a model of `config`.
+    /// Of no tokens yet, for a model of `config`, whose drafts' heads go by `notes`.
     #[must_use]
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &Config, notes: NextNotes) -> Self {
         let key = config.attention.key();
-        let rows = |(layer, its): (usize, &Layer)| LayerRows {
+        let rows = |(layer, its): (usize, Layer)| LayerRows {
             keys: Part::rows(key, 1),
             index: (its.indexes).then(|| Part::rows(config.indexer.head_dim, 1)),
             again: (config.looped.as_ref())
                 .filter(|looped| looped.layers.contains(&layer))
                 .map(|looped| Part::window(key, looped.window)),
         };
+        let layers = config.layers.iter().copied();
+        let layers = layers.chain(config.next.then_some(NEXT));
         Self {
-            layers: config.layers.iter().enumerate().map(rows).collect(),
-            notes: (),
+            layers: layers.enumerate().map(rows).collect(),
+            next: config.next.then(|| NextRows::new(config.dim)),
+            notes,
         }
     }
 }
 
 impl Parts for Remembered {
-    type Notes = ();
+    type Notes = NextNotes;
 
-    const BACK: usize = STEP;
+    const BACK: usize = experts::STEP_TOKENS;
 
-    fn notes(&self) -> &() {
+    fn notes(&self) -> &NextNotes {
         &self.notes
     }
 
-    fn notes_mut(&mut self) -> &mut () {
+    fn notes_mut(&mut self) -> &mut NextNotes {
         &mut self.notes
     }
 
     fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
-        for layer in &mut self.layers {
-            walk.part(&mut layer.keys, next)?;
+        let trunk = self.layers.len() - usize::from(self.next.is_some());
+        for (l, layer) in self.layers.iter_mut().enumerate() {
+            let read = if l < trunk { next } else { self.notes.read() };
+            walk.part(&mut layer.keys, read)?;
             if let Some(index) = &mut layer.index {
-                walk.part(index, next)?;
+                walk.part(index, read)?;
             }
             if let Some(again) = &mut layer.again {
-                walk.part(again, next)?;
+                walk.part(again, read)?;
             }
         }
-        Ok(())
+        match &mut self.next {
+            Some(rows) => rows.walk(next, walk),
+            None => Ok(()),
+        }
+    }
+
+    fn beside(&self) -> Bytes {
+        self.next.as_ref().map_or(Bytes(0), NextRows::beside)
     }
 }

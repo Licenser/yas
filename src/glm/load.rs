@@ -1,7 +1,7 @@
 //! Reads GLM-5.4's layers out of its GGUF files, each tensor checked against the shape that the model's settings give it.
 
 use super::attention::{Attention, AttentionWeights, IndexerWeights};
-use super::config::Config;
+use super::config::{self, Config, NEXT};
 use super::gate::Gate;
 use super::model::{Feed, Layer};
 use crate::attention::per_head::HeadMatrices;
@@ -15,6 +15,15 @@ use crate::weights::Weights;
 /// What a network's gate and up give together.
 const ACTIVATION: Activation = Activation::SwiGlu { limit: 0.0 };
 
+/// What a next-token layer reads its rows by: the norms of a token's embedding and of the trunk's row before it, and the
+/// projection of the pair to a row.
+#[derive(Debug)]
+pub(super) struct Next<'a> {
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub pair: Weights<'a>,
+}
+
 /// Reads a model's layers out of its files.
 pub(super) struct Reader<'t, 'a> {
     pub tensors: &'t Tensors<'a>,
@@ -22,15 +31,35 @@ pub(super) struct Reader<'t, 'a> {
 }
 
 impl<'a> Reader<'_, 'a> {
-    /// Every layer, its matrices still in the files.
+    /// Every layer, that of a next-token layer the last, its matrices still in the files.
     ///
     /// # Errors
     ///
     /// [`TensorError`] naming a tensor that is missing or not of the shape the settings give it.
     pub fn layers(&self) -> Result<Vec<Layer<'a>>, TensorError> {
-        (0..self.config.layers.len())
-            .map(|l| self.layer(l))
-            .collect()
+        let next = self.config.next.then_some(NEXT);
+        let layers = self.config.layers.iter().copied().chain(next);
+        let layer = |(l, its)| self.layer(l, its);
+        layers.enumerate().map(layer).collect()
+    }
+
+    /// What the next-token layer has beside a layer's own, where the model has one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::layers`].
+    pub fn next(&self) -> Result<Option<Next<'a>>, TensorError> {
+        let (l, dim) = (self.config.layers.len(), self.config.dim);
+        let name = |part: &str| format!("blk.{l}.nextn.{part}.weight");
+        let norm = |part: &str| self.tensors.floats(&name(part), &[dim]);
+        let next = || {
+            Ok(Next {
+                enorm: norm("enorm")?,
+                hnorm: norm("hnorm")?,
+                pair: self.tensors.weights(&name("eh_proj"), 2 * dim, dim)?,
+            })
+        };
+        self.config.next.then(next).transpose()
     }
 
     /// The gate of each round of the loop, where the model has one.
@@ -53,7 +82,7 @@ impl<'a> Reader<'_, 'a> {
         (0..rounds).map(gate).collect()
     }
 
-    fn layer(&self, l: usize) -> Result<Layer<'a>, TensorError> {
+    fn layer(&self, l: usize, its: config::Layer) -> Result<Layer<'a>, TensorError> {
         let dim = self.config.dim;
         let norm = |part: &str| {
             self.tensors
@@ -61,9 +90,9 @@ impl<'a> Reader<'_, 'a> {
         };
         Ok(Layer {
             attention_norm: norm("attn_norm")?,
-            attention: self.attention(l)?,
+            attention: self.attention(l, its.indexes)?,
             feed_norm: norm("ffn_norm")?,
-            feed: if self.config.layers[l].routed {
+            feed: if its.routed {
                 Feed::Routed {
                     moe: self.moe(l)?,
                     again: None,
@@ -75,7 +104,8 @@ impl<'a> Reader<'_, 'a> {
         })
     }
 
-    fn attention(&self, l: usize) -> Result<Attention<'a>, TensorError> {
+    /// The attention of layer `l`, which `picks` its rows or not.
+    fn attention(&self, l: usize, picks: bool) -> Result<Attention<'a>, TensorError> {
         let (dim, s, i) = (
             self.config.dim,
             &self.config.attention,
@@ -112,7 +142,7 @@ impl<'a> Reader<'_, 'a> {
             to_latent: per_head("attn_k_b", s.plain(), s.latent)?,
             from_latent: per_head("attn_v_b", s.latent, s.output)?,
             out: matrix("attn_output", s.heads * s.output, dim)?,
-            indexer: (self.config.layers[l].indexes).then(indexer).transpose()?,
+            indexer: picks.then(indexer).transpose()?,
         };
         Ok(Attention::new(weights, self.config))
     }
