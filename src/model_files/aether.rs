@@ -813,7 +813,8 @@ fn floats(
                 }
                 continue;
             }
-            2 => NumberFormat::F32,
+            // The second is what Basalt rounds to F16 while loading.
+            2 | 3 => NumberFormat::F32,
             4 => NumberFormat::BF16,
             5 => NumberFormat::F16,
             other => {

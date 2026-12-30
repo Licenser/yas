@@ -672,6 +672,23 @@ fn matrices_of_8_bit_rows_hold_their_levels_under_their_scales() {
     assert_eq!(*model.tensor(TWICE).unwrap().bytes(), float.data);
 }
 
+/// Floats that Basalt is to round while loading are read as the file holds them.
+#[test]
+fn floats_to_round_are_read_whole() {
+    let (sections, _) = model();
+    let read = |sections: &[(String, Vec<u8>)]| {
+        let tensors = parse(&[&file(sections)]).unwrap().tensors;
+        let mut own = tensors.into_iter();
+        own.find(|tensor| tensor.name == "output_norm.weight")
+            .map(|tensor| (tensor.kind, tensor.shape, tensor.bytes))
+    };
+    let kept = read(&sections);
+    let line = "output_norm.weight 0 2 ";
+    let rounded = edited(&sections, "dense.index", line, "output_norm.weight 0 3 ");
+    assert!(kept.is_some());
+    assert_eq!(read(&rounded), kept);
+}
+
 /// Hyper-connections in rows of FP8 are read in BF16, each value the nearest to its code times the scale of its row,
 /// and refused where their scales are of another format, or their section is too short or not there.
 #[test]
@@ -1075,8 +1092,8 @@ fn what_yas_does_not_know_is_named() {
         ))
     };
     assert_eq!(
-        index("output_norm.weight 0 3 "),
-        format("output_norm.weight", "kind 3")
+        index("output_norm.weight 0 1 "),
+        format("output_norm.weight", "kind 1")
     );
     assert_eq!(
         index("lm_head 0 0 "),
