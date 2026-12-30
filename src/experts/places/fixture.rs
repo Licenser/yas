@@ -66,8 +66,7 @@ impl<'a> Places<'a> {
     /// Whether copies are on their way into the memory between long passes, or still to come.
     pub(crate) fn fills(&self) -> bool {
         let state = self.state();
-        let streaming = state.streaming.as_ref();
-        state.filling() || streaming.is_some_and(|streaming| streaming.lent.fills())
+        state.filling() || state.loans.iter().any(|loan| loan.lent.fills())
     }
 
     /// Puts every expert that joined where `seat` says, those of `gguf` read with one plan.

@@ -11,9 +11,6 @@ use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::mem;
 
-/// The memories that long passes copy experts into: two for the layers ahead, and one for the picks.
-pub(super) const LONG: usize = 3;
-
 /// A memory that holds copies between long passes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Memory {
@@ -76,8 +73,8 @@ impl Filling {
 /// The memory that holds copies between long passes.
 #[derive(Debug)]
 pub(super) struct Lent {
-    /// The bytes of long passes' memories, in the order copies fill them.
-    long: [Bytes; LONG],
+    /// The bytes of long passes' memories, in the order copies fill them; none on a card that runs only experts.
+    long: Vec<Bytes>,
     /// The bytes of each piece of a conversation's memory lent to experts.
     pieces: Vec<Bytes>,
     /// The sequence's room the loan was counted beside, unless that was to grow.
@@ -93,7 +90,7 @@ pub(super) struct Lent {
 
 impl Lent {
     /// The memories of long passes, of `long` bytes, empty, and nothing lent beside them.
-    pub(super) fn new(long: [Bytes; LONG], at_once: usize) -> Self {
+    pub(super) fn new(long: Vec<Bytes>, at_once: usize) -> Self {
         Self {
             long,
             pieces: Vec::new(),
@@ -147,7 +144,7 @@ impl Lent {
     /// the memories of long passes, unless those are full; a loan beside full ones grows by whole pieces.
     pub(super) fn plan(&mut self, more: Bytes, hottest: impl FnOnce() -> Vec<(Owner, Bytes)>) {
         self.filling = None;
-        if self.filled == LONG && more < LENT_PIECE {
+        if self.filled == self.long.len() && more < LENT_PIECE {
             return;
         }
         let hottest = hottest();
@@ -182,8 +179,8 @@ impl Lent {
             each.push((memory, experts));
         }
         if filling.hottest.is_empty() {
-            self.filled = LONG;
-        } else if filling.borrows() || self.filled < LONG {
+            self.filled = self.long.len();
+        } else if filling.borrows() || self.filled < self.long.len() {
             self.filling = Some(filling);
         }
         each
@@ -207,7 +204,7 @@ impl Lent {
             };
             each.push((memory, filling.take(room.0, &may_come, &bytes)));
         }
-        self.filled = LONG;
+        self.filled = self.long.len();
         each
     }
 
@@ -265,7 +262,7 @@ impl Lent {
 
     /// The pieces that go back as they hold no expert, by their places from the last on, where `pieces` and
     /// `long` tell which memories hold some; copies fill long passes' from the one after the last that does.
-    pub(super) fn give_back_empty(&mut self, pieces: &[bool], long: [bool; LONG]) -> Vec<usize> {
+    pub(super) fn give_back_empty(&mut self, pieces: &[bool], long: &[bool]) -> Vec<usize> {
         self.filled = long
             .iter()
             .rposition(|&holds| holds)

@@ -146,12 +146,10 @@ impl<'a> State<'a> {
         self.list(expert);
     }
 
-    /// Queues copies of the experts of each of `each` into its memory.
-    pub(super) fn fill(&mut self, each: Vec<Fill>) -> Result<(), GpuError> {
-        let Some(streaming) = &mut self.streaming else {
-            return Ok(());
-        };
-        let (c, layers) = (streaming.card, &self.layers);
+    /// Queues copies of the experts of each of `each` into its memory of the loan `at`.
+    pub(super) fn fill(&mut self, at: usize, each: Vec<Fill>) -> Result<(), GpuError> {
+        let loan = &mut self.loans[at];
+        let (c, layers) = (loan.card, &self.layers);
         let gpu = self.cards[c].gpu;
         let mut copies = Vec::new();
         for (memory, experts) in each {
@@ -164,7 +162,7 @@ impl<'a> State<'a> {
             for (row, id) in experts {
                 ids.entry(row).or_default().push(id);
             }
-            let memory = streaming.memory_mut(memory);
+            let memory = loan.memory_mut(memory);
             let from: Vec<(&Routed, Vec<ExpertId>)> = (ids.iter())
                 .map(|(&row, ids)| {
                     let layer = layers[row].as_ref().expect("a layer that joined");

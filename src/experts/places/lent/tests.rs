@@ -1,4 +1,4 @@
-use super::{Change, Fill, LONG, Lent, Memory};
+use super::{Change, Fill, Lent, Memory};
 use crate::experts::limits::{LENT_PIECE, PREFETCH_TOKENS};
 use crate::experts::places::Moves;
 use crate::experts::{ExpertId, Owner};
@@ -26,6 +26,9 @@ fn bytes(sizes: &[usize]) -> impl Fn(Owner) -> Bytes {
     |(row, id)| mib(sizes[3 * id.0 + row])
 }
 
+/// The memories of long passes on the card that runs the layers.
+const LONG: usize = 3;
+
 /// The next copies of `lent`, of experts of `sizes` MiB, on a card with memory to lend.
 fn next(lent: &mut Lent, sizes: &[usize]) -> Vec<Fill> {
     lent.next(|_| true, bytes(sizes), Some)
@@ -44,7 +47,7 @@ fn passes(lent: &mut Lent, sizes: &[usize]) -> Vec<Vec<Fill>> {
 #[test]
 fn the_hottest_fill_what_is_lent_first() {
     let sizes = [100; 10];
-    let mut lent = Lent::new([mib(100), mib(100), mib(300)], usize::MAX);
+    let mut lent = Lent::new([mib(100), mib(100), mib(300)].to_vec(), usize::MAX);
     lent.plan(mib(512), || hottest(&sizes));
     let experts = |range: std::ops::Range<usize>| range.map(expert).collect::<Vec<_>>();
     let want = [
@@ -63,7 +66,7 @@ fn the_hottest_fill_what_is_lent_first() {
 #[test]
 fn experts_that_came_otherwise_are_left_out() {
     let sizes = [100; 4];
-    let mut lent = Lent::new([mib(200), mib(0), mib(0)], usize::MAX);
+    let mut lent = Lent::new([mib(200), mib(0), mib(0)].to_vec(), usize::MAX);
     lent.plan(Bytes(0), || hottest(&sizes));
     let got = lent.next(|it| it != expert(0), bytes(&sizes), Some);
     assert_eq!(got[0], (Memory::Long(0), vec![expert(1), expert(2)]));
@@ -74,7 +77,7 @@ fn experts_that_came_otherwise_are_left_out() {
 #[test]
 fn a_card_that_cannot_lend_is_asked_once() {
     let sizes = [100; 4];
-    let mut lent = Lent::new([mib(100); LONG], 1);
+    let mut lent = Lent::new([mib(100); LONG].to_vec(), 1);
     lent.plan(mib(400), || hottest(&sizes));
     let mut asked = Vec::new();
     let mut filled = Vec::new();
@@ -100,7 +103,7 @@ fn a_card_that_cannot_lend_is_asked_once() {
 /// passes of more tokens than a step leave it to the next to count.
 #[test]
 fn the_loan_follows_the_room_of_the_conversation() {
-    let mut lent = Lent::new([Bytes(0); LONG], 1);
+    let mut lent = Lent::new([Bytes(0); LONG].to_vec(), 1);
     let passes = [
         (2, Some(1000), true),
         (2, Some(1000), false),
@@ -126,7 +129,7 @@ fn the_loan_follows_the_room_of_the_conversation() {
 #[test]
 fn a_loan_changes_by_the_difference() {
     let sizes = [256; 2];
-    let mut lent = Lent::new([Bytes(0); LONG], usize::MAX);
+    let mut lent = Lent::new([Bytes(0); LONG].to_vec(), usize::MAX);
     lent.plan(mib(512), || hottest(&sizes));
     next(&mut lent, &sizes);
     let change = |back, more| Change {
@@ -143,7 +146,7 @@ fn a_loan_changes_by_the_difference() {
 #[test]
 fn a_long_pass_takes_its_memories_back() {
     let sizes = [256; 6];
-    let mut lent = Lent::new([mib(256); LONG], 2);
+    let mut lent = Lent::new([mib(256); LONG].to_vec(), 2);
     assert!(!lent.clear(), "nothing lies there yet");
     lent.plan(mib(256), || hottest(&sizes));
     next(&mut lent, &sizes);
@@ -159,7 +162,7 @@ fn a_long_pass_takes_its_memories_back() {
 #[test]
 fn nothing_is_lent_while_memory_goes_back() {
     let sizes = [256; 8];
-    let mut lent = Lent::new([mib(256); LONG], 1);
+    let mut lent = Lent::new([mib(256); LONG].to_vec(), 1);
     lent.plan(mib(1024), || hottest(&sizes));
     next(&mut lent, &sizes);
     lent.lend_no_more();
@@ -175,7 +178,7 @@ fn nothing_is_lent_while_memory_goes_back() {
 #[test]
 fn a_loan_beside_full_memories_grows_by_whole_pieces() {
     let sizes = [100; 8];
-    let mut lent = Lent::new([mib(100); LONG], usize::MAX);
+    let mut lent = Lent::new([mib(100); LONG].to_vec(), usize::MAX);
     lent.plan(Bytes(0), || hottest(&sizes));
     next(&mut lent, &sizes);
     lent.plan(Bytes(LENT_PIECE.0 - 1), || {
@@ -191,10 +194,10 @@ fn a_loan_beside_full_memories_grows_by_whole_pieces() {
 #[test]
 fn empty_pieces_go_back_after_a_plan() {
     let sizes = [256; 7];
-    let mut lent = Lent::new([mib(256); LONG], usize::MAX);
+    let mut lent = Lent::new([mib(256); LONG].to_vec(), usize::MAX);
     lent.plan(mib(1024), || hottest(&sizes));
     next(&mut lent, &sizes);
-    let back = lent.give_back_empty(&[true, false, true, false], [false, true, false]);
+    let back = lent.give_back_empty(&[true, false, true, false], &[false, true, false]);
     assert_eq!(back, [3, 1]);
     assert_eq!(lent.loan(), mib(512));
     lent.plan(Bytes(0), || hottest(&sizes));
@@ -210,12 +213,12 @@ fn a_plan_after_any_long_pass_cuts_what_its_memories_hold() {
     // A memory that copies still hold gives way to one of the bytes that the pass copies.
     let copied = mib(150);
     for moves in [Moves::Picks, Moves::Plans, Moves::Nothing, Moves::Unnoticed] {
-        let mut lent = Lent::new(long, usize::MAX);
+        let mut lent = Lent::new(long.to_vec(), usize::MAX);
         lent.plan(Bytes(0), || hottest(&sizes));
         assert_eq!(next(&mut lent, &sizes).len(), LONG, "copies in each");
         let empty = moves.before(PREFETCH_TOKENS).clears && lent.clear();
         let holds = if empty { long } else { [copied; LONG] };
-        lent.give_back_empty(&[], [false; LONG]);
+        lent.give_back_empty(&[], &[false; LONG]);
         lent.plan(Bytes(0), || hottest(&sizes));
         for (memory, experts) in lent.rest(|_| true, bytes(&sizes), Some) {
             let Memory::Long(at) = memory else {
@@ -243,7 +246,7 @@ proptest! {
         at_once in 1_usize..9,
     ) {
         let planned = |at_once| {
-            let mut lent = Lent::new(long.map(mib), at_once);
+            let mut lent = Lent::new(long.map(mib).to_vec(), at_once);
             lent.plan(mib(more), || hottest(&sizes));
             lent
         };
@@ -277,7 +280,7 @@ proptest! {
         bytes in 0_usize..700,
     ) {
         let (sizes, heats): (Vec<usize>, Vec<u8>) = pieces.into_iter().unzip();
-        let mut lent = Lent::new([Bytes(0); LONG], 1);
+        let mut lent = Lent::new([Bytes(0); LONG].to_vec(), 1);
         lent.pieces = sizes.iter().copied().map(Bytes).collect();
         let back = lent.give_back(Bytes(bytes), &heats);
         prop_assert!(back.is_sorted_by(|a, b| a > b), "from the last on");

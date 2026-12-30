@@ -4,7 +4,7 @@
 pub(super) mod tests;
 
 use super::disk::{Disk, NEAR, READERS};
-use super::{Places, State, Streaming};
+use super::{Places, State};
 use crate::experts::card::{Backed, Place};
 use crate::experts::costs;
 use crate::experts::costs::told::{self, counted, sized};
@@ -282,9 +282,8 @@ impl State<'_> {
 
     /// Whether experts are on their way to a place, or are still to fill memory lent to them.
     pub(super) fn moving(&self) -> bool {
-        let fills = |streaming: &Streaming| streaming.lent.fills();
         self.cards.iter().any(|card| card.arriving() > 0)
-            || self.streaming.as_ref().is_some_and(fills)
+            || self.loans.iter().any(|loan| loan.lent.fills())
             || !self.returning.is_empty()
             || !self.trades.0.is_empty()
             || self.disk.as_ref().is_some_and(Disk::reads_ahead)

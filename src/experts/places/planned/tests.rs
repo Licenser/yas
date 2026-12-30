@@ -823,13 +823,7 @@ fn the_copies_to_come_to_the_card_with_lent_memory_count_as_lent() {
         let ahead = asks.try_recv().expect("the next step's end asks again");
         let state = part.places.state();
         let executor = state.planned.as_ref().unwrap().ledger.executor();
-        let card = pool_of(
-            state
-                .streaming
-                .as_ref()
-                .expect("memory lent to a card")
-                .card,
-        );
+        let card = pool_of(state.loans[0].card);
         let comes = setup.model.every().filter(|&expert| {
             ahead.held.holds(card, expert) && !executor.base().holds(card, expert)
         });
@@ -894,9 +888,9 @@ fn step_beside(laid: &Laid<'static>, x: &[f32], unused: Bytes) {
 
 /// How many experts lie in the memory lent to the card of `state` that steps run beside long passes.
 fn in_lent(state: &State) -> usize {
-    let streaming = state.streaming.as_ref().unwrap();
-    let card = &state.cards[streaming.card];
-    let pieces = streaming.pieces.iter();
+    let loan = &state.loans[0];
+    let card = &state.cards[loan.card];
+    let pieces = loan.pieces.iter();
     pieces.map(|piece| card.lent_in(piece).count()).sum()
 }
 
@@ -919,8 +913,7 @@ fn the_first_step_goes_by_a_plan_with_lent_memory_empty() {
         {
             let state = laid.places.state();
             assert!(state.planned.is_some() && !state.fills());
-            let streaming = state.streaming.as_ref().unwrap();
-            assert!(streaming.lent.loan() >= unused, "the loan in full");
+            assert!(state.loans[0].lent.loan() >= unused, "the loan in full");
             assert_eq!(in_lent(&state), 0, "lent memory holds what the plan brings");
             let empty = state.vacant.slots[0].iter().filter(|place| !place.lasts());
             assert!(
@@ -954,9 +947,9 @@ fn a_plans_end_gives_back_lent_memory_that_holds_no_expert() {
         }
         step_beside(&laid, &tokens(1, &mut rng), Bytes(3 * span(file).0));
         let mut state = laid.places.state();
-        assert!(state.streaming.as_ref().unwrap().lent.loan() > Bytes(0));
+        assert!(state.loans[0].lent.loan() > Bytes(0));
         state.end_plan().unwrap();
-        assert_eq!(state.streaming.as_ref().unwrap().lent.loan(), Bytes(0));
+        assert_eq!(state.loans[0].lent.loan(), Bytes(0));
         assert!(state.vacant.slots.iter().flatten().all(Place::lasts));
     }
 }

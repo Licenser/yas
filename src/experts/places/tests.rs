@@ -374,7 +374,7 @@ fn with_every_expert_on_the_card_nothing_is_kept_for_others() {
         let laid = loaded(file, cards, EXPERTS, None);
         assert_eq!(laid.places.places(), [vec![PlaceId(0); EXPERTS]]);
         let held = laid.places.pass(Some(cards[0]), 0..1, 1, None).unwrap();
-        assert!(held.settled && held.state.streaming.is_none());
+        assert!(held.settled && held.state.loans.is_empty());
         let memory = |id| laid.moe.routed.in_memory(ExpertId(id)).is_some();
         assert!(!(0..EXPERTS).any(memory));
     }
@@ -506,7 +506,7 @@ fn long_passes_copy_ahead_what_the_link_has_time_for() {
                 assert_near(&laid.run(&x), &want, "a long pass");
             }
             let state = laid.places.state();
-            let streaming = state.streaming.as_ref().unwrap();
+            let streaming = state.loans[0].long.as_ref().unwrap();
             let size = streaming.ahead[0].size();
             let next = streaming.next.unwrap().min(size);
             assert_eq!(next, if link > host { Bytes(0) } else { size });
@@ -539,7 +539,7 @@ fn the_memory_for_copies_is_that_of_the_layer_most_off_the_card() {
         let (places, layers) = together(&files, &[card], settings, LONG);
         {
             let state = places.state();
-            let streaming = state.streaming.as_ref().unwrap();
+            let streaming = state.loans[0].long.as_ref().unwrap();
             let [first, second] = streaming.ahead.each_ref().map(CopyMemory::size);
             assert_eq!([first, second], [Bytes(4 * small.0); 2]);
             assert_eq!(streaming.routed.size(), Bytes(3 * small.0));
@@ -566,7 +566,7 @@ fn copies_ahead_go_over_until_a_wait_ends() {
         for (polls, whole) in [(0, None), (2, Some(false)), (usize::MAX, Some(true))] {
             let mut held = laid.places.pass(Some(card), 0..1, LONG, None).unwrap();
             let state = &mut *held.state;
-            let memory = &mut state.streaming.as_mut().unwrap().ahead[0];
+            let memory = &mut state.loans[0].long.as_mut().unwrap().ahead[0];
             let mut handing = Handing {
                 gpu: card,
                 memory,

@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::State;
+use super::{Loan, State};
 use crate::experts::ExpertId;
 use crate::experts::costs::Prices;
 use crate::experts::limits::PREFETCH_TOKENS;
@@ -169,9 +169,9 @@ impl State<'_> {
         if self.long.layers.is_empty() {
             return None;
         }
-        let streaming = self.streaming.as_ref()?;
-        let card = &self.cards[streaming.card];
-        let room = Bytes(streaming.ahead[0].size().0 + streaming.routed.size().0);
+        let copied = |loan: &Loan| Some((loan.card, loan.long.as_ref()?.each_layer()));
+        let (c, room) = self.loans.iter().find_map(copied)?;
+        let card = &self.cards[c];
         let weight = self.read_heats.weight();
         let each_layer = experts.0 as usize;
         let mut rates = vec![0.0; rows.len() * each_layer];

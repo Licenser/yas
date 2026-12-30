@@ -249,8 +249,8 @@ impl<'a> State<'a> {
                 lent.insert(units::ExpertId::new(layer, index));
             }
         }
-        if let Some(streaming) = &self.streaming {
-            let coming = executor.copies_to(pool_of(streaming.card));
+        for loan in &self.loans {
+            let coming = executor.copies_to(pool_of(loan.card));
             coming.for_each(|expert| lent.insert(expert));
         }
         lent
@@ -409,9 +409,9 @@ impl<'a> State<'a> {
     fn vacate(&mut self) -> Result<(), GpuError> {
         // Memory lent to the cards may be given back once the plan is over.
         (self.vacant.slots.iter_mut()).for_each(|slots| slots.retain(Place::lasts));
-        if let Some(streaming) = &mut self.streaming {
+        for loan in &mut self.loans {
             // The loan is measured anew, as a plan lends no more.
-            streaming.lent.forget_room();
+            loan.lent.forget_room();
         }
         if let Some(disk) = &mut self.disk {
             disk.free.append(&mut self.vacant.homes);
