@@ -5,6 +5,7 @@ pub mod at;
 pub mod bytes;
 pub mod fours;
 pub mod kept;
+pub mod per_head;
 #[cfg(test)]
 mod tests;
 
