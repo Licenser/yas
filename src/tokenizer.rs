@@ -1,7 +1,7 @@
 //! Text to tokens and back, for the byte-level BPE vocabulary a GGUF file carries.
 
 use crate::model_files::{Metadata, MetadataError, Value};
-use crate::tokens::TokenId;
+use crate::tokens::{TokenCount, TokenId};
 use crate::tools::Syntax;
 use tokenizers::AddedToken;
 use tokenizers::SplitDelimiterBehavior;
@@ -271,6 +271,12 @@ impl Tokenizer {
     #[must_use]
     pub fn ends(&self) -> &[TokenId] {
         &self.ends
+    }
+
+    /// How many tokens the vocabulary holds.
+    #[must_use]
+    pub fn count(&self) -> TokenCount {
+        TokenCount::of(self.control.len())
     }
 
     /// Whether the vocabulary holds `token`.

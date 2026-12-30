@@ -26,6 +26,7 @@ pub(crate) mod fixture;
 pub mod generate;
 pub mod glm;
 pub mod gpu;
+pub mod grammar;
 pub mod gui;
 mod host;
 pub mod index;
