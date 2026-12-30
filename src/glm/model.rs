@@ -13,6 +13,7 @@ use super::gate::Gate;
 use super::load::{Next, Reader};
 use super::memory::{self, Remembered, Saved, Sequence};
 use crate::drafting::next_token::NextNotes;
+use crate::drafting::rough_head::{ROUGH_IDS, RoughHead};
 use crate::experts::placement::{Cut, plan_weights};
 use crate::experts::places::{Held, Lending, Places};
 use crate::experts::{Expert, Moe};
@@ -69,6 +70,8 @@ pub struct Model<'a> {
     /// The norm before the logits, and what gives them.
     norm: Vec<f32>,
     head: Weights<'a>,
+    /// The head's first rows in 2 bits, which name the likeliest ids of a draft.
+    rough: Option<RoughHead>,
     places: Arc<Places<'a>>,
     on_gpu: Option<OnGpu<'a>>,
 }
@@ -224,6 +227,9 @@ impl<'a> Model<'a> {
         let pair = next.iter_mut().map(|next| &mut next.pair);
         let dense = layers.iter_mut().flat_map(Layer::weights_mut).chain(pair);
         // The weights every token needs take their memory before the experts measure theirs.
+        let rough = gpu.filter(|_| config.next);
+        let rough = rough.map(|gpu| RoughHead::of(gpu, &head, ROUGH_IDS));
+        let rough = rough.transpose()?.flatten();
         let dense = plan_weights(&mut plan, gpu, dense.chain([&mut head]), Cut::Rows)?;
         if let Some(on_gpu) = &mut on_gpu {
             let room = |pass| memory::lengths(&config, pass).room();
@@ -259,6 +265,7 @@ impl<'a> Model<'a> {
             gates,
             norm,
             head,
+            rough,
             places,
             on_gpu,
         })
@@ -283,8 +290,14 @@ impl<'a> Model<'a> {
     /// A conversation that holds no tokens yet.
     #[must_use]
     pub fn sequence(&self) -> Sequence {
-        let held = Remembered::new(&self.config, NextNotes::new(None));
+        let held = Remembered::new(&self.config, NextNotes::new(self.rough.as_ref()));
         Sequence::new(held, self.context()).on(self.gpu())
+    }
+
+    /// Whether it has the next-token layer, which drafts the token after the next.
+    #[must_use]
+    pub const fn drafts(&self) -> bool {
+        self.next.is_some()
     }
 
     /// The GPU that runs its layers, if one does.

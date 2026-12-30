@@ -8,7 +8,7 @@ use crate::gpu::{Bytes, GpuError};
 use crate::logits::{Logits, Needs};
 use crate::payoff::{Chooser, Phase};
 use crate::tokens::{Position, TokenCount, TokenId};
-use crate::{nemochonk, qwen4};
+use crate::{glm, nemochonk, qwen4};
 
 /// A network beside a model that drafts for it.
 pub enum Network<'a> {
@@ -22,6 +22,7 @@ pub enum Drafting<'d, 'a> {
     Qwen4(drafting::Drafting<qwen4::draft::NextToken>),
     Dflash2(drafting::Drafting<&'d Dflash2<'a>>),
     NemoChonk(drafting::Drafting<nemochonk::draft::NextToken>),
+    Glm(drafting::Drafting<glm::draft::NextToken>),
 }
 
 /// A drafting in host memory.
@@ -30,6 +31,7 @@ pub enum SavedDrafting<'d, 'a> {
     Qwen4(drafting::SavedDrafting<qwen4::draft::NextToken>),
     Dflash2(drafting::SavedDrafting<&'d Dflash2<'a>>),
     NemoChonk(drafting::SavedDrafting<nemochonk::draft::NextToken>),
+    Glm(drafting::SavedDrafting<glm::draft::NextToken>),
 }
 
 /// Does the same with the drafting of either model.
@@ -40,6 +42,7 @@ macro_rules! of {
             Self::Qwen4($it) => $does,
             Self::Dflash2($it) => $does,
             Self::NemoChonk($it) => $does,
+            Self::Glm($it) => $does,
         }
     };
 }
@@ -54,6 +57,7 @@ macro_rules! beside {
             (Self::NemoChonk($it), Model::NemoChonk($model), Sequence::NemoChonk($sequence)) => {
                 $does
             }
+            (Self::Glm($it), Model::Glm($model), Sequence::Glm($sequence)) => $does,
             _ => panic!("a drafting of another model"),
         }
     };
@@ -88,8 +92,10 @@ impl<'d, 'a> Drafting<'d, 'a> {
                 let own = nemochonk::draft::NextToken;
                 Self::NemoChonk(drafting::Drafting::new(own, chooser, context))
             }),
-            // TODO: draft with GLM's next-token layer, which comes in a file of its own.
-            Model::Glm(_) => None,
+            Model::Glm(model) => model.drafts().then(|| {
+                let own = glm::draft::NextToken;
+                Self::Glm(drafting::Drafting::new(own, chooser, context))
+            }),
         }
     }
 }
@@ -103,6 +109,7 @@ impl Drafting<'_, '_> {
             Self::Qwen4(drafting) => Self::Qwen4(drafting.fresh()),
             Self::Dflash2(drafting) => Self::Dflash2(drafting.fresh()),
             Self::NemoChonk(drafting) => Self::NemoChonk(drafting.fresh()),
+            Self::Glm(drafting) => Self::Glm(drafting.fresh()),
         }
     }
 
@@ -208,6 +215,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
             Self::Qwen4(drafting) => drafting.save().map(SavedDrafting::Qwen4),
             Self::Dflash2(drafting) => drafting.save().map(SavedDrafting::Dflash2),
             Self::NemoChonk(drafting) => drafting.save().map(SavedDrafting::NemoChonk),
+            Self::Glm(drafting) => drafting.save().map(SavedDrafting::Glm),
         }
     }
 }
@@ -230,6 +238,7 @@ impl<'d, 'a> SavedDrafting<'d, 'a> {
             Self::Qwen4(saved) => saved.restore().map(Drafting::Qwen4),
             Self::Dflash2(saved) => saved.restore().map(Drafting::Dflash2),
             Self::NemoChonk(saved) => saved.restore().map(Drafting::NemoChonk),
+            Self::Glm(saved) => saved.restore().map(Drafting::Glm),
         }
     }
 }

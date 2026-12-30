@@ -15,13 +15,14 @@ use crate::weights::Weights;
 /// What a network's gate and up give together.
 const ACTIVATION: Activation = Activation::SwiGlu { limit: 0.0 };
 
-/// What a next-token layer reads its rows by: the norms of a token's embedding and of the trunk's row before it, and the
-/// projection of the pair to a row.
+/// What a next-token layer has beside a layer's own: the norms of a token's embedding and of the trunk's row before it,
+/// the projection of the pair to a row, and the norm before the head.
 #[derive(Debug)]
 pub(super) struct Next<'a> {
     pub enorm: Vec<f32>,
     pub hnorm: Vec<f32>,
     pub pair: Weights<'a>,
+    pub norm: Vec<f32>,
 }
 
 /// Reads a model's layers out of its files.
@@ -57,6 +58,7 @@ impl<'a> Reader<'_, 'a> {
                 enorm: norm("enorm")?,
                 hnorm: norm("hnorm")?,
                 pair: self.tensors.weights(&name("eh_proj"), 2 * dim, dim)?,
+                norm: norm("shared_head_norm")?,
             })
         };
         self.config.next.then(next).transpose()

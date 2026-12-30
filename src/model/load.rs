@@ -349,15 +349,12 @@ impl Architecture {
             Self::NemoChonk(config) => {
                 drafting_itself(config.next, shown(config.picture.is_some()), [halves, fp8])
             }
-            Self::Glm(_) => {
-                let drafts = Answer::Cannot("yas does not draft for GLM-5.4 yet");
+            Self::Glm(config) => {
                 let mmproj = Answer::Cannot("yas shows GLM-5.4 no pictures yet");
                 Answers {
-                    drafter: drafts,
-                    own_drafts: drafts,
                     // TODO: keep its keys in 8 and 4 bits too.
                     cache_precision: Answer::Cannot("yas keeps the keys of GLM-5.4 in f16"),
-                    ..drafting_itself(false, mmproj, [halves, fp8])
+                    ..drafting_itself(config.next, mmproj, [halves, fp8])
                 }
             }
         })

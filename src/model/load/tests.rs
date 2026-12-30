@@ -10,7 +10,7 @@ use crate::logits::Needs;
 use crate::model::asked::tests::nothing;
 use crate::model::asked::{MaxContext, Named};
 use crate::model::{self, Model, Sequence};
-use crate::model_files::fixture::{model, parts, spec};
+use crate::model_files::fixture::{Spec, model, parts, spec};
 use crate::model_files::{Metadata, ModelFiles, NumberFormat, TensorRef, Value};
 use crate::payoff::{Chooser, Phase, Plan};
 use crate::progress::LoadProgress;
@@ -473,12 +473,52 @@ fn an_image_encoder_goes_with_its_model() {
     assert!(shown(Some(128), 256).is_err());
 }
 
+/// The tiny GLM-5.4 with a next-token layer: its last layer once more, with norms and a projection of its pairs.
+fn glm_with_next() -> ModelFiles {
+    const LAYERS: u32 = 9;
+    let (mut settings, mut tensors) = parts(&glm::fixture::TINY.0);
+    let count = settings
+        .iter_mut()
+        .find(|(key, _)| key == "glm-loop.block_count");
+    count.unwrap().1 = Value::U32(LAYERS + 1);
+    settings.push(("glm-loop.nextn_predict_layers".into(), Value::U32(1)));
+    let last = format!("blk.{}.", LAYERS - 1);
+    let again = tensors.iter().filter_map(|tensor| {
+        let part = tensor.name.strip_prefix(&last)?;
+        let name = format!("blk.{LAYERS}.{part}");
+        Some(Spec {
+            name,
+            ..tensor.clone()
+        })
+    });
+    let mut next: Vec<Spec> = again.collect();
+    let dim = u64::try_from(glm::fixture::TINY.1.dim).unwrap();
+    let own = [
+        ("enorm", vec![dim]),
+        ("hnorm", vec![dim]),
+        ("shared_head_norm", vec![dim]),
+        ("eh_proj", vec![2 * dim, dim]),
+    ];
+    next.extend(own.map(|(part, dims)| {
+        let name = format!("blk.{LAYERS}.nextn.{part}.weight");
+        let values = usize::try_from(dims.iter().product::<u64>()).unwrap();
+        let ones = 1.0_f32.to_le_bytes().repeat(values);
+        spec(&name, NumberFormat::F32, &dims, ones)
+    }));
+    tensors.extend(next);
+    model(&settings, &tensors)
+}
+
 /// A model drafts with its own next-token layer where its files hold one, unless it is given a drafter. One whose
 /// settings count a layer that its files do not hold opens as one without it, until a drafter's file brings it.
 #[test]
 fn a_next_token_layer_is_known_by_its_tensors() {
     let qwen4 = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
-    for whole in [&qwen4, &*nemochonk::fixture::LEVELLED_LOGIT] {
+    for whole in [
+        &qwen4,
+        &*nemochonk::fixture::LEVELLED_LOGIT,
+        &glm_with_next(),
+    ] {
         let [trunk, layer] = split(whole);
         let counted = model(&parts(whole).0, &parts(&trunk).1);
         let path = |gguf: &ModelFiles| gguf.paths().next().unwrap().to_owned();

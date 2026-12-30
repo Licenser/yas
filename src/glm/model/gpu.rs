@@ -25,6 +25,7 @@ use crate::quant::Rounding;
 use crate::rows::RowKernels;
 use crate::sequence::STEP;
 use crate::tokens::{Position, TokenId};
+use std::ops::Range;
 
 /// What the model has on the GPU that runs its layers, beside its matrices.
 pub(super) struct OnGpu<'a> {
@@ -33,8 +34,7 @@ pub(super) struct OnGpu<'a> {
     /// Those of each layer, a next-token layer's the last.
     layers: Vec<LayerOnGpu>,
     gates: Vec<GateOnGpu>,
-    /// The norms of the next-token layer's pairs, of a token's embedding and of the trunk's row before it.
-    pub next: Option<[Buffer<f32>; 2]>,
+    pub next: Option<NextOnGpu>,
     /// How the head reads what the last layer leaves.
     pub head: Read,
     /// Adds an update to a token's row.
@@ -47,6 +47,14 @@ pub(super) struct OnGpu<'a> {
     pub room: Bytes,
     /// Each layer's work up to its routes, captured.
     pub graphs: Graphs,
+}
+
+/// The norms that the next-token layer has beside a layer's own.
+pub(super) struct NextOnGpu {
+    /// Those of its pairs: of a token's embedding, and of the trunk's row before it.
+    pub pair: [Buffer<f32>; 2],
+    /// How the head reads what it gives.
+    pub head: Read,
 }
 
 /// How a layer reads its tokens.
@@ -87,6 +95,12 @@ impl<'a> OnGpu<'a> {
                 feed: read(&layer.feed_norm)?,
             })
         };
+        let on = |next: &Next| {
+            Ok::<_, GpuError>(NextOnGpu {
+                pair: [gpu.upload(&next.enorm)?, gpu.upload(&next.hnorm)?],
+                head: read(&next.norm)?,
+            })
+        };
         let picks = STEP_TOKENS * config.moe.used;
         let in_order: Vec<u32> = (0..).take(picks).collect();
         Ok(Self {
@@ -102,9 +116,7 @@ impl<'a> OnGpu<'a> {
                 .iter()
                 .map(|gate| gate.on(gpu))
                 .collect::<Result<_, _>>()?,
-            next: next
-                .map(|next| Ok::<_, GpuError>([gpu.upload(&next.enorm)?, gpu.upload(&next.hnorm)?]))
-                .transpose()?,
+            next: next.map(on).transpose()?,
             head: read(norm)?,
             add: Write(gpu.upload(&[1.0, 1.0])?),
             in_order: gpu.upload(&in_order)?,
@@ -156,10 +168,11 @@ impl<'a> Model<'a> {
         Ok(logits)
     }
 
-    /// Readies the experts for a pass of `tokens` tokens of `sequence` on the GPU of `on_gpu`.
-    fn hold(
+    /// Readies the experts of `rows` for a pass of `tokens` tokens of `sequence` on the GPU of `on_gpu`.
+    pub(super) fn hold(
         &self,
         on_gpu: &OnGpu<'a>,
+        rows: Range<usize>,
         tokens: usize,
         sequence: &mut Sequence,
     ) -> Result<Held<'_, 'a>, GpuError> {
@@ -168,9 +181,11 @@ impl<'a> Model<'a> {
             room: sequence.stays(tokens),
             unused: &mut |beside| lengths.free_beside(on_gpu.gpu, sequence, beside),
         };
-        let mut held = (self.places).pass(Some(on_gpu.gpu), self.rows(), tokens, Some(lending))?;
+        let places = &self.places;
+        let mut held = places.pass(Some(on_gpu.gpu), rows.clone(), tokens, Some(lending))?;
         if tokens <= STEP_TOKENS {
             let runs = self.config.routed().chain(self.config.next_run());
+            let runs = runs.skip(rows.start).take(rows.len());
             held.ready(runs.map(|run| self.moe(run)))?;
         }
         Ok(held)
@@ -200,7 +215,7 @@ impl<'a> Model<'a> {
     ) -> Result<Vec<Logits>, GpuError> {
         let (gpu, kernels, count) = (on_gpu.gpu, &on_gpu.kernels.rows, tokens.len());
         let few = count <= STEP_TOKENS;
-        let mut held = self.hold(on_gpu, count, sequence)?;
+        let mut held = self.hold(on_gpu, self.rows(), count, sequence)?;
         // SAFETY: a pass of a few tokens reads copies of experts once their markers are reached, and
         // copies only into slots.
         let _untracked = few.then(|| unsafe { gpu.untracked() });
@@ -296,7 +311,7 @@ pub(super) struct Pass<'p, 'a> {
     lists: Lists,
     /// The tokens as they were before the round of layers that is under way.
     before: Option<Buffer<f32>>,
-    streams: TokenStreams<'p>,
+    pub streams: TokenStreams<'p>,
 }
 
 impl<'p, 'a> Pass<'p, 'a> {
