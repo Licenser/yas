@@ -59,6 +59,7 @@ gpu::tests::matrices_of_any_rows_reading_a_few_rows_together_give_their_own_prod
 gpu::tests::matrices_picked_from_a_table_give_what_those_matrices_give
 gpu::tests::matrices_reading_one_rounded_row_each_give_its_own_products
 gpu::tests::matrices_reading_spans_of_a_few_rows_give_each_its_own_products
+gpu::tests::memory_grows_around_what_it_holds
 gpu::tests::products_activated_in_their_launch_are_those_activated_after_it
 gpu::tests::products_are_the_decoded_dot_products
 gpu::tests::rows_taken_from_a_matrix_multiply_as_in_the_whole
