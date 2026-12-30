@@ -508,6 +508,7 @@ impl Backend for Turing {
                 shared: LATENT_SHARED,
             },
             merge: latent::MERGE_LATENT,
+            gate: latent::GATE_HEADS,
         }
     }
 

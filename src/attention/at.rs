@@ -16,6 +16,11 @@ pub enum Standing {
 #[derive(Clone, Copy, Debug)]
 pub enum At<'s> {
     Line(usize),
+    /// So many positions apart, from the first on.
+    Spaced {
+        first: usize,
+        apart: usize,
+    },
     /// Every third pair of a head turns by the time, the row or the column.
     Each(&'s Slice<u32>),
 }
@@ -43,14 +48,15 @@ impl Standing {
 }
 
 impl<'s> At<'s> {
-    /// The kernels' arguments: where the first of `count` tokens stands, and the places of each where they have their
-    /// own.
-    pub(super) fn arguments(self, count: usize) -> (i32, Option<&'s Slice<u32>>) {
+    /// The kernels' arguments: where the first of `count` tokens stands, how far apart they stand, and the places of each
+    /// where they have their own.
+    pub(super) fn arguments(self, count: usize) -> (i32, i32, Option<&'s Slice<u32>>) {
         match self {
-            Self::Line(first) => (int(first), None),
+            Self::Line(first) => (int(first), 1, None),
+            Self::Spaced { first, apart } => (int(first), int(apart), None),
             Self::Each(places) => {
                 assert!(places.len() >= 3 * count, "a place for each");
-                (0, Some(places))
+                (0, 1, Some(places))
             }
         }
     }

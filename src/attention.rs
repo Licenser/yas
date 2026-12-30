@@ -438,6 +438,19 @@ pub enum Pairs {
     Halves,
     /// Neighbours.
     Adjacent,
+    /// Neighbours, of the last dimensions in place of the leading ones.
+    LastAdjacent,
+}
+
+impl Pairs {
+    /// As the kernels take them.
+    const fn kernel(self) -> usize {
+        match self {
+            Self::Halves => 0,
+            Self::Adjacent => 1,
+            Self::LastAdjacent => 2,
+        }
+    }
 }
 
 /// Where prepared heads of `dim` values go: each `stride` values after the last, from `offset` on.
@@ -460,8 +473,8 @@ impl HeadsOut {
     }
 }
 
-/// How heads are prepared for attention: normed by a weight, and their leading dimensions turned
-/// by position.
+/// How heads are prepared for attention: normed by a weight, and `rope_dim` of their dimensions, the leading ones unless
+/// `pairs` says otherwise, turned by position.
 #[derive(Clone, Copy, Debug)]
 pub struct Prepare<'w> {
     pub norm: Option<&'w Slice<f32>>,
@@ -669,7 +682,7 @@ impl<'g> AttentionKernels<'g> {
             heads,
             head_dim,
             rope_dim,
-            adjacent,
+            pairs,
             first_row,
         ] = [
             layout.stride,
@@ -679,11 +692,11 @@ impl<'g> AttentionKernels<'g> {
             heads,
             out.dim,
             prepare.rope_dim,
-            usize::from(prepare.pairs == Pairs::Adjacent),
+            prepare.pairs.kernel(),
             first_row,
         ]
         .map(int);
-        let (start, places) = prepare.at.arguments(tokens);
+        let (start, step, places) = prepare.at.arguments(tokens);
         let mut launch = self.gpu.launcher(function);
         launch.arg(from).arg(&stride).arg(&offset).arg(&from_heads);
         // A null weight leaves the heads unnormed.
@@ -694,10 +707,11 @@ impl<'g> AttentionKernels<'g> {
             .arg(&heads)
             .arg(&head_dim)
             .arg(&rope_dim)
-            .arg(&adjacent)
+            .arg(&pairs)
             .arg(&prepare.rope_base)
             .arg(&first_row)
-            .arg(&start);
+            .arg(&start)
+            .arg(&step);
         or_null(&mut launch, places);
         launch.arg(&prepare.eps);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
@@ -744,14 +758,14 @@ impl<'g> AttentionKernels<'g> {
         }
         let [head_dim, ratio, first, rope_dim] =
             [head_dim, ratio, first, prepare.rope_dim].map(int);
-        let adjacent = int(usize::from(prepare.pairs == Pairs::Adjacent));
-        let (start, places) = prepare.at.arguments(count);
+        let pairs = int(prepare.pairs.kernel());
+        let (start, _, places) = prepare.at.arguments(count);
         let mut launch = self.gpu.launcher(&self.functions.pool_blocks);
         launch.arg(raw);
         // A null weight leaves the keys unnormed.
         or_null(&mut launch, prepare.norm);
         launch.arg(blocks).arg(&head_dim).arg(&ratio).arg(&first);
-        launch.arg(&rope_dim).arg(&adjacent).arg(&prepare.rope_base);
+        launch.arg(&rope_dim).arg(&pairs).arg(&prepare.rope_base);
         launch.arg(&start);
         or_null(&mut launch, places);
         launch.arg(&prepare.eps);

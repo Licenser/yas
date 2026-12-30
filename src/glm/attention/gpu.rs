@@ -204,9 +204,10 @@ impl Attention<'_> {
             rows,
             ring: TokenCount::of(*ring),
             reach: TokenCount::of(self.window),
+            behind: true,
         });
         let keys = LatentKeys {
-            rows: &keys,
+            rows: Some(&keys),
             picked: picked.as_ref(),
             own: own_keys,
         };
@@ -353,6 +354,7 @@ impl Attention<'_> {
             latents: &rows,
             order,
             turned: &turned,
+            sinks: None,
         };
         // TODO: attend over the keys of a run of a long pass's tokens at a time: the heads take 260 KB a token.
         // TODO: read a long pass's sums in f16 where the matrices take them.

@@ -500,6 +500,7 @@ macro_rules! forms {
                         shared: LATENT_SHARED,
                     },
                     merge: latent::MERGE_LATENT,
+                    gate: latent::GATE_HEADS,
                 }
             }
 

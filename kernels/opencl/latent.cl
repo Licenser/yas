@@ -11,10 +11,17 @@
 #define TILE 8
 #define HEADS 8
 
-// How many rows of `keys` token `t` attends over, as LatentKeys in latent.cuh tells, and how many of its own run.
-inline int listed_of(int t, __global const uint* lists, __global const int* counts, int stride, int start) {
-    const int seen = start + t + 1;
-    return counts != 0 ? counts[t] : lists != 0 ? min(seen, stride) : seen;
+// How many rows of its own block token `t` attends over beside those listed, how many of `keys`, as LatentKeys in
+// latent.cuh tells, and how many of its own run.
+inline int beside_of(int t, int bits, int start) { return bits > 0 ? ((start + t) & ((1 << bits) - 1)) + 1 : 0; }
+inline int listed_of(int t, __global const ushort* keys, __global const uint* lists, __global const int* counts,
+                     int stride, int bits, int start) {
+    const int seen = start + t + 1, beside = beside_of(t, bits, start);
+    if (keys == 0 || lists == 0) {
+        return keys == 0 ? 0 : seen;
+    }
+    const int blocks = counts != 0 ? counts[t] : min((seen - beside) >> bits, stride);
+    return (blocks << bits) + beside;
 }
 inline int reached_of(int t, int start, int reach) { return min(reach, start + t + 1); }
 
@@ -23,13 +30,15 @@ inline int reached_of(int t, int start, int reach) { return min(reach, start + t
 // TODO: score and sum on Xe2's matrix engine, as CUDA's kernels do on the tensor cores.
 KERNEL void attend_latent(Written out, __global const float* latents, int head_stride, int token_stride,
                           __global const float* turned, __global const ushort* keys, __global const uint* lists,
-                          __global const int* counts, int stride, int start, __global const ushort* own, int ring,
-                          int reach, int heads, float scale, __global float* parts, int part, int most_parts) {
+                          __global const int* counts, int stride, int bits, int start, __global const ushort* own,
+                          int ring, int behind, int reach, int heads, __global const float* sinks, float scale,
+                          __global float* parts, int part, int most_parts) {
     __local float4 tile[TILE * LATENT_KEY / 4];
     __local const float* tiled = (__local const float*)tile;
     const int blocks = heads / HEADS, t = blockIdx_x / blocks, lane = LANE;
     const int head = blockIdx_x % blocks * HEADS + threadIdx_x / 32;
-    const int listed = listed_of(t, lists, counts, stride, start), reached = reached_of(t, start, reach);
+    const int listed = listed_of(t, keys, lists, counts, stride, bits, start), reached = reached_of(t, start, reach);
+    const int in_blocks = listed - beside_of(t, bits, start), first_own = (start + t) >> bits << bits;
     const int begin = parts != 0 ? blockIdx_y * part : 0;
     const int end = parts != 0 ? min(listed + reached, begin + part) : listed + reached;
     if (begin >= end) {
@@ -46,7 +55,9 @@ KERNEL void attend_latent(Written out, __global const float* latents, int head_s
     for (int i = 0; i < LATENT / 32; ++i) {
         acc[i] = 0.0f;
     }
-    float most = -INFINITY, total = 0.0f;
+    // The sink starts the softmax of a head whose keys no other block has: its weight is one at its own score.
+    const bool sink = sinks != 0 && parts == 0;
+    float most = sink ? sinks[head] : -INFINITY, total = sink ? 1.0f : 0.0f;
     for (int first = begin; first < end; first += TILE) {
         const int here = min(TILE, end - first);
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -54,10 +65,15 @@ KERNEL void attend_latent(Written out, __global const float* latents, int head_s
             const int k = first + i / (LATENT_KEY / 4);
             __global const ushort* key;
             if (k < listed) {
-                key = keys + (lists != 0 ? lists[(size_t)t * stride + k] : (size_t)k) * LATENT_KEY;
+                size_t row = k;
+                if (lists != 0) {
+                    row = k < in_blocks ? ((size_t)lists[(size_t)t * stride + (k >> bits)] << bits) + (k & ((1 << bits) - 1))
+                                        : (size_t)(first_own + k - in_blocks);
+                }
+                key = keys + row * LATENT_KEY;
             } else {
                 const int before = reached - 1 - (k - listed);
-                key = own + (size_t)(before <= t ? ring + t - before : (start + t - before) % ring) * LATENT_KEY;
+                key = own + (size_t)(behind && before <= t ? ring + t - before : (start + t - before) % ring) * LATENT_KEY;
             }
             tile[i] = vload_half4(i % (LATENT_KEY / 4), (__global const half*)key);
         }
@@ -111,21 +127,33 @@ KERNEL void attend_latent(Written out, __global const float* latents, int head_s
     }
 }
 
-// Block (token, eight heads, 32 dims), a warp a head: the softmax of the head's parts in order, into its row of `out`
-// and, given `rows`, into its plain int8 row there.
+// Block (token, eight heads, 32 dims), a warp a head: the softmax of the head's sink and its parts in order, into its row
+// of `out` and, given `rows`, into its plain int8 row there.
 KERNEL void merge_latent(Written out, __global const float* parts, int part, int most_parts,
-                         __global const uint* lists, __global const int* counts, int stride, int start, int reach,
-                         int heads, __global uchar* rows) {
+                         __global const ushort* keys, __global const uint* lists, __global const int* counts, int stride,
+                         int bits, int start, int reach, int heads, __global const float* sinks, __global uchar* rows) {
     const int t = blockIdx_x, head = blockIdx_y * 8 + threadIdx_x / 32, d = 32 * blockIdx_z + LANE;
     if (head >= heads) {
         return;
     }
-    const int seen = listed_of(t, lists, counts, stride, start) + reached_of(t, start, reach);
+    const int seen = listed_of(t, keys, lists, counts, stride, bits, start) + reached_of(t, start, reach);
     const size_t at = (size_t)t * heads + head;
     __global const float* slots = parts + at * most_parts * part_floats(LATENT);
-    const float value = merged(slots, (seen + part - 1) / part, LATENT, d, -INFINITY);
+    const float value = merged(slots, (seen + part - 1) / part, LATENT, d, sinks != 0 ? sinks[head] : -INFINITY);
     put(out, at * LATENT + d, value);
     if (rows != 0) {
         round_group(value, rows + at * int8_row_bytes(LATENT), LATENT, d / 32, LANE);
     }
+}
+
+// gate_heads of latent.cuh: the heads' rows of `width` values in `rows`, each value times the sigmoid of its own in
+// `gates`, a token's heads one after another in `out`. A thread a value.
+KERNEL void gate_heads(__global const float* rows, int head_stride, int token_stride, __global const float* gates,
+                       __global float* out, int tokens, int heads, int width) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x, row = i / width;
+    if (row >= (size_t)tokens * heads) {
+        return;
+    }
+    const size_t from = row % heads * head_stride + row / heads * token_stride;
+    out[i] = rows[from * width + i % width] * sigmoid(gates[i]);
 }

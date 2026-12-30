@@ -28,8 +28,8 @@ static HELD: LazyLock<Each<AttentionKernels<'static>>> = LazyLock::new(|| {
     })
 });
 
-/// The host's query or key head: normed, then `pairs` of its first `rope_dim` values turned with the angles
-/// of `base`, every third pair by the same one of `place`.
+/// The host's query or key head: normed, then `pairs` of `rope_dim` of its values turned with the angles of `base`,
+/// every third pair by the same one of `place`.
 fn prepared(
     head: &[f32],
     weight: &[f32],
@@ -43,6 +43,7 @@ fn prepared(
         let [one, other] = match pairs {
             Pairs::Halves => [i, i + half],
             Pairs::Adjacent => [2 * i, 2 * i + 1],
+            Pairs::LastAdjacent => [2 * i, 2 * i + 1].map(|d| head.len() - rope_dim + d),
         };
         #[allow(clippy::cast_precision_loss)]
         let theta =
@@ -82,7 +83,7 @@ fn of_bytes(stored: &[u8], dim: usize) -> Vec<f32> {
 fn heads_are_normed_and_turned_into_their_rows() {
     for kernels in KERNELS.each() {
         for places in [Places::Line(7), pictured()] {
-            for pairs in [Pairs::Halves, Pairs::Adjacent] {
+            for pairs in [Pairs::Halves, Pairs::Adjacent, Pairs::LastAdjacent] {
                 heads_are_prepared(kernels, 4, 64, (16, pairs), &places);
                 heads_are_prepared(kernels, 5, 128, (64, pairs), &places);
                 heads_are_prepared(kernels, 3, 64, (64, pairs), &places);
@@ -251,6 +252,37 @@ fn parts_of_a_head_go_into_one_row() {
         let got = gpu.download(&got).unwrap();
         let got: Vec<f32> = got.iter().map(|v| v.to_f32()).collect();
         assert_close(&got, &rounded(&want), 2e-3, "a key of two parts");
+    }
+}
+
+/// Heads that stand several positions apart turn by those.
+#[test]
+fn heads_turn_by_positions_apart() {
+    let (dim, turned, tokens, first, apart) = (128, 64, 3, 8, 4);
+    let from = values(10, tokens * dim, 2.0);
+    let weight = values(11, dim, 1.5);
+    let pairs = Pairs::LastAdjacent;
+    let rows = from.chunks(dim).enumerate().flat_map(|(n, row)| {
+        let stands = place(&Places::Line(first), n, apart);
+        prepared(row, &weight, (turned, pairs), 1e7, stands)
+    });
+    let want: Vec<f32> = rows.collect();
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let (from, weight) = (gpu.upload(&from).unwrap(), gpu.upload(&weight).unwrap());
+        let mut got = gpu.zeros(want.len()).unwrap();
+        let prepare = Prepare {
+            norm: Some(&weight),
+            rope_dim: turned,
+            rope_base: 1e7,
+            pairs,
+            at: At::Spaced { first, apart },
+            eps: 1e-6,
+        };
+        let (one, packed) = (HeadsIn::packed(1, dim), HeadsOut::packed(dim));
+        let done = kernels.prepare_heads_f32(&from, one, prepare, &mut got, packed, 0, tokens);
+        done.unwrap();
+        assert_close(&gpu.download(&got).unwrap(), &want, 1e-4, "heads apart");
     }
 }
 

@@ -1261,6 +1261,8 @@ pub(crate) struct AttendLatent<K = Entry> {
     pub(crate) few: LatentForm<K>,
     /// Merges the parts of a token's keys.
     pub(crate) merge: K,
+    /// Gates what the heads give.
+    pub(crate) gate: K,
 }
 
 /// A kernel of [`AttendLatent`].

@@ -247,6 +247,7 @@ macro_rules! opencl_backend {
                     many: form,
                     few: form,
                     merge: latent::MERGE_LATENT,
+                    gate: latent::GATE_HEADS,
                 }
             }
 
