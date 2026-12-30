@@ -471,6 +471,29 @@ impl Choice {
         }
     }
 
+    /// The choice whose launches this one's are part of, and its way that has them, where that is another than before any
+    /// was timed.
+    const fn part_of(&self) -> Option<(Self, Way)> {
+        match *self {
+            Self::PromptBlocks {
+                kind,
+                rows,
+                columns,
+                halves,
+                experts: Some(way),
+            } => {
+                let experts = Self::PromptExperts {
+                    kind,
+                    rows,
+                    columns,
+                    halves,
+                };
+                Some((experts, way))
+            }
+            _ => None,
+        }
+    }
+
     /// The ways that some GPU has kernels for.
     pub(super) const fn ways(&self) -> &'static [Way] {
         match self {
@@ -654,8 +677,9 @@ impl Race {
 /// What was found in a trial of passes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Found {
-    /// The choices timed, and those of them whose launches take another way from now on.
+    /// The choices timed.
     pub timed: usize,
+    /// Those of them whose launches take another way from now on, as far as passes can tell what that saves.
     pub changed: Vec<Changed>,
 }
 
@@ -682,14 +706,26 @@ impl Choices {
         if self.held_back.contains(&of) {
             return begun;
         }
-        let known = (self.known.get(&of.choice)).and_then(|all| {
-            let after = all.partition_point(|known| known.tokens <= of.tokens);
-            all[..after].last()
-        });
-        let ranked = known.and_then(|known| known.ranked.as_ref());
-        ranked
+        (self.ranked(of))
             .and_then(|ranked| ranked.soonest(runs))
             .unwrap_or(begun)
+    }
+
+    /// The ways of `of` as timed for its tokens, or else for the next fewer ones that a pass was to time.
+    fn ranked(&self, of: ChoiceFor) -> Option<&Ranked> {
+        let all = self.known.get(&of.choice)?;
+        let after = all.partition_point(|known| known.tokens <= of.tokens);
+        all[..after].last()?.ranked.as_ref()
+    }
+
+    /// Whether passes can tell what `of` saves: its launches run in the way taken of the choice that they are part of,
+    /// or in the one before.
+    fn shows(&self, of: ChoiceFor) -> bool {
+        let tokens = of.tokens;
+        of.choice.part_of().is_none_or(|(choice, way)| {
+            let around = self.ranked(ChoiceFor { choice, tokens });
+            around.is_some_and(|around| around.ways.first() == Some(&way))
+        })
     }
 
     /// Whether the ways of `of` were timed for its tokens or more than half as many, or may be in the pass under way.
@@ -813,6 +849,7 @@ impl Choices {
             tracing::debug!("timed {compared:?}");
             self.compared.push(compared);
         }
+        found.changed.retain(|changed| self.shows(changed.of));
         found
     }
 

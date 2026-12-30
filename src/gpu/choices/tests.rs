@@ -424,6 +424,56 @@ fn a_change_saves_the_time_of_all_launches() {
     assert_eq!(saves, [(of(FEW, 2), 80)]);
 }
 
+/// Blocks that change are told where the experts are taken in the way of these, or in the way before: passes of the
+/// others' would tell nothing, and these keep what their own times found.
+#[test]
+fn only_blocks_that_passes_can_take_are_told() {
+    let kind = Kind::Rows(WeightType::Q4_K);
+    let experts = Choice::PromptExperts {
+        kind,
+        rows: 512,
+        columns: 2048,
+        halves: false,
+    };
+    let (begun, first) = (Way::SpreadFirst, Way::BLOCKS[0]);
+    let blocks_of = |way: Way| {
+        let blocks = Choice::PromptBlocks {
+            kind,
+            rows: 512,
+            columns: 2048,
+            halves: false,
+            experts: (way != begun).then_some(way),
+        };
+        of(blocks, 512)
+    };
+    for soonest in [begun, Way::UpTo32Tokens] {
+        let mut choices = Choices::default();
+        let launches: Vec<_> = [(of(experts, 512), begun)]
+            .into_iter()
+            .chain(experts.ways().iter().map(|&way| (blocks_of(way), first)))
+            .collect();
+        choices.trial.get_or_insert_default().runs = true;
+        for (of, begun) in launches {
+            let race = choices.race(of, begun, |_| true).unwrap();
+            while let Some(way) = choices.trial.as_ref().unwrap().races[race].way() {
+                let quick = way == soonest || way == Way::BLOCKS[1];
+                choices.time(race, 1, Duration::from_micros(if quick { 90 } else { 100 }));
+            }
+        }
+        let found = choices.end_trial();
+        let told: BTreeSet<_> = found.changed.iter().map(|changed| changed.of).collect();
+        let mut want = BTreeSet::from([blocks_of(begun), blocks_of(soonest)]);
+        if soonest != begun {
+            want.insert(of(experts, 512));
+        }
+        assert_eq!(told, want);
+        for &way in experts.ways() {
+            let blocks = choices.way(blocks_of(way), first, |_| true);
+            assert_eq!(blocks, Way::BLOCKS[1], "{way:?}");
+        }
+    }
+}
+
 /// A choice whose ways were not all timed when a trial ends stays as it is.
 #[test]
 fn a_race_cut_short_changes_nothing() {
