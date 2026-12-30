@@ -1,11 +1,16 @@
-//! Tells the board what somebody looks at, between answers.
+//! Tells the board what somebody looks at: all of it between answers, and the experts during one too.
 
 use super::Desk;
 use super::between::Work;
 use crate::experts::PlaceId;
+use crate::experts::places::Places;
 use crate::gpu::Gpu;
 use crate::stats::{Board, GpuMemory, Placement, Wanted};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long the experts stand as told during an answer before they are told again.
+pub(super) const STANDS: Duration = Duration::from_secs(1);
 
 /// What tells the board of the GPUs' memory and the conversations', of where the experts are and
 /// of how fast they go between places and by which plan, while somebody looks.
@@ -14,6 +19,8 @@ pub struct Teller<'g> {
     gpus: &'g [Gpu],
     /// Where each layer's experts are, from the slice that asks the model until the next.
     places: Option<Vec<Vec<PlaceId>>>,
+    /// When an answer under way last told of them.
+    told: Option<Instant>,
 }
 
 impl<'g> Teller<'g> {
@@ -24,6 +31,16 @@ impl<'g> Teller<'g> {
             board,
             gpus,
             places: None,
+            told: None,
+        }
+    }
+
+    /// Tells of the experts of `places` in the midst of an answer, `now`, while somebody looks.
+    pub(super) fn during(&mut self, places: &Places, now: Instant) {
+        let stand = self.told.is_some_and(|told| now - told < STANDS);
+        if !stand && self.board.watches_experts() {
+            self.board.placement(Placement::of(places, places.places()));
+            self.told = Some(now);
         }
     }
 }

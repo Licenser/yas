@@ -1237,6 +1237,7 @@ pub fn serve<'a>(
             idle,
             tokenizer,
             holding.context,
+            &mut teller,
         );
         if let Some(learned) = &mut learned {
             learned.answered();
@@ -1288,7 +1289,8 @@ pub fn serve<'a>(
 }
 
 /// Answers `job` after what `conversation` holds of its prompt, in `model`, and gives what
-/// the answer came to; the `idle` conversations leave the GPU as the answer needs its memory.
+/// the answer came to; the `idle` conversations leave the GPU as the answer needs its memory, and `teller` tells a
+/// board that somebody looks at of its picks.
 fn answer<'d, 'a>(
     job: Job,
     model: &mut Model,
@@ -1296,6 +1298,7 @@ fn answer<'d, 'a>(
     idle: &mut Idle<'d, 'a>,
     tokenizer: &Tokenizer,
     context: TokenCount,
+    teller: &mut Teller,
 ) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, model, &job.form);
     idle.show(conversation, &job.prompt, model);
@@ -1335,6 +1338,7 @@ fn answer<'d, 'a>(
                 .wrote(TokenCount::of(tokens.len()), now - before);
         }
         gave = Some(now);
+        teller.during(model.places(), now);
         Ok(logits)
     });
     let drafts = match conversation.settle(model, before) {

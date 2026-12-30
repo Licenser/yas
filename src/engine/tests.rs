@@ -2,6 +2,7 @@ use super::ahead::{Copying, copy_piece};
 use super::between::{Work, next};
 use super::learned::START;
 use super::queue::{Entry, queue};
+use super::teller::STANDS;
 use super::unused::Unused;
 use super::{
     Conversation, Counted, Desk, ENDS, Encoding, Event, Holding, Idle, Job, Learned, Offer, Queue,
@@ -44,6 +45,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 use std::{fs, iter, slice};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -202,6 +204,7 @@ fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
         &mut Idle::default(),
         &TOKENIZER,
         CONTEXT,
+        &mut untold(),
     );
     let _ = model.places().take_picks();
     sent(events)
@@ -1582,6 +1585,7 @@ fn a_penalized_answer_is_the_same_with_drafts() {
                 &mut Idle::default(),
                 &TOKENIZER,
                 CONTEXT,
+                &mut untold(),
             );
             (conversation.counts().read, conversation.read)
         };
@@ -1620,6 +1624,7 @@ fn a_limit_ends_the_reasoning_with_drafts_as_without() {
                 &mut Idle::default(),
                 &tokenizer,
                 CONTEXT,
+                &mut untold(),
             );
             (conversation.counts(), conversation.read)
         };
@@ -2159,6 +2164,49 @@ fn the_experts_are_told_between_answers_while_somebody_looks() {
     on_each_counting(told_while_somebody_looks);
 }
 
+/// While an answer runs the board is told of the experts at its first step, and then again once somebody has looked and
+/// what it holds has stood for a while.
+#[test]
+fn the_experts_are_told_during_an_answer_while_somebody_looks() {
+    on_each_counting(told_during_an_answer);
+}
+
+/// Checks that of the experts of `tiny`, of which an answer with drafts picks in every layer.
+fn told_during_an_answer<'d, 'a>(tiny: &'d mut Tiny<'a>) {
+    let Tiny { model, drafter, .. } = tiny;
+    let drafter: Option<&'d Network<'a>> = drafter.as_ref();
+    let board = Arc::default();
+    let mut teller = telling(&board);
+    let (job, _events) = asking(ids(&[3, 1, 5]), 6);
+    let drafting = Drafting::of(model, drafter, ALL, CONTEXT);
+    let conversation = &mut Conversation::new(model, drafting);
+    let idle = &mut Idle::default();
+    answer(
+        job,
+        model,
+        conversation,
+        idle,
+        &TOKENIZER,
+        CONTEXT,
+        &mut teller,
+    );
+    let version = || serde_json::to_value(board.stats()).unwrap()["experts_version"].as_u64();
+    assert_eq!(version(), Some(1), "nobody has looked since the first step");
+
+    let now = Instant::now() + STANDS;
+    teller.during(model.places(), now);
+    assert_eq!(version(), Some(1), "nobody has looked");
+    let _ = board.experts(None);
+    teller.during(model.places(), now);
+    assert_eq!(told(&board).0, 2);
+    teller.during(model.places(), now + STANDS / 2);
+    assert_eq!(version(), Some(2), "told a moment ago");
+    teller.during(model.places(), now + STANDS);
+    let (version, held, picked) = told(&board);
+    assert_eq!((version, picked), (3, vec![1_000_000; held.len()]));
+    let _ = model.places().take_picks();
+}
+
 /// After each answer the ways experts go that it left unused are timed once more, each in a slice of its
 /// own, and then no more until the next.
 #[test]
@@ -2225,7 +2273,16 @@ fn told_while_somebody_looks<'d, 'a>(tiny: &'d mut Tiny<'a>) {
         let drafting = Drafting::of(desk.model, drafter, ALL, CONTEXT);
         let conversation = &mut Conversation::new(desk.model, drafting);
         let idle = &mut desk.idle;
-        let answered = answer(job, desk.model, conversation, idle, &TOKENIZER, CONTEXT);
+        let mut elsewhere = untold();
+        let answered = answer(
+            job,
+            desk.model,
+            conversation,
+            idle,
+            &TOKENIZER,
+            CONTEXT,
+            &mut elsewhere,
+        );
         let _ = desk.model.places().take_picks();
         teller.board.record((&answered).into());
     };
@@ -2261,7 +2318,15 @@ fn turn(
 ) -> (Answered, Vec<Event>) {
     let (job, events) = asking(prompt, most);
     let idle = &mut Idle::default();
-    let answered = answer(job, model, conversation, idle, &TOKENIZER, CONTEXT);
+    let answered = answer(
+        job,
+        model,
+        conversation,
+        idle,
+        &TOKENIZER,
+        CONTEXT,
+        &mut untold(),
+    );
     (answered, sent(events))
 }
 

@@ -811,6 +811,11 @@ impl Board {
         memory.or_else(experts).or_else(lanes).or_else(plan)
     }
 
+    /// Whether somebody has looked at the experts since the board was told of them.
+    pub(crate) fn watches_experts(&self) -> bool {
+        self.state().placement.looked
+    }
+
     /// Tells the board the GPUs' memory as it stands.
     pub fn gpus(&self, memory: Vec<GpuMemory>) {
         self.state().gpus.tell(memory);
