@@ -190,7 +190,7 @@ fn the_report_tells_all_that_is_there() {
         "Model 1, prefill: yas's own kernels were faster than the shared ones in 1 of 1 cases",
         "The answer in prose differs from token 3 of 3 on",
         "sooner than the shared ones in 1 of 1 operations",
-        "no test program was given",
+        "leaves out the tests of single kernels",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
@@ -248,7 +248,7 @@ fn a_card_without_kernels_of_its_own_is_told_alone() {
     ] {
         assert!(text.contains(told), "{told}: {text}");
     }
-    for left_out in ["Blackwell", "--no-", "shared", "MXFP8"] {
+    for left_out in ["Blackwell", "--no-ada", "--no-blackwell", "shared", "MXFP8"] {
         assert!(!text.contains(left_out), "{left_out}: {text}");
     }
 }

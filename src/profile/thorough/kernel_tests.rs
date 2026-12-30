@@ -90,6 +90,7 @@ fn told(text: &str) -> Vec<Tested> {
         else {
             continue;
         };
+        let name = name.strip_suffix(" - should panic").unwrap_or(name);
         let outcome = match result.trim() {
             "ok" => Outcome::Passed,
             "ignored" => Outcome::Missing,

@@ -150,6 +150,58 @@ pub fn all(asked: &Measuring, card: &Card) -> Vec<Part> {
     parts
 }
 
+/// What a run leaves out for how this program was built, and the commands that build one which measures it too.
+#[derive(Debug)]
+pub struct LeftOut {
+    pub about: String,
+    pub commands: String,
+}
+
+/// What a run of `parts` on `card` leaves out so, if anything.
+pub fn left_out(parts: &[Part], card: &Card) -> Option<LeftOut> {
+    let has_sizes = card.architecture() == "Blackwell";
+    let tests = !parts.iter().any(|part| matches!(part.work, Work::Tests(_)));
+    let sizes = has_sizes && cfg!(not(feature = "resized-kernels"));
+    let what = [
+        (
+            tests,
+            "the tests of single kernels, which tell whether each computes what the CPU does",
+        ),
+        (
+            sizes,
+            "the kernels built with other sizes, which tell whether those suit the card better",
+        ),
+    ];
+    let what: Vec<_> = (what.iter())
+        .filter_map(|(left_out, what)| left_out.then_some(*what))
+        .collect();
+    if what.is_empty() {
+        return None;
+    }
+    let features = if has_sizes {
+        " --features resized-kernels"
+    } else {
+        ""
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let tests = format!("cargo test --release --locked --lib --no-run{features}");
+    Some(LeftOut {
+        about: format!(
+            "This build of yas leaves out {}. One built from its source by these commands measures all, and the README \
+             tells what they need. The last one takes the models and options of this run too, but a new folder.",
+            what.join(", and ")
+        ),
+        commands: format!(
+            "git clone --branch v{version} https://github.com/Licenser/yas\n\
+             cd yas\n\
+             cargo build --release --locked --bin yas{features}\n\
+             {tests}\n\
+             cp \"$({tests} 2>&1 | sed -n 's/.*Executable.*(\\(.*\\))$/\\1/p')\" target/release/yas-tests\n\
+             target/release/yas profile --thorough --output yas-profile-from-source\n"
+        ),
+    })
+}
+
 /// The profiles of a model on `card`, each with its name: first with the kernels that it shares with the cards before
 /// it where it has its own, and by yas's own twice, to tell how far runs stray.
 fn profiles(card: &Card) -> Vec<(&'static str, With)> {

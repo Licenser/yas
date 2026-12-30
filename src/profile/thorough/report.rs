@@ -7,7 +7,7 @@ mod tests;
 use super::ThoroughError;
 use super::kernel_tests::{Outcome, Tested};
 use super::measured::{Build, BuildTimes, Card, Decoded, Profiled, Speed, Timed, lines, one};
-use super::parts::{Folder, Part};
+use super::parts::{Folder, LeftOut, Part, left_out};
 use crate::gpu::Way;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1061,15 +1061,14 @@ fn open(folder: &Folder, card: &Card, parts: &[Part]) -> Told {
             let _ = writeln!(text, "- {}: not run yet", part.about);
         }
     }
-    let given = |start: &str| parts.iter().any(|part| part.about.contains(start));
-    if !given("tests of single kernels") {
-        text += "- whether the kernels compute the right thing by yas's own tests: no test program was given\n";
-    }
-    if !given("model") {
+    if !parts.iter().any(|part| part.work.model().is_some()) {
         text += "- a whole model, and with it every setting of yas's code: none was given\n";
     }
     let on_blackwell = (NEVER_ON_BLACKWELL.iter()).filter(|_| card.architecture() == "Blackwell");
     text.extend((NEVER.iter().chain(on_blackwell)).map(|what| format!("- {what}\n")));
+    if let Some(LeftOut { about, commands }) = left_out(parts, card) {
+        let _ = write!(text, "\n{about}\n\n```sh\n{commands}```\n");
+    }
     Ok(text)
 }
 

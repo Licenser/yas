@@ -15,7 +15,7 @@ use crate::alone::{Alone, Build, Operation};
 use crate::gpu::basics::Basics;
 use crate::gpu::{Gpu, GpuError, HeldError, Ordinal};
 use crate::model::asked::{Asked, Named};
-use parts::{CARD, Folder, Part, Work};
+use parts::{CARD, Folder, LeftOut, Part, Work};
 use serde::Serialize;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -92,6 +92,9 @@ impl Measuring {
         let folder = Folder::at(&self.output, self.arguments.clone())?;
         let card = folder.card(self.gpu)?;
         let parts = parts::all(self, &card);
+        if let Some(LeftOut { about, commands }) = parts::left_out(&parts, &card) {
+            tell(&format!("{about}\n\n{commands}"));
+        }
         let count = parts.len();
         // What the last run for a setting took, and of which model.
         let mut last: Option<(usize, Duration)> = None;

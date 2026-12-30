@@ -1,5 +1,6 @@
 use super::{
-    Folder, OWN_AGAIN, QUIET, With, Work, all, last_lines, profiles, with_own, without_paths,
+    Folder, OWN_AGAIN, Part, QUIET, With, Work, all, last_lines, left_out, profiles, with_own,
+    without_paths,
 };
 use crate::gpu::{Held, OwnKernels};
 use crate::model::asked::tests::nothing;
@@ -58,6 +59,37 @@ fn each_card_is_profiled_with_the_kernels_it_has() {
         assert_eq!(found, shared, "{architecture}");
         let own = profiles.iter().filter(|(_, with)| *with == With::Own);
         assert_eq!(own.count(), 2, "{architecture}");
+    }
+}
+
+/// A program without the tests, or without the other sizes that a card has, tells how to build one that has them.
+#[test]
+fn what_a_build_leaves_out_is_told_with_the_commands_for_all() {
+    let tests = [Part {
+        about: String::new(),
+        file: PathBuf::new(),
+        work: Work::Tests("yas-tests".into()),
+    }];
+    let has_sizes = cfg!(feature = "resized-kernels");
+    for (architecture, parts, tests_left, sizes_left) in [
+        ("Ampere", &tests[..], false, false),
+        ("Ampere", &[], true, false),
+        ("Blackwell", &tests, false, !has_sizes),
+        ("Blackwell", &[], true, !has_sizes),
+    ] {
+        let told = left_out(parts, &card(architecture));
+        assert_eq!(told.is_some(), tests_left || sizes_left, "{architecture}");
+        let Some(told) = told else {
+            continue;
+        };
+        assert_eq!(told.about.contains("tests of single"), tests_left);
+        assert_eq!(told.about.contains("other sizes"), sizes_left);
+        let with_sizes = told.commands.matches(" --features resized-kernels").count();
+        assert_eq!(with_sizes, if architecture == "Blackwell" { 3 } else { 0 });
+        assert!(
+            told.commands
+                .contains(r"sed -n 's/.*Executable.*(\(.*\))$/\1/p'")
+        );
     }
 }
 
