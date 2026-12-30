@@ -186,6 +186,30 @@ proptest! {
 }
 
 proptest! {
+    /// Where memory may hold all experts that no card has room for, none stays on disk for the sake of
+    /// experts that lie on a card too, of however many sizes the experts are.
+    #[test]
+    fn none_stays_on_disk_for_a_second_copy(
+        sizes in vec(1_usize..12, 1..60),
+        rooms in vec(0_usize..200, 1..4),
+        spare in 1_usize..200,
+    ) {
+        let order: Vec<Owner> = (0..sizes.len()).map(|id| (0, ExpertId(id))).collect();
+        let rooms: Vec<Room> = (rooms.iter())
+            .map(|&room| Room { bytes: Bytes::mib(room), lent: Bytes(0) })
+            .collect();
+        let experts = |(_, id): Owner| mib(sizes[id.0]);
+        let whole = |&size: &usize| Bytes::mib(3 * size);
+        let alone = seats(&order, experts, &rooms, Bytes(0), Bytes(0));
+        let off = (alone.iter().zip(&sizes)).filter(|(seat, _)| seat.memory);
+        let limit = Bytes(off.map(|(_, size)| whole(size).0).sum::<usize>() + Bytes::mib(spare).0);
+        let ram = making_way(sizes.iter().map(whole), &rooms, (None, Some(limit)), None);
+        let (seats, _) = seats_within(&order, experts, &rooms, Bytes(0), ram, Some(limit));
+        prop_assert!(seats.iter().all(|seat| seat.memory || seat.card.is_some()));
+    }
+}
+
+proptest! {
     /// Of several layers' experts the coldest that no card holds stay on disk until memory holds no
     /// more than it may, or every one left has no more places of its size than a few layers
     /// fill; of experts alike in size none on disk is hotter than one that memory alone holds.

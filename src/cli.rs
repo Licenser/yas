@@ -575,7 +575,8 @@ pub struct ModelOptions {
 
     /// The most host memory, in GiB, for experts that are on a GPU as well, the coldest first. With
     /// any, the GPUs' experts follow the text of the answers, trading places with hotter ones in host
-    /// memory; 0 keeps them in place. As much as a few passes' trades need, unless set.
+    /// memory; 0 keeps them in place. As much as a few passes' trades need, unless set, or less where
+    /// that keeps every expert off the disk.
     #[arg(long, env = "YAS_EXPERT_RAM")]
     expert_ram: Option<Gibibytes>,
 

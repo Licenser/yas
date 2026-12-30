@@ -167,7 +167,8 @@ const LAYERS: usize = 4;
 /// slots at once: `most`, or unless set what those that arrive in [`PASSES`] passes take on each card,
 /// for any one of their sizes. It is no more than the cards hold, nor than it leaves of what is `free`
 /// beside the experts, of all `sizes`, that no card has room for. Within a `limit` it is no more than
-/// that leaves beside them, but what a few passes need, for which others stay on disk.
+/// that leaves beside them, but what a few passes need: [`seats_within`] takes less where all experts
+/// have a place then.
 pub(super) fn making_way(
     sizes: impl IntoIterator<Item = Bytes>,
     rooms: &[Room],
@@ -281,8 +282,9 @@ pub(super) fn tell_less(seats: &[Seat], given: Bytes, most: Option<Bytes>) {
 }
 
 /// The [`seats`] with which memory holds at most `most` bytes, `in_memory` among them, and what is left
-/// of `ram` for that: the coldest experts that no card holds stay on disk, as far as they may, and then
-/// the cards' experts in memory make up for what would be too much.
+/// of `ram` for that: as much as leaves a place to every expert that no card holds. Where memory has no
+/// room for all of those, the coldest stay on disk, as far as they may, and then the cards' experts in
+/// memory make up for what would be too much.
 pub(super) fn seats_within(
     order: &[Owner],
     sizes: impl Fn(Owner) -> Matrices<Bytes>,
@@ -291,6 +293,22 @@ pub(super) fn seats_within(
     ram: Bytes,
     most: Option<Bytes>,
 ) -> (Vec<Seat>, Bytes) {
+    let all = |ram: Bytes| {
+        let seats = seats(order, &sizes, rooms, in_memory, ram);
+        let held = (order.iter().zip(&seats)).filter(|(_, seat)| seat.memory);
+        let held: usize = held.map(|(&expert, _)| whole(sizes(expert))).sum();
+        most.is_none_or(|most| in_memory.0 + held <= most.0)
+            .then_some(seats)
+    };
+    if let Some(seats) = all(ram) {
+        return (seats, ram);
+    }
+    if all(Bytes(0)).is_some() {
+        let ram = Bytes::mib(largest(ram.0 >> 20, |ram| all(Bytes::mib(ram)).is_some()));
+        if let Some(seats) = all(ram) {
+            return (seats, ram);
+        }
+    }
     let seated = |ram: Bytes| {
         let mut seats = seats(order, &sizes, rooms, in_memory, ram);
         let over = most.map_or(0, |most| {
