@@ -276,10 +276,8 @@ fn work_captured_ahead_of_a_plans_moves_runs_the_experts_where_they_leave_them()
     for gpu in OWN.iter().filter(|gpu| gpu.captures()).take(1) {
         // The host picks where a bonus steers, and one of nothing leaves the picks as they are.
         for bonus in [None, Some(ExpertBonus(0.0))] {
-            let [(places, mut layers), (all, whole)] = laid(&[gpu]);
-            for moe in &mut layers {
-                moe.bonus = bonus;
-            }
+            let [(places, layers), (all, whole)] = laid(&[gpu]);
+            places.steer(bonus);
             plan(&places, &layers, &mut rng);
             let mut ahead = 0;
             // When moves come depends on how fast the card is, so steps go on until some met a layer captured ahead.

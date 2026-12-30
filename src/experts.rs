@@ -168,6 +168,31 @@ impl FromStr for ExpertBonus {
     }
 }
 
+/// The bonus that all layers of a model steer their steps by, if any, which changes between passes alone.
+#[derive(Debug)]
+pub(crate) struct Steering(AtomicU32);
+
+impl Steering {
+    /// Steers by `bonus` from the start.
+    fn by(bonus: Option<ExpertBonus>) -> Self {
+        let steering = Self(AtomicU32::default());
+        steering.set(bonus);
+        steering
+    }
+
+    /// Steers by `bonus` from the next pass on.
+    fn set(&self, bonus: Option<ExpertBonus>) {
+        let share = bonus.map_or(f32::NAN, |bonus| bonus.0);
+        self.0.store(share.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The bonus in use.
+    fn bonus(&self) -> Option<ExpertBonus> {
+        let share = f32::from_bits(self.0.load(Ordering::Relaxed));
+        (!share.is_nan()).then_some(ExpertBonus(share))
+    }
+}
+
 /// An expert a token goes to, and the weight of its output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Choice {
@@ -234,8 +259,8 @@ pub struct Moe<'a> {
     shared: Option<Arc<Expert<'a>>>,
     /// Its run in a pass, once it joined its [`places::Places`].
     run: Run,
-    /// The bonus that steers a step's picks to the experts on the GPUs, if any.
-    bonus: Option<ExpertBonus>,
+    /// What steers a step's picks to the experts on the GPUs, the same for all layers that joined.
+    steering: Arc<Steering>,
 }
 
 /// Where the copies of a layer's experts lie as a pass runs them.
@@ -1571,7 +1596,7 @@ impl<'a> Moe<'a> {
             routed: Arc::new(Routed::new(experts)),
             shared: shared.map(Arc::new),
             run: Run::default(),
-            bonus: None,
+            steering: Arc::new(Steering::by(None)),
         }
     }
 
@@ -1582,7 +1607,7 @@ impl<'a> Moe<'a> {
             routed: Arc::clone(&self.routed),
             shared: self.shared.clone(),
             run: Run { row, ..self.run },
-            bonus: self.bonus,
+            steering: Arc::clone(&self.steering),
         }
     }
 
@@ -1628,15 +1653,14 @@ impl<'a> Moe<'a> {
         whole: bool,
         pictured: &Pictured,
     ) -> Result<Routing<'g>, GpuError> {
-        Ok(
-            match self.bonus.filter(|_| tokens <= STEP_TOKENS && !whole) {
-                Some(bonus) => {
-                    let logits = kernels.gpu.queue_download(logits)?;
-                    Routing::Steered(logits, bonus, pictured.clone())
-                }
-                None => Routing::Picked(self.router.routes_on_gpu(kernels, logits, pictured)?),
-            },
-        )
+        let bonus = self.steering.bonus();
+        Ok(match bonus.filter(|_| tokens <= STEP_TOKENS && !whole) {
+            Some(bonus) => {
+                let logits = kernels.gpu.queue_download(logits)?;
+                Routing::Steered(logits, bonus, pictured.clone())
+            }
+            None => Routing::Picked(self.router.routes_on_gpu(kernels, logits, pictured)?),
+        })
     }
 
     /// The picks of `routing` for `tokens` tokens, [`Moe::counted`] once it is back; a steered step's

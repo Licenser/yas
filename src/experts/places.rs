@@ -49,7 +49,7 @@ use crate::experts::routed::{Home, Routed};
 use crate::experts::table::{Known, Picking};
 use crate::experts::{
     Copies, Early, Expert, ExpertBonus, ExpertId, Finished, FirstTokens, Moe, Owner, Picked,
-    PickedIn, Picks, PlaceId, Run, Spread, pass_beside,
+    PickedIn, Picks, PlaceId, Run, Spread, Steering, pass_beside,
 };
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Graph, Lane, Launched, Ordinal, Running,
@@ -90,7 +90,7 @@ pub struct Settings<'p> {
     pub most: Option<Bytes>,
     /// The most bytes of each GPU that experts take.
     pub card: Bytes,
-    /// The bonus that steers a step's picks to the experts on the GPUs.
+    /// The bonus that steers a step's picks to the experts on the GPUs, until [`Places::steer`] sets another.
     pub bonus: Option<ExpertBonus>,
     /// The GPU that a drafter runs on beside its experts, where that was asked for.
     pub drafts: Option<Ordinal>,
@@ -150,7 +150,7 @@ pub struct Places<'a> {
     ram: Option<Bytes>,
     most: Option<Bytes>,
     card: Bytes,
-    bonus: Option<ExpertBonus>,
+    steering: Arc<Steering>,
     drafts: Option<Ordinal>,
     state: Mutex<State<'a>>,
 }
@@ -464,7 +464,7 @@ impl<'a> Places<'a> {
             ram: settings.ram,
             most: settings.most,
             card: settings.card,
-            bonus: settings.bonus,
+            steering: Arc::new(Steering::by(settings.bonus)),
             drafts: settings.drafts,
             state: Mutex::new(State {
                 cards: cards.collect::<Result<_, _>>()?,
@@ -539,6 +539,11 @@ impl<'a> Places<'a> {
         self.state().ready_slice()
     }
 
+    /// Steers the picks of steps by `bonus` from the next pass on.
+    pub fn steer(&self, bonus: Option<ExpertBonus>) {
+        self.steering.set(bonus);
+    }
+
     fn state(&self) -> MutexGuard<'_, State<'a>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -551,7 +556,7 @@ impl<'a> Places<'a> {
     /// When a token goes to more experts than fit in `u32`.
     pub fn join(&self, files: &'a ModelFiles, row: usize, moe: &mut Moe<'a>, runs: Runs) {
         moe.run = Run { row, owner: row };
-        moe.bonus = self.bonus;
+        moe.steering = Arc::clone(&self.steering);
         let experts = moe.routed.count();
         let used = u32::try_from(moe.router.used()).expect("picks fit in u32");
         let heat = |id| match &self.profile {
@@ -2512,7 +2517,7 @@ impl<'a> Held<'_, 'a> {
     pub fn picks_here(&self, moe: &Moe, tokens: usize) -> bool {
         let table = || self.state.cards[self.here].table(moe.run.owner).is_some();
         // TODO: steer picks on the card too, for layers with a bonus.
-        let steered = || moe.bonus.is_some() && !self.state.on_cards(moe.run.owner);
+        let steered = || moe.steering.bonus().is_some() && !self.state.on_cards(moe.run.owner);
         tokens <= STEP_TOKENS && table() && !steered()
     }
 

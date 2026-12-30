@@ -15,7 +15,8 @@ use crate::experts::pictured::Pictured;
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
 use crate::experts::{
-    ExpertId, FirstTokens, Moe, Owner, Picked, PickedIn, Picks, PlaceId, Run, STEP_TOKENS,
+    ExpertBonus, ExpertId, FirstTokens, Moe, Owner, Picked, PickedIn, Picks, PlaceId, Run,
+    STEP_TOKENS,
 };
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
 use crate::matrix::Matrix;
@@ -114,6 +115,32 @@ pub(super) fn loaded<'a>(
         ..Settings::default()
     };
     Laid::placed(file, layer_in(file, 2, 0.0), cards, settings, LONG)
+}
+
+/// A bonus set between passes steers every layer that joined, in each of its runs, until another or none is set.
+#[test]
+fn a_bonus_set_between_passes_steers_every_run_of_every_layer() {
+    let file = layer(29);
+    let bonus = |share: f32| ExpertBonus::try_from(share).ok();
+    let settings = Settings {
+        bonus: bonus(0.5),
+        ..Settings::default()
+    };
+    let places = Places::new(iter::empty(), settings).unwrap();
+    let mut runs: Vec<_> = (0..2)
+        .map(|row| {
+            let mut moe = layer_in(file, 2, 0.0);
+            places.join(file, row, &mut moe, Runs::ALL);
+            moe
+        })
+        .collect();
+    runs.push(places.again(2, &runs[0]));
+    let steered = || -> Vec<_> { runs.iter().map(|moe| moe.steering.bonus()).collect() };
+    assert_eq!(steered(), [bonus(0.5); 3]);
+    for next in [bonus(0.1), None, bonus(0.0), bonus(1.0)] {
+        places.steer(next);
+        assert_eq!(steered(), [next; 3]);
+    }
 }
 
 /// The layers of `files`, each a network of its own, whose experts lie together among `cards`, the
