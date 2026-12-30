@@ -927,8 +927,8 @@ enum Held {
     Fp8 { scales: Range<usize> },
     /// The words of its blocks, those of many rows in turn.
     Interleaved(Interleaved),
-    /// The left half of each of its rows, whose right halves are in `right`.
-    Halves { right: Range<usize> },
+    /// The first part of each of its rows, whose other parts are in `others`, one after another.
+    Beside { others: Vec<Range<usize>> },
 }
 
 impl Parsed {
@@ -954,9 +954,11 @@ impl Parsed {
                 of: Arc::new(of),
                 held: bytes,
             }),
-            Held::Halves { right } => Origin::Made(Recipe::Halves {
+            Held::Beside { others } => Origin::Made(Recipe::Beside {
                 rows: shape.dims()[1..].iter().product::<u64>(),
-                of: [bytes, span(right)],
+                of: iter::once(bytes)
+                    .chain(others.into_iter().map(span))
+                    .collect(),
             }),
         };
         (self.name, Placed { kind, shape, from })

@@ -621,6 +621,36 @@ fn tensor(
     })
 }
 
+/// Whether the file holds the blocks of `tensor` one after another.
+fn in_blocks(tensor: &Parsed) -> bool {
+    matches!(tensor.held, Held::Blocks(Order::Blocks))
+}
+
+/// The matrix `name`, each row of which is that of every one of `parts` in turn, which are alike.
+fn side_by_side(name: String, parts: Vec<Parsed>) -> Result<Parsed, AetherProblem> {
+    let count = parts.len() as u64;
+    let mut parts = parts.into_iter();
+    let Some(first) = parts.next().filter(in_blocks) else {
+        return Err(AetherProblem::Shape(name));
+    };
+    let mut others = Vec::new();
+    for part in parts {
+        if !in_blocks(&part) || (part.kind, &part.shape) != (first.kind, &first.shape) {
+            return Err(AetherProblem::Shape(part.name));
+        }
+        others.push(part.bytes);
+    }
+    let mut dims = first.shape.dims().to_vec();
+    dims[0] *= count;
+    Ok(Parsed {
+        name,
+        kind: first.kind,
+        shape: Shape::from(dims),
+        bytes: first.bytes,
+        held: Held::Beside { others },
+    })
+}
+
 impl Levels {
     /// The tensor `name` in `section`, its scales in the format `scale`, as blocks that repeat the scale of their row.
     fn parsed(

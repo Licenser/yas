@@ -69,8 +69,8 @@ pub(super) enum Recipe {
         held: Span,
         rows: Vec<Range<usize>>,
     },
-    /// `rows` rows, the left half of each in the first span of `of` and the right one in the second.
-    Halves { of: [Span; 2], rows: u64 },
+    /// `rows` rows, each of a part from every span of `of` in turn.
+    Beside { of: Vec<Span>, rows: u64 },
 }
 
 /// The bytes of a row's scales, and those with the padding after them.
@@ -93,7 +93,7 @@ impl fmt::Debug for Recipe {
             Self::Interleaved { held, rows, .. } => {
                 (f.debug_tuple("Interleaved").field(held).field(rows)).finish()
             }
-            Self::Halves { of, .. } => f.debug_tuple("Halves").field(of).finish(),
+            Self::Beside { of, .. } => f.debug_tuple("Beside").field(of).finish(),
         }
     }
 }
@@ -204,16 +204,17 @@ impl Unmade<'_> {
                 value,
             } => regrouped(at(held), *row, *each, *value),
             Recipe::Interleaved { of, held, rows } => of.blocks(at(held), rows),
-            Recipe::Halves {
-                of: [left, right],
-                rows,
-            } => {
-                let (left, right) = (at(left), at(right));
-                let half = usize::try_from(left.len() as u64 / rows).expect("bytes in memory");
-                let rows = left.chunks_exact(half).zip(right.chunks_exact(half));
-                rows.flat_map(|(left, right)| [left, right])
-                    .collect::<Vec<_>>()
-                    .concat()
+            Recipe::Beside { of, rows } => {
+                let rows = usize::try_from(*rows).expect("rows in memory");
+                let parts: Vec<&[u8]> = of.iter().map(at).collect();
+                let mut beside = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
+                for row in 0..rows {
+                    for part in &parts {
+                        let bytes = part.len() / rows;
+                        beside.extend_from_slice(&part[row * bytes..][..bytes]);
+                    }
+                }
+                beside
             }
         }
     }
@@ -300,9 +301,9 @@ impl From {
             Self::Made(Recipe::Regrouped { held, .. } | Recipe::Interleaved { held, .. }) => {
                 held.file += files;
             }
-            Self::Made(Recipe::Halves { of, .. }) => {
-                for half in of {
-                    half.file += files;
+            Self::Made(Recipe::Beside { of, .. }) => {
+                for part in of {
+                    part.file += files;
                 }
             }
         }
@@ -324,7 +325,7 @@ impl From {
             Self::Made(Recipe::Regrouped { held, .. } | Recipe::Interleaved { held, .. }) => {
                 vec![held]
             }
-            Self::Made(Recipe::Halves { of, .. }) => of.iter().collect(),
+            Self::Made(Recipe::Beside { of, .. }) => of.iter().collect(),
         }
     }
 }

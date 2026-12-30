@@ -4,34 +4,62 @@
 #[cfg(test)]
 mod tests;
 
-use super::{AetherProblem, Listed, Sections};
+use super::{AetherProblem, Listed, Sections, side_by_side};
 use crate::model_files::{Header, Value};
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
-/// The drafter's settings, and its tensors by the names of the release, their shapes with the outermost dimension first.
+/// The drafter's settings, and its tensors, their shapes with the outermost dimension first; an older form of the
+/// section has other names for most of them.
 #[derive(Deserialize)]
 struct Drafter {
     section: String,
+    #[serde(alias = "n_layers")]
     layers: u32,
+    #[serde(alias = "block_size")]
     block: u32,
     mask_token_id: u32,
     /// The layers whose outputs it reads.
+    #[serde(alias = "target_layer_ids")]
     target_layers: Vec<u32>,
+    #[serde(alias = "sliding_window")]
     window: u32,
+    #[serde(alias = "is_causal")]
     causal: bool,
+    #[serde(alias = "n_head")]
     heads: u32,
+    #[serde(alias = "n_head_kv")]
     kv_heads: u32,
     head_dim: u32,
+    #[serde(alias = "intermediate_size")]
     ff: u32,
     rope_theta: f32,
+    #[serde(alias = "rms_norm_eps")]
     eps: f32,
+    #[serde(alias = "conv_group_size")]
     conv_group: u32,
+    #[serde(alias = "selector_rank")]
     rank: u32,
+    #[serde(alias = "selector_top_k")]
     top_k: u32,
     tensors: BTreeMap<String, Listed>,
 }
+
+/// The names that the older form gives tensors outside the layers, and those of GGUF.
+const OLDER: [(&str, &str); 3] = [
+    ("selector.hidden.weight", "selector_hidden.weight"),
+    ("selector.pred", "selector_predecessor.weight"),
+    ("selector.succ", "selector_successor.weight"),
+];
+
+/// Those that it gives tensors of a layer, the others of which have GGUF's there.
+const OLDER_OF_LAYER: [(&str, &str); 4] = [
+    ("attn_conv.base", "attn_conv_base"),
+    ("attn_conv.weight", "attn_conv_proj.weight"),
+    ("ffn_conv.base", "ffn_conv_base"),
+    ("ffn_conv.weight", "ffn_conv_proj.weight"),
+];
 
 /// The tensors outside the layers, by the names of the release and those of GGUF.
 const NAMES: [(&str, &str); 6] = [
@@ -74,7 +102,7 @@ const OF_LAYER: [(&str, &str); 15] = [
     ("mlp.down_proj.weight", "ffn_down.weight"),
 ];
 
-/// The name in GGUF of the tensor that the release calls `name`.
+/// The name in GGUF of the tensor that the release, or the older form, calls `name`.
 fn renamed(name: &str) -> Option<String> {
     let of = |names: &[(&str, &'static str)], name: &str| {
         names
@@ -82,14 +110,26 @@ fn renamed(name: &str) -> Option<String> {
             .find(|(own, _)| *own == name)
             .map(|(_, to)| *to)
     };
-    if let Some((layer, own)) = name
-        .strip_prefix("layers.")
-        .and_then(|rest| rest.split_once('.'))
-    {
-        let layer: usize = layer.parse().ok()?;
-        return of(&OF_LAYER, own).map(|to| format!("blk.{layer}.{to}"));
-    }
-    of(&NAMES, name).map(str::to_owned)
+    let of_layer = |start: &str| {
+        let (layer, own) = name.strip_prefix(start)?.split_once('.')?;
+        Some((layer.parse::<usize>().ok()?, own))
+    };
+    let (layer, to) = if let Some((layer, own)) = of_layer("layers.") {
+        (layer, of(&OF_LAYER, own)?)
+    } else if let Some((layer, own)) = of_layer("blk.") {
+        let alike = || OF_LAYER.iter().map(|(_, to)| *to).find(|to| *to == own);
+        (layer, of(&OLDER_OF_LAYER, own).or_else(alike)?)
+    } else {
+        let to = of(&NAMES, name).or_else(|| of(&OLDER, name));
+        return to.map(str::to_owned);
+    };
+    Some(format!("blk.{layer}.{to}"))
+}
+
+/// Which of the layers that the drafter reads the matrix `name` is for, where the older form holds one for each.
+fn piece(name: &str) -> Option<usize> {
+    let number = name.strip_prefix("fc.")?.strip_suffix(".weight")?;
+    number.parse().ok()
 }
 
 /// The drafter that `listed` tells of as a file of its own holds it, and the section it lies in, if yas can read it.
@@ -107,8 +147,9 @@ pub(super) fn beside(listed: Json, sections: &Sections) -> Option<(Header, Strin
 impl Drafter {
     /// Its settings and tensors as a file of its own holds them.
     fn header(self, sections: &Sections) -> Result<Header, AetherProblem> {
-        let tensors = self.tensors.into_iter().map(|(name, listed)| {
-            let to = renamed(&name).ok_or(AetherProblem::Elsewhere(name))?;
+        let mut tensors = Vec::with_capacity(self.tensors.len());
+        let mut pieces = BTreeMap::new();
+        for (name, listed) in self.tensors {
             let mut shape = listed.shape;
             shape.reverse();
             let listed = Listed {
@@ -116,9 +157,17 @@ impl Drafter {
                 shape,
                 ..listed
             };
-            listed.parsed(to, sections)
-        });
-        let tensors = tensors.collect::<Result<Vec<_>, _>>()?;
+            if let Some(number) = piece(&name) {
+                pieces.insert(number, listed.parsed(name, sections)?);
+            } else {
+                let to = renamed(&name).ok_or(AetherProblem::Elsewhere(name))?;
+                tensors.push(listed.parsed(to, sections)?);
+            }
+        }
+        if !pieces.is_empty() {
+            let pieces = pieces.into_values().collect();
+            tensors.push(side_by_side("fc.weight".to_owned(), pieces)?);
+        }
         let numbers = [
             ("block_count", self.layers),
             ("block_size", self.block),

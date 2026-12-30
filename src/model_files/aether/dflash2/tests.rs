@@ -1,4 +1,4 @@
-use super::{NAMES, OF_LAYER};
+use super::{NAMES, OF_LAYER, OLDER, OLDER_OF_LAYER};
 use crate::drafting::dflash2::Settings;
 use crate::model_files::aether::fixture::{file, sections};
 use crate::model_files::{ModelFiles, NumberFormat};
@@ -6,7 +6,7 @@ use crate::tokens::TokenId;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde_json::{Map, Value, json};
-use std::fs;
+use std::{fs, mem};
 
 const WIDTH: usize = 64;
 
@@ -82,6 +82,81 @@ fn a_drafter_in_a_section_reads_as_a_file_of_its_own() {
         (read.targets, read.mask, read.causal),
         (vec![2, 4], TokenId(77), true)
     );
+    assert_eq!((read.block, read.window, read.candidates), (8, 2048, 16));
+}
+
+/// The older form of a section, with other names and a matrix for each layer that the drafter reads, gives the same
+/// settings and tensors.
+#[test]
+fn an_older_form_reads_alike() {
+    let (mut settings, mut tensors, section) = drafter();
+    let names = [
+        ("layers", "n_layers"),
+        ("block", "block_size"),
+        ("target_layers", "target_layer_ids"),
+        ("window", "sliding_window"),
+        ("causal", "is_causal"),
+        ("heads", "n_head"),
+        ("kv_heads", "n_head_kv"),
+        ("ff", "intermediate_size"),
+        ("eps", "rms_norm_eps"),
+        ("conv_group", "conv_group_size"),
+        ("rank", "selector_rank"),
+        ("top_k", "selector_top_k"),
+    ];
+    let told = settings.as_object_mut().unwrap();
+    for (own, older) in names {
+        let value = told.remove(own).unwrap();
+        told.insert(older.to_owned(), value);
+    }
+    let listed = told["tensors"].as_object_mut().unwrap();
+    let mut older = Map::new();
+    for (name, entry) in mem::take(listed) {
+        let (start, own, names) = match name.splitn(3, '.').collect::<Vec<_>>()[..] {
+            ["layers", layer, own] => (format!("blk.{layer}."), own.to_owned(), &OF_LAYER[..]),
+            _ => (String::new(), name.clone(), &NAMES[..]),
+        };
+        let to = names.iter().find(|(from, _)| *from == own).unwrap().1;
+        let mut theirs = OLDER.iter().chain(&OLDER_OF_LAYER);
+        let theirs = theirs.find(|(_, gguf)| *gguf == to).map(|(from, _)| *from);
+        let kept = if start.is_empty() { own.as_str() } else { to };
+        older.insert(format!("{start}{}", theirs.unwrap_or(kept)), entry);
+    }
+    let whole = older.remove("fc.weight").unwrap();
+    let other = older["selector.hidden.weight"].clone();
+    older.insert("fc.0.weight".to_owned(), whole);
+    older.insert("fc.1.weight".to_owned(), other);
+    *listed = older;
+    let bytes = |name: &str| {
+        tensors
+            .iter()
+            .find(|(own, _)| own == name)
+            .unwrap()
+            .1
+            .clone()
+    };
+    let (first, second) = (bytes("fc.weight"), bytes("selector_hidden.weight"));
+    let rows = first.chunks(2 * WIDTH).zip(second.chunks(2 * WIDTH));
+    let beside = rows
+        .flat_map(|(first, second)| [first, second])
+        .collect::<Vec<_>>()
+        .concat();
+    tensors
+        .iter_mut()
+        .find(|(own, _)| own == "fc.weight")
+        .unwrap()
+        .1 = beside;
+
+    let held = opened(&settings, section).take_drafter().unwrap();
+    assert_eq!(held.tensors().count(), tensors.len());
+    for (name, bytes) in &tensors {
+        assert_eq!(*held.tensor(name).unwrap().bytes(), *bytes, "{name}");
+    }
+    assert_eq!(
+        held.tensor("fc.weight").unwrap().shape.dims(),
+        [2 * WIDTH as u64, 3]
+    );
+    let read = Settings::from_metadata(held.metadata(), [6, WIDTH]).unwrap();
     assert_eq!((read.block, read.window, read.candidates), (8, 2048, 16));
 }
 

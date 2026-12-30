@@ -4,8 +4,8 @@
 #[cfg(test)]
 mod tests;
 
-use super::{AetherProblem, Sections, numbers, part, size, tensor, whole};
-use crate::model_files::{Held, NumberFormat, Order, Parsed, Shape};
+use super::{AetherProblem, Sections, in_blocks, numbers, part, side_by_side, size, tensor, whole};
+use crate::model_files::{NumberFormat, Parsed};
 use crate::quant::basalt::Form;
 use serde_json::{Map, Value as Json, json};
 
@@ -149,8 +149,8 @@ fn layer(
             ..take(theirs)?
         });
     }
-    let [left, right] = [take(PAIR[0])?, take(PAIR[1])?];
-    layer.push(side_by_side(named("nextn.eh_proj"), left, right)?);
+    let pair = PAIR.map(&mut take).into_iter().collect::<Result<_, _>>()?;
+    layer.push(side_by_side(named("nextn.eh_proj"), pair)?);
     let heads = setting(settings, "attention.indexer.head_count")?;
     let both = take(QUERIES_KEYS)?;
     layer.extend(queries_keys(
@@ -176,29 +176,6 @@ fn layer(
         layer.extend(matrices.ok_or_else(|| AetherProblem::Shape(EXPERTS.to_owned()))?);
     }
     Ok(layer)
-}
-
-/// Whether the file holds the blocks of `tensor` one after another.
-fn in_blocks(tensor: &Parsed) -> bool {
-    matches!(tensor.held, Held::Blocks(Order::Blocks))
-}
-
-/// The matrix `name` whose rows are those of `left`, each with that of `right` after it.
-fn side_by_side(name: String, left: Parsed, right: Parsed) -> Result<Parsed, AetherProblem> {
-    if !(in_blocks(&left) && in_blocks(&right))
-        || (left.kind, &left.shape) != (right.kind, &right.shape)
-    {
-        return Err(AetherProblem::Shape(right.name));
-    }
-    let mut dims = left.shape.dims().to_vec();
-    dims[0] *= 2;
-    Ok(Parsed {
-        name,
-        kind: left.kind,
-        shape: Shape::from(dims),
-        bytes: left.bytes,
-        held: Held::Halves { right: right.bytes },
-    })
 }
 
 /// The matrices of the queries of `heads` heads and of the keys of one, whose rows `both` holds, by their `names`.
