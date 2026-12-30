@@ -2035,6 +2035,7 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
             NumberFormat::F16,
             NumberFormat::BF16,
             NumberFormat::MXFP8,
+            NumberFormat::HC8,
         ];
         let off_the_tiles = [
             NumberFormat::Q8_0,
@@ -2121,6 +2122,7 @@ fn tokens_for_products_in_f32_multiply_as_a_few_at_a_time() {
             (NumberFormat::F16, true),
             (NumberFormat::BF16, true),
             (NumberFormat::MXFP8, true),
+            (NumberFormat::HC8, true),
             (NumberFormat::Q8_0, false),
         ] {
             let bytes = drawn(kind, rows, cols, &mut rng);
@@ -2269,13 +2271,12 @@ proptest! {
 }
 
 /// The bits of `matrix`'s products with `x`'s tokens as a warp a row adds them, a lane taking a value at a time, or
-/// four of `MXFP8`.
+/// four of `MXFP8` and `HC8`.
 fn warp_sums(matrix: &Matrix, x: &[f32]) -> Vec<u32> {
     let (rows, cols) = (matrix.rows(), matrix.cols());
-    let run = if matrix.kind() == NumberFormat::MXFP8 {
-        4
-    } else {
-        1
+    let run = match matrix.kind() {
+        NumberFormat::MXFP8 | NumberFormat::HC8 => 4,
+        _ => 1,
     };
     let mut row = vec![0.0; cols];
     let mut sums = vec![0; x.len() / cols * rows];

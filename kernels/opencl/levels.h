@@ -16,6 +16,12 @@ typedef struct {
     uchar codes[128];
 } Block_mxfp8;
 
+// 64 values: a scale for each 32, then each value's level.
+typedef struct {
+    ushort scales[2];
+    char levels[64];
+} Block_hc8;
+
 typedef struct {
     ushort d;
     char qs[32];

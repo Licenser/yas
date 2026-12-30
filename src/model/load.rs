@@ -520,19 +520,23 @@ impl Architecture {
     }
 }
 
-/// What a model of `files` can do of [`Asked::f16_products`]: its f16, BF16 and MXFP8 matrices multiply whole passes
-/// so, and those in STQ sum so, but the routers score in f32 and tokens look up rows of the embeddings.
+/// What a model of `files` can do of [`Asked::f16_products`]: its f16, BF16, MXFP8 and HC8 matrices multiply whole
+/// passes so, and those in STQ sum so, but the routers score in f32 and tokens look up rows of the embeddings.
 fn f16_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
     let multiplies = |(name, tensor): (&str, TensorRef)| {
         matches!(
             tensor.kind,
-            NumberFormat::F16 | NumberFormat::BF16 | NumberFormat::MXFP8 | NumberFormat::STQ(_)
+            NumberFormat::F16
+                | NumberFormat::BF16
+                | NumberFormat::MXFP8
+                | NumberFormat::HC8
+                | NumberFormat::STQ(_)
         ) && multiplies_passes(name, tensor)
     };
     if files.any(|file| file.tensors().any(multiplies)) {
         Answer::Acts
     } else {
-        Answer::Cannot("the model has no matrices in f16, BF16, MXFP8 or STQ but its routers")
+        Answer::Cannot("the model has no matrices in f16, BF16, MXFP8, HC8 or STQ but its routers")
     }
 }
 
@@ -682,8 +686,8 @@ impl Opened {
             }
         } else if files.holds_rounded() {
             tracing::info!(
-                "the file also holds its hyper-connections rounded to 8 bits; \
-                 --with-scissors=connections runs those, which answers faster"
+                "--with-scissors=connections multiplies the hyper-connections in 8 bits, their tokens too, \
+                 which answers faster"
             );
         }
         let mut architecture = Architecture::of(files.metadata())?.held_by(&files);

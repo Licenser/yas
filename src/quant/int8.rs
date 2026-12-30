@@ -2068,7 +2068,7 @@ macro_rules! products_in {
             /// The integer product for rows of `kind`, if they hold levels.
             pub(super) fn product(kind: WeightType) -> Option<Product> {
                 let product: Product = match kind {
-                    WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8 => {
+                    WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8 | WeightType::HC8 => {
                         return None;
                     }
                     $(WeightType::$kind => integers!(#[$features] super::[<$kind:lower>]::<$simd>),)*

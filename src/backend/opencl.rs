@@ -36,6 +36,7 @@ macro_rules! opencl_backend {
                     WeightType::F16 => floats!(matrix, F16, Many::Tiles),
                     WeightType::BF16 => floats!(matrix, BF16, Many::Tiles),
                     WeightType::MXFP8 => floats!(matrix, MXFP8, Many::Tiles),
+                    WeightType::HC8 => floats!(matrix, HC8, Many::Tiles),
                     WeightType::IQ2_XXS => {
                         apart(levels!(matrix, IQ2_XXS, Many::Tiles, Grouped::Tiles, Few::Apart))
                     }
@@ -319,6 +320,8 @@ macro_rules! opencl_backend {
                         reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, one few),
                         reads!(qwen4, BF16 BF16, 4 2048 256, one few, None),
                         reads!(qwen4, BF16 BF16, 4 2560 320, one few, None),
+                        reads!(qwen4, HC8 HC8, 4 2048 256, one few, None),
+                        reads!(qwen4, HC8 HC8, 4 2560 320, one few, None),
                     ]
                 }
             }

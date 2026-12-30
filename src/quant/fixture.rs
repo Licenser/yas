@@ -45,6 +45,7 @@ fn scales(kind: NumberFormat) -> &'static [usize] {
         | NumberFormat::S6_K
         | NumberFormat::S3_K
         | NumberFormat::S2_E8P => &[0],
+        NumberFormat::HC8 => &[0, 2],
         NumberFormat::Q2_K => &[80, 82],
         NumberFormat::Q3_K => &[108],
         NumberFormat::Q4_K | NumberFormat::Q5_K | NumberFormat::Q4_1 | NumberFormat::Q5_1 => {

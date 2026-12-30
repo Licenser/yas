@@ -963,13 +963,17 @@ ROUTED_READ(q6_k, q6_k)
 PERSISTENT_READS(q8_0, Q8_0, q8_0, Q8_0, 4, 2560, 320, false, 10, )
 PERSISTENT_READS(q8_0, Q8_0, q8_0, Q8_0, 4, 2560, 320, true, 10, _apart)
 
-// Columns of the streams a step of a read through bf16 matrices takes, and their quads of 16 bytes.
+// Reads in floats, through bf16 matrices or, where `HC8`, through HC8 ones.
+// Columns of the streams a step of such a read takes, and their quads of 16 bytes.
 #define FLOAT_STEP 512
 #define FLOAT_QUADS (FLOAT_STEP / 4)
 // Warps of a block of such a read that work, 4 for each copy's row of the down projection.
 #define FLOAT_WARPS(COPIES) (4 * (COPIES))
-// Steps of 32 columns of the bottleneck a thread of such a read holds at most: those of a bottleneck of 320.
-#define FLOAT_GROUPS 10
+// Steps of 32 columns of the bottleneck a thread of such a read holds at most: those of a bottleneck of 320 in bf16,
+// where HC8 takes 4 for each 128 columns.
+#define FLOAT_GROUPS 12
+// Quads of 16 bytes of `cols` columns.
+#define FLOAT_ROW_QUADS(HC8, cols) ((HC8) ? (cols) / 64 * (int)sizeof(Block_hc8) / 16 : (cols) / 8)
 
 // A thread's part of a step: 8 neighbouring weights, and 4 neighbouring columns of up to 2 tokens with their scales.
 typedef struct {
@@ -978,9 +982,9 @@ typedef struct {
 } FloatStep;
 
 // The thread's part of the step from column `col` on; zeros where there is no such row, token or column.
-inline FloatStep load_floats(__global const float* streams, __global const float* weight, __global const ushort* down,
-                             int copies, int width, int rows, int tokens, int col) {
-    const int at = threadIdx_x, quads = FLOAT_STEP / 8, row = copies * blockIdx_x + at / quads;
+inline FloatStep load_floats(__global const float* streams, __global const float* weight, __global const uint4* down,
+                             bool HC8, int copies, int width, int rows, int tokens, int col) {
+    const int at = threadIdx_x, quads = FLOAT_ROW_QUADS(HC8, FLOAT_STEP), row = copies * blockIdx_x + at / quads;
     const int quad = col + 4 * (at % FLOAT_QUADS), at_once = 32 * FLOAT_WARPS(copies) / FLOAT_QUADS;
     const bool works = at < 32 * FLOAT_WARPS(copies) && col < width;
     FloatStep step;
@@ -991,18 +995,72 @@ inline FloatStep load_floats(__global const float* streams, __global const float
                                              : (float4)(0.0f);
     }
     step.weights = works && at < copies * quads && row < rows
-                       ? *(__global const uint4*)(down + (size_t)row * width + col + 8 * (at % quads))
+                       ? down[(size_t)row * FLOAT_ROW_QUADS(HC8, width) + col / FLOAT_STEP * quads + at % quads]
                        : (uint4)(0);
     return step;
 }
 
-// The gate of the thread's row of `up` before its sigmoid, alike in the row's 4 threads, with the bits of matrix_bf16.
-inline float floats_gate(const uint4* held, int groups, __local const float4* low) {
+// Adds the products of 4 levels under `scale` with `x` to `sum`, one after another.
+inline float add_hc8(float sum, char4 levels, float scale, float4 x) {
+    const float4 w = scale * convert_float4(levels);
+    return fma(w.w, x.w, fma(w.z, x.z, fma(w.y, x.y, fma(w.x, x.x, sum))));
+}
+
+// A thread's values of 32 columns of a row of `up`: 8 neighbours in bf16, or 8 levels in `quad` under `scale`.
+typedef struct {
+    uint4 quad;
+    float scale;
+} FloatGroup;
+
+// The first column of the thread's group `k` of a row of HC8: 8 of the 32 it takes of every 128.
+inline int hc8_group(int k) { return 128 * (k / 4) + 32 * (threadIdx_x % 4) + 8 * (k % 4); }
+
+// The thread's group `k` of row `row` of `up`, which has `rank` columns; zeros past them or unless `here`.
+inline FloatGroup load_group(__global const uint* up, bool HC8, size_t row, int rank, int k, bool here) {
+    FloatGroup group = {(uint4)(0), 0.0f};
+    if (HC8) {
+        const int col = hc8_group(k);
+        if (here && col < rank) {
+            __global const Block_hc8* block = (__global const Block_hc8*)up + row * (rank / 64) + col / 64;
+            group.quad.xy = vload2(0, (__global const uint*)(block->levels + col % 64));
+            group.scale = from_f16(block->scales[col % 64 / 32]);
+        }
+    } else if (here && k < rank / 32) {
+        group.quad = ((__global const uint4*)(up + row * rank / 2))[threadIdx_x % 4 + 4 * k];
+    }
+    return group;
+}
+
+// The gate of the thread's row of `up` before its sigmoid, alike in the row's 4 threads, with the bits of the matrix's
+// own kernel.
+inline float floats_gate(const FloatGroup* held, bool HC8, int rank, __local const float4* low) {
     float8 sums = (float8)(0.0f);
     for (int k = 0; k < FLOAT_GROUPS; ++k) {
-        if (k < groups) {
+        if (HC8 && hc8_group(k) < rank) {
+            __local const float4* from = low + hc8_group(k) / 4;
+            const char4 four = as_char4(held[k].quad.x), next = as_char4(held[k].quad.y);
+            const float scale = held[k].scale;
+            switch (k % 4) {
+                case 0:
+                    sums.s0 = add_hc8(sums.s0, four, scale, from[0]);
+                    sums.s1 = add_hc8(sums.s1, next, scale, from[1]);
+                    break;
+                case 1:
+                    sums.s2 = add_hc8(sums.s2, four, scale, from[0]);
+                    sums.s3 = add_hc8(sums.s3, next, scale, from[1]);
+                    break;
+                case 2:
+                    sums.s4 = add_hc8(sums.s4, four, scale, from[0]);
+                    sums.s5 = add_hc8(sums.s5, next, scale, from[1]);
+                    break;
+                default:
+                    sums.s6 = add_hc8(sums.s6, four, scale, from[0]);
+                    sums.s7 = add_hc8(sums.s7, next, scale, from[1]);
+            }
+        } else if (!HC8 && k < rank / 32) {
             __local const float4* from = low + 8 * k + threadIdx_x % 4 * 2;
-            const float4 even = as_float4(held[k] << 16), odd = as_float4(held[k] & 0xFFFF0000u);
+            const uint4 quad = held[k].quad;
+            const float4 even = as_float4(quad << 16), odd = as_float4(quad & 0xFFFF0000u);
             const float8 w = (float8)(even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w);
             sums = fma(w, (float8)(from[0], from[1]), sums);
         }
@@ -1018,9 +1076,9 @@ inline float floats_gate(const uint4* held, int groups, __local const float4* lo
     return pairs.x + pairs.y;
 }
 
-// Tokens' hyper reads through bf16 matrices, with the bits of norm_rows, matrix_bf16, hyper_low and hyper_mix.
+// Tokens' hyper reads in floats, with the bits of norm_rows, the matrices' own kernels, hyper_low and hyper_mix.
 inline void hyper_read_floats(__global const float* restrict streams, __global const float* restrict weight,
-                              __global const ushort* restrict down, __global const ushort* restrict up,
+                              __global const uint4* restrict down, __global const uint* restrict up, bool HC8,
                               __global float* projected, __global float* restrict mixed, __global uchar* restrict rows,
                               __global float* sums, __global uint* arrived, int down_rows, int blocks, float eps,
                               int tokens, int copies, int dim, int rank, __local uint4* weights,
@@ -1035,8 +1093,8 @@ inline void hyper_read_floats(__global const float* restrict streams, __global c
     uint sense = threadIdx_x == waiter ? barrier_sense(arrived) : 0u;
     persist_norm_sums(streams, sums, dim, copies, tokens);
     // Two steps load ahead of the one the block multiplies, the first two while the blocks wait for the norms' sums.
-    FloatStep now = load_floats(streams, weight, down, copies, width, down_rows, tokens, 0);
-    FloatStep next = load_floats(streams, weight, down, copies, width, down_rows, tokens, FLOAT_STEP);
+    FloatStep now = load_floats(streams, weight, down, HC8, copies, width, down_rows, tokens, 0);
+    FloatStep next = load_floats(streams, weight, down, HC8, copies, width, down_rows, tokens, FLOAT_STEP);
     grid_barrier(arrived, &sense, blocks, waiter);
     for (int stream = warp; works && stream < tokens * copies; stream += warps) {
         const float part = lane < NORM_WARPS ? ldcg_f(sums + NORM_WARPS * stream + lane) : 0.0f;
@@ -1052,7 +1110,8 @@ inline void hyper_read_floats(__global const float* restrict streams, __global c
     const bool multiplies = works && token < tokens;
     float2 products[2] = {(float2)(0.0f), (float2)(0.0f)};
     for (int col = 0; col < width; col += FLOAT_STEP) {
-        if (threadIdx_x < copies * FLOAT_STEP / 8) {
+        const int quads = FLOAT_ROW_QUADS(HC8, FLOAT_STEP);
+        if (threadIdx_x < copies * quads) {
             weights[threadIdx_x] = now.weights;
         }
         for (int h = 0; h < 2; ++h) {
@@ -1063,9 +1122,22 @@ inline void hyper_read_floats(__global const float* restrict streams, __global c
             }
         }
         now = next;
-        next = load_floats(streams, weight, down, copies, width, down_rows, tokens, col + 2 * FLOAT_STEP);
+        next = load_floats(streams, weight, down, HC8, copies, width, down_rows, tokens, col + 2 * FLOAT_STEP);
         barrier(CLK_LOCAL_MEM_FENCE);
-        if (multiplies) {
+        if (multiplies && HC8) {
+            for (int k = 0; k < FLOAT_STEP / 128; ++k) {
+                const int its = 128 * k + 8 * pair;
+                __local const float4* x = columns + token * FLOAT_QUADS + its / 4;
+                for (int r = 0; r < 2; ++r) {
+                    __local const Block_hc8* block =
+                        (__local const Block_hc8*)(weights + (first + r) * quads) + its / 64;
+                    __local const char4* levels = (__local const char4*)(block->levels + its % 64);
+                    const float scale = from_f16(block->scales[its % 64 / 32]);
+                    products[r].x = add_hc8(products[r].x, levels[0], scale, x[0]);
+                    products[r].y = add_hc8(products[r].y, levels[1], scale, x[1]);
+                }
+            }
+        } else if (multiplies) {
             __local const float2* x = (__local const float2*)(columns + token * FLOAT_QUADS) + pair;
             __local const uint* w = (__local const uint*)weights + first * (FLOAT_STEP / 2) + pair;
             for (int k = 0; k < FLOAT_STEP / 32; ++k) {
@@ -1086,12 +1158,11 @@ inline void hyper_read_floats(__global const float* restrict streams, __global c
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     // `up` loads while the blocks join their sums and wait for the bottleneck.
-    uint4 held[FLOAT_GROUPS];
+    FloatGroup held[FLOAT_GROUPS];
     const int at = threadIdx_x / 4;
-    __global const uint4* row_up =
-        (__global const uint4*)(up + ((size_t)(at / 32) * dim + 32 * b + at % 32) * rank) + threadIdx_x % 4;
+    const size_t row_up = (size_t)(at / 32) * dim + 32 * b + at % 32;
     for (int k = 0; k < FLOAT_GROUPS; ++k) {
-        held[k] = works && b < parts && k < rank / 32 ? row_up[4 * k] : (uint4)(0);
+        held[k] = load_group(up, HC8, row_up, rank, k, works && b < parts);
     }
     // The sums join in warp_sum's order: 16, 8, 4 and 2 lanes apart in the row's other threads, then in the thread.
     for (int r = 0; r < 2; ++r) {
@@ -1115,7 +1186,7 @@ inline void hyper_read_floats(__global const float* restrict streams, __global c
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     for (int t = 0; works && t < tokens; ++t) {
-        const float gate = floats_gate(held, rank / 32, columns + t * FLOAT_QUADS);
+        const float gate = floats_gate(held, HC8, rank, columns + t * FLOAT_QUADS);
         if (threadIdx_x % 4 == 0) {
             ((__local float*)(columns + t * FLOAT_QUADS))[rank + at] = gate;
         }
@@ -1136,28 +1207,32 @@ inline void hyper_read_floats(__global const float* restrict streams, __global c
 }
 
 // The kernel of hyper_read_floats for up to `MOST` tokens, with its local memory; its arguments are PERSISTENT_READ's.
-#define HYPER_READ_FLOATS(COPIES, DIM, RANK, suffix, MOST)                                                         \
+#define HYPER_READ_FLOATS(name, HC8, COPIES, DIM, RANK, suffix, MOST)                                              \
     KERNEL_OF(32 * FLOAT_WARPS(COPIES) + 32)                                                                       \
-    void hyper_read_persistent_bf16_bf16_##COPIES##_##DIM##_##RANK##suffix(                                        \
+    void hyper_read_persistent_##name##_##name##_##COPIES##_##DIM##_##RANK##suffix(                                \
         __global const float* restrict streams, __global const float* restrict weight,                             \
-        __global const ushort* restrict down, __global const ushort* restrict up,                                  \
+        __global const uint4* restrict down, __global const uint* restrict up,                                     \
         __global const ushort* restrict inject, __global float* projected, __global float* restrict mixed,         \
         __global uchar* restrict rows, __global float* restrict injected, __global uchar* x_row,                   \
         __global float* sums, __global uint* arrived, int down_rows, int blocks, float eps, int tokens) {          \
         /* A thread's registers hold its row of `up`, and a token's columns its bottleneck and gates. */           \
         typedef char fits[RANK <= 32 * FLOAT_GROUPS && RANK + 32 * COPIES <= FLOAT_STEP ? 1 : -1];                 \
-        __local uint4 weights[COPIES * FLOAT_STEP / 8];                                                            \
+        __local uint4 weights[COPIES * FLOAT_ROW_QUADS(HC8, FLOAT_STEP)];                                          \
         __local float4 columns[MOST * FLOAT_QUADS];                                                                \
         __local float factors[MOST * COPIES], normed[MOST * COPIES * 32];                                          \
-        hyper_read_floats(streams, weight, down, up, projected, mixed, rows, sums, arrived, down_rows, blocks,     \
+        hyper_read_floats(streams, weight, down, up, HC8, projected, mixed, rows, sums, arrived, down_rows, blocks, \
                           eps, MOST == 1 ? 1 : tokens, COPIES, DIM, RANK, weights, columns, factors, normed);      \
     }
 
-// Both models' streams through bf16 matrices, of a single token and of a few.
-HYPER_READ_FLOATS(4, 2048, 256, , 1)
-HYPER_READ_FLOATS(4, 2560, 320, , 1)
-HYPER_READ_FLOATS(4, 2048, 256, _few, PERSIST_TOKENS)
-HYPER_READ_FLOATS(4, 2560, 320, _few, PERSIST_TOKENS)
+// Both models' streams through bf16 and HC8 matrices, of a single token and of a few.
+HYPER_READ_FLOATS(bf16, false, 4, 2048, 256, , 1)
+HYPER_READ_FLOATS(bf16, false, 4, 2560, 320, , 1)
+HYPER_READ_FLOATS(bf16, false, 4, 2048, 256, _few, PERSIST_TOKENS)
+HYPER_READ_FLOATS(bf16, false, 4, 2560, 320, _few, PERSIST_TOKENS)
+HYPER_READ_FLOATS(hc8, true, 4, 2048, 256, , 1)
+HYPER_READ_FLOATS(hc8, true, 4, 2560, 320, , 1)
+HYPER_READ_FLOATS(hc8, true, 4, 2048, 256, _few, PERSIST_TOKENS)
+HYPER_READ_FLOATS(hc8, true, 4, 2560, 320, _few, PERSIST_TOKENS)
 
 // Rows of the router a block of the routed read multiplies, a warp a row, and the threads of the block that
 // routes.

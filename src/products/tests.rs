@@ -115,7 +115,7 @@ proptest! {
         gpu in select(each_architecture().iter().collect::<Vec<_>>()),
         kinds in prop::array::uniform3(select(vec![
             NumberFormat::Q8_0, NumberFormat::Q4_K, NumberFormat::IQ2_XXS, NumberFormat::S8_K, NumberFormat::BF16,
-            NumberFormat::MXFP8,
+            NumberFormat::MXFP8, NumberFormat::HC8,
         ])),
         rows in [1_usize..40, 1_usize..40, 1_usize..40],
         tokens in prop_oneof![1_usize..10, 10_usize..80],

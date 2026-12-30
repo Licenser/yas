@@ -72,7 +72,11 @@ macro_rules! bulk_rows {
                     one_row: matrix::[<INT8_BULK_ONE_ROW_ $kind>],
                     picked: matrix::[<INT8_BULK_PICKED_ $kind>],
                 }),)+
-                WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8 => None,
+                WeightType::F32
+                | WeightType::F16
+                | WeightType::BF16
+                | WeightType::MXFP8
+                | WeightType::HC8 => None,
             }
         }
     };

@@ -156,11 +156,12 @@ const FIRST: [NumberFormat; 12] = [
 ];
 
 /// The types whose matrices are multiplied as floats, among which no token picks on the card.
-const AS_FLOATS: [NumberFormat; 4] = [
+const AS_FLOATS: [NumberFormat; 5] = [
     NumberFormat::F32,
     NumberFormat::F16,
     NumberFormat::BF16,
     NumberFormat::MXFP8,
+    NumberFormat::HC8,
 ];
 
 /// The rates of STQ timed, by their words a tile.

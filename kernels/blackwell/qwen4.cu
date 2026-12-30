@@ -54,11 +54,15 @@ HYPER_MIX_FEW(q4_k, Q4KLevels, 4, 2048, 256, 8)
 HYPER_MIX_FEW(q6_k, Q6KPairedLevels, 4, 2048, 256, 8)
 HYPER_MIX_FEW(q8_0, Q8_0Levels, 4, 2560, 320, 10)
 
-// Reads of both models' streams through bf16 matrices, of a single token and of a few.
-HYPER_READ_FLOATS(Blackwell, 4, 2048, 256)
-HYPER_READ_FLOATS(Blackwell, 4, 2560, 320)
-HYPER_READ_FLOATS_FEW(Blackwell, 4, 2048, 256)
-HYPER_READ_FLOATS_FEW(Blackwell, 4, 2560, 320)
+// Reads of both models' streams through bf16 and HC8 matrices, of a single token and of a few.
+HYPER_READ_FLOATS(Blackwell, bf16, Bf16Rows, 4, 2048, 256)
+HYPER_READ_FLOATS(Blackwell, bf16, Bf16Rows, 4, 2560, 320)
+HYPER_READ_FLOATS_FEW(Blackwell, bf16, Bf16Rows, 4, 2048, 256)
+HYPER_READ_FLOATS_FEW(Blackwell, bf16, Bf16Rows, 4, 2560, 320)
+HYPER_READ_FLOATS(Blackwell, hc8, Hc8Rows, 4, 2048, 256)
+HYPER_READ_FLOATS(Blackwell, hc8, Hc8Rows, 4, 2560, 320)
+HYPER_READ_FLOATS_FEW(Blackwell, hc8, Hc8Rows, 4, 2048, 256)
+HYPER_READ_FLOATS_FEW(Blackwell, hc8, Hc8Rows, 4, 2560, 320)
 
 // Those reads with the route of its router, f32 or bf16: 256 experts, 8 picked a token.
 HYPER_READ_ROUTED(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, 256, 8, f32, float)

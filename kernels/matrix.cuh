@@ -50,6 +50,16 @@ __device__ __forceinline__ void mxfp8(const BlockMxfp8* row, int col, float (&ru
     }
 }
 
+// Four values of a row of HC8 from column `col`, a multiple of 4.
+__device__ __forceinline__ void hc8(const BlockHc8* row, int col, float (&run)[4]) {
+    const uint32_t levels = hc8_levels(row, col);
+    const float scale = hc8_scale(row, col);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        run[k] = hc8_value(levels, k, scale);
+    }
+}
+
 // Tokens a warp multiplies its row with at once, each value decoded once for all of them.
 constexpr int TOKENS = 8;
 
@@ -316,15 +326,21 @@ extern "C" __global__ void FOUR_BLOCKS matrix_bf16(const uint16_t* w, const floa
                 rows, cols, tokens);
 }
 
-extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8(const BlockMxfp8* w, const float* x, float* out, int rows,
-                                        int cols, int tokens) {
-    const int row = warp_row();
-    if (row >= rows) {
-        return;
+// Defines `matrix_name` for blocks of `PER` 8-bit values, of which `name` gives four of a row.
+#define BYTES_KERNEL(name, Block, PER)                                                                           \
+    extern "C" __global__ void FOUR_BLOCKS matrix_##name(const Block* w, const float* x, float* out, int rows,   \
+                                                         int cols, int tokens) {                                 \
+        const int row = warp_row();                                                                              \
+        if (row >= rows) {                                                                                       \
+            return;                                                                                              \
+        }                                                                                                        \
+        const Block* blocks = w + static_cast<size_t>(row) * (cols / PER);                                       \
+        const auto decode = [=](int col, float (&run)[4]) { name(blocks, col, run); };                           \
+        products<4>(decode, row, x, out, rows, cols, tokens);                                                    \
     }
-    const BlockMxfp8* blocks = w + static_cast<size_t>(row) * (cols / 128);
-    products<4>([=](int col, float (&run)[4]) { mxfp8(blocks, col, run); }, row, x, out, rows, cols, tokens);
-}
+
+BYTES_KERNEL(mxfp8, BlockMxfp8, 128)
+BYTES_KERNEL(hc8, BlockHc8, 64)
 
 // TODO: time kernels of their own for 1 to 4 and 5 to 8 tokens: a count's machine code changes with the others'.
 // Defines `matrix_name_few`: `matrix_name` for launches of at most `FLOAT_TOKENS` tokens, by `float_products`.
@@ -343,18 +359,23 @@ FEW_KERNEL(f32, float, )
 FEW_KERNEL(f16, uint16_t, from_f16)
 FEW_KERNEL(bf16, uint16_t, from_bf16)
 
+// Defines `matrix_name_few` of BYTES_KERNEL's types: `matrix_name` for few tokens.
 // TODO: load several runs of a row before their sums, as `add_steps` does for a value a lane.
-extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_few(const BlockMxfp8* w, const float* x, float* out, int rows,
-                                            int cols, int tokens) {
-    const int row = warp_row();
-    if (row >= rows) {
-        return;
+#define FEW_BYTES_KERNEL(name, Block, PER)                                                                       \
+    extern "C" __global__ void FOUR_BLOCKS matrix_##name##_few(const Block* w, const float* x, float* out,       \
+                                                               int rows, int cols, int tokens) {                 \
+        const int row = warp_row();                                                                              \
+        if (row >= rows) {                                                                                       \
+            return;                                                                                              \
+        }                                                                                                        \
+        const Block* blocks = w + static_cast<size_t>(row) * (cols / PER);                                       \
+        const int share = token_share(tokens, TOKENS), begin = blockIdx.y * share;                               \
+        const auto decode = [=](int col, float (&run)[4]) { name(blocks, col, run); };                           \
+        products_between<4>(decode, row, x, out, rows, cols, begin, min(tokens, begin + share));                 \
     }
-    const BlockMxfp8* blocks = w + static_cast<size_t>(row) * (cols / 128);
-    const int share = token_share(tokens, TOKENS), begin = blockIdx.y * share;
-    products_between<4>([=](int col, float (&run)[4]) { mxfp8(blocks, col, run); }, row, x, out, rows, cols, begin,
-                        min(tokens, begin + share));
-}
+
+FEW_BYTES_KERNEL(mxfp8, BlockMxfp8, 128)
+FEW_BYTES_KERNEL(hc8, BlockHc8, 64)
 
 // `RUN` floats from `at`, four aligned to their bytes.
 template <int RUN>
@@ -460,7 +481,7 @@ __device__ __forceinline__ void rows_a_warp(Decode decode, const float* x, float
     }
 }
 
-// The `RUN` values a lane takes a step of row `row` of a matrix of f16, of bf16 and of MXFP8.
+// The `RUN` values a lane takes a step of row `row` of a matrix of f16, of bf16, of MXFP8 and of HC8.
 __device__ __forceinline__ void run_f16(const uint16_t* w, int row, int col, int cols, float (&run)[1]) {
     run[0] = from_f16(w[static_cast<size_t>(row) * cols + col]);
 }
@@ -469,6 +490,9 @@ __device__ __forceinline__ void run_bf16(const uint16_t* w, int row, int col, in
 }
 __device__ __forceinline__ void run_mxfp8(const BlockMxfp8* w, int row, int col, int cols, float (&run)[4]) {
     mxfp8(w + static_cast<size_t>(row) * (cols / 128), col, run);
+}
+__device__ __forceinline__ void run_hc8(const BlockHc8* w, int row, int col, int cols, float (&run)[4]) {
+    hc8(w + static_cast<size_t>(row) * (cols / 64), col, run);
 }
 
 // Defines `matrix_name_AxB`: `matrix_name` by warps of `B` rows and `A` tokens, with `PER` blocks a multiprocessor.
@@ -493,6 +517,7 @@ __device__ __forceinline__ void run_mxfp8(const BlockMxfp8* w, int row, int col,
 ROWS_A_WARP_KERNELS(f16, uint16_t, 1)
 ROWS_A_WARP_KERNELS(bf16, uint16_t, 1)
 ROWS_A_WARP_KERNELS(mxfp8, BlockMxfp8, 4)
+ROWS_A_WARP_KERNELS(hc8, BlockHc8, 4)
 
 // Rows of a block of the tiled kernels, and the columns they take a step.
 constexpr int TILE_ROWS = 64, TILE_COLS = 32;
@@ -608,12 +633,12 @@ struct EightFloats {
     float4 a, b;
 };
 
-// Eight codes of a row of MXFP8 as loaded, and their scale.
+// Eight codes of a row of MXFP8 or levels of one of HC8 as loaded, and their scale.
 struct EightCodes {
     uint32_t low, high, scale;
 };
 
-// Eight values of row `row` from `col`, a multiple of 8, as loaded: of f32, of f16 or bf16, and of MXFP8.
+// Eight values of row `row` from `col`, a multiple of 8, as loaded: of f32, of f16 or bf16, of MXFP8 and of HC8.
 __device__ __forceinline__ EightFloats raw_f32(const float* w, int row, int col, int cols) {
     const float4* at = reinterpret_cast<const float4*>(w + static_cast<size_t>(row) * cols + col);
     return {at[0], at[1]};
@@ -629,8 +654,13 @@ __device__ __forceinline__ EightCodes raw_mxfp8(const BlockMxfp8* w, int row, in
     const uint32_t* codes = reinterpret_cast<const uint32_t*>(block.codes + col % 128);
     return {codes[0], codes[1], block.scales[col % 128 / 32]};
 }
+__device__ __forceinline__ EightCodes raw_hc8(const BlockHc8* w, int row, int col, int cols) {
+    const BlockHc8& block = w[static_cast<size_t>(row) * (cols / 64) + col / 64];
+    const uint32_t* levels = reinterpret_cast<const uint32_t*>(block.levels + col % 64);
+    return {levels[0], levels[1], block.scales[col % 64 / 32]};
+}
 
-// Eight loaded values of a row of f32, of f16, of bf16 and of MXFP8, as floats.
+// Eight loaded values of a row of f32, of f16, of bf16, of MXFP8 and of HC8, as floats.
 __device__ __forceinline__ void tile_f32(const EightFloats& raw, float (&v)[8]) {
     const float4 a = raw.a, b = raw.b;
     v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
@@ -661,6 +691,15 @@ __device__ __forceinline__ void tile_mxfp8(const EightCodes& raw, float (&v)[8])
     }
 }
 
+__device__ __forceinline__ void tile_hc8(const EightCodes& raw, float (&v)[8]) {
+    const float scale = from_f16(static_cast<uint16_t>(raw.scale));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = hc8_value(raw.low, i, scale);
+        v[i + 4] = hc8_value(raw.high, i, scale);
+    }
+}
+
 // Defines `tiled_name` with `SIZE` after it: the tiled products of a matrix of `Value`s, 16 `A` tokens a tile.
 #define TILED(name, SIZE, A, Value)                                                                              \
     extern "C" __global__ void __launch_bounds__(256)                                                            \
@@ -680,6 +719,7 @@ TILED_KERNELS(f32, float)
 TILED_KERNELS(f16, uint16_t)
 TILED_KERNELS(bf16, uint16_t)
 TILED_KERNELS(mxfp8, BlockMxfp8)
+TILED_KERNELS(hc8, BlockHc8)
 
 extern "C" __global__ void FOUR_BLOCKS matrix_q8_0(const BlockQ8_0* w, const float* x, float* out, int rows,
                                        int cols, int tokens) {
@@ -3760,23 +3800,28 @@ __device__ __forceinline__ void floats_to_half(const Value* w, __half* out, int 
         floats_to_half<Value>(w, out, rows, cols);                                                               \
     }
 
-// Writes the matrix `w` of MXFP8 as f16 rows to `out`, 64 values a thread, four at a time beside its neighbours'.
-__device__ __forceinline__ void mxfp8_to_half(const BlockMxfp8* w, __half* out, int rows, int cols) {
+// Writes a matrix of 8-bit values as f16 rows to `out`, 64 values a thread, four at a time beside its neighbours';
+// `decode(four, v)` gives those four.
+__device__ __forceinline__ void bytes_to_half(const auto& decode, __half* out, int rows, int cols) {
     const size_t fours = static_cast<size_t>(rows) * cols / 4;
     for (int c = 0; c < 16; ++c) {
         const size_t four = (static_cast<size_t>(blockIdx.x) * 16 + c) * blockDim.x + threadIdx.x;
         if (four < fours) {
             float v[4];
-            mxfp8(w + four / 32, four % 32 * 4, v);
+            decode(four, v);
             reinterpret_cast<uint2*>(out)[four] = make_uint2(half_pair(v[0], v[1]), half_pair(v[2], v[3]));
         }
     }
 }
 
-#define MXFP8_TO_HALF                                                                                            \
+// `decode_half_name` of BYTES_KERNEL's types.
+#define BYTES_TO_HALF(name, Block, PER)                                                                          \
     extern "C" __global__ void __launch_bounds__(256)                                                            \
-        decode_half_mxfp8(const BlockMxfp8* w, __half* out, int rows, int cols) {                                \
-        mxfp8_to_half(w, out, rows, cols);                                                                       \
+        decode_half_##name(const Block* w, __half* out, int rows, int cols) {                                    \
+        const auto decode = [=](size_t four, float (&v)[4]) {                                                    \
+            name(w + four / (PER / 4), static_cast<int>(four % (PER / 4)) * 4, v);                               \
+        };                                                                                                       \
+        bytes_to_half(decode, out, rows, cols);                                                                  \
     }
 
 #define DECODE_TO_HALF(name, Levels)                                                                             \

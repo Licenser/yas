@@ -553,7 +553,7 @@ macro_rules! all_products_in_512 {
             MXFP4 by mxfp4 NVFP4 by nvfp4 IQ4_NL by iq4_nl Q4_0 by q4_0 Q4_1 by q4_1 Q5_0 by q5_0 Q5_1 by q5_1
             Q2_0 by q2_0 S8_K by s8_k S6_K by s6_k S3_K by s3_k S2_E8P by s2_e8p Q8_F32 by q8_f32 T4_K by t4_k
             T5_K by t5_k,
-            none of WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8
+            none of WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8 | WeightType::HC8
         );
     };
 }

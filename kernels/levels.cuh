@@ -21,6 +21,26 @@ struct BlockMxfp8 {
 };
 static_assert(sizeof(BlockMxfp8) == 132, "an MXFP8 block is 132 bytes");
 
+// 64 values: a scale for each 32, then each value's level.
+struct BlockHc8 {
+    uint16_t scales[2];
+    int8_t levels[64];
+};
+static_assert(sizeof(BlockHc8) == 68, "an HC8 block is 68 bytes");
+
+// The value of level `k` of four in `levels` under `scale`.
+__device__ __forceinline__ float hc8_value(uint32_t levels, int k, float scale) {
+    return scale * static_cast<float>(static_cast<int8_t>(levels >> (8 * k)));
+}
+
+// The four levels of a row of HC8 from column `col`, a multiple of 4, in one load, and the scale over them.
+__device__ __forceinline__ uint32_t hc8_levels(const BlockHc8* row, int col) {
+    return *reinterpret_cast<const uint32_t*>(row[col / 64].levels + col % 64);
+}
+__device__ __forceinline__ float hc8_scale(const BlockHc8* row, int col) {
+    return __half2float(__ushort_as_half(row[col / 64].scales[col % 64 / 32]));
+}
+
 // 32 values: a scale, then each value's level.
 struct BlockQ8_0 {
     __half d;

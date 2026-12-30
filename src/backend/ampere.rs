@@ -139,6 +139,7 @@ macro_rules! forms {
                     WeightType::F16 => floats!(matrix, F16, decoded!(F16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
                     WeightType::BF16 => floats!(matrix, BF16, decoded!(BF16, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
                     WeightType::MXFP8 => floats!(matrix, MXFP8, decoded!(MXFP8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS, grouped Some([matrix::MATRIX_MXFP8_GROUPED, matrix::MATRIX_MXFP8_GROUPED_3, matrix::MATRIX_MXFP8_GROUPED_8])),
+                    WeightType::HC8 => floats!(matrix, HC8, decoded!(HC8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS),
                     WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
                     WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
                     WeightType::IQ1_M => few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE),
@@ -323,6 +324,7 @@ macro_rules! forms {
                     | WeightType::F16
                     | WeightType::BF16
                     | WeightType::MXFP8
+                    | WeightType::HC8
                     // TODO: decode these two types here too, once a file holds experts of them.
                     | WeightType::T4_K
                     | WeightType::T5_K
@@ -588,9 +590,11 @@ macro_rules! forms {
                         // TODO: take Q5_K projections, ups finer than their downs, and K-quants of 2560 columns too.
                         reads!(qwen4, Q8_0 Q8_0, 4 2560 320, one two few; columns from 1),
                         reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, one two few; columns from 2),
-                        // TODO: route in the read through BF16, as through int8 projections.
+                        // TODO: route in the read through BF16 and HC8, as through int8 projections.
                         reads!(qwen4, BF16 BF16, 4 2048 256, one few, Some(float_reads_shared)),
                         reads!(qwen4, BF16 BF16, 4 2560 320, one few, Some(float_reads_shared)),
+                        reads!(qwen4, HC8 HC8, 4 2048 256, one few, Some(float_reads_shared)),
+                        reads!(qwen4, HC8 HC8, 4 2560 320, one few, Some(float_reads_shared)),
                     ]
                 }
             }

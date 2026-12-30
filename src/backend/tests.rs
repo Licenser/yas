@@ -32,11 +32,12 @@ const ARCHITECTURES: &[(&dyn Backend, Option<usize>)] = &[
 ];
 
 /// The types of floats.
-const FLOATS: [WeightType; 4] = [
+const FLOATS: [WeightType; 5] = [
     WeightType::F32,
     WeightType::F16,
     WeightType::BF16,
     WeightType::MXFP8,
+    WeightType::HC8,
 ];
 
 /// A launch of decoded matrices multiplies in f16 from its architecture's count of tokens on, in rows of whole tiles.
@@ -78,8 +79,9 @@ fn queries_go_to_registers_past_the_stated_blocks() {
     }
 }
 
-/// Launches of f16, BF16 and MXFP8 matrices that would take tiles multiply in f16 from 96 tokens where that is allowed,
-/// on the architectures that have the kernels; else, and for every other type, each launch multiplies as any does.
+/// Launches of f16, BF16, MXFP8 and HC8 matrices that would take tiles multiply in f16 from 96 tokens where that is
+/// allowed, on the architectures that have the kernels; else, and for every other type, each launch multiplies as any
+/// does.
 #[test]
 fn launches_leave_tiles_for_f16_only_where_allowed() {
     for (at, &(backend, from)) in ARCHITECTURES.iter().enumerate() {

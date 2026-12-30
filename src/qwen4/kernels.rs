@@ -106,7 +106,7 @@ impl ReadShape {
 
     /// Whether the blocks multiply floats as they are, else int8 levels.
     const fn floats(self) -> bool {
-        matches!(self.down, WeightType::BF16)
+        matches!(self.down, WeightType::BF16 | WeightType::HC8)
     }
 
     /// Warps of a block of the persistent read that work: the kernel's `persist_warps`, or with
@@ -691,6 +691,7 @@ impl<'g> Kernels<'g> {
             | WeightType::S2_E8P
             | WeightType::Q8_F32
             | WeightType::MXFP8
+            | WeightType::HC8
             | WeightType::T4_K
             | WeightType::T5_K
             | WeightType::NVFP4 => None,
@@ -1629,6 +1630,7 @@ impl<'g> Kernels<'g> {
             | WeightType::S2_E8P
             | WeightType::Q8_F32
             | WeightType::MXFP8
+            | WeightType::HC8
             | WeightType::T4_K
             | WeightType::T5_K
             | WeightType::NVFP4 => None,

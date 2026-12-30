@@ -1,6 +1,7 @@
 use super::stq::Rate;
 use super::{QuantError, TURNED, WeightType, decoder_of, dequantize, rotate, weave};
 use crate::model_files::NumberFormat;
+use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -397,6 +398,19 @@ proptest! {
             let want = sign * numbers[usize::from(code % 8)] * scale * whole;
             prop_assert!((value - want).abs() <= 2.0 * f32::EPSILON * want.abs(), "{at}: {value} for {want}");
         }
+    }
+
+    /// Each 32 values of an `HC8` block are its levels times their scale.
+    #[test]
+    fn hc8_values_are_their_levels_times_the_scale_of_32(
+        scales in [-1.0_f32..1.0, -1.0_f32..1.0],
+        levels in vec(any::<i8>(), 64),
+    ) {
+        let scales = scales.map(f16::from_f32);
+        let mut block = scales.map(f16::to_le_bytes).concat();
+        block.extend(levels.iter().map(|level| level.cast_unsigned()));
+        let values = levels.iter().enumerate().map(|(at, &level)| f32::from(level) * scales[at / 32].to_f32());
+        prop_assert_eq!(decode(NumberFormat::HC8, &block), values.collect::<Vec<_>>());
     }
 
     /// Each 32 values of an `MXFP8` block are its E4M3 codes times two to the power of their scale less 127.

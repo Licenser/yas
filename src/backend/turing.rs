@@ -156,6 +156,9 @@ impl Backend for Turing {
             WeightType::MXFP8 => {
                 floats!(matrix, MXFP8, decoded!(MXFP8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS, grouped Some([matrix::MATRIX_MXFP8_GROUPED, matrix::MATRIX_MXFP8_GROUPED_3, matrix::MATRIX_MXFP8_GROUPED_8]))
             }
+            WeightType::HC8 => {
+                floats!(matrix, HC8, decoded!(HC8, Some(DECODED_TILED_FROM)), from WARP_ROWS_FROM, tokens WARP_ROWS_TOKENS)
+            }
             WeightType::IQ2_XXS => {
                 few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE)
             }
@@ -306,9 +309,11 @@ impl Backend for Turing {
             WeightType::Q2_K => PickedTokens::of([1, 0], [1, 4, 0, 8, 0]),
             WeightType::S2_E8P => PickedTokens::of([1, 0], [0, 2, 0, 8, 0]),
             WeightType::Q6_K => PickedTokens::of([0, 0], [2, 8, 4, 1, 4]),
-            WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8 => {
-                PickedTokens::of([0; 2], [0; 5])
-            }
+            WeightType::F32
+            | WeightType::F16
+            | WeightType::BF16
+            | WeightType::MXFP8
+            | WeightType::HC8 => PickedTokens::of([0; 2], [0; 5]),
         }
     }
 
@@ -355,6 +360,7 @@ impl Backend for Turing {
             | WeightType::F16
             | WeightType::BF16
             | WeightType::MXFP8
+            | WeightType::HC8
             // TODO: decode these two types here too, once a file holds experts of them.
             | WeightType::T4_K
             | WeightType::T5_K
@@ -586,6 +592,8 @@ impl Backend for Turing {
                 reads!(qwen4, Q8_0 Q8_0, 4 2560 320 apart, few),
                 reads!(qwen4, BF16 BF16, 4 2048 256, few, Some(float_reads_shared)),
                 reads!(qwen4, BF16 BF16, 4 2560 320, few, Some(float_reads_shared)),
+                reads!(qwen4, HC8 HC8, 4 2048 256, few, Some(float_reads_shared)),
+                reads!(qwen4, HC8 HC8, 4 2560 320, few, Some(float_reads_shared)),
             ]
         }
     }
@@ -609,7 +617,7 @@ impl Backend for Turing {
                 )
             ),
             (Setting::ReadStreamsInOneLaunch, Some(Case::Streams { up, .. })) => {
-                up != WeightType::BF16
+                !matches!(up, WeightType::BF16 | WeightType::HC8)
             }
             _ => !setting.is_taken_over(kind),
         };

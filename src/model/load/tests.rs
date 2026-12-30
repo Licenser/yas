@@ -542,8 +542,8 @@ fn a_model_keeps_the_cache_in_the_precision_asked_for() {
     }
 }
 
-/// A model with a matrix in f16, BF16, MXFP8 or STQ for whole passes multiplies it in f16 where asked to; one with such
-/// routers or embeddings alone does not.
+/// A model with a matrix in f16, BF16, MXFP8, HC8 or STQ for whole passes multiplies it in f16 where asked to; one with
+/// such routers or embeddings alone does not.
 #[test]
 fn f16_products_need_a_matrix_that_can_multiply_in_f16() {
     let holding = |name: &str, kind: NumberFormat, dims: &[u64]| {
@@ -553,8 +553,13 @@ fn f16_products_need_a_matrix_that_can_multiply_in_f16() {
         f16_products([&model(&[], &[spec(name, kind, dims, bytes)])].into_iter())
     };
     let none =
-        Answer::Cannot("the model has no matrices in f16, BF16, MXFP8 or STQ but its routers");
-    for kind in [NumberFormat::F16, NumberFormat::BF16, NumberFormat::MXFP8] {
+        Answer::Cannot("the model has no matrices in f16, BF16, MXFP8, HC8 or STQ but its routers");
+    for kind in [
+        NumberFormat::F16,
+        NumberFormat::BF16,
+        NumberFormat::MXFP8,
+        NumberFormat::HC8,
+    ] {
         assert_eq!(
             holding("blk.0.ffn_up_shexp.weight", kind, &[128, 4]),
             Answer::Acts
@@ -585,6 +590,7 @@ fn fp8_products_need_a_matrix_that_multiplies_in_f16() {
     for kind in [
         NumberFormat::BF16,
         NumberFormat::MXFP8,
+        NumberFormat::HC8,
         NumberFormat::Q8_0,
         NumberFormat::T4_K,
     ] {

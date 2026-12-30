@@ -84,6 +84,8 @@ fn block_layouts_follow_the_ggml_block_structs() {
         (NumberFormat::MXFP8, 128, 4 + 128),
         // d as f32, scales[8], qs[64]
         (NumberFormat::NVFP4, 128, 4 + 8 + 64),
+        // scales[2], levels[64]
+        (NumberFormat::HC8, 64, 2 * 2 + 64),
         // levels[32], middle, unit, scales[8], words[8][4]
         (NumberFormat::T4_K, 256, 32 + 4 + 4 + 8 + 8 * 16),
         // levels[64], middle, unit, scales[8], path[8], uppers[8][4]

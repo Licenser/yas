@@ -43,11 +43,15 @@ HYPER_READ_COLUMNS(Ampere, q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, tru
 HYPER_WRITE_READ_COLUMNS(Ampere, q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, false, 10, )
 HYPER_WRITE_READ_COLUMNS(Ampere, q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560, 320, true, 10, _apart)
 
-// Reads of both models' streams through bf16 matrices, of a single token and of a few.
-HYPER_READ_FLOATS(Ampere, 4, 2048, 256)
-HYPER_READ_FLOATS(Ampere, 4, 2560, 320)
-HYPER_READ_FLOATS_FEW(Ampere, 4, 2048, 256)
-HYPER_READ_FLOATS_FEW(Ampere, 4, 2560, 320)
+// Reads of both models' streams through bf16 and HC8 matrices, of a single token and of a few.
+HYPER_READ_FLOATS(Ampere, bf16, Bf16Rows, 4, 2048, 256)
+HYPER_READ_FLOATS(Ampere, bf16, Bf16Rows, 4, 2560, 320)
+HYPER_READ_FLOATS_FEW(Ampere, bf16, Bf16Rows, 4, 2048, 256)
+HYPER_READ_FLOATS_FEW(Ampere, bf16, Bf16Rows, 4, 2560, 320)
+HYPER_READ_FLOATS(Ampere, hc8, Hc8Rows, 4, 2048, 256)
+HYPER_READ_FLOATS(Ampere, hc8, Hc8Rows, 4, 2560, 320)
+HYPER_READ_FLOATS_FEW(Ampere, hc8, Hc8Rows, 4, 2048, 256)
+HYPER_READ_FLOATS_FEW(Ampere, hc8, Hc8Rows, 4, 2560, 320)
 
 // Those reads with the route of its router, f32 or bf16: 256 experts, 8 picked a token.
 HYPER_READ_ROUTED(q8_0, Q8_0Levels, q4_k, Q4KLevels, 4, 2048, 256, 256, 8, f32, float)

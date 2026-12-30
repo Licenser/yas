@@ -1007,7 +1007,7 @@ macro_rules! write_reads {
 
 /// The [`Reads`] of `$copies` streams of `$dim` through `$rank`, their injections `apart` if so named,
 /// by a down projection of `$down` and an up projection of `$up` in the module `$qwen4`, with the forms
-/// named and, for `BF16`, the `shared` given, beside that shape and the type of up; they begin with the
+/// named and, for `BF16` and `HC8`, the `shared` given, beside that shape and the type of up; they begin with the
 /// tokens said, or the fewest that they take, and the kernel by columns with those said, where there is one;
 /// `$few` routes a few tokens.
 macro_rules! reads {
@@ -1032,8 +1032,14 @@ macro_rules! reads {
     (@ shared BF16, $shared:expr) => {
         $shared
     };
+    (@ shared HC8, $shared:expr) => {
+        $shared
+    };
     (@ shared BF16) => {
         compile_error!("a row of BF16 says what shared memory its launches give")
+    };
+    (@ shared HC8) => {
+        compile_error!("a row of HC8 says what shared memory its launches give")
     };
     (@ shared $up:ident) => {
         None
@@ -1095,7 +1101,7 @@ macro_rules! reads {
 }
 use {by_columns, reads, write_reads};
 
-/// The shared memory of CUDA's reads of `tokens` tokens through `BF16` matrices: the kernels'
+/// The shared memory of CUDA's reads of `tokens` tokens through `BF16` or `HC8` matrices: the kernels'
 /// `FLOAT_SHARED`, or `FLOATS_SHARED` with `FLOATS_SHARED_EACH` for each of a few.
 #[cfg(feature = "cuda")]
 fn float_reads_shared(tokens: usize) -> u32 {
@@ -2122,9 +2128,11 @@ impl PickedTokens {
             WeightType::Q2_0 => Self::of([1, 0], [0, 4, 1, 1, 1]),
             WeightType::S3_K => Self::of([0, 0], [0, 4, 1, 1, 2]),
             WeightType::S2_E8P => Self::of([0, 0], [0, 2, 0, 1, 0]),
-            WeightType::F32 | WeightType::F16 | WeightType::BF16 | WeightType::MXFP8 => {
-                Self::of([0; 2], [0; 5])
-            }
+            WeightType::F32
+            | WeightType::F16
+            | WeightType::BF16
+            | WeightType::MXFP8
+            | WeightType::HC8 => Self::of([0; 2], [0; 5]),
         }
     }
 }

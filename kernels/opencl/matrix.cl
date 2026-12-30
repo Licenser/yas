@@ -113,10 +113,18 @@ inline void run_mxfp8(__global const Block_mxfp8* blocks, int col, float* run) {
     }
 }
 
+inline void run_hc8(__global const Block_hc8* blocks, int col, float* run) {
+    __global const Block_hc8* block = blocks + col / 64;
+    const char4 levels = *(__global const char4*)(block->levels + col % 64);
+    const float4 values = from_f16(block->scales[col % 64 / 32]) * convert_float4(levels);
+    run[0] = values.x, run[1] = values.y, run[2] = values.z, run[3] = values.w;
+}
+
 MATRIX_KERNEL(f32, float, 1, 1)
 MATRIX_KERNEL(f16, ushort, 1, 1)
 MATRIX_KERNEL(bf16, ushort, 1, 1)
 MATRIX_KERNEL(mxfp8, Block_mxfp8, 128, 4)
+MATRIX_KERNEL(hc8, Block_hc8, 64, 4)
 
 // Tokens each block along the grid's second dimension takes: an even share, a multiple of `group` where it exceeds it.
 inline int token_share(int tokens, int group) {
@@ -171,6 +179,7 @@ FEW_KERNEL(f32, float, 1, 1)
 FEW_KERNEL(f16, ushort, 1, 1)
 FEW_KERNEL(bf16, ushort, 1, 1)
 FEW_KERNEL(mxfp8, Block_mxfp8, 128, 4)
+FEW_KERNEL(hc8, Block_hc8, 64, 4)
 
 // Rows of a block of the tiled kernels, and the columns they take a step.
 #define TILE_ROWS 64
@@ -305,10 +314,17 @@ inline void load_mxfp8(__global const Block_mxfp8* w, int row, int col, int cols
     }
 }
 
+inline void load_hc8(__global const Block_hc8* w, int row, int col, int cols, float* v) {
+    __global const Block_hc8* blocks = w + (size_t)row * (cols / 64);
+    run_hc8(blocks, col, v);
+    run_hc8(blocks, col + 4, v + 4);
+}
+
 TILED_KERNELS(f32, float)
 TILED_KERNELS(f16, ushort)
 TILED_KERNELS(bf16, ushort)
 TILED_KERNELS(mxfp8, Block_mxfp8)
+TILED_KERNELS(hc8, Block_hc8)
 
 inline void run_q8_0(__global const Block_q8_0* blocks, int col, float* run) {
     __global const Block_q8_0* block = blocks + col / 32;

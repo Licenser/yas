@@ -259,12 +259,16 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
         floats(&sections, meta.dense_i8.as_ref(), &mut tensors)?;
         read.extend(meta.dense_i8.map(|dense| dense.section));
     }
+    let rounded = copies(&sections)?;
+    if let Some(copies) = &rounded {
+        read.push(COPIES.to_owned());
+        // Basalt runs the copies too, but with tokens in f32.
+        if file.starts_with(BASALT) {
+            unrounded(copies, &mut tensors);
+        }
+    }
     if sections.find("experts.layout").is_some() {
         experts(&sections, &meta.gguf_kv, &mut tensors)?;
-    }
-    let rounded = copies(&sections)?;
-    if rounded.is_some() {
-        read.push(COPIES.to_owned());
     }
     let [mut encoder, drafter] = [(ENCODER, "image encoder"), (DRAFTER, "drafter")]
         .map(|(section, what)| within(&sections, section, what, &mut read));
@@ -752,6 +756,22 @@ fn copies(sections: &Sections) -> Result<Option<Vec<Parsed>>, AetherProblem> {
         });
     }
     Ok(Some(copies))
+}
+
+/// Has each of the `copies` in 8 bits stand for its tensor among `tensors`, to multiply with tokens in floats.
+fn unrounded(copies: &[Parsed], tensors: &mut [Parsed]) {
+    for copy in copies {
+        let its = (tensors.iter_mut()).find(|own| own.name == copy.name && own.shape == copy.shape);
+        let whole = size(NumberFormat::HC8, copy.shape.dims()).is_some();
+        if let (Some(own), Held::Levels { scales, row }, true) = (its, &copy.held, whole) {
+            own.kind = NumberFormat::HC8;
+            own.bytes = copy.bytes.clone();
+            own.held = Held::Levels {
+                scales: scales.clone(),
+                row: *row,
+            };
+        }
+    }
 }
 
 /// The numbers that `words` spell, if all do.

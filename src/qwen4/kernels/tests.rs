@@ -494,14 +494,22 @@ const FLASH_NEXT_APART: ReadShape = ReadShape {
     ..FLASH_NEXT
 };
 
-/// Both models' streams through [`WeightType::BF16`] matrices.
-const FLOATS: [ReadShape; 2] = [
+/// Both models' streams through [`WeightType::BF16`] and [`WeightType::HC8`] matrices.
+const FLOATS: [ReadShape; 4] = [
     ReadShape {
         down: WeightType::BF16,
         ..ROUTE_SHAPE.read
     },
     ReadShape {
         down: WeightType::BF16,
+        ..FLASH_NEXT
+    },
+    ReadShape {
+        down: WeightType::HC8,
+        ..ROUTE_SHAPE.read
+    },
+    ReadShape {
+        down: WeightType::HC8,
         ..FLASH_NEXT
     },
 ];
@@ -868,7 +876,7 @@ fn bits_of(gpu: &'static Gpu, v: &Slice<f32>) -> Vec<u32> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// The hyper reads of 1 to 8 tokens through BF16 projections in one persistent launch give the bits
+    /// The hyper reads of 1 to 8 tokens through BF16 or HC8 projections in one persistent launch give the bits
     /// and int8 rows of the norm, the down projection, the bottleneck, the up projection and the mix one
     /// after another.
     #[test]
@@ -882,15 +890,15 @@ proptest! {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
         let ReadShape { copies, dim, rank, .. } = shape;
-        let width = copies * dim;
-        let drawn = |rows, cols, n| drawn_to_size(gpu, NumberFormat::BF16, rows, cols, seed ^ n);
+        let (width, kind) = (copies * dim, shape.down.format());
+        let drawn = |rows, cols, n| drawn_to_size(gpu, kind, rows, cols, seed ^ n);
         let down = drawn(if injects { rank + copies } else { rank }, width, 1);
         let up = drawn(width, rank, 2);
         let by = through(&down, &up);
         let weight = gpu.upload(&values(seed ^ 4, width, 1.5)).unwrap();
         let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         for tokens in 1..=PERSIST_TOKENS {
-            let read = at_once(kernels, shape, NumberFormat::BF16, None, tokens).next();
+            let read = at_once(kernels, shape, kind, None, tokens).next();
             if !read.is_some_and(|read| fits(kernels, read, down.rows())) {
                 continue;
             }

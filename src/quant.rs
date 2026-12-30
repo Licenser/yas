@@ -66,7 +66,7 @@ weight_types! {
     F32 F16 BF16
     IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS
     Q4_0 Q4_1 Q5_0 Q5_1 Q2_0 S8_K S6_K S3_K S2_E8P Q8_F32 MXFP8
-    T4_K T5_K NVFP4
+    T4_K T5_K NVFP4 HC8
 }
 
 impl WeightType {
@@ -106,6 +106,7 @@ impl WeightType {
             | Self::Q2_0
             | Self::Q8_F32
             | Self::MXFP8
+            | Self::HC8
             | Self::T4_K
             | Self::T5_K
             | Self::NVFP4 => Rounding::Plain,
@@ -145,7 +146,8 @@ impl WeightType {
             | Self::S2_E8P
             | Self::Q8_F32
             | Self::MXFP8
-            | Self::NVFP4 => Minimums::None,
+            | Self::NVFP4
+            | Self::HC8 => Minimums::None,
         }
     }
 }
@@ -199,6 +201,7 @@ pub fn decoder(kind: WeightType) -> Decode {
         WeightType::Q2_0 => |bytes, out| each(bytes, out, q2_0),
         WeightType::Q8_F32 => |bytes, out| each(bytes, out, q8_f32),
         WeightType::MXFP8 => mxfp8::decoder(),
+        WeightType::HC8 => |bytes, out| each(bytes, out, hc8),
         WeightType::T4_K => {
             |bytes, out| each(bytes, out, |b: &[u8; 176], o| trellis::decode::<32>(b, o))
         }
@@ -336,6 +339,14 @@ fn q8_0(block: &[u8; 34], out: &mut [f32; 32]) {
     let d = f16_at(block, 0);
     for (value, &q) in out.iter_mut().zip(&block[2..]) {
         *value = f32::from(q.cast_signed()) * d;
+    }
+}
+
+/// `scales: [f16; 2], levels: [i8; 64]`, a scale for each 32 levels.
+fn hc8(block: &[u8; 68], out: &mut [f32; 64]) {
+    let scales = [0, 2].map(|at| f16_at(block, at));
+    for (at, (value, &level)) in out.iter_mut().zip(&block[4..]).enumerate() {
+        *value = f32::from(level.cast_signed()) * scales[at / 32];
     }
 }
 

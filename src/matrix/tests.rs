@@ -349,7 +349,7 @@ proptest! {
     /// A product in several tasks over the crew gives the bits of one on the calling thread alone.
     #[test]
     fn the_crew_gives_the_bits_of_one_thread(
-        kind in prop_oneof![select(vec![NumberFormat::F32, NumberFormat::BF16, NumberFormat::MXFP8]), integer_kind()],
+        kind in prop_oneof![select(vec![NumberFormat::F32, NumberFormat::BF16, NumberFormat::MXFP8, NumberFormat::HC8]), integer_kind()],
         (blocks, count, more) in (1_usize..3, 1_usize..6, 1_usize..40),
         seed in any::<u64>(),
     ) {

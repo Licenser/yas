@@ -307,9 +307,10 @@ fn copied(magic: &[u8], version: u32, copies: &[(&str, [u32; 3], &[u8])]) -> Vec
     [table, data].concat()
 }
 
-/// A row's scales in a copy may be padded to a multiple of 8, and each level has the scale of its 32 still.
+/// The copies in 8 bits of a file of Basalt's stand for the model's own tensors, to multiply with tokens in floats, and
+/// once asked for with rounded ones. Each level has the scale of its 32, past the padding of a row's scales.
 #[test]
-fn the_padding_of_a_copys_scales_is_passed_over() {
+fn copies_of_basalts_stand_for_their_tensors() {
     const NAME: &str = "blk.0.hc_attn_up.weight";
     let (rows, cols) = (3, 320);
     let mut rng = StdRng::seed_from_u64(46);
@@ -329,13 +330,16 @@ fn the_padding_of_a_copys_scales_is_passed_over() {
     let path = dir.path().join("padded.basalt");
     fs::write(&path, basalts(&sections, 2, [0, 0])).unwrap();
     let mut model = ModelFiles::open(&path).unwrap();
-    assert_eq!(model.take_rounded(), 1);
-    let got = model.tensor(NAME).unwrap();
-    let mut values = vec![0.0; rows * cols];
-    dequantize(got.kind, &got.bytes(), &mut values).unwrap();
-    for (at, (value, level)) in values.iter().zip(&levels).enumerate() {
-        let scale = scales[at / cols][at % cols / 32].to_f32();
-        assert_eq!(*value, f32::from(level.cast_signed()) * scale);
+    for kind in [NumberFormat::HC8, NumberFormat::Q8_0] {
+        let got = model.tensor(NAME).unwrap();
+        assert_eq!((got.kind, got.shape.dims()), (kind, &[320, 3][..]));
+        let mut values = vec![0.0; rows * cols];
+        dequantize(got.kind, &got.bytes(), &mut values).unwrap();
+        for (at, (value, level)) in values.iter().zip(&levels).enumerate() {
+            let scale = scales[at / cols][at % cols / 32].to_f32();
+            assert_eq!(*value, f32::from(level.cast_signed()) * scale);
+        }
+        model.take_rounded();
     }
 }
 

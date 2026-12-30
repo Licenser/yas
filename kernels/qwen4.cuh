@@ -1315,20 +1315,226 @@ HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, fal
 HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, 2, 8, _two)
 HYPER_WRITE_READ(q6_k, Q6KPairedLevels, q6_k, Q6KPairedLevels, 4, 2048, 256, false, PERSIST_TOKENS, 8, _few)
 
-// The most shared memory a block of a token's read through bf16 matrices takes, in bytes, and what one of a few tokens'
-// takes, with that for each token.
+// The most shared memory a block of a token's read in floats takes, in bytes, and what one of a few tokens' takes, with
+// that for each token.
 constexpr size_t FLOAT_SHARED = 73856, FLOATS_SHARED = 12416, FLOATS_SHARED_EACH = 4096;
 
-// Reads through bf16 matrices: `down` by steps of STEP columns from a ring in shared memory, `up` from registers.
-template <typename Arch, int COPIES, int DIM, int RANK>
+// Adds the products of `N` values of 8-bit levels under `scale` with four floats each to `sums`, four after another.
+template <int N>
+__device__ __forceinline__ void add_hc8(const uint32_t (&levels)[N], float scale, const float4* x, float (&sums)[N]) {
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const float4 four = x[i];
+        sums[i] = fmaf(hc8_value(levels[i], 0, scale), four.x, sums[i]);
+        sums[i] = fmaf(hc8_value(levels[i], 1, scale), four.y, sums[i]);
+        sums[i] = fmaf(hc8_value(levels[i], 2, scale), four.z, sums[i]);
+        sums[i] = fmaf(hc8_value(levels[i], 3, scale), four.w, sums[i]);
+    }
+}
+
+// The rows of a read's matrices in bf16. A lane of matrix_bf16 multiplies every 32nd column, one after another: a
+// thread here stands for 1, 2 or 8 neighbouring lanes of a row's warp and adds each one's products in that order.
+struct Bf16Rows {
+    using Value = uint16_t;
+    __host__ __device__ static constexpr size_t bytes(int cols) { return sizeof(uint16_t) * cols; }
+
+    // Adds the lane's products of a row's `COLS` columns with `x` to `sum`.
+    template <int COLS>
+    __device__ __forceinline__ static void add_lane(const uint4* row, const float* x, float& sum) {
+        const int lane = threadIdx.x % 32;
+        const uint16_t* w = reinterpret_cast<const uint16_t*>(row) + lane;
+#pragma unroll
+        for (int k = 0; k < COLS / 32; ++k) {
+            sum = fmaf(from_bf16(w[32 * k]), x[32 * k + lane], sum);
+        }
+    }
+
+    // Adds the products of lanes 2 `pair` and the next of `ROWS` rows' `COLS` columns with `x` to `sums`.
+    template <int COLS, int ROWS>
+    __device__ __forceinline__ static void add_pairs(const uint4* rows, const float* x, int pair,
+                                                     float (&sums)[ROWS][2]) {
+        const float2* from = reinterpret_cast<const float2*>(x) + pair;
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(rows) + pair;
+#pragma unroll
+        for (int k = 0; k < COLS / 32; ++k) {
+            const float2 v = from[16 * k];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const uint32_t two = w[r * (COLS / 2) + 16 * k];
+                sums[r][0] = fmaf(__uint_as_float(two << 16), v.x, sums[r][0]);
+                sums[r][1] = fmaf(__uint_as_float(two & 0xFFFF0000u), v.y, sums[r][1]);
+            }
+        }
+    }
+
+    // The values of a row of `RANK` that lanes 8 `eighth` to the seventh after it multiply, loaded in `LOADS` parts.
+    template <int RANK>
+    struct Eighth {
+        static constexpr int LOADS = RANK / 32;
+        uint4 values[LOADS];
+
+        __device__ __forceinline__ void load(const uint16_t* row, int eighth, int k, bool here) {
+            const uint4* from = reinterpret_cast<const uint4*>(row) + eighth;
+            values[k] = here ? __ldcg(from + 4 * k) : make_uint4(0, 0, 0, 0);
+        }
+        __device__ __forceinline__ void add(const float* x, int eighth, float (&sums)[8]) const {
+            const float4* from = reinterpret_cast<const float4*>(x) + eighth * 2;
+#pragma unroll
+            for (int k = 0; k < LOADS; ++k) {
+                const float4 a = from[8 * k], b = from[8 * k + 1];
+                const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                const uint32_t pairs[4] = {values[k].x, values[k].y, values[k].z, values[k].w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t two = pairs[i / 2];
+                    sums[i] = fmaf(__uint_as_float(i % 2 == 0 ? two << 16 : two & 0xFFFF0000u), v[i], sums[i]);
+                }
+            }
+        }
+    };
+
+    // The values of such a row that lanes 2 `pair` and the next multiply.
+    template <int RANK>
+    struct Pair {
+        uint32_t values[RANK / 32];
+
+        __device__ __forceinline__ void load(const uint16_t* row, int pair, bool here) {
+            const uint32_t* from = reinterpret_cast<const uint32_t*>(row) + pair;
+#pragma unroll
+            for (int k = 0; k < RANK / 32; ++k) {
+                values[k] = here ? __ldcg(from + 16 * k) : 0u;
+            }
+        }
+        __device__ __forceinline__ void add(const float* x, int pair, float (&sums)[2]) const {
+            const float2* from = reinterpret_cast<const float2*>(x) + pair;
+#pragma unroll
+            for (int k = 0; k < RANK / 32; ++k) {
+                const float2 v = from[16 * k];
+                sums[0] = fmaf(__uint_as_float(values[k] << 16), v.x, sums[0]);
+                sums[1] = fmaf(__uint_as_float(values[k] & 0xFFFF0000u), v.y, sums[1]);
+            }
+        }
+    };
+};
+
+// The same in HC8, where a lane of matrix_hc8 multiplies 4 neighbouring columns of every 128.
+struct Hc8Rows {
+    using Value = BlockHc8;
+    __host__ __device__ static constexpr size_t bytes(int cols) { return cols / 64 * sizeof(BlockHc8); }
+
+    template <int COLS>
+    __device__ __forceinline__ static void add_lane(const uint4* row, const float* x, float& sum) {
+        const BlockHc8* blocks = reinterpret_cast<const BlockHc8*>(row);
+        float sums[1] = {sum};
+#pragma unroll
+        for (int k = 0; k < COLS / 128; ++k) {
+            const int col = 128 * k + 4 * (threadIdx.x % 32);
+            const uint32_t levels[1] = {hc8_levels(blocks, col)};
+            add_hc8(levels, hc8_scale(blocks, col), reinterpret_cast<const float4*>(x + col), sums);
+        }
+        sum = sums[0];
+    }
+
+    template <int COLS, int ROWS>
+    __device__ __forceinline__ static void add_pairs(const uint4* rows, const float* x, int pair,
+                                                     float (&sums)[ROWS][2]) {
+        const BlockHc8* blocks = reinterpret_cast<const BlockHc8*>(rows);
+#pragma unroll
+        for (int k = 0; k < COLS / 128; ++k) {
+            const int col = 128 * k + 8 * pair;
+            const float4* from = reinterpret_cast<const float4*>(x + col);
+            const float4 v[2] = {from[0], from[1]};
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const BlockHc8* row = blocks + r * (COLS / 64);
+                const uint32_t levels[2] = {hc8_levels(row, col), hc8_levels(row, col + 4)};
+                add_hc8(levels, hc8_scale(row, col), v, sums[r]);
+            }
+        }
+    }
+
+    template <int RANK>
+    struct Eighth {
+        // Columns of a load, and loads of a thread's 32 of every 128 columns.
+        static constexpr int EACH = 8, TURN = 4, LOADS = (RANK + 127) / 128 * TURN;
+        uint32_t levels[LOADS][2];
+        float scales[LOADS / TURN];
+
+        // The first column of load `k`, past the row's last for a thread with none.
+        __device__ __forceinline__ static int col(int eighth, int k) {
+            return 128 * (k / TURN) + 32 * eighth + EACH * (k % TURN);
+        }
+        __device__ __forceinline__ static bool has(int eighth, int k) {
+            return RANK % 128 == 0 || col(eighth, k) < RANK;
+        }
+        __device__ __forceinline__ void load(const BlockHc8* row, int eighth, int k, bool here) {
+            const bool loads = here && has(eighth, k);
+            const int at = col(eighth, k);
+            const uint32_t* from = reinterpret_cast<const uint32_t*>(row[at / 64].levels + at % 64);
+            levels[k][0] = loads ? __ldcg(from) : 0u;
+            levels[k][1] = loads ? __ldcg(from + 1) : 0u;
+            if (k % TURN == 0) {
+                scales[k / TURN] = loads ? hc8_scale(row, at) : 0.0f;
+            }
+        }
+        __device__ __forceinline__ void add(const float* x, int eighth, float (&sums)[8]) const {
+#pragma unroll
+            for (int k = 0; k < LOADS; ++k) {
+                if (has(eighth, k)) {
+                    float two[2] = {sums[2 * (k % TURN)], sums[2 * (k % TURN) + 1]};
+                    add_hc8(levels[k], scales[k / TURN], reinterpret_cast<const float4*>(x + col(eighth, k)), two);
+                    sums[2 * (k % TURN)] = two[0];
+                    sums[2 * (k % TURN) + 1] = two[1];
+                }
+            }
+        }
+    };
+
+    template <int RANK>
+    struct Pair {
+        static constexpr int LOADS = (RANK + 127) / 128;
+        uint32_t levels[LOADS][2];
+        float scales[LOADS];
+
+        __device__ __forceinline__ static bool has(int pair, int k) {
+            return RANK % 128 == 0 || 128 * k + 8 * pair < RANK;
+        }
+        __device__ __forceinline__ void load(const BlockHc8* row, int pair, bool here) {
+#pragma unroll
+            for (int k = 0; k < LOADS; ++k) {
+                const bool loads = here && has(pair, k);
+                const int at = 128 * k + 8 * pair;
+                const uint32_t* from = reinterpret_cast<const uint32_t*>(row[at / 64].levels + at % 64);
+                levels[k][0] = loads ? __ldcg(from) : 0u;
+                levels[k][1] = loads ? __ldcg(from + 1) : 0u;
+                scales[k] = loads ? hc8_scale(row, at) : 0.0f;
+            }
+        }
+        __device__ __forceinline__ void add(const float* x, int pair, float (&sums)[2]) const {
+#pragma unroll
+            for (int k = 0; k < LOADS; ++k) {
+                if (has(pair, k)) {
+                    add_hc8(levels[k], scales[k], reinterpret_cast<const float4*>(x + 128 * k + 8 * pair), sums);
+                }
+            }
+        }
+    };
+};
+
+// Reads through matrices of `Rows` in floats: `down` by steps of STEP columns from a ring in shared memory, `up` from
+// registers.
+template <typename Arch, typename Rows, int COPIES, int DIM, int RANK>
 struct FloatRead {
     // Steps of `down` in flight or in use, for a token and for a few.
     static constexpr int RING = 8, FEW_RING = 2;
     static constexpr int WARPS = 4 * COPIES, THREADS = 32 * WARPS, WIDTH = COPIES * DIM, PARTS = DIM / 32;
-    static constexpr int STEP = 512, STEPS = WIDTH / STEP, UPS = RANK / 32;
-    // Quads of 16 bytes of a step's weights.
-    static constexpr int WEIGHTS = COPIES * STEP / 8;
+    static constexpr int STEP = 512, STEPS = WIDTH / STEP;
+    // Quads of 16 bytes of a step's weights, in a row and in all.
+    static constexpr int ROW_QUADS = Rows::bytes(STEP) / 16, WEIGHTS = COPIES * ROW_QUADS;
     static_assert(COPIES % 2 == 0 && DIM % STEP == 0 && RANK % 32 == 0 && WEIGHTS <= THREADS, "whole steps and rows");
+    static_assert(Rows::bytes(STEP) % 16 == 0, "whole quads");
+    using Value = typename Rows::Value;
+    using Up = typename Rows::template Eighth<RANK>;
 
     // A token's bottleneck, and its gates of the block's columns.
     struct Mix {
@@ -1356,58 +1562,44 @@ struct FloatRead {
                       sizeof(float) * STEP * FEW_RING <= FLOATS_SHARED_EACH && sizeof(Mix) <= FLOATS_SHARED_EACH,
                   "what a launch gives a block");
 
+    // Row `row` of a matrix of `cols` columns.
+    __device__ __forceinline__ static const Value* row_of(const Value* matrix, size_t row, int cols) {
+        return matrix + row * (Rows::bytes(cols) / sizeof(Value));
+    }
+
+    // Quads of 16 bytes of `down`, which has `rows` rows, and of `up`.
+    __device__ __forceinline__ static size_t down_quads(int rows) { return rows * (Rows::bytes(WIDTH) / 16); }
+    __device__ __forceinline__ static size_t up_quads() { return WIDTH * Rows::bytes(RANK) / 16; }
+
     // Copies the thread's quad of `step`'s columns of the block's rows of `down`, which has `rows`, to its place in the
     // ring.
     template <int SLOTS>
-    __device__ __forceinline__ static void copy_weights(uint4 (&ring)[SLOTS][WEIGHTS], const uint16_t* down, int rows,
+    __device__ __forceinline__ static void copy_weights(uint4 (&ring)[SLOTS][WEIGHTS], const Value* down, int rows,
                                                         int step) {
-        const int at = threadIdx.x, row = COPIES * blockIdx.x + at / (STEP / 8);
+        const int at = threadIdx.x, row = COPIES * blockIdx.x + at / ROW_QUADS;
         if (step < STEPS && at < WEIGHTS && row < rows) {
-            const size_t from = static_cast<size_t>(row) * WIDTH + STEP * step + at % (STEP / 8) * 8;
-            Arch::copy_16(&ring[step % SLOTS][at], down + from, 16);
+            const uint4* from = reinterpret_cast<const uint4*>(row_of(down, row, WIDTH));
+            Arch::copy_16(&ring[step % SLOTS][at], from + ROW_QUADS * step + at % ROW_QUADS, 16);
         }
     }
 
-    // Loads the thread's values of the block's rows of `up`, 8 neighbours of every 32 columns, for the 32s in
-    // `first..end`.
-    __device__ __forceinline__ static void load_up(const uint16_t* up, uint4 (&held)[UPS], int first, int end) {
+    // Loads the thread's values of the block's rows of `up`, an eighth of a warp's lanes', in the parts `first..end`.
+    __device__ __forceinline__ static void load_up(const Value* up, Up& held, int first, int end) {
         const int at = threadIdx.x / 4;
-        const size_t row = static_cast<size_t>(at / 32) * DIM + 32 * blockIdx.x + at % 32;
-        const uint4* from = reinterpret_cast<const uint4*>(up + row * RANK) + threadIdx.x % 4;
+        const Value* row = row_of(up, static_cast<size_t>(at / 32) * DIM + 32 * blockIdx.x + at % 32, RANK);
         const bool here = threadIdx.x < THREADS && blockIdx.x < PARTS;
 #pragma unroll
         for (int k = first; k < end; ++k) {
-            held[k] = here ? __ldcg(from + 4 * k) : make_uint4(0, 0, 0, 0);
-        }
-    }
-
-    // Adds to `sum` the lane's products of row `row` of a step's `weights` with the step's columns, which `x` gives, a
-    // column after another as matrix_bf16 adds them.
-    __device__ __forceinline__ static void add_step(const uint4* weights, int row, float& sum, const auto& x) {
-        const int lane = threadIdx.x % 32;
-        const uint16_t* w = reinterpret_cast<const uint16_t*>(weights) + row * STEP + lane;
-#pragma unroll
-        for (int k = 0; k < STEP / 32; ++k) {
-            sum = fmaf(from_bf16(w[32 * k]), x(32 * k + lane), sum);
+            held.load(row, threadIdx.x % 4, k, here);
         }
     }
 
     // The gate of the thread's row of `up` before its sigmoid, alike in the row's 4 threads: the row's `held` values
-    // times the bottleneck `low`, with the bits of matrix_bf16, whose lane 8 (threadIdx.x % 4) + i sums as `sums[i]`.
-    __device__ __forceinline__ static float gate(const uint4 (&held)[UPS], const float* low) {
-        const float4* from = reinterpret_cast<const float4*>(low) + threadIdx.x % 4 * 2;
+    // times the bottleneck `low`, with the bits of the matrix's own kernel, whose lane 8 (threadIdx.x % 4) + i sums as
+    // `sums[i]`.
+    __device__ __forceinline__ static float gate(const Up& held, const float* low) {
         float sums[8] = {};
-#pragma unroll
-        for (int k = 0; k < UPS; ++k) {
-            const float4 a = from[8 * k], b = from[8 * k + 1];
-            const float x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-            const uint32_t pairs[4] = {held[k].x, held[k].y, held[k].z, held[k].w};
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t pair = pairs[i / 2];
-                sums[i] = fmaf(__uint_as_float(i % 2 == 0 ? pair << 16 : pair & 0xFFFF0000u), x[i], sums[i]);
-            }
-        }
+        held.add(low, threadIdx.x % 4, sums);
         // The sums join in warp_sum's order: 16 and 8 lanes apart in the row's other threads, then within the thread.
 #pragma unroll
         for (int offset = 2; offset > 0; offset /= 2) {
@@ -1426,40 +1618,32 @@ struct FloatRead {
         return sums[0];
     }
 
-    // Rows of `up` that a thread of a few tokens' read multiplies, each with 2 neighbours of every 32 columns.
+    // Rows of `up` that a thread of a few tokens' read multiplies, each for 2 lanes of its warp.
     static constexpr int FEW_ROWS = 4;
+    using FewUps = typename Rows::template Pair<RANK>[FEW_ROWS];
 
     // Where those rows lie: their copy, and the first of them among its 32 columns.
     __device__ __forceinline__ static int few_copy() { return threadIdx.x / 128; }
     __device__ __forceinline__ static int few_row() { return threadIdx.x % 128 / 16 * FEW_ROWS; }
 
     // Loads them for load_up's block.
-    __device__ __forceinline__ static void load_few_ups(const uint16_t* up, uint32_t (&held)[FEW_ROWS][UPS]) {
+    __device__ __forceinline__ static void load_few_ups(const Value* up, FewUps& held) {
         const size_t first = static_cast<size_t>(few_copy()) * DIM + 32 * blockIdx.x + few_row();
         const bool here = threadIdx.x < THREADS && blockIdx.x < PARTS;
 #pragma unroll
         for (int r = 0; r < FEW_ROWS; ++r) {
-            const uint32_t* row = reinterpret_cast<const uint32_t*>(up + (first + r) * RANK) + threadIdx.x % 16;
-#pragma unroll
-            for (int k = 0; k < UPS; ++k) {
-                held[r][k] = here ? __ldcg(row + 16 * k) : 0u;
-            }
+            held[r].load(row_of(up, first + r, RANK), threadIdx.x % 16, here);
         }
     }
 
     // Puts the gates of the rows `held` for the bottleneck `low` in their places, with the bits of `gate`.
-    __device__ __forceinline__ static void put_few_gates(const uint32_t (&held)[FEW_ROWS][UPS], const float* low,
+    __device__ __forceinline__ static void put_few_gates(const FewUps& held, const float* low,
                                                          float (&gates)[COPIES][32]) {
         const int pair = threadIdx.x % 16;
         float sums[FEW_ROWS][2] = {};
 #pragma unroll
-        for (int k = 0; k < UPS; ++k) {
-            const float2 x = reinterpret_cast<const float2*>(low)[pair + 16 * k];
-#pragma unroll
-            for (int r = 0; r < FEW_ROWS; ++r) {
-                sums[r][0] = fmaf(__uint_as_float(held[r][k] << 16), x.x, sums[r][0]);
-                sums[r][1] = fmaf(__uint_as_float(held[r][k] & 0xFFFF0000u), x.y, sums[r][1]);
-            }
+        for (int r = 0; r < FEW_ROWS; ++r) {
+            held[r].add(low, pair, sums[r]);
         }
         // warp_sum's order, 16, 8, 4 and 2 lanes apart: threads that far apart share out the rows they both hold.
         const auto join = [](float mine, float theirs, int offset) {
@@ -1510,16 +1694,17 @@ struct FloatRead {
     }
 };
 
-// A token's read through bf16 `down` and `up`, the bits of norm_rows, matrix_bf16, hyper_low and hyper_mix; each block
-// norms the streams itself; spare blocks warm the L2.
+// A token's read through `down` and `up` in `Rows`, the bits of norm_rows, the matrices' own kernels, hyper_low and
+// hyper_mix; each block norms the streams itself; spare blocks warm the L2.
 // TODO: hand on copies of the projections, as the read of a few tokens does, and time it.
-template <typename Arch, int COPIES, int DIM, int RANK>
+template <typename Arch, typename Rows, int COPIES, int DIM, int RANK>
 __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ streams, const float* __restrict__ weight,
-                                                  const uint16_t* __restrict__ down, const uint16_t* __restrict__ up,
+                                                  const typename Rows::Value* __restrict__ down,
+                                                  const typename Rows::Value* __restrict__ up,
                                                   float* projected, float* __restrict__ mixed,
                                                   uint8_t* __restrict__ rows, unsigned* arrived, int down_rows,
                                                   int blocks, float eps) {
-    using Read = FloatRead<Arch, COPIES, DIM, RANK>;
+    using Read = FloatRead<Arch, Rows, COPIES, DIM, RANK>;
     static_assert(sizeof(typename Read::Shared) <= FLOAT_SHARED, "what a launch gives a block");
     constexpr int NORM = 32 * NORM_WARPS, EACH = DIM / NORM, AT_ONCE = Read::THREADS / NORM, ROUNDS = COPIES / AT_ONCE;
     constexpr int RING = Read::RING, STEP = Read::STEP, WAITER = Read::THREADS;
@@ -1529,8 +1714,7 @@ __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ stre
     const int b = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     if (b >= blocks) {
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
-        const size_t quads[2] = {static_cast<size_t>(down_rows) * COPIES * DIM / 8,
-                                 static_cast<size_t>(COPIES) * DIM * RANK / 8};
+        const size_t quads[2] = {Read::down_quads(down_rows), Read::up_quads()};
         // TODO: a form that leaves these blocks idle, for yas to time against this.
         warm_l2<12>(weights, quads, blocks, arrived + 1);
         return;
@@ -1583,7 +1767,8 @@ __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ stre
         Arch::template copies_pending<RING - 1>();
         __syncthreads();
         if (warp < COPIES) {
-            Read::add_step(shared.ring[step % RING], warp, sum, [&](int col) { return shared.x[STEP * step + col]; });
+            const uint4* row = shared.ring[step % RING] + Read::ROW_QUADS * warp;
+            Rows::template add_lane<STEP>(row, shared.x + STEP * step, sum);
         }
         __syncthreads();
     };
@@ -1592,10 +1777,11 @@ __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ stre
         copy(s + RING);
     }
     // `up` loads over the last steps, behind all of `down`, and arrives while the blocks wait and take the bottleneck.
-    uint4 held[Read::UPS];
+    typename Read::Up held;
+    constexpr int LOADS = Read::Up::LOADS;
 #pragma unroll
     for (int i = 0; i < RING; ++i) {
-        Read::load_up(up, held, Read::UPS * i / RING, Read::UPS * (i + 1) / RING);
+        Read::load_up(up, held, LOADS * i / RING, LOADS * (i + 1) / RING);
         take(Read::STEPS - RING + i);
         copy(Read::STEPS + i);
     }
@@ -1624,21 +1810,21 @@ __device__ __forceinline__ void hyper_read_floats(const float* __restrict__ stre
 }
 
 // TODO: kernels for two tokens alone: a read of 2048 columns in 27.96 us for 29.08 on an RTX 2080 Ti, 20.94 for 21.15 on an A40.
-// A read of up to PERSIST_TOKENS tokens through bf16 `down` and `up`, each with hyper_read_floats' bits. The blocks norm
-// their columns into `x`, from which each stages all of them; a thread multiplies 2 neighbours of every 32 columns of a
-// token with ROWS rows of `down`, and a token's bottleneck with FEW_ROWS of `up`.
+// A read of up to PERSIST_TOKENS tokens through `down` and `up` in `Rows`, each with hyper_read_floats' bits. The
+// blocks norm their columns into `x`, from which each stages all of them; a thread multiplies what 2 lanes take of a
+// token's columns with EACH_ROWS rows of `down`, and of its bottleneck with FEW_ROWS of `up`.
 // TODO: time a ring of 4 steps for streams of 2,560 values: 1.1 us sooner at 4 tokens on an A40, above Turing's memory.
-template <typename Arch, int COPIES, int DIM, int RANK>
+template <typename Arch, typename Rows, int COPIES, int DIM, int RANK>
 __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ streams,
                                                       const float* __restrict__ weight,
-                                                      const uint16_t* __restrict__ down,
-                                                      const uint16_t* __restrict__ up, float* projected,
+                                                      const typename Rows::Value* __restrict__ down,
+                                                      const typename Rows::Value* __restrict__ up, float* projected,
                                                       float* __restrict__ mixed, uint8_t* __restrict__ rows, float* x,
                                                       float* sums, unsigned* arrived, int down_rows, int blocks,
                                                       float eps, int tokens) {
-    using Read = FloatRead<Arch, COPIES, DIM, RANK>;
+    using Read = FloatRead<Arch, Rows, COPIES, DIM, RANK>;
     using Mix = typename Read::Mix;
-    constexpr int ROWS = 2, GROUPS = COPIES / ROWS, PAIRS = 16, QUADS = Read::STEP / 4;
+    constexpr int EACH_ROWS = 2, GROUPS = COPIES / EACH_ROWS, PAIRS = 16, QUADS = Read::STEP / 4;
     constexpr int RING = Read::FEW_RING, STEP = Read::STEP, STEPS = Read::STEPS;
     constexpr int WARPS = Read::WARPS, THREADS = Read::THREADS, WAITER = THREADS;
     static_assert(PAIRS * GROUPS * PERSIST_TOKENS <= THREADS, "a thread for each token's rows and pair of columns");
@@ -1702,24 +1888,13 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
     }
     const int role = tid / PAIRS, pair = tid % PAIRS, token = role / GROUPS, group = role % GROUPS;
     const bool multiplies = works && token < tokens;
-    float products[ROWS][2] = {};
+    float products[EACH_ROWS][2] = {};
     const auto take = [&](int step) {
         Arch::template copies_pending<RING - 1>();
         __syncthreads();
         if (multiplies) {
-            const float2* from = reinterpret_cast<const float2*>(columns(step, token)) + pair;
-            const uint32_t* w = reinterpret_cast<const uint32_t*>(shared.ring[step % RING]);
-            w += group * ROWS * (STEP / 2) + pair;
-#pragma unroll
-            for (int k = 0; k < STEP / 32; ++k) {
-                const float2 v = from[PAIRS * k];
-#pragma unroll
-                for (int r = 0; r < ROWS; ++r) {
-                    const uint32_t two = w[r * (STEP / 2) + PAIRS * k];
-                    products[r][0] = fmaf(__uint_as_float(two << 16), v.x, products[r][0]);
-                    products[r][1] = fmaf(__uint_as_float(two & 0xFFFF0000u), v.y, products[r][1]);
-                }
-            }
+            const uint4* its = shared.ring[step % RING] + group * EACH_ROWS * Read::ROW_QUADS;
+            Rows::template add_pairs<STEP>(its, columns(step, token), pair, products);
         }
         __syncthreads();
     };
@@ -1727,7 +1902,7 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
         take(s);
         copy(s + RING);
     }
-    uint32_t held[Read::FEW_ROWS][Read::UPS];
+    typename Read::FewUps held;
     Read::load_few_ups(up, held);
     for (int s = STEPS - RING; s < STEPS; ++s) {
         take(s);
@@ -1738,13 +1913,13 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
     float* copies = sums + static_cast<size_t>(NORM_WARPS * COPIES) * tokens;
     const auto copied = [&](int copy, int t) { return copies + static_cast<size_t>(copy * tokens + t) * down_rows; };
 #pragma unroll
-    for (int r = 0; r < ROWS; ++r) {
+    for (int r = 0; r < EACH_ROWS; ++r) {
 #pragma unroll
         for (int offset = PAIRS / 2; offset > 0; offset /= 2) {
             products[r][0] += __shfl_xor_sync(0xffffffffu, products[r][0], offset);
             products[r][1] += __shfl_xor_sync(0xffffffffu, products[r][1], offset);
         }
-        const int row = COPIES * b + group * ROWS + r;
+        const int row = COPIES * b + group * EACH_ROWS + r;
         const float sum = products[r][0] + products[r][1];
         if (multiplies && row < down_rows) {
             if (pair == 0) {
@@ -1776,29 +1951,30 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
     }
 }
 
-// HYPER_READ_PERSISTENT of a token through bf16 `down`, which holds the injections too, and `up`.
-#define HYPER_READ_FLOATS(Arch, copies, dim, rank)                                                                     \
-    extern "C" __global__ void __launch_bounds__(FloatRead<Arch, copies, dim, rank>::THREADS + 32, 1)                  \
-        hyper_read_persistent_bf16_bf16_##copies##_##dim##_##rank(                                                     \
-            const float* __restrict__ streams, const float* __restrict__ weight, const uint16_t* __restrict__ down,    \
-            const uint16_t* __restrict__ up, const uint16_t*, float* projected, float* __restrict__ mixed,             \
+// HYPER_READ_PERSISTENT of a token through `down`, which holds the injections too, and `up`, both of type `name` in
+// `Rows`.
+#define HYPER_READ_FLOATS(Arch, name, Rows, copies, dim, rank)                                                         \
+    extern "C" __global__ void __launch_bounds__(FloatRead<Arch, Rows, copies, dim, rank>::THREADS + 32, 1)            \
+        hyper_read_persistent_##name##_##name##_##copies##_##dim##_##rank(                                             \
+            const float* __restrict__ streams, const float* __restrict__ weight, const Rows::Value* __restrict__ down, \
+            const Rows::Value* __restrict__ up, const uint16_t*, float* projected, float* __restrict__ mixed,          \
             uint8_t* __restrict__ rows, float*, uint8_t*, float*, unsigned* arrived, int down_rows, int blocks,        \
             float eps, int) {                                                                                          \
-        hyper_read_floats<Arch, copies, dim, rank>(streams, weight, down, up, projected, mixed, rows, arrived,         \
-                                                   down_rows, blocks, eps);                                            \
+        hyper_read_floats<Arch, Rows, copies, dim, rank>(streams, weight, down, up, projected, mixed, rows, arrived,   \
+                                                         down_rows, blocks, eps);                                      \
     }
 
 // HYPER_READ_FLOATS of up to PERSIST_TOKENS tokens.
-#define HYPER_READ_FLOATS_FEW(Arch, copies, dim, rank)                                                                 \
-    extern "C" __global__ void __launch_bounds__(FloatRead<Arch, copies, dim, rank>::THREADS + 32, 1)                  \
-        hyper_read_persistent_bf16_bf16_##copies##_##dim##_##rank##_few(                                               \
-            const float* __restrict__ streams, const float* __restrict__ weight, const uint16_t* __restrict__ down,    \
-            const uint16_t* __restrict__ up, const uint16_t*, float* projected, float* __restrict__ mixed,             \
+#define HYPER_READ_FLOATS_FEW(Arch, name, Rows, copies, dim, rank)                                                     \
+    extern "C" __global__ void __launch_bounds__(FloatRead<Arch, Rows, copies, dim, rank>::THREADS + 32, 1)            \
+        hyper_read_persistent_##name##_##name##_##copies##_##dim##_##rank##_few(                                       \
+            const float* __restrict__ streams, const float* __restrict__ weight, const Rows::Value* __restrict__ down, \
+            const Rows::Value* __restrict__ up, const uint16_t*, float* projected, float* __restrict__ mixed,          \
             uint8_t* __restrict__ rows, float*, uint8_t* x, float* sums, unsigned* arrived, int down_rows, int blocks, \
             float eps, int tokens) {                                                                                   \
-        hyper_read_floats_few<Arch, copies, dim, rank>(streams, weight, down, up, projected, mixed, rows,              \
-                                                       reinterpret_cast<float*>(x), sums, arrived, down_rows, blocks,  \
-                                                       eps, tokens);                                                   \
+        hyper_read_floats_few<Arch, Rows, copies, dim, rank>(streams, weight, down, up, projected, mixed, rows,        \
+                                                             reinterpret_cast<float*>(x), sums, arrived, down_rows,    \
+                                                             blocks, eps, tokens);                                     \
     }
 
 // Rows of the router a block of the routed read multiplies, a warp a row, and the threads of the block that routes.

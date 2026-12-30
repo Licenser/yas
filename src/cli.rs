@@ -402,8 +402,9 @@ pub(crate) enum Scissors {
     /// where yas times that sooner, and on a Blackwell card those in MXFP8 and MXFP4. The products change by about 4% of
     /// their usual size on an Ada card, 3% where the file holds FP8 (MXFP8), against 0.03% in f16.
     Fp8,
-    /// Runs the hyper-connections of an Aether or Basalt file in the copies rounded to 8 bits that it holds, instead of
-    /// its own.
+    /// Multiplies the hyper-connections of an Aether or Basalt file in the copies rounded to 8 bits that it holds, with
+    /// tokens rounded to 8 bits too. Without it Aether's run in BF16, and Basalt's in those copies with tokens in f32,
+    /// as in Basalt.
     Connections,
 }
 

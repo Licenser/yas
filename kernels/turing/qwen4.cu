@@ -29,6 +29,8 @@ HYPER_WRITE_READ_COLUMNS(Turing, q4_k, Q4KLevels, q4_k, Q4KLevels, 4, 2048, 256,
 HYPER_WRITE_READ_COLUMNS(Turing, q6_k, Q6KLevels, q4_k, Q4KLevels, 4, 2048, 256, false, 8, )
 HYPER_WRITE_READ_COLUMNS(Turing, q6_k, Q6KLevels, q6_k, Q6KLevels, 4, 2048, 256, false, 8, )
 
-// Reads of a few tokens of both models' streams through bf16 matrices.
-HYPER_READ_FLOATS_FEW(Turing, 4, 2048, 256)
-HYPER_READ_FLOATS_FEW(Turing, 4, 2560, 320)
+// Reads of a few tokens of both models' streams through bf16 and HC8 matrices.
+HYPER_READ_FLOATS_FEW(Turing, bf16, Bf16Rows, 4, 2048, 256)
+HYPER_READ_FLOATS_FEW(Turing, bf16, Bf16Rows, 4, 2560, 320)
+HYPER_READ_FLOATS_FEW(Turing, hc8, Hc8Rows, 4, 2048, 256)
+HYPER_READ_FLOATS_FEW(Turing, hc8, Hc8Rows, 4, 2560, 320)
