@@ -9,12 +9,13 @@ use crate::grammar::Grammar;
 use crate::logits::{Logits, Needs};
 use crate::payoff::{Chooser, Phase};
 use crate::tokens::{Position, TokenCount, TokenId};
-use crate::{glm, nemochonk, qwen4};
+use crate::{glm, hy, nemochonk, qwen4};
 
 /// A network beside a model that drafts for it.
 pub enum Network<'a> {
     DeepSeek(Box<Drafter<'a>>),
     Dflash2(Box<Dflash2<'a>>),
+    Hy(Box<hy::draft::Drafter<'a>>),
 }
 
 /// A conversation's decoding with the drafts of what drafts for its model.
@@ -24,6 +25,7 @@ pub enum Drafting<'d, 'a> {
     Dflash2(drafting::Drafting<&'d Dflash2<'a>>),
     NemoChonk(drafting::Drafting<nemochonk::draft::NextToken>),
     Glm(drafting::Drafting<glm::draft::NextToken>),
+    Hy(drafting::Drafting<&'d hy::draft::Drafter<'a>>),
 }
 
 /// A drafting in host memory.
@@ -33,6 +35,7 @@ pub enum SavedDrafting<'d, 'a> {
     Dflash2(drafting::SavedDrafting<&'d Dflash2<'a>>),
     NemoChonk(drafting::SavedDrafting<nemochonk::draft::NextToken>),
     Glm(drafting::SavedDrafting<glm::draft::NextToken>),
+    Hy(drafting::SavedDrafting<&'d hy::draft::Drafter<'a>>),
 }
 
 /// Does the same with the drafting of either model.
@@ -44,6 +47,7 @@ macro_rules! of {
             Self::Dflash2($it) => $does,
             Self::NemoChonk($it) => $does,
             Self::Glm($it) => $does,
+            Self::Hy($it) => $does,
         }
     };
 }
@@ -59,6 +63,7 @@ macro_rules! beside {
                 $does
             }
             (Self::Glm($it), Model::Glm($model), Sequence::Glm($sequence)) => $does,
+            (Self::Hy($it), Model::Hy($model), Sequence::Hy($sequence)) => $does,
             _ => panic!("a drafting of another model"),
         }
     };
@@ -80,7 +85,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
                 Network::DeepSeek(it) => Some(Self::DeepSeek(drafting::Drafting::new(
                     it, chooser, context,
                 ))),
-                Network::Dflash2(_) => None,
+                Network::Dflash2(_) | Network::Hy(_) => None,
             },
             Model::Qwen4(_) if let Some(Network::Dflash2(it)) = drafter => {
                 Some(Self::Dflash2(drafting::Drafting::new(it, chooser, context)))
@@ -97,8 +102,11 @@ impl<'d, 'a> Drafting<'d, 'a> {
                 let own = glm::draft::NextToken;
                 Self::Glm(drafting::Drafting::new(own, chooser, context))
             }),
-            // TODO: draft with Hy4.1's DFly2.1, which comes in a file of its own, and with the next-token layer of files that have one.
-            Model::Hy(_) => None,
+            // TODO: draft with the next-token layer of Hy4.1 Flash's files that have one.
+            Model::Hy(_) => match drafter? {
+                Network::Hy(it) => Some(Self::Hy(drafting::Drafting::new(it, chooser, context))),
+                Network::DeepSeek(_) | Network::Dflash2(_) => None,
+            },
         }
     }
 }
@@ -113,6 +121,7 @@ impl Drafting<'_, '_> {
             Self::Dflash2(drafting) => Self::Dflash2(drafting.fresh()),
             Self::NemoChonk(drafting) => Self::NemoChonk(drafting.fresh()),
             Self::Glm(drafting) => Self::Glm(drafting.fresh()),
+            Self::Hy(drafting) => Self::Hy(drafting.fresh()),
         }
     }
 
@@ -220,6 +229,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
             Self::Dflash2(drafting) => drafting.save().map(SavedDrafting::Dflash2),
             Self::NemoChonk(drafting) => drafting.save().map(SavedDrafting::NemoChonk),
             Self::Glm(drafting) => drafting.save().map(SavedDrafting::Glm),
+            Self::Hy(drafting) => drafting.save().map(SavedDrafting::Hy),
         }
     }
 }
@@ -243,6 +253,7 @@ impl<'d, 'a> SavedDrafting<'d, 'a> {
             Self::Dflash2(saved) => saved.restore().map(Drafting::Dflash2),
             Self::NemoChonk(saved) => saved.restore().map(Drafting::NemoChonk),
             Self::Glm(saved) => saved.restore().map(Drafting::Glm),
+            Self::Hy(saved) => saved.restore().map(Drafting::Hy),
         }
     }
 }

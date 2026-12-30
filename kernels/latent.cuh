@@ -14,18 +14,20 @@ constexpr int LATENT = 512, LATENT_KEY = LATENT + 64;
 // The keys of a pass's tokens from position `start` on. Each token attends over the blocks of 2^`bits` rows of `keys` that
 // its list of `stride` in `lists` names, as many as `counts` gives or it can fill, and then, where a block has several
 // rows, over those of its own block up to its own; without lists over all rows up to its own; without `keys` over none.
+// Where `together` is a row, the tokens share the first list, and that row takes the place of their own blocks' first.
 // Then it attends over the last `reach` rows of `own` up to its own, which holds a ring of `ring` rows and, where
 // `behind`, after it a row for each token of the pass.
 struct LatentKeys {
     const uint16_t* keys;
     const unsigned* lists;
     const int* counts;
-    int stride, bits, start;
+    int stride, bits, start, together;
     const uint16_t* own;
     int ring, behind, reach;
 
     // The rows of its own block that token `t` attends over beside those listed.
-    __device__ __forceinline__ int beside(int t) const { return bits > 0 ? ((start + t) & ((1 << bits) - 1)) + 1 : 0; }
+    __device__ __forceinline__ int first_beside(int t) const { return together >= 0 ? together : (start + t) >> bits << bits; }
+    __device__ __forceinline__ int beside(int t) const { return bits > 0 ? start + t - first_beside(t) + 1 : 0; }
     __device__ __forceinline__ int listed(int t) const {
         const int seen = start + t + 1;
         if (keys == nullptr || lists == nullptr) {
@@ -42,9 +44,10 @@ struct LatentKeys {
             size_t row = i;
             if (lists != nullptr) {
                 const int own_block = i - (listed - beside(t));
-                row = own_block < 0 ? (static_cast<size_t>(lists[static_cast<size_t>(t) * stride + (i >> bits)]) << bits) +
+                const size_t list = together >= 0 ? 0 : static_cast<size_t>(t) * stride;
+                row = own_block < 0 ? (static_cast<size_t>(lists[list + (i >> bits)]) << bits) +
                                           (i & ((1 << bits) - 1))
-                                    : ((start + t) >> bits << bits) + own_block;
+                                    : first_beside(t) + own_block;
             }
             return keys + row * LATENT_KEY;
         }
@@ -177,9 +180,9 @@ extern "C" __global__ void gate_heads(const float* rows, int head_stride, int to
     extern "C" __global__ void __launch_bounds__(HEADS * 8, 1)                                                   \
         name(Written out, const float* latents, int head_stride, int token_stride, const float* turned,          \
              const uint16_t* keys, const unsigned* lists, const int* counts, int stride, int bits, int start,    \
-             const uint16_t* own, int ring, int behind, int reach, int heads, const float* sinks, float scale,   \
+             int together, const uint16_t* own, int ring, int behind, int reach, int heads, const float* sinks, float scale,   \
              float* parts, int part, int most_parts) {                                                           \
-        const LatentKeys all{keys, lists, counts, stride, bits, start, own, ring, behind, reach};                \
+        const LatentKeys all{keys, lists, counts, stride, bits, start, together, own, ring, behind, reach};                \
         attend_latent_block<Arch, HEADS>(out, latents, head_stride, token_stride, turned, all, heads, sinks,     \
                                          scale, parts, part, most_parts);                                        \
     }
@@ -192,9 +195,9 @@ extern "C" __global__ void gate_heads(const float* rows, int head_stride, int to
     ATTEND_LATENT_OF(Arch, attend_latent_few, 16)                                                                \
     extern "C" __global__ void __launch_bounds__(256)                                                            \
         merge_latent(Written out, const float* parts, int part, int most_parts, const uint16_t* keys,            \
-                     const unsigned* lists, const int* counts, int stride, int bits, int start, int reach,       \
-                     int heads, const float* sinks, uint8_t* rows) {                                             \
-        const LatentKeys all{keys, lists, counts, stride, bits, start, nullptr, 0, 0, reach};                    \
+                     const unsigned* lists, const int* counts, int stride, int bits, int start, int together,    \
+                     int reach, int heads, const float* sinks, uint8_t* rows) {                                  \
+        const LatentKeys all{keys, lists, counts, stride, bits, start, together, nullptr, 0, 0, reach};          \
         attend_merge_block<Arch>(                                                                                \
             HeadGroups{{out.at}, heads, out.half}, parts,                                                        \
             [&](int token) { return all.listed(token) + all.reached(token); }, part, most_parts,                 \

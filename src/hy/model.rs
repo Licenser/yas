@@ -15,7 +15,7 @@ use crate::experts::placement::{Cut, plan_weights};
 use crate::experts::places::{Held, Lending, Places};
 use crate::experts::{Expert, Moe};
 use crate::gated_streams::GatedConnection;
-use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Tokens};
 use crate::logits::{Logits, Needs};
 use crate::lookup;
 use crate::lookup::remembered::Lookups;
@@ -29,6 +29,7 @@ use crate::pass::family::{Family, Runs};
 use crate::pass::length::{Lengths, passes};
 use crate::pass::reach::{Keeps, Reach, Rows, reaches};
 use crate::probes;
+use crate::sequence::STEP;
 use crate::settings::{ConfigError, Settings};
 use crate::stats::ExpertCount;
 use crate::tensors::{TensorError, Tensors};
@@ -72,6 +73,32 @@ pub struct Model<'a> {
     head: Weights<'a>,
     places: Arc<Places<'a>>,
     on_gpu: Option<OnGpu<'a>>,
+}
+
+/// By layer that a drafter reads and by row, the keys that the token attended over.
+pub type AttendedOver = Vec<Vec<Vec<Range<usize>>>>;
+
+/// What a pass leaves for a drafter.
+#[derive(Debug)]
+pub enum Handout {
+    Host {
+        /// The rows that the head read, one after another.
+        rows: Vec<f32>,
+        picks: AttendedOver,
+    },
+    Gpu {
+        rows: Buffer<f32>,
+        /// By layer that the drafter reads, the groups that each row's token picked beside its own, where it did not attend
+        /// over all.
+        lists: Vec<Option<Buffer<u32>>>,
+    },
+}
+
+/// What a pass left at one of its rows.
+#[derive(Clone, Debug)]
+pub struct Handed {
+    pub out: Arc<Handout>,
+    pub row: usize,
 }
 
 /// A layer: what its n-grams look up joins the streams, then attention and a network or experts run.
@@ -219,7 +246,8 @@ impl<'a> Layer<'a> {
             .chain(self.feed.weights_mut())
     }
 
-    /// Runs the tokens of `streams`, which stand from `start` on, as far as `reach` says.
+    /// Runs the tokens of `streams`, which stand from `start` on, as far as `reach` says; gives the keys that each attended
+    /// over where the layer picks them.
     fn forward(
         &self,
         streams: &mut [f32],
@@ -228,23 +256,24 @@ impl<'a> Layer<'a> {
         reach: Reach,
         eps: f32,
         held: &mut Held<'_, 'a>,
-    ) -> Result<(), GpuError> {
+    ) -> Result<Vec<Vec<Range<usize>>>, GpuError> {
         if let Some(engram) = &self.engram {
             engram.apply(hashes, streams);
         }
+        let mut picks = Vec::new();
         (self.around_attention).apply(streams, eps, |x, out| {
-            self.attention.forward(x, start, rows, out);
+            picks = self.attention.forward(x, start, rows, out);
             Ok(())
         })?;
-        if reach.experts == 0 {
-            return Ok(());
+        if reach.experts > 0 {
+            (self.around_feed).apply(streams, eps, |x, out| self.feed.forward(x, out, held))?;
         }
-        (self.around_feed).apply(streams, eps, |x, out| self.feed.forward(x, out, held))
+        Ok(picks)
     }
 }
 
 /// Norms each row of `rows`, as wide as `weight`, by it.
-fn norm(rows: &mut [f32], weight: &[f32], eps: f32) {
+pub(super) fn norm(rows: &mut [f32], weight: &[f32], eps: f32) {
     let mut normed = vec![0.0; weight.len()];
     for row in rows.chunks_exact_mut(weight.len()) {
         rms_norm(row, weight, eps, &mut normed);
@@ -504,7 +533,7 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         needs: Needs,
     ) -> Result<Logits, GpuError> {
-        let mut logits = self.forward_rows(tokens, sequence, Rows::Last, needs)?;
+        let (mut logits, _) = self.forward_rows(tokens, sequence, Rows::Last, needs, &[])?;
         Ok(logits.pop().expect("those after the last token"))
     }
 
@@ -523,21 +552,50 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         needs: Needs,
     ) -> Result<Vec<Logits>, GpuError> {
-        self.forward_rows(tokens, sequence, Rows::Each, needs)
+        Ok(self
+            .forward_rows(tokens, sequence, Rows::Each, needs, &[])?
+            .0)
     }
 
+    /// [`Model::forward_for`] with the logits after `rows` of `tokens`, a few where each is read, and what the pass leaves
+    /// at them for a drafter that reads the layers `targets`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Model::forward`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`], and when `targets` is empty.
+    pub(super) fn forward_handing(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        rows: Rows,
+        needs: Needs,
+        targets: &[usize],
+    ) -> Result<(Vec<Logits>, Arc<Handout>), GpuError> {
+        assert!(rows == Rows::Last || tokens.len() <= STEP, "one pass");
+        let (logits, out) = self.forward_rows(tokens, sequence, rows, needs, targets)?;
+        Ok((logits, Arc::new(out.expect("layers that a drafter reads"))))
+    }
+
+    /// The logits after `rows` of `tokens`, and what the last pass leaves at them where a drafter reads the layers
+    /// `targets`.
     fn forward_rows(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
         rows: Rows,
         needs: Needs,
-    ) -> Result<Vec<Logits>, GpuError> {
+        targets: &[usize],
+    ) -> Result<(Vec<Logits>, Option<Handout>), GpuError> {
         assert!(!tokens.is_empty(), "a token to run");
         probes::forward_start(tokens.len(), sequence.next());
         if let Some(on_gpu) = &self.on_gpu {
-            let passes = |sequence| self.forward_on_gpu(on_gpu, tokens, sequence, rows, needs);
-            let logits = if self.engrams().any(Engram::on_disk) {
+            let passes =
+                |sequence| self.forward_on_gpu(on_gpu, tokens, sequence, rows, needs, targets);
+            let given = if self.engrams().any(Engram::on_disk) {
                 let hashes = (self.ngrams).hash(tokens, &mut sequence.parts().lookback.clone());
                 let lookups: Vec<_> = self.engrams().map(|e| e.lookup(&hashes)).collect();
                 lookup::reading_ahead(&lookups, || passes(sequence))
@@ -545,31 +603,41 @@ impl<'a> Model<'a> {
                 passes(sequence)
             }?;
             probes::forward_done(tokens.len());
-            return Ok(logits);
+            return Ok(given);
         }
         let width = self.config.hyper.copies * self.config.dim;
-        let mut logits = Vec::new();
+        let (mut logits, mut out) = (Vec::new(), None);
         let mut ahead = tokens.len();
         for pass in tokens.chunks(PASS) {
             ahead -= pass.len();
-            let streams = self.run(pass, sequence, rows, ahead)?;
+            let (streams, mut picks) = self.run(pass, sequence, rows, ahead, targets)?;
             if rows == Rows::Each || ahead == 0 {
-                logits.extend(self.logits(&streams[rows.first(pass.len()) * width..]));
+                let first = rows.first(pass.len());
+                let read = self.head_rows(&streams[first * width..]);
+                logits.extend(self.head_logits(&read).into_iter().map(Logits::All));
+                if !targets.is_empty() {
+                    for picks in &mut picks {
+                        picks.drain(..first);
+                    }
+                    out = Some(Handout::Host { rows: read, picks });
+                }
             }
         }
         probes::forward_done(tokens.len());
-        Ok(logits)
+        Ok((logits, out))
     }
 
     /// Runs the pass `tokens`, `ahead` more of the prompt after them, through the layers, to read the logits of its
-    /// `rows`; gives what the last layer leaves of each token's streams.
+    /// `rows`; gives what the last layer leaves of each token's streams, and the keys that each token attended over in the
+    /// layers `targets`.
     fn run(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
         rows: Rows,
         ahead: usize,
-    ) -> Result<Vec<f32>, GpuError> {
+        targets: &[usize],
+    ) -> Result<(Vec<f32>, AttendedOver), GpuError> {
         sequence.begin(None, tokens, rows == Rows::Each)?;
         let start = sequence.next();
         let hashes = (self.ngrams).hash(tokens, &mut sequence.parts_mut().lookback);
@@ -580,18 +648,23 @@ impl<'a> Model<'a> {
             .collect();
         let mut held = self.places.pass(None, self.rows(), tokens.len(), None)?;
         let reaches = reaches(&self.config.keeps(), rows, tokens.len(), ahead);
+        let mut picks = Vec::new();
         for ((l, layer), reach) in self.layers.iter().enumerate().zip(reaches) {
             let rows = &mut sequence.parts_mut().layers[l];
             let eps = self.config.norm_eps;
-            layer.forward(&mut streams, (&hashes, start), rows, reach, eps, &mut held)?;
+            let taken =
+                layer.forward(&mut streams, (&hashes, start), rows, reach, eps, &mut held)?;
+            if targets.contains(&l) {
+                picks.push(taken);
+            }
         }
         held.end()?;
         sequence.read_to(Position::after(start.0 as usize + tokens.len()));
-        Ok(streams)
+        Ok((streams, picks))
     }
 
-    /// The logits after each token of `streams`.
-    fn logits(&self, streams: &[f32]) -> Vec<Logits> {
+    /// The row that the head reads of each token's `streams`, normed.
+    fn head_rows(&self, streams: &[f32]) -> Vec<f32> {
         let (dim, gates) = (self.config.dim, self.last.gates(streams));
         let mut x = vec![0.0; gates.len() * dim];
         let tokens = streams.chunks_exact(streams.len() / gates.len());
@@ -599,10 +672,27 @@ impl<'a> Model<'a> {
             gates.read(streams, x);
         }
         norm(&mut x, &self.norm, self.config.norm_eps);
-        let mut logits = vec![0.0; gates.len() * self.vocab()];
-        self.head.apply(&x, &mut logits);
-        let rows = logits.chunks_exact(self.vocab());
-        rows.map(|row| Logits::All(row.to_vec())).collect()
+        x
+    }
+
+    /// The logits that the head gives for each of the normed `rows`.
+    pub(super) fn head_logits(&self, rows: &[f32]) -> Vec<Vec<f32>> {
+        let mut logits = vec![0.0; rows.len() / self.config.dim * self.vocab()];
+        self.head.apply(rows, &mut logits);
+        logits
+            .chunks_exact(self.vocab())
+            .map(<[f32]>::to_vec)
+            .collect()
+    }
+
+    /// [`Model::head_logits`] on `gpu`, which runs its layers, one row's after another.
+    pub(super) fn head_on_gpu(&self, gpu: &Gpu, rows: Tokens) -> Result<Buffer<f32>, GpuError> {
+        self.head.apply_on_gpu(gpu, rows)
+    }
+
+    /// The rows that `tokens` enter as.
+    pub(super) fn embedded(&self, tokens: &[TokenId]) -> Vec<f32> {
+        lookup::embeddings(&self.embedding.matrix(), tokens.into())
     }
 }
 

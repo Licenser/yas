@@ -7,7 +7,7 @@ use crate::attention::latent::{
 };
 use crate::attention::per_head::HeadProducts;
 use crate::attention::{AttentionKernels, HeadsIn, HeadsOut, Pairs, Picks, Prepare};
-use crate::gpu::{Buffer, Forms, Gpu, GpuError, Slice, Tokens};
+use crate::gpu::{Buffer, Forms, Gpu, GpuError, Slice, Tokens, View};
 use crate::hy::config::{AttentionSizes, IndexerSizes};
 use crate::hy::memory::{Index, LayerRows};
 use crate::index::{Best, Exact, IndexHeads, IndexKernels, Seen};
@@ -121,7 +121,8 @@ impl Attention<'_> {
         }
     }
 
-    /// [`Attention::forward`] on the GPU of `kernels`, which has `constants`.
+    /// [`Attention::forward`] on the GPU of `kernels`, which has `constants`: also the groups that each token picks beside its
+    /// own, where there are more than it attends over.
     ///
     /// # Errors
     ///
@@ -137,37 +138,19 @@ impl Attention<'_> {
         x: Tokens,
         start: Position,
         rows: &mut LayerRows,
-    ) -> Result<Buffer<f32>, GpuError> {
-        let (w, s, gpu) = (&self.weights, self.sizes, kernels.rows.gpu);
-        let (first, tokens) = (start.0 as usize, x.len() / w.q_a.cols());
+    ) -> Result<(Buffer<f32>, Option<Buffer<u32>>), GpuError> {
+        let (s, gpu) = (self.sizes, kernels.rows.gpu);
+        let Begun {
+            queries: layer,
+            key,
+            own,
+            asked,
+        } = self.begin(kernels, constants, x, start)?;
+        let (first, tokens) = (start.0 as usize, layer.tokens);
         let end = first + tokens;
-        let mut products = products::of_all(gpu, &self.reading(end), x)?.into_iter();
-        let mut product = || products.next().expect("a product for each matrix");
-        let (low_rank, key, gates) = (product(), product(), product());
-        let int8 = w.q_b.takes_int8(gpu, tokens);
-        let norm = self.norm_by(&constants.low_rank);
-        let low_rank = kernels.rows.normed_rows(&low_rank, &norm, int8)?;
-        let asks = self.asking(end).map(|indexer| &indexer.q);
-        let from_low_rank: Vec<&Weights> = [&w.q_b].into_iter().chain(asks).collect();
-        let mut heads = products::of_all(gpu, &from_low_rank, low_rank.tokens())?;
-        let asked = asks.map(|_| heads.pop().expect("the indexer's heads"));
-        let heads = heads.pop().expect("the queries");
-        drop(low_rank);
-        let layer = Queries {
-            kernels,
-            constants,
-            heads,
-            gates,
-            start,
-            tokens,
-        };
         match rows {
             LayerRows::Picked { keys: held, index } => {
-                let own = product();
-                let asked = asked.map(|heads| Asked {
-                    heads,
-                    weights: product(),
-                });
+                let own = own.expect("an indexer where it picks");
                 let list = self.list(kernels, constants, own, asked, start, index)?;
                 let all = 0..tokens;
                 self.put_keys(&layer, &key, all, held.on_gpu_mut(), first)?;
@@ -180,8 +163,10 @@ impl Attention<'_> {
                     rows: Some(&held.on_gpu().slice(..end * s.key())),
                     picked: picked.as_ref(),
                     own: None,
+                    together: None,
                 };
-                self.heads_on_gpu(layer, &keys)
+                let out = self.heads_on_gpu(layer, &keys)?;
+                Ok((out, list))
             }
             LayerRows::Window(window) => {
                 let (ring, reach) = (window.slots(), self.window.0 as usize);
@@ -195,6 +180,7 @@ impl Attention<'_> {
                     rows: None,
                     picked: None,
                     own: Some(own),
+                    together: None,
                 };
                 if reach + tokens <= ring + 1 {
                     // As many as lie one after another before the ring goes round.
@@ -206,7 +192,8 @@ impl Attention<'_> {
                         self.put_keys(&layer, &key, run, window.on_gpu_mut(), slot)?;
                     }
                     let rows = window.on_gpu().slice(..);
-                    return self.heads_on_gpu(layer, &over(own(&rows, false)));
+                    let out = self.heads_on_gpu(layer, &over(own(&rows, false)))?;
+                    return Ok((out, None));
                 }
                 // SAFETY: the copy writes the ring, and the pass its keys after it, before the attention reads them.
                 let mut keys = unsafe { gpu.unwritten::<f16>((ring + tokens) * s.key()) }?;
@@ -215,9 +202,90 @@ impl Attention<'_> {
                 self.put_keys(&layer, &key, 0..tokens, &mut keys, ring)?;
                 let out = self.heads_on_gpu(layer, &over(own(&keys.slice(..), true)))?;
                 keep_latest(gpu, &keys, window.on_gpu_mut(), ring, first)?;
-                Ok(out)
+                Ok((out, None))
             }
         }
+    }
+
+    /// [`Attention::forward_over`] on the GPU of `kernels`, which has `constants`: the groups in `list`, or all rows without
+    /// one, are those that the layer of `rows` picked for the token before `start`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`Attention::forward_over`].
+    pub fn over_on_gpu(
+        &self,
+        kernels: &Kernels,
+        constants: &Constants,
+        x: Tokens,
+        start: Position,
+        rows: &mut LayerRows,
+        list: Option<View<u32>>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let LayerRows::Picked { keys: held, .. } = rows else {
+            panic!("the rows of a layer that picks");
+        };
+        let Begun { queries, key, .. } = self.begin(kernels, constants, x, start)?;
+        let (first, tokens, ratio) = (start.0 as usize, queries.tokens, self.indexer.ratio);
+        self.put_keys(&queries, &key, 0..tokens, held.on_gpu_mut(), first)?;
+        let together = (list.is_some()).then(|| Position::after((first - 1) / ratio * ratio));
+        let picked = list.map(|list| Picks::Blocks {
+            list,
+            counts: None,
+            ratio,
+        });
+        let keys = LatentKeys {
+            rows: Some(&held.on_gpu().slice(..(first + tokens) * self.sizes.key())),
+            picked: picked.as_ref(),
+            own: None,
+            together,
+        };
+        self.heads_on_gpu(queries, &keys)
+    }
+
+    /// What the tokens of `x`, which stand from `start` on, attend with.
+    fn begin<'k>(
+        &self,
+        kernels: &'k Kernels<'k>,
+        constants: &'k Constants,
+        x: Tokens,
+        start: Position,
+    ) -> Result<Begun<'k>, GpuError> {
+        let (w, gpu) = (&self.weights, kernels.rows.gpu);
+        let tokens = x.len() / w.q_a.cols();
+        let end = start.0 as usize + tokens;
+        let mut products = products::of_all(gpu, &self.reading(end), x)?.into_iter();
+        let mut product = || products.next().expect("a product for each matrix");
+        let (low_rank, key, gates) = (product(), product(), product());
+        let int8 = w.q_b.takes_int8(gpu, tokens);
+        let norm = self.norm_by(&constants.low_rank);
+        let low_rank = kernels.rows.normed_rows(&low_rank, &norm, int8)?;
+        let asks = self.asking(end).map(|indexer| &indexer.q);
+        let from_low_rank: Vec<&Weights> = [&w.q_b].into_iter().chain(asks).collect();
+        let mut heads = products::of_all(gpu, &from_low_rank, low_rank.tokens())?;
+        let asked = asks.map(|_| heads.pop().expect("the indexer's heads"));
+        let heads = heads.pop().expect("the queries");
+        let own = w.indexer.as_ref().map(|_| product());
+        Ok(Begun {
+            queries: Queries {
+                kernels,
+                constants,
+                heads,
+                gates,
+                start,
+                tokens,
+            },
+            key,
+            own,
+            asked: asked.map(|heads| Asked {
+                heads,
+                weights: product(),
+            }),
+        })
     }
 
     /// Heads turned by the positions of their tokens, which stand from `start` on.
@@ -427,6 +495,15 @@ impl Attention<'_> {
         gpu.copy_into(&picks.slice(..), &mut to)?;
         Ok(Some(lists))
     }
+}
+
+/// What a pass's tokens attend with, before what they attend over is known: their queries, the products that their keys are
+/// made of, and those of their index keys with what they ask the indexer with.
+struct Begun<'k> {
+    queries: Queries<'k>,
+    key: Buffer<f32>,
+    own: Option<Buffer<f32>>,
+    asked: Option<Asked>,
 }
 
 /// The queries of a pass's `tokens` tokens from `start` on, before they are turned, and the gates of what their heads give.

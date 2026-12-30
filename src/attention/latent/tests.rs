@@ -32,6 +32,8 @@ struct Case {
     own: Option<[usize; 2]>,
     behind: bool,
     sinks: bool,
+    /// The row from which on each token sees all up to its own, beside what the list they share names before it.
+    together: Option<usize>,
 }
 
 /// A token over the first run's key of itself.
@@ -44,12 +46,16 @@ const ONE: Case = Case {
     own: None,
     behind: true,
     sinks: false,
+    together: None,
 };
 
 impl Case {
     /// The blocks that token `t` picks: of single rows among those up to its own, of several rows before its own block.
     fn blocks(&self, t: usize) -> Vec<usize> {
-        let seen = (self.start + t + usize::from(self.ratio == 1)) / self.ratio;
+        let seen = match self.together {
+            Some(first) => first / self.ratio,
+            None => (self.start + t + usize::from(self.ratio == 1)) / self.ratio,
+        };
         let count = self.picks.map_or(seen, |picks| picks.min(seen));
         (0..count).map(|i| i * seen / count).collect()
     }
@@ -62,10 +68,10 @@ impl Case {
         }
         let blocks = self.blocks(t).into_iter();
         let rows = blocks.flat_map(|block| block * self.ratio..(block + 1) * self.ratio);
-        let own = if self.ratio > 1 {
-            last / self.ratio * self.ratio
-        } else {
-            last + 1
+        let own = match self.together {
+            Some(first) => first,
+            None if self.ratio > 1 => last / self.ratio * self.ratio,
+            None => last + 1,
         };
         rows.chain(own..=last).collect()
     }
@@ -162,7 +168,7 @@ fn floats(gpu: &Gpu, written: &Written) -> Vec<f32> {
 }
 
 /// Tokens over all keys, over picked rows and blocks, over a window, and with the keys of a later run beside the first's.
-fn cases() -> [Case; 11] {
+fn cases() -> [Case; 13] {
     let case = |tokens, start, picks, own| Case {
         tokens,
         start,
@@ -181,6 +187,10 @@ fn cases() -> [Case; 11] {
         behind,
         ..case(tokens, start, None, Some(own))
     };
+    let drafts = |tokens, start, picks, first| Case {
+        together: Some(first),
+        ..blocks(tokens, start, picks)
+    };
     [
         ONE,
         case(3, 100, None, None),
@@ -193,6 +203,8 @@ fn cases() -> [Case; 11] {
         window(3, 100, [80, 70], false),
         window(40, 7, [15, 16], true),
         window(2, 0, [80, 70], false),
+        drafts(7, 158, 17, 156),
+        drafts(7, 160, 17, 156),
     ]
 }
 
@@ -212,7 +224,8 @@ fn heads_attend_over_shared_latents_as_on_the_host() {
         let sinks = case.sinks(seed);
         let want = case.wanted([&latents, &turned], first, later, &sinks);
         let lists = case.picks.map(|slots| {
-            let lists = (0..tokens).flat_map(|t| {
+            let listed = case.together.map_or(tokens, |_| 1);
+            let lists = (0..listed).flat_map(|t| {
                 let mut list = case.blocks(t);
                 list.resize(slots, 0);
                 list
@@ -241,6 +254,7 @@ fn heads_attend_over_shared_latents_as_on_the_host() {
             let keys = LatentKeys {
                 rows: case.first.then_some(&rows),
                 picked: picked.as_ref(),
+                together: case.together.map(Position::after),
                 own: own.map(|(&(_, ring, reach), rows)| OwnKeys {
                     rows,
                     ring,

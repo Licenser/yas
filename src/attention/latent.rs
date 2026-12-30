@@ -50,6 +50,9 @@ pub struct LatentKeys<'k> {
     /// The latest keys of a layer that keeps no others, or of a later run of it, which its tokens attend over beside those
     /// of the first.
     pub own: Option<OwnKeys<'k>>,
+    /// The first row that each token attends over beside those listed, up to its own, where the tokens share one list: a
+    /// block of drafts does, which goes on from the token that the list was made for.
+    pub together: Option<Position>,
 }
 
 /// The latest keys of a layer's run: a ring of `ring` keys, a key in the slot of its position modulo `ring`, of which each
@@ -70,6 +73,8 @@ struct Lists<'k> {
     /// The slots of a token's list, and the power of two that a block has rows.
     slots: usize,
     bits: usize,
+    /// The first row beside those listed where all tokens share the first list, else -1.
+    together: i32,
 }
 
 /// The kernels of multi-head latent attention on `gpu`.
@@ -244,6 +249,7 @@ impl<'g> LatentKernels<'g> {
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let queue = out.queue();
         let (to, written) = out.argument(&queue);
+        let together = lists.together;
         let mut launch = self.gpu.launcher(&form.kernel);
         launch.arg(&to).arg(queries.latents);
         launch.arg(&head_stride).arg(&token_stride);
@@ -251,7 +257,7 @@ impl<'g> LatentKernels<'g> {
         or_null(&mut launch, keys.rows);
         or_null(&mut launch, lists.rows);
         or_null(&mut launch, lists.counts);
-        launch.arg(&slots).arg(&bits).arg(&start);
+        launch.arg(&slots).arg(&bits).arg(&start).arg(&together);
         or_null(&mut launch, own.map(|own| own.rows));
         launch.arg(&ring).arg(&behind).arg(&reach).arg(&count);
         or_null(&mut launch, queries.sinks);
@@ -275,7 +281,7 @@ impl<'g> LatentKernels<'g> {
             or_null(&mut launch, keys.rows);
             or_null(&mut launch, lists.rows);
             or_null(&mut launch, lists.counts);
-            launch.arg(&slots).arg(&bits).arg(&start);
+            launch.arg(&slots).arg(&bits).arg(&start).arg(&together);
             launch.arg(&reach).arg(&count);
             or_null(&mut launch, queries.sinks);
             or_null(&mut launch, rows.as_mut());
@@ -304,7 +310,11 @@ impl<'k> LatentKeys<'k> {
         let end = start.0 as usize + tokens;
         let own = self.own.map_or(0, |own| own.reach().min(end));
         let lists = self.lists(tokens);
-        let beside = if lists.bits > 0 { 1 << lists.bits } else { 0 };
+        let beside = match self.together {
+            Some(first) => end - first.0 as usize,
+            None if lists.bits > 0 => 1 << lists.bits,
+            None => 0,
+        };
         let listed = match (self.rows, lists.rows) {
             (None, _) => 0,
             (Some(_), None) => end,
@@ -321,6 +331,7 @@ impl<'k> LatentKeys<'k> {
                 counts: None,
                 slots: 0,
                 bits: 0,
+                together: -1,
             },
             Some(Picks::Blocks {
                 list,
@@ -328,14 +339,16 @@ impl<'k> LatentKeys<'k> {
                 ratio,
             }) => {
                 assert!(ratio.is_power_of_two(), "blocks of a power of two of rows");
-                assert!(list.len().is_multiple_of(tokens), "as many slots a token");
+                let listed = self.together.map_or(tokens, |_| 1);
+                assert!(list.len().is_multiple_of(listed), "as many slots a token");
                 let counted = counts.is_none_or(|counts| counts.len() >= tokens);
                 assert!(counted, "a count a token");
                 Lists {
                     rows: Some(list),
                     counts: *counts,
-                    slots: list.len() / tokens,
+                    slots: list.len() / listed,
                     bits: ratio.trailing_zeros() as usize,
+                    together: self.together.map_or(-1, |first| int(first.0 as usize)),
                 }
             }
             Some(Picks::Mask(_)) => panic!("lists of blocks"),

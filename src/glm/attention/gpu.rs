@@ -209,6 +209,7 @@ impl Attention<'_> {
         let keys = LatentKeys {
             rows: Some(&keys),
             picked: picked.as_ref(),
+            together: None,
             own: own_keys,
         };
         let out = self.heads_on_gpu(kernels, heads, &keys, start, tokens)?;

@@ -721,10 +721,24 @@ impl<'a> Expert<'a> {
     /// activation takes.
     #[must_use]
     pub fn new(matrices: Matrices<Weights<'a>>, activation: Activation) -> Self {
-        let (width, hidden) = (matrices.down.rows(), matrices.down.cols());
+        let expert = Self::between(matrices, activation);
+        assert_eq!(expert.width(), expert.matrices.down.rows(), "width");
+        expert
+    }
+
+    /// A network that may give rows of another width than those it takes.
+    ///
+    /// # Panics
+    ///
+    /// When the matrices do not chain from a width over a hidden width to another, or are not those the activation
+    /// takes.
+    #[must_use]
+    pub fn between(matrices: Matrices<Weights<'a>>, activation: Activation) -> Self {
+        let hidden = matrices.down.cols();
         let inner = matrices.inner();
         assert_eq!(inner.len(), activation.inner(), "the activation's matrices");
         assert!(inner.iter().all(|m| m.rows() == hidden), "hidden width");
+        let width = inner[0].cols();
         assert!(inner.iter().all(|m| m.cols() == width), "width");
         Self {
             matrices,
@@ -732,9 +746,9 @@ impl<'a> Expert<'a> {
         }
     }
 
-    /// The width of the rows it runs.
+    /// The width of the rows it takes.
     fn width(&self) -> usize {
-        self.matrices.down.rows()
+        self.matrices.inner()[0].cols()
     }
 
     /// The matrix that gives its outputs.
@@ -754,8 +768,9 @@ impl<'a> Expert<'a> {
     /// When `x` and `out` are not a token per weight.
     pub fn apply(&self, x: &[f32], weights: &[f32], out: &mut [f32]) {
         let (dim, hidden) = (self.width(), self.hidden());
+        let gives = self.matrices.down.rows();
         assert!(
-            x.len() == weights.len() * dim && out.len() == x.len(),
+            x.len() == weights.len() * dim && out.len() == weights.len() * gives,
             "a token per weight"
         );
         let products = |matrix: &Weights| {

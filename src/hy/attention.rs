@@ -13,6 +13,7 @@ use crate::gpu::{Gpu, GpuError};
 use crate::index;
 use crate::ops::{pool, rms_norm, sigmoid};
 use crate::sequence::Part;
+use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount};
 use crate::weights::Weights;
 use half::f16;
@@ -75,6 +76,58 @@ pub struct Attention<'a> {
     rope: Rope,
 }
 
+/// The keys that a layer keeps, and the rows of them that one of its tokens attended over.
+pub struct Picked<'r> {
+    pub rows: &'r mut LayerRows,
+    pub picks: &'r [Range<usize>],
+}
+
+/// What a pass's tokens attend with, before what they attend over is known.
+struct Asking {
+    /// What the queries are made of, normed.
+    low_rank: Vec<f32>,
+    rotations: Vec<Rotation>,
+    keys: Vec<f16>,
+    queries: Vec<f32>,
+}
+
+impl<'a> AttentionWeights<'a> {
+    /// The weights in `tensors` whose names begin with `prefix`, of `heads` heads over tokens of `dim` values, without an
+    /// indexer.
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError`] naming a tensor that is missing or not of the shape the sizes give it.
+    pub(super) fn read(
+        tensors: &Tensors<'a>,
+        prefix: &str,
+        (dim, s): (usize, AttentionSizes),
+        heads: usize,
+    ) -> Result<Self, TensorError> {
+        let name = |part: &str| format!("{prefix}.{part}.weight");
+        let matrix = |part: &str, cols, rows| tensors.weights(&name(part), cols, rows);
+        let floats = |part: &str, width| tensors.floats(&name(part), &[width]);
+        let per_head = |part: &str, cols, rows| {
+            let each = tensors.stacked_weights(&name(part), cols, rows, heads)?;
+            Ok::<_, TensorError>(HeadMatrices::new(each))
+        };
+        let given = heads * s.output;
+        Ok(Self {
+            q_a: matrix("attn_q_a", dim, s.query_rank)?,
+            q_norm: floats("attn_q_a_norm", s.query_rank)?,
+            q_b: matrix("attn_q_b", s.query_rank, heads * s.query)?,
+            key: matrix("attn_kv_a_mqa", dim, s.key())?,
+            latent_norm: floats("attn_kv_a_norm", s.latent)?,
+            to_latent: per_head("attn_k_b", s.plain(), s.latent)?,
+            from_latent: per_head("attn_v_b", s.latent, s.output)?,
+            sinks: floats("attn_sinks", heads)?,
+            gate: matrix("attn_gate", dim, given)?,
+            out: matrix("attn_output", given, dim)?,
+            indexer: None,
+        })
+    }
+}
+
 impl<'a> Attention<'a> {
     /// The attention of `weights` at layer `layer` of a model of `config`.
     ///
@@ -91,9 +144,9 @@ impl<'a> Attention<'a> {
             "a query a head"
         );
         assert_eq!(weights.sinks.len(), layer.heads, "a sink a head");
-        assert_eq!(
-            weights.indexer.is_some(),
-            layer.over == Over::Picks,
+        let picks = layer.over == Over::Picks;
+        assert!(
+            weights.indexer.is_none() || picks,
             "an indexer where it picks"
         );
         Self {
@@ -137,13 +190,8 @@ impl<'a> Attention<'a> {
         self.weights.from_latent.ready_on(gpu)
     }
 
-    /// Writes what each token of `x`, which stand from `start` on, attends to into `out`; `rows` take in the tokens'
-    /// own.
-    ///
-    /// # Panics
-    ///
-    /// When `x` is not whole tokens, `out` is not as long, or the rows have no room for the tokens.
-    pub fn forward(&self, x: &[f32], start: Position, rows: &mut LayerRows, out: &mut [f32]) {
+    /// What the tokens of `x`, which stand from `start` on, attend with.
+    fn asking_in_memory(&self, x: &[f32], start: Position) -> Asking {
         let (w, s) = (&self.weights, self.sizes);
         let tokens = x.len() / w.q_a.cols();
         assert_eq!(x.len(), tokens * w.q_a.cols(), "whole tokens");
@@ -161,12 +209,41 @@ impl<'a> Attention<'a> {
         }
         let keys: Vec<f16> = keys.iter().copied().map(f16::from_f32).collect();
         let queries = self.queries(&low_rank, &rotations);
+        Asking {
+            low_rank,
+            rotations,
+            keys,
+            queries,
+        }
+    }
+
+    /// Writes what each token of `x`, which stand from `start` on, attends to into `out`; `rows` take in the tokens'
+    /// own. Gives the rows that each token attended over where the layer picks them.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens, `out` is not as long, or the rows have no room for the tokens.
+    pub fn forward(
+        &self,
+        x: &[f32],
+        start: Position,
+        rows: &mut LayerRows,
+        out: &mut [f32],
+    ) -> Vec<Vec<Range<usize>>> {
+        let (w, s) = (&self.weights, self.sizes);
+        let Asking {
+            low_rank,
+            rotations,
+            keys,
+            queries,
+        } = self.asking_in_memory(x, start);
         let first = start.0 as usize;
-        let mut latents = vec![0.0; tokens * self.heads * s.latent];
+        let mut latents = vec![0.0; rotations.len() * self.heads * s.latent];
+        let mut picks = Vec::new();
         match (rows, &w.indexer) {
             (LayerRows::Picked { keys: held, index }, Some(indexer)) => {
                 held.put_on_host(first, &keys);
-                let picks = self.pick(indexer, x, &low_rank, &rotations, index, start);
+                picks = self.pick(indexer, x, &low_rank, &rotations, index, start);
                 self.attend(&queries, &mut latents, |t, seen| {
                     for rows in &picks[t] {
                         read(held, held.span(rows.start, rows.len() * s.key()), seen);
@@ -184,8 +261,39 @@ impl<'a> Attention<'a> {
             }
             _ => panic!("the rows of another layer"),
         }
-        let mut heads = vec![0.0; tokens * self.heads * s.output];
-        w.from_latent.apply(&latents, &mut heads);
+        self.give(x, &latents, out);
+        picks
+    }
+
+    /// [`Attention::forward`] over what another layer `picked` for the token before these, and over the tokens' own keys up
+    /// to each token's own, which lie behind that layer's.
+    ///
+    /// # Panics
+    ///
+    /// As [`Attention::forward`], and when the layer keeps a window.
+    pub fn forward_over(&self, x: &[f32], start: Position, picked: Picked, out: &mut [f32]) {
+        let Picked { rows, picks } = picked;
+        let LayerRows::Picked { keys: held, .. } = rows else {
+            panic!("the rows of a layer that picks");
+        };
+        let (s, first) = (self.sizes, start.0 as usize);
+        let asking = self.asking_in_memory(x, start);
+        held.put_on_host(first, &asking.keys);
+        let mut latents = vec![0.0; asking.rotations.len() * self.heads * s.latent];
+        self.attend(&asking.queries, &mut latents, |t, seen| {
+            let own = first..first + t + 1;
+            for rows in picks.iter().chain([&own]) {
+                read(held, held.span(rows.start, rows.len() * s.key()), seen);
+            }
+        });
+        self.give(x, &latents, out);
+    }
+
+    /// Writes what the heads of the tokens `x`, which summed `latents`, give into `out`.
+    fn give(&self, x: &[f32], latents: &[f32], out: &mut [f32]) {
+        let (w, s) = (&self.weights, self.sizes);
+        let mut heads = vec![0.0; latents.len() / s.latent * s.output];
+        w.from_latent.apply(latents, &mut heads);
         for (value, gate) in heads.iter_mut().zip(applied(&w.gate, x)) {
             *value *= sigmoid(gate);
         }

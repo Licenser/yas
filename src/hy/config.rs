@@ -193,7 +193,7 @@ fn hyper(read: &Settings) -> Result<GateSizes, ConfigError> {
     })
 }
 
-fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> {
+pub(super) fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> {
     read.honoured("attention.head_count_kv", Settings::size, |rows| rows == 1)?;
     let sizes = AttentionSizes {
         query_rank: read.size("attention.q_lora_rank")?,

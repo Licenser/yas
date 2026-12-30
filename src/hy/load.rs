@@ -4,7 +4,6 @@
 use super::attention::{Attention, AttentionWeights, IndexerWeights};
 use super::config::{Config, Feed as Kind, Over};
 use super::model::{Feed, Layer, Sublayer};
-use crate::attention::per_head::HeadMatrices;
 use crate::engram::load::joint_rows;
 use crate::engram::{Copies, Engram, EngramWeights, SignalWeights};
 use crate::experts::activation::Activation;
@@ -123,10 +122,6 @@ impl<'a> Reader<'_, 'a> {
         let name = |part: &str| format!("blk.{l}.{part}.weight");
         let matrix = |part: &str, cols, rows| self.tensors.weights(&name(part), cols, rows);
         let floats = |part: &str, width| self.tensors.floats(&name(part), &[width]);
-        let per_head = |part: &str, cols, rows| {
-            let each = (self.tensors).stacked_weights(&name(part), cols, rows, layer.heads)?;
-            Ok::<_, TensorError>(HeadMatrices::new(each))
-        };
         let indexer = || {
             let width = i.head_dim;
             Ok::<_, TensorError>(IndexerWeights {
@@ -141,19 +136,10 @@ impl<'a> Reader<'_, 'a> {
                 weigh: matrix("indexer.proj", dim, i.heads)?,
             })
         };
-        let given = layer.heads * s.output;
+        let prefix = format!("blk.{l}");
         let weights = AttentionWeights {
-            q_a: matrix("attn_q_a", dim, s.query_rank)?,
-            q_norm: floats("attn_q_a_norm", s.query_rank)?,
-            q_b: matrix("attn_q_b", s.query_rank, layer.heads * s.query)?,
-            key: matrix("attn_kv_a_mqa", dim, s.key())?,
-            latent_norm: floats("attn_kv_a_norm", s.latent)?,
-            to_latent: per_head("attn_k_b", s.plain(), s.latent)?,
-            from_latent: per_head("attn_v_b", s.latent, s.output)?,
-            sinks: floats("attn_sinks", layer.heads)?,
-            gate: matrix("attn_gate", dim, given)?,
-            out: matrix("attn_output", given, dim)?,
             indexer: (layer.over == Over::Picks).then(indexer).transpose()?,
+            ..AttentionWeights::read(self.tensors, &prefix, (dim, s), layer.heads)?
         };
         Ok(Attention::new(weights, self.config, l))
     }

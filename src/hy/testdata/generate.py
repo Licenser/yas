@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Writes a tiny Hy4.1 Flash with random weights and the logits that Transformers gives for it, for the tests to match.
+"""Writes a tiny Hy4.1 Flash with random weights and the logits that Transformers gives for it, and a tiny drafter with the
+drafts it makes, for the tests to match.
 
     python -I generate.py
 
@@ -270,8 +271,8 @@ def settings(writer):
         writer.add_key_value(name(key), values, GGUFValueType.ARRAY, sub_type=GGUFValueType.INT64)
 
 
-def write(path, named, *more):
-    writer = GGUFWriter(path, ARCH)
+def write(path, named, *more, arch=ARCH):
+    writer = GGUFWriter(path, arch)
     for add in more:
         add(writer)
     for name, tensor in named:
@@ -324,3 +325,177 @@ print("a token at a time off by", (torch.stack(alone) - logits).abs().max().item
 
 write(HERE / "tiny.gguf", tensors(model), settings)
 write(HERE / "logits.gguf", [("tokens", tokens[0].int()), ("logits", logits)])
+
+
+# The drafter: SGLang's `hunyuan_v4_dfly.py` (Apache-2.0) in plain matrices, its attention over the keys that the model
+# keeps and picks.
+DRAFTS = 5
+STAGES, HEADS = [1, 5], 4
+HIDDEN, RANK, CORRECTED = 44, 6, 36
+NOISE = 3
+# How many tokens the model has read before each block: few enough to attend over all, and then up to each place in a group.
+READ = [9, 21, 22, 27, 28]
+
+
+def drafter():
+    """Random weights for a drafter of the model, by the names and in the shapes of its GGUF files."""
+    generator = torch.Generator().manual_seed(SEED + 1)
+    dim, latent, turned = config.hidden_size, config.kv_lora_rank, config.qk_rope_head_dim
+    normal = lambda *shape: torch.randn(shape, generator=generator)
+    matrix = lambda out, into: normal(out, into) * into**-0.5
+    norm = lambda width: 1 + 0.2 * normal(width)
+    given = {}
+    for s in range(len(STAGES)):
+        name = f"blk.{s}."
+        query, value = config.qk_nope_head_dim + turned, config.v_head_dim
+        for part, tensor in {
+            "attn_norm": norm(dim),
+            "attn_q_a": matrix(config.q_lora_rank, dim),
+            "attn_q_a_norm": norm(config.q_lora_rank),
+            "attn_q_b": matrix(HEADS * query, config.q_lora_rank),
+            "attn_kv_a_mqa": matrix(latent + turned, dim),
+            "attn_kv_a_norm": norm(latent),
+            "attn_k_b": normal(HEADS, latent, config.qk_nope_head_dim) * latent**-0.5,
+            "attn_v_b": normal(HEADS, value, latent) * latent**-0.5,
+            "attn_sinks": 0.5 * normal(HEADS),
+            "attn_gate": matrix(HEADS * value, dim),
+            "attn_output": matrix(dim, HEADS * value),
+            "post_attention_norm": norm(dim),
+            "ffn_norm": norm(dim),
+            "ffn_gate": matrix(HIDDEN, dim),
+            "ffn_up": matrix(HIDDEN, dim),
+            "ffn_down": matrix(dim, HIDDEN),
+        }.items():
+            given[name + part] = tensor
+    given["output_norm"] = norm(dim)
+    for part in ["enorm", "hnorm"]:
+        given[f"dfly_fusion_{part}"] = norm(dim)
+        given[f"dfly_logit_correction_{part}"] = norm(dim)
+    given["dfly_fusion_eh"] = matrix(dim, 2 * dim)
+    for part in ["gate", "gate1", "gate2"]:
+        given[f"dfly_fusion_{part}"] = 0.5 * normal(dim)
+    correction = {
+        "gate": matrix(CORRECTED, 2 * dim),
+        "up": matrix(CORRECTED, 2 * dim),
+        "down": 3 * matrix(RANK, CORRECTED),
+        "out": 3 * matrix(config.vocab_size, RANK),
+        "slot_scale": norm(DRAFTS + 1),
+    }
+    given |= {f"dfly_logit_correction_{part}": tensor for part, tensor in correction.items()}
+    return given
+
+
+def rms(x, weight):
+    return x * (x.pow(2).mean(-1, keepdim=True) + config.rms_norm_eps).rsqrt() * weight
+
+
+def swiglu(x, gate, up, down):
+    return (torch.nn.functional.silu(x @ gate.T) * (x @ up.T)) @ down.T
+
+
+def turn(x, at):
+    """The neighbours in each row of `x` turned by the position in `at` of its token."""
+    width = x.shape[-1]
+    angles = at[:, None] * 1e7 ** -(torch.arange(0, width, 2) / width)
+    a, b = x[..., 0::2], x[..., 1::2]
+    cos, sin = angles.cos(), angles.sin()
+    return torch.stack([a * cos - b * sin, b * cos + a * sin], -1).flatten(-2)
+
+
+def attended(w, x, start, held, picks):
+    """What the tokens `x` from position `start` on attend to: the rows `picks` of the keys `held`, and their own."""
+    latent, plain = config.kv_lora_rank, config.qk_nope_head_dim
+    at = torch.arange(start, start + len(x)).float()
+    own = x @ w["attn_kv_a_mqa"].T
+    own = torch.cat([rms(own[:, :latent], w["attn_kv_a_norm"]), turn(own[:, latent:], at)], -1).half().float()
+    queries = (rms(x @ w["attn_q_a"].T, w["attn_q_a_norm"]) @ w["attn_q_b"].T).unflatten(-1, (HEADS, -1)).transpose(0, 1)
+    turned = turn(queries[..., plain:], at)
+    out = []
+    for t in range(len(x)):
+        rows = torch.cat([held[picks], own[: t + 1]])
+        keys = rows[:, :latent] @ w["attn_k_b"]
+        values = rows[:, :latent] @ w["attn_v_b"].transpose(1, 2)
+        scores = (keys @ queries[:, t, :plain, None])[..., 0] + turned[:, t] @ rows[:, latent:].T
+        scores = torch.cat([scores * queries.shape[-1] ** -0.5, w["attn_sinks"][:, None]], -1)
+        weights = scores.softmax(-1)[:, :-1]
+        out.append((weights[:, None] @ values).flatten())
+    return (torch.stack(out) * (x @ w["attn_gate"].T).sigmoid()) @ w["attn_output"].T
+
+
+def drafted(w, read):
+    """The drafts after the token that the model picks after `read` of the tokens, and the chance that each and those
+    before it hit."""
+    picked, hooks = {}, []
+    for l in STAGES:
+        keep = lambda _, args, out, l=l: picked.__setitem__(l, out[0, -1])
+        hooks.append(model.model.layers[l].self_attn.indexer.register_forward_hook(keep))
+    cache = Halves(config=config)
+    hidden = model.model(tokens[:, :read], cache=cache, use_cache=True).last_hidden_state[0, -1]
+    for hook in hooks:
+        hook.remove()
+    embed, head = model.model.embed_tokens.weight, model.lm_head.weight
+    anchor = (head @ hidden).argmax()
+    x = embed[torch.tensor([anchor] + [NOISE] * (DRAFTS - 1))]
+    part = lambda kind: {name[len(kind) :]: tensor for name, tensor in w.items() if name.startswith(kind)}
+    f, c = part("dfly_fusion_"), part("dfly_logit_correction_")
+    fused = f["eh"] @ torch.cat([rms(x[0], f["enorm"]), rms(hidden, f["hnorm"])])
+    for t, gate in enumerate(["gate", "gate1", "gate2"]):
+        x[t] += f[gate] * fused
+    for s, l in enumerate(STAGES):
+        stage, layer = part(f"blk.{s}."), cache.layers[l]
+        held = torch.cat([layer.keys, layer.values], -1)[0, 0]
+        picks = picked[l][picked[l] >= 0]
+        x = x + rms(attended(stage, rms(x, stage["attn_norm"]), read, held, picks), stage["post_attention_norm"])
+        x = x + swiglu(rms(x, stage["ffn_norm"]), stage["ffn_gate"], stage["ffn_up"], stage["ffn_down"])
+    x = rms(x, w["output_norm"])
+    before, drafts, chances = anchor, [], []
+    for t, row in enumerate(x):
+        low = swiglu(torch.cat([rms(row, c["hnorm"]), rms(embed[before], c["enorm"])]), c["gate"], c["up"], c["down"])
+        shares = (head @ row + c["out"] @ (c["slot_scale"][t] * low)).softmax(-1)
+        before = shares.argmax()
+        drafts.append(before)
+        chances.append(shares[before])
+    return torch.stack([anchor, *drafts]).int(), torch.stack(chances).cumprod(0)
+
+
+def draft_settings(writer):
+    """Writes the settings of the drafter as its GGUF files name them."""
+    name, c = lambda key: f"hy_v4_next_dfly.{key}", config
+    counts = {
+        "block_count": len(STAGES),
+        "embedding_length": c.hidden_size,
+        "feed_forward_length": HIDDEN,
+        "attention.head_count": HEADS,
+        "attention.head_count_kv": 1,
+        "attention.q_lora_rank": c.q_lora_rank,
+        "attention.kv_lora_rank": c.kv_lora_rank,
+        "attention.key_length": c.kv_lora_rank + c.qk_rope_head_dim,
+        "attention.value_length": c.kv_lora_rank,
+        "attention.key_length_mla": c.qk_nope_head_dim + c.qk_rope_head_dim,
+        "attention.value_length_mla": c.v_head_dim,
+        "rope.dimension_count": c.qk_rope_head_dim,
+        "target_index_top_k": c.index_topk,
+        "max_draft_tokens": DRAFTS,
+        "logit_correction_rank": RANK,
+        "logit_correction_length": CORRECTED,
+        "logit_correction_num_slots": DRAFTS + 1,
+    }
+    for key, value in counts.items():
+        writer.add_uint32(name(key), value)
+    writer.add_float32(name("attention.layer_norm_rms_epsilon"), c.rms_norm_eps)
+    writer.add_float32(name("rope.freq_base"), 1e7)
+    writer.add_string(name("mtp_fusion"), "fuse012")
+    for flag in ["attention.causal", "sample_from_anchor", "has_logit_correction"]:
+        writer.add_bool(name(flag), True)
+    writer.add_bool(name("has_hidden_correction"), False)
+    for key in ["target_kv_layers", "target_index_layers"]:
+        writer.add_array(name(key), STAGES)
+    writer.add_uint32("tokenizer.ggml.mask_token_id", NOISE)
+
+
+weights = drafter()
+blocks = [drafted(weights, read) for read in READ]
+print("chances of the drafts", [round(chance.item(), 3) for _, chances in blocks for chance in chances[:2]])
+write(HERE / "dfly.gguf", ((f"{name}.weight", tensor) for name, tensor in weights.items()), draft_settings, arch="hy_v4_next_dfly")
+drafts, chances = (torch.stack(each) for each in zip(*blocks))
+write(HERE / "drafts.gguf", [("read", torch.tensor(READ).int()), ("drafts", drafts), ("chances", chances)])

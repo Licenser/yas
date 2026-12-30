@@ -207,6 +207,10 @@ struct Routed {
     widest: usize,
 }
 
+/// Why a model that has no drafts of its own decodes without any.
+const LACKS_DRAFTER: &str =
+    "the model drafts only with a drafter, which its file lacks and no `--drafter` gives";
+
 /// The networks that draft for a model.
 #[derive(Clone, Copy)]
 struct Drafting<'a> {
@@ -338,9 +342,7 @@ impl Architecture {
                     draft_card: Answer::Acts,
                     own_drafts: match drafter {
                         Some(_) => Answer::Acts,
-                        None => Answer::Cannot(
-                            "the model drafts only with a drafter, which its file lacks and no `--drafter` gives",
-                        ),
+                        None => Answer::Cannot(LACKS_DRAFTER),
                     },
                     cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
                     f16_products: halves,
@@ -365,12 +367,19 @@ impl Architecture {
                     ..drafting_itself(config.next, mmproj, [halves, fp8])
                 }
             }
-            Self::Hy(_) => {
-                let drafts = Answer::Cannot("yas does not draft for Hy4.1 Flash yet");
+            Self::Hy(config) => {
+                if let Some(files) = drafter {
+                    hy::draft::DraftSettings::from_metadata(files.metadata(), config)
+                        .map_err(|err| LoadError::weights("drafter", files, err))?;
+                }
                 let mmproj = Answer::Cannot("yas shows Hy4.1 Flash no pictures yet");
                 Answers {
-                    drafter: drafts,
-                    own_drafts: drafts,
+                    drafter: Answer::Acts,
+                    draft_card: Answer::Cannot("the draft stages read keys on the model's GPU"),
+                    own_drafts: match drafter {
+                        Some(_) => Answer::Acts,
+                        None => Answer::Cannot(LACKS_DRAFTER),
+                    },
                     // TODO: keep its keys in 8 and 4 bits too.
                     cache_precision: Answer::Cannot("yas keeps the keys of Hy4.1 Flash in f16"),
                     ..drafting_itself(false, mmproj, [halves, fp8])
@@ -624,9 +633,17 @@ impl Architecture {
                 Ok((Model::Glm(Box::new(model)), None))
             }
             Self::Hy(config) => {
+                // The drafter loads first, so the model's experts take the room it leaves.
+                let draft = |(file, _)| {
+                    let gpu = places.first();
+                    hy::draft::Drafter::load(file, config, vocabulary(files), gpu)
+                        .map(|drafter| Network::Hy(Box::new(drafter)))
+                        .map_err(|err| LoadError::weights("drafter", file, err))
+                };
+                let drafter = drafting.drafter.map(draft).transpose()?;
                 let model = hy::model::Model::load_among(files, loras, config.clone(), places)
                     .map_err(|err| LoadError::weights("model", files, err))?;
-                Ok((Model::Hy(Box::new(model)), None))
+                Ok((Model::Hy(Box::new(model)), drafter))
             }
         }
     }

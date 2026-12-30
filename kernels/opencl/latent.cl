@@ -13,10 +13,15 @@
 
 // How many rows of its own block token `t` attends over beside those listed, how many of `keys`, as LatentKeys in
 // latent.cuh tells, and how many of its own run.
-inline int beside_of(int t, int bits, int start) { return bits > 0 ? ((start + t) & ((1 << bits) - 1)) + 1 : 0; }
+inline int first_beside_of(int t, int bits, int start, int together) {
+    return together >= 0 ? together : (start + t) >> bits << bits;
+}
+inline int beside_of(int t, int bits, int start, int together) {
+    return bits > 0 ? start + t - first_beside_of(t, bits, start, together) + 1 : 0;
+}
 inline int listed_of(int t, __global const ushort* keys, __global const uint* lists, __global const int* counts,
-                     int stride, int bits, int start) {
-    const int seen = start + t + 1, beside = beside_of(t, bits, start);
+                     int stride, int bits, int start, int together) {
+    const int seen = start + t + 1, beside = beside_of(t, bits, start, together);
     if (keys == 0 || lists == 0) {
         return keys == 0 ? 0 : seen;
     }
@@ -30,15 +35,17 @@ inline int reached_of(int t, int start, int reach) { return min(reach, start + t
 // TODO: score and sum on Xe2's matrix engine, as CUDA's kernels do on the tensor cores.
 KERNEL void attend_latent(Written out, __global const float* latents, int head_stride, int token_stride,
                           __global const float* turned, __global const ushort* keys, __global const uint* lists,
-                          __global const int* counts, int stride, int bits, int start, __global const ushort* own,
-                          int ring, int behind, int reach, int heads, __global const float* sinks, float scale,
+                          __global const int* counts, int stride, int bits, int start, int together,
+                          __global const ushort* own, int ring, int behind, int reach, int heads, __global const float* sinks, float scale,
                           __global float* parts, int part, int most_parts) {
     __local float4 tile[TILE * LATENT_KEY / 4];
     __local const float* tiled = (__local const float*)tile;
     const int blocks = heads / HEADS, t = blockIdx_x / blocks, lane = LANE;
     const int head = blockIdx_x % blocks * HEADS + threadIdx_x / 32;
-    const int listed = listed_of(t, keys, lists, counts, stride, bits, start), reached = reached_of(t, start, reach);
-    const int in_blocks = listed - beside_of(t, bits, start), first_own = (start + t) >> bits << bits;
+    const int listed = listed_of(t, keys, lists, counts, stride, bits, start, together);
+    const int reached = reached_of(t, start, reach), in_blocks = listed - beside_of(t, bits, start, together);
+    const int first_own = first_beside_of(t, bits, start, together);
+    const size_t list = together >= 0 ? 0 : (size_t)t * stride;
     const int begin = parts != 0 ? blockIdx_y * part : 0;
     const int end = parts != 0 ? min(listed + reached, begin + part) : listed + reached;
     if (begin >= end) {
@@ -67,7 +74,7 @@ KERNEL void attend_latent(Written out, __global const float* latents, int head_s
             if (k < listed) {
                 size_t row = k;
                 if (lists != 0) {
-                    row = k < in_blocks ? ((size_t)lists[(size_t)t * stride + (k >> bits)] << bits) + (k & ((1 << bits) - 1))
+                    row = k < in_blocks ? ((size_t)lists[list + (k >> bits)] << bits) + (k & ((1 << bits) - 1))
                                         : (size_t)(first_own + k - in_blocks);
                 }
                 key = keys + row * LATENT_KEY;
@@ -131,12 +138,13 @@ KERNEL void attend_latent(Written out, __global const float* latents, int head_s
 // of `out` and, given `rows`, into its plain int8 row there.
 KERNEL void merge_latent(Written out, __global const float* parts, int part, int most_parts,
                          __global const ushort* keys, __global const uint* lists, __global const int* counts, int stride,
-                         int bits, int start, int reach, int heads, __global const float* sinks, __global uchar* rows) {
+                         int bits, int start, int together, int reach, int heads, __global const float* sinks,
+                         __global uchar* rows) {
     const int t = blockIdx_x, head = blockIdx_y * 8 + threadIdx_x / 32, d = 32 * blockIdx_z + LANE;
     if (head >= heads) {
         return;
     }
-    const int seen = listed_of(t, keys, lists, counts, stride, bits, start) + reached_of(t, start, reach);
+    const int seen = listed_of(t, keys, lists, counts, stride, bits, start, together) + reached_of(t, start, reach);
     const size_t at = (size_t)t * heads + head;
     __global const float* slots = parts + at * most_parts * part_floats(LATENT);
     const float value = merged(slots, (seen + part - 1) / part, LATENT, d, sinks != 0 ? sinks[head] : -INFINITY);

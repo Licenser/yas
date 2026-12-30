@@ -3,6 +3,7 @@
 
 mod attention;
 pub mod config;
+pub mod draft;
 #[cfg(test)]
 pub mod fixture;
 mod load;

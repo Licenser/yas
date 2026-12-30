@@ -1,6 +1,6 @@
 //! Passes of [`Model`] on the GPU that runs its layers.
 
-use super::{Feed, Layer, Model, Sublayer};
+use super::{Feed, Handout, Layer, Model, Sublayer};
 use crate::attention::AttentionKernels;
 use crate::attention::latent::LatentKernels;
 use crate::experts::limits::LENT_AHEAD;
@@ -122,7 +122,7 @@ impl<'a> OnGpu<'a> {
 
 impl<'a> Model<'a> {
     /// Runs `tokens` after those of `sequence` on the GPU of `on_gpu`, in as few passes as fit; the logits after its
-    /// `rows`, as far as `needs` says.
+    /// `rows`, as far as `needs` says, and what the last pass leaves at them where a drafter reads the layers `targets`.
     pub(super) fn forward_on_gpu(
         &self,
         on_gpu: &OnGpu<'a>,
@@ -130,21 +130,24 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         rows: Rows,
         needs: Needs,
-    ) -> Result<Vec<Logits>, GpuError> {
+        targets: &[usize],
+    ) -> Result<(Vec<Logits>, Option<Handout>), GpuError> {
         if tokens.len() > STEP {
             on_gpu.gpu.free_spare();
         }
-        let mut logits = Vec::new();
+        let (mut logits, mut out) = (Vec::new(), None);
         let mut rest = tokens;
         while !rest.is_empty() {
             let held = sequence.next().0 as usize;
             let next = self.lengths_on(on_gpu).even(held, rest.len());
             assert!(next > 0, "the sequence fits the context");
             let (pass, after) = rest.split_at(next);
-            logits.extend(self.pass(on_gpu, pass, sequence, rows, after.len(), needs)?);
-            rest = after;
+            let (read, left) =
+                self.pass(on_gpu, pass, sequence, rows, after.len(), needs, targets)?;
+            logits.extend(read);
+            (rest, out) = (after, left);
         }
-        Ok(logits)
+        Ok((logits, out))
     }
 
     /// Readies the experts for a pass of `tokens` tokens of `sequence` on the GPU of `on_gpu`.
@@ -167,7 +170,12 @@ impl<'a> Model<'a> {
     }
 
     /// Runs the pass `tokens`, `ahead` more of the prompt after them, on the GPU of `on_gpu`; the logits after its `rows`,
-    /// none where more of the prompt follows and only the last are read.
+    /// none where more of the prompt follows and only the last are read, and what it leaves at them where a drafter reads the
+    /// layers `targets`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass, what is read of it and by whom"
+    )]
     fn pass(
         &self,
         on_gpu: &OnGpu<'a>,
@@ -176,7 +184,8 @@ impl<'a> Model<'a> {
         rows: Rows,
         ahead: usize,
         needs: Needs,
-    ) -> Result<Vec<Logits>, GpuError> {
+        targets: &[usize],
+    ) -> Result<(Vec<Logits>, Option<Handout>), GpuError> {
         let (gpu, kernels, count) = (on_gpu.gpu, &on_gpu.kernels.rows, tokens.len());
         let few = count <= STEP_TOKENS;
         let mut held = self.hold(on_gpu, count, sequence)?;
@@ -206,6 +215,8 @@ impl<'a> Model<'a> {
             rows: &mut sequence.parts_mut().layers,
             streams: GatedStreams::new(streams, self.config.dim),
             ahead: false,
+            targets,
+            lists: Vec::new(),
         };
         let lookups = self.layers[dense..].iter();
         let lookups = lookups.map(|layer| Some(layer.engram.as_ref()?.lookup(&hashes)));
@@ -215,11 +226,13 @@ impl<'a> Model<'a> {
         if ahead > 0 && rows == Rows::Last {
             held.end()?;
             sequence.read_to(Position::after(start.0 as usize + count));
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         probes::head_start();
         let first = rows.first(count);
-        let mut streams = pass.streams;
+        let Pass {
+            mut streams, lists, ..
+        } = pass;
         // TODO: have the read take the last rows alone.
         let by = (&*on_gpu.norm, self.config.norm_eps);
         let read = streams.read_last(kernels, &self.last, by)?;
@@ -232,7 +245,16 @@ impl<'a> Model<'a> {
         sequence.read_to(Position::after(start.0 as usize + count));
         let logits = logits.read()?;
         probes::head_done();
-        Ok(logits)
+        if targets.is_empty() {
+            return Ok((logits, None));
+        }
+        let picked = first * self.config.indexer.picked();
+        let lists = lists.into_iter().map(|list| match list {
+            Some(list) if first > 0 => gpu.suffix(&list, picked).map(Some),
+            list => Ok(list),
+        });
+        let lists = lists.collect::<Result<_, _>>()?;
+        Ok((logits, Some(Handout::Gpu { rows: x, lists })))
     }
 }
 
@@ -271,6 +293,9 @@ struct Pass<'p, 'a> {
     streams: GatedStreams,
     /// Whether the work of a layer is captured ahead of the rest of the one before it.
     ahead: bool,
+    /// The layers that a drafter reads, and the groups that each token picked in those run so far.
+    targets: &'p [usize],
+    lists: Vec<Option<Buffer<u32>>>,
 }
 
 impl<'a> Pass<'_, 'a> {
@@ -298,13 +323,16 @@ impl<'a> Pass<'_, 'a> {
         let by = (&*on_gpu.attention.before, eps);
         let (x, gates) = (self.streams).read(&kernels.rows, connection, by, forms)?;
         let rows = &mut self.rows[l];
-        let mut out = (layer.attention).forward_on_gpu(
+        let (mut out, list) = (layer.attention).forward_on_gpu(
             kernels,
             &on_gpu.constants,
             x.tokens(),
             self.start,
             rows,
         )?;
+        if self.targets.contains(&l) {
+            self.lists.push(list);
+        }
         // TODO: norm it in the launch that adds it to the streams.
         let norm = Norm::as_host(&on_gpu.attention.after, eps);
         kernels.rows.norm_rows(&mut out, &norm)?;
