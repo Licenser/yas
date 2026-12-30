@@ -419,6 +419,17 @@ impl ModelFiles {
         &self.metadata
     }
 
+    /// The model's name: what its metadata tell, or else that of its file.
+    #[must_use]
+    pub fn name(&self) -> String {
+        if let Ok(name) = self.metadata.str("general.name") {
+            return name.to_owned();
+        }
+        let path = self.paths().next().unwrap_or(Path::new(""));
+        let split = shard_name(path).map(|(split, _)| split.to_owned());
+        split.unwrap_or_else(|| path.file_stem().unwrap_or_default().display().to_string())
+    }
+
     /// The tensor called `name`.
     #[must_use]
     pub fn tensor(&self, name: &str) -> Option<TensorRef<'_>> {

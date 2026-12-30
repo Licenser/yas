@@ -15,6 +15,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -427,6 +428,20 @@ fn three_shards(dir: &Path) -> Vec<PathBuf> {
         write(dir, "m-00002-of-00003.gguf", &shard(1, 3, 3, &[], &[b])),
         write(dir, "m-00003-of-00003.gguf", &shard(2, 3, 3, &[], &[c])),
     ]
+}
+
+/// A model goes by the name in its metadata, and one without by its file's, less what numbers a shard.
+#[test]
+fn a_model_has_its_own_name_or_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let named = three_shards(dir.path()).remove(0);
+    assert_eq!(ModelFiles::open(&named).unwrap().name(), "split");
+    let tensor = f32_tensor("a", &[1.0, 2.0]);
+    let split = shard(0, 1, 1, &[], slice::from_ref(&tensor));
+    for (file, name) in [("a.b-00001-of-00001.gguf", "a.b"), ("a.b-c.gguf", "a.b-c")] {
+        let path = write(dir.path(), file, &split);
+        assert_eq!(ModelFiles::open(&path).unwrap().name(), name);
+    }
 }
 
 #[test]

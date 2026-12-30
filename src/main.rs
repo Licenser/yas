@@ -927,7 +927,7 @@ impl Host {
         .with_sight(opened.sight());
         let id = ModelId(match &chosen.name {
             Some(name) => name.to_string(),
-            None => metadata.str("general.name")?.to_owned(),
+            None => opened.name(),
         });
         let (engine, queue) =
             Engine::new(id, prompter, Recommended::from_metadata(metadata), WAITING);

@@ -814,6 +814,12 @@ impl Opened {
         self.files.metadata()
     }
 
+    /// The model's name, by its files.
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.files.name()
+    }
+
     /// How the model is shown pictures, where it has an image encoder.
     #[must_use]
     pub fn sight(&self) -> Option<Sight> {
