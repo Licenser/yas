@@ -10,7 +10,7 @@ use crate::model::{LayerType, Model, ModelError, Own};
 use crate::scene::Names;
 use crate::units::{
     Bytes, Chance, DeviceId, ExpertId, Experts, LaneId, Layers, Measured, Picks, PoolId, Rate,
-    Rates, Seconds, Slots, StepTokens,
+    Rates, Seconds, Slots, StepTokens, Tokens,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
@@ -597,6 +597,8 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         of_step(&told.heads),
     )?;
     let sampling = ages.time("what follows a step's head", sampling)?;
+    let adds =
+        adds(told, ages).or_else(|| adds_at_first(&devices[usize::from(CPU.0)], Bytes(mean)));
     Ok(Machine {
         name: "yas".to_owned(),
         pools,
@@ -607,7 +609,7 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         head,
         sampling,
         sizes: sizes(told),
-        adds: adds(told, ages),
+        adds,
         drafter: None,
     })
 }
@@ -622,6 +624,17 @@ fn adds(told: &Told, ages: &mut Ages) -> Option<Adds> {
     Some(Adds {
         copied: byte("what copies add to steps", copied),
         on_cpu: byte("what experts run by the host add to steps", on_host),
+    })
+}
+
+/// What is taken for [`adds`] until steps told: a copy keeps memory from `cpu` as long as that goes over as many bytes, at
+/// its rate for an expert of `bytes`.
+fn adds_at_first(cpu: &Device, bytes: Bytes) -> Option<Adds> {
+    let rate = cpu.rates.get(cpu.over(bytes, Tokens(1)).0)?;
+    let byte = Bytes(1).at(rate);
+    Some(Adds {
+        copied: byte,
+        on_cpu: byte,
     })
 }
 

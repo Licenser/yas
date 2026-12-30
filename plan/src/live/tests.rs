@@ -5,7 +5,7 @@ use super::{
 use crate::example::{Settings, example_plan};
 use crate::executor::{Executor, Holdings};
 use crate::heat::Heats;
-use crate::machine::Drafter;
+use crate::machine::{Adds, Drafter};
 use crate::model::LayerType;
 use crate::plan::Item;
 use crate::planner::Hottest;
@@ -135,19 +135,24 @@ fn a_setup_is_what_yas_told() {
     assert_eq!((trace.tokens.len(), trace.summary.broken), (3, 0));
 }
 
-/// The machine tells what a byte copied and one run by the CPU add to a step once yas told both, and nothing by one.
+/// The machine tells what a byte copied and one run by the CPU add to a step once yas told both; until then either adds
+/// what the CPU takes to go over a byte.
 #[test]
-fn a_machine_tells_what_bytes_add_to_steps_once_both_are_told() {
+fn a_byte_adds_to_steps_what_the_cpu_takes_for_it_until_both_are_told() {
     let adds = |stats: &Value| made(stats, &experts()).unwrap().setup.machine.adds;
+    let near = |got: Option<Adds>, copied: f64, on_cpu: f64| {
+        let near = |got: Seconds, want: f64| (got.0 - want).abs() < 1e-18;
+        got.is_some_and(|got| near(got.copied, copied) && near(got.on_cpu, on_cpu))
+    };
+    // The host goes over 40 GB a second.
+    let byte = 0.025e-9;
     let mut told = stats();
-    assert_eq!(adds(&told), None);
+    assert!(near(adds(&told), byte, byte), "{:?}", adds(&told));
     let mib = |ms: f64| json!({"milliseconds": ms, "age_seconds": 1.0});
     told["lanes"]["mib_copied_adds"] = mib(1.048_576);
-    assert_eq!(adds(&told), None);
+    assert!(near(adds(&told), byte, byte), "{:?}", adds(&told));
     told["lanes"]["mib_on_host_adds"] = mib(2.097_152);
-    let got = adds(&told).unwrap();
-    let near = |got: Seconds, want: f64| (got.0 - want).abs() < 1e-18;
-    assert!(near(got.copied, 1e-9) && near(got.on_cpu, 2e-9), "{got:?}");
+    assert!(near(adds(&told), 1e-9, 2e-9), "{:?}", adds(&told));
 }
 
 /// The experts of a layer that no answer picked from yet are cold, and the planner plans with them.

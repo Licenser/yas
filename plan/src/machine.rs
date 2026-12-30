@@ -37,7 +37,7 @@ pub struct Machine {
     /// What steps take by their tokens, the fewest first; where none is listed, every step the same.
     #[serde(default)]
     pub sizes: Vec<StepTimes>,
-    /// What copies beside a step and experts run by the CPU add to it, once steps told.
+    /// What copies beside a step and experts run by the CPU add to it, where known.
     #[serde(default)]
     pub adds: Option<Adds>,
     /// What drafting takes, where something drafts.
