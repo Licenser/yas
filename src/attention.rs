@@ -896,15 +896,18 @@ impl<'g> AttentionKernels<'g> {
                 self.shared.lists,
             ),
             (Found::Mask { .. }, Some(held)) => {
-                (c"attend_groups", held.kernels.each_ref(), held.shared)
+                (c"attend_groups_held", held.kernels.each_ref(), held.shared)
             }
-            (Found::Mask { .. }, None) => (
-                c"attend_groups",
-                eight.map_or([&any.attend_groups, &any.attend_groups_bytes], |both| {
-                    both.each_ref()
-                }),
-                self.shared.groups,
-            ),
+            (Found::Mask { .. }, None) => {
+                let (name, kernels) = eight.map_or(
+                    (
+                        c"attend_groups",
+                        [&any.attend_groups, &any.attend_groups_bytes],
+                    ),
+                    |both| (c"attend_groups_8", both.each_ref()),
+                );
+                (name, kernels, self.shared.groups)
+            }
         };
         (name, kernels[kind], shared)
     }
