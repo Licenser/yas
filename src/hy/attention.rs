@@ -9,6 +9,7 @@ use super::memory::{Index, LayerRows};
 use crate::attention::latent;
 use crate::attention::per_head::HeadMatrices;
 use crate::deepseek41::rope::{Rope, Rotation};
+use crate::gpu::{Gpu, GpuError};
 use crate::index;
 use crate::ops::{pool, rms_norm, sigmoid};
 use crate::sequence::Part;
@@ -124,6 +125,16 @@ impl<'a> Attention<'a> {
             .chain(w.to_latent.weights_mut())
             .chain(w.from_latent.weights_mut())
             .chain(indexer)
+    }
+
+    /// Readies its matrices for steps on `gpu`, which holds them.
+    ///
+    /// # Errors
+    ///
+    /// As [`HeadMatrices::ready_on`].
+    pub fn ready_on(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.weights.to_latent.ready_on(gpu)?;
+        self.weights.from_latent.ready_on(gpu)
     }
 
     /// Writes what each token of `x`, which stand from `start` on, attends to into `out`; `rows` take in the tokens'

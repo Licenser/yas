@@ -310,6 +310,11 @@ impl<'a> Model<'a> {
         let mut read = plan.read()?;
         dense.settle(&mut read);
         places.settle(placing, &mut read)?;
+        if let Some(gpu) = gpu {
+            for layer in &mut layers {
+                layer.attention.ready_on(gpu)?;
+            }
+        }
         let Weights::Host(embedding) = read.take(embedding) else {
             unreachable!("the embedding is planned in memory");
         };
