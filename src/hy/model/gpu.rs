@@ -306,7 +306,8 @@ impl<'a> Pass<'_, 'a> {
         };
         let kernels = &self.on_gpu.kernels.rows;
         probes::ngrams_start(l, self.streams.tokens());
-        let streams = self.streams.settled(kernels)?;
+        // An output that waits is the layer's own, captured ahead: the one before it settles its own.
+        let streams = self.streams.before_output();
         engram.apply_on_gpu(kernels, looked_up, self.apart.as_deref(), streams)?;
         probes::ngrams_done(l);
         Ok(())

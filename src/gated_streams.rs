@@ -314,6 +314,11 @@ impl GatedStreams {
         assert!(before.is_none(), "one output for each read");
     }
 
+    /// The streams to change in place before the output that waits joins them.
+    pub const fn before_output(&mut self) -> &mut Buffer<f32> {
+        &mut self.values
+    }
+
     /// The streams with every output in them, to change in place.
     ///
     /// # Errors
