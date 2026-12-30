@@ -626,6 +626,7 @@ group! {
         likeliest_candidate,
         pool_groups,
         ngram_gate,
+        ngram_signal,
         next_rows,
         convolve_rows,
         mean_streams,

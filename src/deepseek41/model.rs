@@ -1354,7 +1354,7 @@ impl<'a> Layers<'a> for Pass<'_, 'a, '_> {
             probes::ngrams_start(block.layer, self.tokens);
             self.last.add(kernels, &mut self.streams, norm, eps)?;
             let rows = looked_up.take(layer).expect("rows for each engram");
-            engram.apply_on_gpu(&kernels.rows, &rows, &mut self.streams)?;
+            engram.apply_on_gpu(&kernels.rows, &rows, None, &mut self.streams)?;
             probes::ngrams_done(block.layer);
         }
         if let Some(tap) = self.tapping.of(block.layer) {

@@ -894,6 +894,44 @@ KERNEL void ngram_gate(__global const float* restrict keys, int key_stride, __gl
     }
 }
 
+// Block (stream, token): adds to one of a token's `copies` streams, `dim` values each, the value that its n-grams looked
+// up times a gate and the stream's floats of `offsets`. The token's row of `rows` holds a key for each stream and then the
+// value, `bias` added to them all; `norm` norms the value, and the gate is ngram_gate's by `weight` and `scale`. A token
+// whose byte of `apart` is set is left as it is, none where that is null.
+KERNEL void ngram_signal(__global const float* restrict rows, __global const float* restrict bias,
+                         __global float* restrict streams, __global const float* restrict weight, float scale,
+                         __global const float* restrict norm, __global const float* restrict offsets,
+                         __global const uchar* restrict apart, int dim, int copies, float eps) {
+    __local float partial[32];
+    const size_t copy = blockIdx_x, token = blockIdx_y;
+    if (apart != 0 && apart[token] != 0) {
+        return;
+    }
+    __global const float* row = rows + token * (copies + 1) * dim;
+    __global const float *key = row + copy * dim, *value = row + (size_t)copies * dim;
+    __global const float *key_bias = bias + copy * dim, *value_bias = bias + (size_t)copies * dim;
+    __global float* stream = streams + (token * copies + copy) * dim;
+    __global const float *w = weight + copy * dim, *offset = offsets + copy * dim;
+    float stream_squares = 0.0f, key_squares = 0.0f, value_squares = 0.0f, matched = 0.0f;
+    for (int j = threadIdx_x; j < dim; j += blockDim_x) {
+        const float s = stream[j], k = key[j] + key_bias[j], v = value[j] + value_bias[j];
+        stream_squares = fma(s, s, stream_squares);
+        key_squares = fma(k, k, key_squares);
+        value_squares = fma(v, v, value_squares);
+        matched = fma(s * w[j], k, matched);
+    }
+    stream_squares = block_sum(stream_squares, partial);
+    key_squares = block_sum(key_squares, partial);
+    value_squares = block_sum(value_squares, partial);
+    matched = block_sum(matched, partial);
+    const float similarity = matched * rsqrt(stream_squares / dim + eps) * rsqrt(key_squares / dim + eps) * scale;
+    const float gate = sigmoid(copysign(sqrt(fmax(fabs(similarity), 1e-6f)), similarity));
+    const float factor = rsqrt(value_squares / dim + eps);
+    for (int j = threadIdx_x; j < dim; j += blockDim_x) {
+        stream[j] = fma(gate + offset[j], (value[j] + value_bias[j]) * factor * norm[j], stream[j]);
+    }
+}
+
 // Block (copy, token, part), a thread four neighbours: the next-token layer's input, in the even parts the embedding
 // normed by `enorm`, in the odd ones behind it stream `copy` normed by `hnorm`, and its int8 row in `rows` unless null.
 KERNEL void next_rows(__global const float* restrict embedded, __global const float* restrict streams,

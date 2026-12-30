@@ -14,6 +14,11 @@ fn qwen4() -> NgramHash {
 
 /// [`qwen4`] with other rules for what no n-gram reaches past.
 fn qwen4_by(before: Before, picture: Option<TokenId>) -> NgramHash {
+    qwen4_with(before, picture, Vec::new())
+}
+
+/// [`qwen4_by`] with the tokens `silent`.
+fn qwen4_with(before: Before, picture: Option<TokenId>, silent: Vec<TokenId>) -> NgramHash {
     let tables = HashTables {
         token_map: None,
         multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
@@ -46,6 +51,7 @@ fn qwen4_by(before: Before, picture: Option<TokenId>) -> NgramHash {
         heads: 8,
         before,
         picture,
+        silent,
     };
     NgramHash::new(tables, &rules)
 }
@@ -209,6 +215,25 @@ proptest! {
         prop_assert_eq!(&followed.0, &lookback.0);
         got.extend(read(&ngrams, rest, &mut lookback));
         prop_assert_eq!(got, want);
+    }
+
+    /// No n-grams end at a silent token, and those of the others are what they are where none is silent.
+    #[test]
+    fn tokens_after_a_silent_one_read_it(ids in vec(0_u32..6, 1..20)) {
+        const SILENT: TokenId = TokenId(3);
+        let tokens: Vec<TokenId> = ids.iter().copied().map(TokenId).collect();
+        let before = Before::Pad(TokenId(EOS));
+        let with = |silent| {
+            let ngrams = qwen4_with(before, None, silent);
+            ngrams.hash(&tokens, &mut Lookback::default())
+        };
+        let (got, want) = (with(vec![SILENT]), with(Vec::new()));
+        let each = got.keys(0).chunks(2).zip(want.keys(0).chunks(2));
+        for (token, (got, want)) in tokens.iter().zip(each) {
+            prop_assert_eq!(got, if *token == SILENT { &[None; 2] } else { want });
+        }
+        let apart: Vec<u8> = tokens.iter().map(|token| (*token == SILENT).into()).collect();
+        prop_assert_eq!(got.apart(), tokens.contains(&SILENT).then_some(apart));
     }
 
     /// However a sequence is cut into calls, each token hashes as it does in one call: the

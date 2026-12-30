@@ -6,12 +6,12 @@ pub(crate) mod load;
 mod tests;
 
 use crate::gpu::per_gpu::PerGpu;
-use crate::gpu::{Buffer, GpuError, Slice};
+use crate::gpu::{Buffer, Gpu, GpuError, INT8_GROUP, Slice};
 use crate::lookup::{Lookup, LookupTable};
 use crate::matrix::Table;
 use crate::ngram::Hashes;
-use crate::ops::{mean_square, sigmoid};
-use crate::rows::{Match, Ngrams, RowKernels};
+use crate::ops::{mean_square, rms_norm, sigmoid};
+use crate::rows::{Match, Ngrams, Norm, RowKernels, Signal, Squares};
 use crate::tokens::TokenId;
 use crate::weights::Weights;
 
@@ -64,6 +64,30 @@ pub struct EngramWeights<'a> {
     pub kv: Weights<'a>,
     /// Weighs how well each copy matches its key, per copy and value.
     pub gate: Vec<f32>,
+    /// Where the engram norms what it looks up.
+    pub signal: Option<SignalWeights>,
+}
+
+/// The weights of an engram that norms its rows and its value, and adds the value to each copy beside the gate too.
+#[derive(Clone, Debug)]
+pub struct SignalWeights {
+    /// Norms each of a token's rows.
+    pub rows: Vec<f32>,
+    /// Added to a token's keys and then to its value.
+    pub bias: Vec<f32>,
+    /// Norms the value.
+    pub value: Vec<f32>,
+    /// What each copy takes of the normed value beside its gate, per copy and value.
+    pub offsets: Vec<f32>,
+}
+
+/// [`SignalWeights`] on a GPU.
+#[derive(Debug)]
+struct GpuSignal {
+    rows: Buffer<f32>,
+    bias: Buffer<f32>,
+    value: Buffer<f32>,
+    offsets: Buffer<f32>,
 }
 
 /// One layer's engram.
@@ -75,6 +99,9 @@ pub struct Engram<'a> {
     weight: Vec<f32>,
     /// `weight` on each GPU, copied there at first use.
     weight_on_gpu: PerGpu<Buffer<f32>>,
+    signal: Option<SignalWeights>,
+    /// `signal` on each GPU, copied there at first use.
+    signal_on_gpu: PerGpu<GpuSignal>,
     /// Which engram layer of the hashes this one reads.
     index: usize,
     copies: usize,
@@ -95,7 +122,12 @@ impl<'a> Engram<'a> {
         copies: Copies,
         index: usize,
     ) -> Self {
-        let EngramWeights { table, kv, gate } = weights;
+        let EngramWeights {
+            table,
+            kv,
+            gate,
+            signal,
+        } = weights;
         let Copies {
             count,
             dim,
@@ -108,6 +140,15 @@ impl<'a> Engram<'a> {
             "kv: {kv:?}"
         );
         assert_eq!(gate.len(), count * dim, "gate");
+        assert!(
+            signal.as_ref().is_none_or(|signal| {
+                signal.rows.len() == sizes.width()
+                    && signal.bias.len() == kv_rows
+                    && signal.value.len() == dim
+                    && signal.offsets.len() == count * dim
+            }),
+            "the norms, the bias and the offsets"
+        );
         #[expect(clippy::cast_precision_loss, reason = "model widths are small")]
         #[expect(
             clippy::cast_possible_truncation,
@@ -119,6 +160,8 @@ impl<'a> Engram<'a> {
             kv,
             weight: gate,
             weight_on_gpu: PerGpu::default(),
+            signal,
+            signal_on_gpu: PerGpu::default(),
             index,
             copies: count,
             norm_eps,
@@ -158,6 +201,9 @@ impl<'a> Engram<'a> {
         let lookup = self.lookup(hashes);
         let mut looked_up = vec![0.0; lookup.values()];
         lookup.decode(&mut looked_up);
+        if let Some(signal) = &self.signal {
+            self.norm_rows(&signal.rows, &mut looked_up);
+        }
         let dim = self.weight.len() / self.copies;
         assert_eq!(
             stream.len(),
@@ -166,19 +212,41 @@ impl<'a> Engram<'a> {
         );
         let mut kv = vec![0.0; hashes.tokens() * self.kv.rows()];
         self.kv.apply(&looked_up, &mut kv);
+        let apart = self.signal.as_ref().and_then(|_| hashes.apart());
         let per_token = stream
             .chunks_exact_mut(self.weight.len())
-            .zip(kv.chunks_exact(self.kv.rows()));
-        for (copies, kv) in per_token {
+            .zip(kv.chunks_exact_mut(self.kv.rows()));
+        for (t, (copies, kv)) in per_token.enumerate() {
+            if apart.as_ref().is_some_and(|apart| apart[t] == 1) {
+                continue;
+            }
+            if let Some(signal) = &self.signal {
+                for (value, bias) in kv.iter_mut().zip(&signal.bias) {
+                    *value += bias;
+                }
+                let value = &mut kv[self.weight.len()..];
+                let looked_up = value.to_vec();
+                rms_norm(&looked_up, &signal.value, self.norm_eps, value);
+            }
             let (keys, value) = kv.split_at(self.weight.len());
             let per_copy = copies
                 .chunks_exact_mut(dim)
                 .zip(keys.chunks_exact(dim))
                 .zip(self.weight.chunks_exact(dim));
-            for ((copy, key), weight) in per_copy {
+            for (c, ((copy, key), weight)) in per_copy.enumerate() {
                 let gate = self.gate(copy, key, weight);
-                for (x, v) in copy.iter_mut().zip(value) {
-                    *x += gate * v;
+                match &self.signal {
+                    None => {
+                        for (x, v) in copy.iter_mut().zip(value) {
+                            *x += gate * v;
+                        }
+                    }
+                    Some(signal) => {
+                        let offsets = &signal.offsets[c * dim..][..dim];
+                        for ((x, v), offset) in copy.iter_mut().zip(value).zip(offsets) {
+                            *x += (gate + offset) * v;
+                        }
+                    }
                 }
             }
         }
@@ -201,8 +269,19 @@ impl<'a> Engram<'a> {
         }
     }
 
+    /// Norms each of the rows `looked_up`, a token's by their parts of `weights` in turn.
+    fn norm_rows(&self, weights: &[f32], looked_up: &mut [f32]) {
+        let each = self.table.cols();
+        for (row, weight) in
+            (looked_up.chunks_exact_mut(each)).zip(weights.chunks_exact(each).cycle())
+        {
+            let held = row.to_vec();
+            rms_norm(&held, weight, self.norm_eps, row);
+        }
+    }
+
     /// [`Engram::apply`] on the GPU of `kernels`, to `streams` there, of the rows `looked_up` holds of
-    /// [`Engram::lookup`].
+    /// [`Engram::lookup`]; `apart` holds [`Hashes::apart`] where the tokens have some.
     ///
     /// # Errors
     ///
@@ -215,6 +294,7 @@ impl<'a> Engram<'a> {
         &self,
         kernels: &RowKernels,
         looked_up: &Slice<f32>,
+        apart: Option<&Slice<u8>>,
         streams: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
@@ -224,6 +304,27 @@ impl<'a> Engram<'a> {
             "a stream per token"
         );
         let weight = (self.weight_on_gpu).get(gpu.ordinal(), || gpu.upload(&self.weight))?;
+        if let Some(signal) = &self.signal {
+            let signal = (self.signal_on_gpu).get(gpu.ordinal(), || signal.on(gpu))?;
+            let norm = Norm {
+                weight: &signal.rows,
+                width: self.table.cols(),
+                eps: self.norm_eps,
+                squares: Squares::Floats,
+            };
+            // TODO: norm a token's rows of 96 values in blocks of fewer threads, for yas to time.
+            let rounded = signal.rows.len().is_multiple_of(INT8_GROUP);
+            let rows = kernels.normed_rows(looked_up, &norm, rounded)?;
+            let keys_and_values = self.kv.apply_on_gpu(gpu, rows.tokens())?;
+            let by = Signal {
+                bias: &signal.bias,
+                weight,
+                scale: self.scale,
+                norm: &signal.value,
+                offsets: &signal.offsets,
+            };
+            return kernels.add_signals(&keys_and_values, &by, apart, streams, self.norm_eps);
+        }
         let keys_and_values = self.kv.apply_on_gpu(gpu, looked_up)?;
         let ngrams = Ngrams {
             keys: keys_and_values.slice(..),
@@ -234,6 +335,18 @@ impl<'a> Engram<'a> {
         let scale = self.scale;
         let by = Match::Weighed { weight, scale };
         kernels.add_ngrams(&ngrams, by, streams, self.copies, self.norm_eps)
+    }
+}
+
+impl SignalWeights {
+    /// The weights copied to `gpu`.
+    fn on(&self, gpu: &Gpu) -> Result<GpuSignal, GpuError> {
+        Ok(GpuSignal {
+            rows: gpu.upload(&self.rows)?,
+            bias: gpu.upload(&self.bias)?,
+            value: gpu.upload(&self.value)?,
+            offsets: gpu.upload(&self.offsets)?,
+        })
     }
 }
 

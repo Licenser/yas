@@ -477,7 +477,12 @@ impl<'a> Loader<'a> {
             engram_load::hash_tables(&self.settings, sizes, self.engrams(), vocab)?
         };
         let picture = self.config.picture;
-        Ok(Some(engram_load::ngram_hash(tables, sizes, picture)))
+        Ok(Some(engram_load::ngram_hash(
+            tables,
+            sizes,
+            picture,
+            Vec::new(),
+        )))
     }
 
     /// How many layers have an engram.
@@ -552,6 +557,7 @@ impl<'a> Loader<'a> {
                 .tensors
                 .weights(&kv, sizes.width(), (copies.count + 1) * config.dim)?,
             gate: self.engram_gate(layer)?,
+            signal: None,
         };
         Ok(Some(Engram::new(weights, sizes, copies, index)))
     }

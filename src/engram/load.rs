@@ -22,17 +22,20 @@ pub(crate) fn sizes(read: &Settings) -> Result<EngramSizes, ConfigError> {
     })
 }
 
-/// How the n-grams of an engram of `sizes` hash by `tables`, those of `picture`'s tokens apart.
+/// How the n-grams of an engram of `sizes` hash by `tables`: `picture`'s tokens take no part, and none end at the tokens
+/// `silent`.
 pub(crate) fn ngram_hash(
     tables: HashTables,
     sizes: &EngramSizes,
     picture: Option<TokenId>,
+    silent: Vec<TokenId>,
 ) -> NgramHash {
     let rules = NgramRules {
         max_ngram: sizes.max_ngram,
         heads: sizes.heads,
         before: Before::Pad(sizes.pad),
         picture,
+        silent,
     };
     NgramHash::new(tables, &rules)
 }

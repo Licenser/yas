@@ -29,7 +29,7 @@ pub enum Before {
 }
 
 /// How a model hashes its n-grams.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NgramRules {
     /// The longest n-gram hashed; each position hashes the 2-grams up to it.
     pub max_ngram: usize,
@@ -38,6 +38,8 @@ pub struct NgramRules {
     pub before: Before,
     /// The token of a picture, where a picture takes no part in n-grams: those after it start anew.
     pub picture: Option<TokenId>,
+    /// The tokens at which no n-grams end, though those of the tokens after them read them.
+    pub silent: Vec<TokenId>,
 }
 
 /// What a picture's token stands in a [`Lookback`] as, where it takes no part in n-grams.
@@ -51,6 +53,7 @@ pub struct NgramHash {
     before: i64,
     cuts: bool,
     picture: Option<TokenId>,
+    silent: Vec<TokenId>,
     max_ngram: usize,
     heads: usize,
     layers: usize,
@@ -74,7 +77,7 @@ pub struct NgramKey {
 pub struct Hashes {
     /// Per hashed layer, per token, a row per n-gram length and head.
     rows: Vec<usize>,
-    /// Per hashed layer, per token, a key per n-gram length, or none for a token that takes no part.
+    /// Per hashed layer, per token, a key per n-gram length, or none for a token at which no n-grams end.
     keys: Vec<Option<NgramKey>>,
     tokens: usize,
     cols: usize,
@@ -90,11 +93,19 @@ impl Hashes {
     }
 
     /// The keys of the n-grams that hashed layer `index` reads rows for, each of an equal share of
-    /// [`Hashes::layer`] in turn; none for the tokens that take no part in n-grams.
+    /// [`Hashes::layer`] in turn; none for the tokens at which no n-grams end.
     #[must_use]
     pub fn keys(&self, index: usize) -> &[Option<NgramKey>] {
         let width = self.tokens * self.lengths;
         &self.keys[index * width..(index + 1) * width]
+    }
+
+    /// A one for each token at which no n-grams end and a zero for the others, where there is such a token.
+    #[must_use]
+    pub fn apart(&self) -> Option<Vec<u8>> {
+        let firsts = self.keys.iter().step_by(self.lengths).take(self.tokens);
+        let apart: Vec<u8> = firsts.map(|key| key.is_none().into()).collect();
+        apart.contains(&1).then_some(apart)
     }
 
     /// How many tokens the rows are of.
@@ -139,6 +150,7 @@ impl NgramHash {
             before,
             cuts,
             picture: rules.picture,
+            silent: rules.silent.clone(),
             max_ngram,
             heads: rules.heads,
             layers,
@@ -209,7 +221,7 @@ impl NgramHash {
     }
 
     /// The rows of the n-grams that end at each of `tokens`, which follow those in `lookback`;
-    /// the tokens join `lookback`. Where a picture takes no part, its tokens have none.
+    /// the tokens join `lookback`. Silent tokens have none, nor have those of a picture that takes no part.
     ///
     /// # Panics
     ///
@@ -223,8 +235,8 @@ impl NgramHash {
         let mut ngram = vec![0; self.max_ngram];
         for (t, token) in tokens.iter().enumerate() {
             ngram[0] = self.held(*token);
-            if ngram[0] == APART {
-                self.push(lookback, APART);
+            if ngram[0] == APART || self.silent.contains(token) {
+                self.push(lookback, ngram[0]);
                 continue;
             }
             let earlier = &lookback.0;

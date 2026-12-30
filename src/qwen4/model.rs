@@ -719,6 +719,7 @@ impl<'a> Model<'a> {
             heads: p.heads,
             before: Before::Cut(p.eos),
             picture: None,
+            silent: Vec::new(),
         };
         NgramHash::new(tables, &rules)
     }

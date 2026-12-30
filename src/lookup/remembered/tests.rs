@@ -29,6 +29,7 @@ fn hash() -> NgramHash {
         heads: HEADS,
         before: Before::Pad(TokenId(0)),
         picture: None,
+        silent: Vec::new(),
     };
     NgramHash::new(tables, &rules)
 }

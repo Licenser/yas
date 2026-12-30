@@ -6,7 +6,7 @@ mod ngram;
 #[cfg(test)]
 mod tests;
 
-pub use ngram::{Match, Ngrams};
+pub use ngram::{Match, Ngrams, Signal};
 
 use crate::attention::or_null;
 use crate::backend::{ManyRoutes, Rows};

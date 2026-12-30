@@ -1019,6 +1019,58 @@ extern "C" __global__ void ngram_gate(const float* __restrict__ keys, int key_st
     }
 }
 
+// Block (stream, token): adds to one of a token's `copies` streams, `dim` values each, the value that its n-grams looked
+// up times a gate and the stream's floats of `offsets`. The token's row of `rows` holds a key for each stream and then the
+// value, `bias` added to them all; `norm` norms the value, and the gate is ngram_gate's by `weight` and `scale`. A token
+// whose byte of `apart` is set is left as it is, none where that is null.
+extern "C" __global__ void __launch_bounds__(256)
+    ngram_signal(const float* __restrict__ rows, const float* __restrict__ bias, float* __restrict__ streams,
+                 const float* __restrict__ weight, float scale, const float* __restrict__ norm,
+                 const float* __restrict__ offsets, const uint8_t* __restrict__ apart, int dim, int copies, float eps) {
+    constexpr int SUMS = 4, WARPS = 8;
+    __shared__ float partial[SUMS][WARPS];
+    const size_t copy = blockIdx.x, token = blockIdx.y;
+    if (apart != nullptr && apart[token] != 0) {
+        return;
+    }
+    const float* row = rows + token * (copies + 1) * dim;
+    const float *key = row + copy * dim, *value = row + static_cast<size_t>(copies) * dim;
+    const float *key_bias = bias + copy * dim, *value_bias = bias + static_cast<size_t>(copies) * dim;
+    float* stream = streams + (token * copies + copy) * dim;
+    const float *w = weight + copy * dim, *offset = offsets + copy * dim;
+    // The squares of the stream, its key and the value, and how far the first two match.
+    float own[SUMS] = {};
+    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+        const float s = stream[j], k = key[j] + key_bias[j], v = value[j] + value_bias[j];
+        own[0] = fmaf(s, s, own[0]);
+        own[1] = fmaf(k, k, own[1]);
+        own[2] = fmaf(v, v, own[2]);
+        own[3] = fmaf(s * w[j], k, own[3]);
+    }
+#pragma unroll
+    for (int i = 0; i < SUMS; ++i) {
+        own[i] = warp_sum(own[i]);
+        if (threadIdx.x % 32 == 0) {
+            partial[i][threadIdx.x / 32] = own[i];
+        }
+    }
+    __syncthreads();
+    float sums[SUMS] = {};
+#pragma unroll
+    for (int i = 0; i < SUMS; ++i) {
+#pragma unroll
+        for (int warp = 0; warp < WARPS; ++warp) {
+            sums[i] += partial[i][warp];
+        }
+    }
+    const float similarity = sums[3] * rsqrtf(sums[0] / dim + eps) * rsqrtf(sums[1] / dim + eps) * scale;
+    const float gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(similarity), 1e-6f)), similarity));
+    const float factor = rsqrtf(sums[2] / dim + eps);
+    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+        stream[j] = fmaf(gate + offset[j], (value[j] + value_bias[j]) * factor * norm[j], stream[j]);
+    }
+}
+
 // Block (copy, token, part), a thread four neighbours: the next-token layer's input, in the even parts the embedding
 // normed by `enorm`, in the odd ones behind it stream `copy` normed by `hnorm`, and its int8 row in `rows` unless null.
 extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)

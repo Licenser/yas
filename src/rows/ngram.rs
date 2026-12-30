@@ -1,6 +1,7 @@
 //! The gate of an n-gram embedding: each of a token's streams takes the value its n-grams looked up
 //! as far as it matches their key for it.
 
+use crate::attention::or_null;
 use crate::gpu::{Buffer, GpuError, LaunchConfig, Slice, View};
 use crate::rows::{RowKernels, THREADS, int};
 
@@ -29,7 +30,63 @@ pub enum Match<'p> {
     },
 }
 
+/// What turns the keys and the value that a token looked up into what its streams take.
+#[derive(Clone, Copy, Debug)]
+pub struct Signal<'p> {
+    /// Added to a token's keys and then to its value.
+    pub bias: &'p Slice<f32>,
+    /// Weighs each product of a stream with its key, whose sum is taken times `scale`.
+    pub weight: &'p Slice<f32>,
+    pub scale: f32,
+    /// Norms the value.
+    pub norm: &'p Slice<f32>,
+    /// What each stream takes of the normed value beside its gate, value by value.
+    pub offsets: &'p Slice<f32>,
+}
+
 impl RowKernels<'_> {
+    /// Adds to the `streams` of each token the value in its row of `rows`, which follows their keys there, as `by` says;
+    /// leaves the tokens whose byte of `apart` is set.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `rows`, `apart` or the weights of `by` do not fit the streams.
+    pub fn add_signals(
+        &self,
+        rows: &Slice<f32>,
+        by: &Signal,
+        apart: Option<&Slice<u8>>,
+        streams: &mut Slice<f32>,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        let (dim, width) = (by.norm.len(), by.weight.len());
+        assert!(width.is_multiple_of(dim), "a weight for each value");
+        assert!(streams.len().is_multiple_of(width), "whole tokens");
+        let tokens = streams.len() / width;
+        assert_eq!(rows.len(), tokens * (width + dim), "keys and a value each");
+        assert_eq!(by.bias.len(), width + dim, "a bias for each");
+        assert_eq!(by.offsets.len(), width, "an offset for each value");
+        assert!(apart.is_none_or(|apart| apart.len() == tokens));
+        let config = gates(width / dim, tokens);
+        let [n, copies] = [dim, width / dim].map(int);
+        let mut launch = self.gpu.launcher(&self.functions.ngram_signal);
+        launch.arg(rows).arg(by.bias).arg(streams);
+        launch.arg(by.weight).arg(&by.scale);
+        launch.arg(by.norm).arg(by.offsets);
+        or_null(&mut launch, apart);
+        launch.arg(&n).arg(&copies).arg(&eps);
+        self.gpu.timed(c"ngram_signal", 0, || {
+            // SAFETY: a block reads its token's row and byte, and the weights of one of its streams, and alone writes
+            // the stream's values.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
     /// Adds to each of a token's `copies` streams its value of `ngrams`, gated by how far the
     /// stream matches its key by `by`.
     ///
@@ -116,12 +173,7 @@ impl RowKernels<'_> {
         assert!(held(keys, key_stride, width), "a key for each stream");
         assert!(held(values, value_stride, width / copies), "a value each");
         assert!(key_weight.is_none_or(|weight| weight.len() == width));
-        let blocks = |count| u32::try_from(count).expect("blocks fit in u32");
-        let config = LaunchConfig {
-            grid_dim: (blocks(copies), blocks(tokens), 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let config = gates(copies, tokens);
         let [key_stride, value_stride, dim, copies] =
             [key_stride, value_stride, width / copies, copies].map(int);
         let null = 0_u64;
@@ -161,6 +213,16 @@ impl RowKernels<'_> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })
+    }
+}
+
+/// A block for each of the `copies` streams of `tokens` tokens.
+fn gates(copies: usize, tokens: usize) -> LaunchConfig {
+    let blocks = |count| u32::try_from(count).expect("blocks fit in u32");
+    LaunchConfig {
+        grid_dim: (blocks(copies), blocks(tokens), 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
     }
 }
 
