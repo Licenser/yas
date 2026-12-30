@@ -66,7 +66,7 @@ fn read(settings: &Json) -> Metadata {
     tensors.extend(held(&[2, 8, 14, 20, 24, 28, 32, 36], "indexer.attn_q_b"));
     let tensors: Vec<_> = tensors.into_iter().map(|tensor| ("gguf", tensor)).collect();
     let file = file(&sections(settings, &tensors, &[], &[]));
-    parse(&file).ok().unwrap().metadata
+    parse(&[&file]).ok().unwrap().metadata
 }
 
 /// The model's sizes by a file of `settings`.

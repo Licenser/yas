@@ -230,19 +230,21 @@ impl ModelFiles {
         let header = first.parse()?;
         let Some(Part { of: count, .. }) = header.part.filter(|part| part.of > 1) else {
             let mut model = Self::empty(header.metadata);
+            let files: Vec<_> = iter::once(first).chain(header.later).collect();
+            let through = Through::new(0, &files);
             let copies = header.rounded.into_iter();
-            model.rounded = copies.map(|tensor| tensor.placed(0)).collect();
+            model.rounded = copies.map(|tensor| tensor.placed(&through)).collect();
             let own = |header: Option<Box<Header>>| {
                 let own = header.map(|header| {
                     let mut own = Self::empty(header.metadata);
-                    own.place(first.again(), header.tensors)?;
+                    own.place(files.iter().map(Mapped::again).collect(), header.tensors)?;
                     Ok::<_, FileError>(Box::new(own))
                 });
                 own.transpose()
             };
             model.encoder = own(header.encoder)?;
             model.drafter = own(header.drafter)?;
-            model.place(first, header.tensors)?;
+            model.place(files, header.tensors)?;
             return Ok(model);
         };
         let paths = shard_paths(path).filter(|paths| paths.len() as u64 == count);
@@ -258,7 +260,7 @@ impl ModelFiles {
         let total = header.part.and_then(|part| part.tensors);
         let mut found = header.tensors.len();
         let mut model = Self::empty(header.metadata);
-        model.place(head, header.tensors)?;
+        model.place(vec![head], header.tensors)?;
         let mut absent = Vec::new();
         for (no, shard_path) in (1..).zip(&paths[1..]) {
             // Absent when no entry has its name; a dangling link has one, and fails to open.
@@ -271,7 +273,7 @@ impl ModelFiles {
             let header = shard.parse()?;
             shard.expect(&header, no, count)?;
             found += header.tensors.len();
-            model.place(shard, header.tensors)?;
+            model.place(vec![shard], header.tensors)?;
         }
         let found = u64::try_from(found).unwrap_or(u64::MAX);
         // The shards on disk hold the split's total, or at most that when some are absent.
@@ -339,7 +341,8 @@ impl ModelFiles {
     pub fn add(&mut self, path: &Path) -> Result<(), FileError> {
         let mapped = Mapped::open(path)?;
         let header = mapped.parse()?;
-        self.place(mapped, header.tensors)
+        let files = iter::once(mapped).chain(header.later).collect();
+        self.place(files, header.tensors)
     }
 
     /// Takes every tensor whose name starts with `prefix` from the file at `path`, in place of the
@@ -556,16 +559,19 @@ impl ModelFiles {
         }
     }
 
-    fn place(&mut self, mapped: Mapped, tensors: Vec<Parsed>) -> Result<(), FileError> {
-        let file = self.files.len();
+    /// Adds `files` and the `tensors` that lie in them, whose bytes are counted through them.
+    fn place(&mut self, files: Vec<Mapped>, tensors: Vec<Parsed>) -> Result<(), FileError> {
+        let through = Through::new(self.files.len(), &files);
+        self.files.extend(files);
         for tensor in tensors {
-            let (name, placed) = tensor.placed(file);
+            let (name, placed) = tensor.placed(&through);
+            let path = |placed: &Placed| self.files[placed.from.spans()[0].file].path.clone();
             match self.tensors.0.entry(name) {
                 Entry::Occupied(taken) => {
                     return Err(FileError::Duplicate {
                         name: taken.key().clone(),
-                        first: self.files[taken.get().from.spans()[0].file].path.clone(),
-                        second: mapped.path,
+                        first: path(taken.get()),
+                        second: path(&placed),
                     });
                 }
                 Entry::Vacant(slot) => {
@@ -573,7 +579,6 @@ impl ModelFiles {
                 }
             }
         }
-        self.files.push(mapped);
         Ok(())
     }
 }
@@ -656,6 +661,19 @@ pub fn shard_name(path: &Path) -> Option<(&str, [u64; 2])> {
     let (prefix, no) = rest.rsplit_once('-')?;
     let number = |text: &str| text.parse().ok().filter(|no| text.len() == 5 && *no > 0);
     Some((prefix, [number(no)?, number(of)?]))
+}
+
+/// The first file of the model that the one at `path` is a later file of, by their names and what it starts with;
+/// `None` where it is no later one.
+#[must_use]
+pub fn first_of(path: &Path) -> Option<PathBuf> {
+    if let Some((_, [no, _])) = shard_name(path) {
+        return shard_paths(path)?.into_iter().next().filter(|_| no > 1);
+    }
+    let first = aether::part_path(path, 1)?;
+    let mut start = Vec::new();
+    let read = File::open(path).ok()?.take(64).read_to_end(&mut start);
+    (read.is_ok() && aether::is_later(&start)).then_some(first)
 }
 
 /// Whether the file at `path` starts as one of a container that yas reads, whatever it is called.
@@ -782,12 +800,12 @@ const CONTAINERS: [Container; 4] = [
     Container {
         name: "Aether",
         magic: aether::MAGIC,
-        read: |_, file| Ok(aether::parse(file)?),
+        read: aether::open,
     },
     Container {
         name: "Basalt",
         magic: aether::BASALT,
-        read: |_, file| Ok(aether::parse(file)?),
+        read: aether::open,
     },
 ];
 
@@ -819,6 +837,7 @@ impl From<Vec<u64>> for Shape {
 }
 
 /// What a file's header says.
+#[derive(Default)]
 struct Header {
     metadata: Metadata,
     tensors: Vec<Parsed>,
@@ -828,6 +847,8 @@ struct Header {
     encoder: Option<Box<Header>>,
     /// That of a drafter.
     drafter: Option<Box<Header>>,
+    /// The files after its own that hold tensors of its list, whose bytes count on from those of the ones before.
+    later: Vec<Mapped>,
     /// Which shard of a split it is, where it is one.
     part: Option<Part>,
 }
@@ -841,6 +862,36 @@ struct Part {
     of: u64,
     /// How many tensors the whole split holds, where the shard says.
     tensors: Option<u64>,
+}
+
+/// Where the bytes of files lie that are counted through them, one file after another.
+struct Through {
+    /// The number of the first among the model's files.
+    first: usize,
+    /// The count at the end of each.
+    ends: Vec<usize>,
+}
+
+impl Through {
+    /// Of `files`, which come after `first` others of the model.
+    fn new(first: usize, files: &[Mapped]) -> Self {
+        let ends = files.iter().scan(0, |end, file| {
+            *end += file.map.len();
+            Some(*end)
+        });
+        let ends = ends.collect();
+        Self { first, ends }
+    }
+
+    /// Where `bytes`, which lie in one of the files, are.
+    fn span(&self, bytes: Range<usize>) -> Span {
+        let file = self.ends.partition_point(|end| *end <= bytes.start);
+        let before = file.checked_sub(1).map_or(0, |last| self.ends[last]);
+        Span {
+            file: self.first + file,
+            bytes: bytes.start - before..bytes.end - before,
+        }
+    }
 }
 
 /// A tensor that a header lists.
@@ -870,10 +921,10 @@ enum Held {
 }
 
 impl Parsed {
-    /// Its name, and where its bytes come from when it lies in the model's file `file`.
-    fn placed(self, file: usize) -> (String, Placed) {
+    /// Its name, and where its bytes come from, which are counted `through` files.
+    fn placed(self, through: &Through) -> (String, Placed) {
         let (kind, shape) = (self.kind, self.shape);
-        let span = |bytes| Span { file, bytes };
+        let span = |bytes| through.span(bytes);
         let bytes = span(self.bytes);
         let from = match self.held {
             Held::Blocks(order) => Origin::file(bytes, order),

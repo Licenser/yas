@@ -8,7 +8,7 @@ use crate::cli::Parts;
 use crate::installed::{Entry, Family, Installed, InstalledError, ModelName};
 use crate::lora;
 use crate::model::load::{Kind, Lack, LoadError, Opened};
-use crate::model_files::{in_container, names_in, shard_name, shard_paths};
+use crate::model_files::{first_of, in_container, names_in, shard_name, shard_paths};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -122,7 +122,7 @@ pub fn discover<'a>(
             })
         })
         .collect();
-    let later = |path: &PathBuf| shard_name(path).is_some_and(|(_, [no, _])| no > 1);
+    let later = |path: &PathBuf| first_of(path).is_some();
     let (parts, firsts): (Vec<_>, Vec<_>) = files.iter().cloned().partition(later);
     let kinds: Vec<_> = (firsts.into_par_iter())
         .map(|path| (silently(|| Kind::of(&path)), path))
@@ -202,7 +202,7 @@ pub fn discover<'a>(
         }
     }
     let used: HashSet<_> = used.iter().map(|path| real(path)).collect();
-    let alone = |path: &PathBuf| !shard_paths(path).is_some_and(|shards| shards[0].exists());
+    let alone = |path: &PathBuf| !first_of(path).is_some_and(|first| first.exists());
     let parts = parts.into_iter().filter(alone);
     let parts = parts.map(|path| (path, Unused::Part));
     let drafters = drafters.into_iter().map(|path| (path, Unused::Drafter));

@@ -165,10 +165,8 @@ pub(super) fn parse_with(own: &[(u32, NumberFormat)], file: &[u8]) -> Result<Hea
     Ok(Header {
         metadata,
         tensors,
-        rounded: Vec::new(),
-        encoder: None,
-        drafter: None,
         part,
+        ..Header::default()
     })
 }
 

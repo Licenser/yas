@@ -27,10 +27,7 @@ pub(super) fn encoder(tensors: &mut Vec<Parsed>, parameters: &Json) -> Option<He
     Some(Header {
         metadata: settings.into_iter().collect(),
         tensors: own,
-        rounded: Vec::new(),
-        encoder: None,
-        drafter: None,
-        part: None,
+        ..Header::default()
     })
 }
 

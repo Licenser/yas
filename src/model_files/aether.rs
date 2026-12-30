@@ -6,7 +6,7 @@ mod mistral5;
 mod mtp;
 
 use super::gguf::{self, IDS};
-use super::{Header, Held, NumberFormat, Order, Parsed, RowScales, Shape, Value};
+use super::{Header, Held, Mapped, NumberFormat, Order, Parsed, Problem, RowScales, Shape, Value};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::quant::Interleaved;
 use crate::quant::basalt::{Form, Part};
@@ -15,7 +15,9 @@ use crate::quant::stq::Rate;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
 use std::collections::BTreeMap;
+use std::iter;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Once;
 
@@ -24,10 +26,18 @@ pub(super) const MAGIC: &[u8] = b"AETHERMF";
 const VERSION: u32 = 2;
 
 /// The bytes a file of Basalt's starts with, and the version that also tells which of a model's files it is and how
-/// many follow the first, in the bytes from `PART` on.
+/// many follow the first, in the bytes from `PART` on, before what identifies the model: the same in each of its files.
 pub(super) const BASALT: &[u8] = b"BASALTMF";
 const PARTED: u32 = 3;
 const PART: usize = 24;
+const MODEL: Range<usize> = 32..64;
+
+/// The bytes of the record that the first of a model's files has of each later one, after its table: the length of the
+/// file, and what identifies the model.
+const RECORD: usize = 40;
+
+/// Where an entry of the table tells which of the files holds the section.
+const HOLDER: usize = 112;
 
 /// The bytes of the header, of each entry of the table after it, and of the name an entry starts with.
 const HEADER: usize = 64;
@@ -50,6 +60,9 @@ const NVFP4: usize = 40;
 
 /// The format of matrices whose levels a trellis codes, each of parts that lie one after another.
 const PACKED: &str = "PACKED_DENSE";
+
+/// The format of tables in FP8 (E4M3), with a power of two before each 32 codes or without.
+const RAW: &str = "F8_E4M3_RAW";
 
 /// The output head, whose rows of 8-bit levels `meta` tells of apart from its tensors.
 const HEAD: &str = "output.weight";
@@ -91,8 +104,14 @@ const DRAFTER: &str = "dspark/gguf";
 pub enum AetherProblem {
     #[error("the container is of version {0}, which yas does not read")]
     Version(u32),
-    #[error("the model lies in several files, which yas does not read from this container")]
-    Parts,
+    #[error("the file is a later one of a model's, which is opened by its first: {0}")]
+    Later(String),
+    #[error(
+        "the file is the first of several, and its name does not end in `-01` before its extension"
+    )]
+    PartName,
+    #[error("{name}, another of the model's files: {why}")]
+    Part { name: String, why: String },
     #[error("the file has {has} of its {of} bytes")]
     Short { has: u64, of: u64 },
     #[error("the file ends inside {0}")]
@@ -219,11 +238,57 @@ fn gguf() -> String {
     "gguf".to_owned()
 }
 
-/// The settings and tensors of `file`.
-pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
-    let sections = Sections::of(file)?;
+/// Whether `file` starts as a later one of a model's files.
+pub(super) fn is_later(file: &[u8]) -> bool {
+    part_of(file).is_some_and(|[no, _]| no > 0)
+}
+
+/// Which of a model's files the one that starts as `file` is, from 0, and how many follow the first, if it tells.
+fn part_of(file: &[u8]) -> Option<[u8; 2]> {
+    let header = file.get(..HEADER)?;
+    let parted = header.starts_with(BASALT) && u32_at(header, 8) == PARTED;
+    parted.then(|| [header[PART], header[PART + 1]])
+}
+
+/// The path of file `no`, from 1, of the model that the one at `path` is of by its name.
+pub(super) fn part_path(path: &Path, no: usize) -> Option<PathBuf> {
+    let (stem, extension) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?);
+    let (name, own) = stem.rsplit_once('-')?;
+    let numbered = own.len() == 2 && own.bytes().all(|digit| digit.is_ascii_digit());
+    numbered.then(|| path.with_file_name(format!("{name}-{no:02}.{extension}")))
+}
+
+/// The settings and tensors of the model whose first file is that at `path`, of the bytes `file`.
+pub(super) fn open(path: &Path, file: &[u8]) -> Result<Header, Problem> {
+    let [no, more] = part_of(file).unwrap_or_default();
+    let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
+    if no > 0 {
+        let first = part_path(path, 1);
+        return Err(AetherProblem::Later(first.map_or_default(|first| name(&first))).into());
+    }
+    let mut later = Vec::with_capacity(usize::from(more));
+    for no in 2..usize::from(more) + 2 {
+        let path = part_path(path, no).ok_or(AetherProblem::PartName)?;
+        let opened = Mapped::open(&path).map_err(|err| {
+            let (name, why) = (name(&path), err.to_string());
+            AetherProblem::Part { name, why }
+        });
+        later.push(opened?);
+    }
+    let files: Vec<&[u8]> = iter::once(file)
+        .chain(later.iter().map(|later| &later.map[..]))
+        .collect();
+    let mut header = parse(&files)?;
+    header.later = later;
+    Ok(header)
+}
+
+/// The settings and tensors of the model that `files` hold, the bytes of each counted on from those before.
+pub(super) fn parse(files: &[&[u8]]) -> Result<Header, AetherProblem> {
+    let sections = Sections::of(files)?;
     let wrong = |err: serde_json::Error| AetherProblem::Meta(err.to_string());
-    let mut meta: Meta = serde_json::from_slice(&file[sections.range("meta")?]).map_err(wrong)?;
+    let mut meta: Meta =
+        serde_json::from_slice(sections.bytes(sections.range("meta")?)).map_err(wrong)?;
     let mut tensors = Vec::with_capacity(meta.tensors.len());
     let mut read = READ.map(str::to_owned).to_vec();
     for (name, listed) in meta.tensors {
@@ -266,7 +331,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
     if let Some(copies) = &rounded {
         read.push(COPIES.to_owned());
         // Basalt runs the copies too, but with tokens in f32.
-        if file.starts_with(BASALT) {
+        if files[0].starts_with(BASALT) {
             unrounded(copies, &mut tensors);
         }
     }
@@ -304,7 +369,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Header, AetherProblem> {
         rounded: rounded.unwrap_or_default(),
         encoder: encoder.map(Box::new),
         drafter: drafter.map(Box::new),
-        part: None,
+        ..Header::default()
     })
 }
 
@@ -339,7 +404,7 @@ fn within(
     read: &mut Vec<String>,
 ) -> Option<Header> {
     let lies = sections.find(section)?;
-    let mut header = gguf::parse_with(&OWN, &sections.file[lies.clone()])
+    let mut header = gguf::parse_with(&OWN, sections.bytes(lies.clone()))
         .inspect_err(|err| tracing::warn!("cannot read the file's {what}: {err}"))
         .ok()?;
     read.push(section.to_owned());
@@ -363,15 +428,26 @@ fn tell_unread(sections: &Sections, read: &[String]) {
     }
 }
 
-/// The sections of a file by name, in its table's order.
+/// The sections of a model's files by name, in the order of the table of the first; the bytes of each file are counted
+/// on from those before.
 struct Sections<'a> {
-    file: &'a [u8],
+    files: Vec<&'a [u8]>,
     named: Vec<(&'a str, Range<usize>)>,
 }
 
+/// Checks that `file`, of a whole header at least, is as long as that says.
+fn whole_file(file: &[u8]) -> Result<(), AetherProblem> {
+    let (has, of) = (file.len() as u64, u64_at(file, 16));
+    if has < of {
+        return Err(AetherProblem::Short { has, of });
+    }
+    Ok(())
+}
+
 impl<'a> Sections<'a> {
-    /// The sections that the table of `file` lists, each inside the file.
-    fn of(file: &'a [u8]) -> Result<Self, AetherProblem> {
+    /// The sections that the table of the first of `files` lists, each inside the file that it names.
+    fn of(files: &[&'a [u8]]) -> Result<Self, AetherProblem> {
+        let file = files[0];
         let cut = || AetherProblem::Truncated("its table of sections".to_owned());
         let header = file.get(..HEADER).ok_or_else(cut)?;
         let version = u32_at(header, 8);
@@ -379,17 +455,24 @@ impl<'a> Sections<'a> {
         if version != VERSION && !parted {
             return Err(AetherProblem::Version(version));
         }
-        // TODO: read a model's other files, as Basalt's of DeepSeek-V4.1-Flash 1214 has.
-        if parted && header[PART..PART + 2] != [0, 0] {
-            return Err(AetherProblem::Parts);
-        }
-        let (has, of) = (file.len() as u64, u64_at(header, 16));
-        if has < of {
-            return Err(AetherProblem::Short { has, of });
-        }
+        whole_file(file)?;
         let count = u32_at(header, 12) as usize;
         let table = file[HEADER..].get(..count.saturating_mul(ENTRY));
-        let (entries, _) = table.ok_or_else(cut)?.as_chunks::<ENTRY>();
+        let table = table.ok_or_else(cut)?;
+        let records = file[HEADER + table.len()..].get(..(files.len() - 1) * RECORD);
+        let (records, _) = records.ok_or_else(cut)?.as_chunks::<RECORD>();
+        for (no, (later, record)) in (2..).zip(files[1..].iter().zip(records)) {
+            its_later(header, later, record).map_err(|why| {
+                let name = format!("file {no}");
+                AetherProblem::Part { name, why }
+            })?;
+        }
+        let mut places = Vec::with_capacity(files.len());
+        for file in files {
+            let start = places.last().map_or(0, |before: &Range<usize>| before.end);
+            places.push(start..start + file.len());
+        }
+        let (entries, _) = table.as_chunks::<ENTRY>();
         let mut named = Vec::with_capacity(entries.len());
         for entry in entries {
             let name = entry[..NAME].split(|byte| *byte == 0).next();
@@ -397,13 +480,30 @@ impl<'a> Sections<'a> {
                 .and_then(|name| str::from_utf8(name).ok())
                 .ok_or_else(cut)?;
             let [start, len] = [NAME, NAME + 8].map(|at| usize::try_from(u64_at(entry, at)).ok());
-            let range = start.zip(len);
-            let range = range.and_then(|(start, len)| part(&(0..file.len()), start, len));
+            let holder = if parted { entry[HOLDER] } else { 0 };
+            let within = places.get(usize::from(holder));
+            let range = start.zip(len).zip(within);
+            let range = range.and_then(|((start, len), within)| part(within, start, len));
             let range =
                 range.ok_or_else(|| AetherProblem::Truncated(format!("section `{name}`")))?;
             named.push((name, range));
         }
-        Ok(Self { file, named })
+        Ok(Self {
+            files: files.to_vec(),
+            named,
+        })
+    }
+
+    /// The bytes of `range`, which lies in one of the files.
+    fn bytes(&self, range: Range<usize>) -> &'a [u8] {
+        let mut before = 0;
+        for file in &self.files {
+            if range.end <= before + file.len() {
+                return &file[range.start - before..range.end - before];
+            }
+            before += file.len();
+        }
+        &[]
     }
 
     /// The bytes of section `name`, if there is one.
@@ -421,8 +521,24 @@ impl<'a> Sections<'a> {
 
     /// The text of section `name`.
     fn text(&self, name: &'static str) -> Result<&'a str, AetherProblem> {
-        str::from_utf8(&self.file[self.range(name)?]).map_err(|_| AetherProblem::Text(name))
+        str::from_utf8(self.bytes(self.range(name)?)).map_err(|_| AetherProblem::Text(name))
     }
+}
+
+/// Checks that `later` is the file that `record` tells of in the first one, which starts with `header`; else says why
+/// not.
+fn its_later(header: &[u8], later: &[u8], record: &[u8; RECORD]) -> Result<(), String> {
+    let (len, model) = record.split_at(size_of::<u64>());
+    let own = later.get(..HEADER).filter(|own| own.starts_with(BASALT));
+    let own = own.ok_or("it is none of Basalt's")?;
+    if own[MODEL] != *model || own[MODEL] != header[MODEL] {
+        return Err("it is of another model".to_owned());
+    }
+    whole_file(later).map_err(|err| err.to_string())?;
+    if later.len() as u64 != u64_at(len, 0) {
+        return Err("it is not as long as the first file says".to_owned());
+    }
+    Ok(())
 }
 
 /// The `len` bytes from `start` on of those `within`.
@@ -576,7 +692,16 @@ impl Listed {
         let own = OWN.iter().map(|(_, kind)| *kind);
         let table = (self.type_id.and_then(rate_of)).map(NumberFormat::PAIR1);
         let mut known = IDS.iter().map(|(_, kind)| *kind).chain(own).chain(table);
-        let Some(kind) = known.find(|kind| kind.name() == self.format) else {
+        let known = match self.format.as_str() {
+            RAW => {
+                let fits = |kind: &NumberFormat| size(*kind, &self.shape) == Some(self.bytes);
+                [NumberFormat::F8_E4M3, NumberFormat::E8M0_E4M3]
+                    .into_iter()
+                    .find(fits)
+            }
+            format => known.find(|kind| kind.name() == format),
+        };
+        let Some(kind) = known else {
             let format = self.format.clone();
             return Err(AetherProblem::Format { name, format });
         };
@@ -712,7 +837,7 @@ fn copies(sections: &Sections) -> Result<Option<Vec<Parsed>>, AetherProblem> {
     let Some(within) = sections.find(COPIES) else {
         return Ok(None);
     };
-    let section = &sections.file[within.clone()];
+    let section = sections.bytes(within.clone());
     let cut = || AetherProblem::Truncated(format!("the table of `{COPIES}`"));
     let header = section.get(..COPIES_HEADER).ok_or_else(cut)?;
     let known = COPIES_MAGIC.iter().any(|magic| header.starts_with(magic));
@@ -959,7 +1084,7 @@ fn lengths(sections: &Sections, count: Option<usize>) -> Result<Option<Vec<usize
     let Some(range) = sections.find(LENGTHS) else {
         return Ok(None);
     };
-    let (lengths, rest) = sections.file[range].as_chunks::<4>();
+    let (lengths, rest) = sections.bytes(range).as_chunks::<4>();
     if Some(lengths.len()) != count || !rest.is_empty() {
         return Err(AetherProblem::Truncated(format!("section `{LENGTHS}`")));
     }

@@ -14,13 +14,20 @@ const ALIGNMENT: usize = 64;
 /// STQ.
 pub type Expert = [(Spec, Option<Spec>); 3];
 
-/// The id that Aether gives `kind`.
-pub fn id(kind: NumberFormat) -> usize {
+/// The id that Aether gives `kind`, if it has one.
+fn known_id(kind: NumberFormat) -> Option<usize> {
     if let NumberFormat::STQ(rate) | NumberFormat::PAIR1(rate) = kind {
-        return 192 + (rate.tile_bytes() / 2 - 24) / 2;
+        return Some(192 + (rate.tile_bytes() / 2 - 24) / 2);
     }
     let mut known = IDS.iter().chain(&OWN);
-    known.find(|(_, known)| *known == kind).unwrap().0 as usize
+    known
+        .find(|(_, known)| *known == kind)
+        .map(|(id, _)| *id as usize)
+}
+
+/// The id that Aether gives `kind`.
+pub fn id(kind: NumberFormat) -> usize {
+    known_id(kind).unwrap()
 }
 
 /// `bytes` at the end of `section`, and where they start.
@@ -49,7 +56,7 @@ pub fn sections(
         });
         let start = put(&mut sections[at].1, &tensor.data);
         let entry = json!({
-            "type": tensor.kind.name(), "type_id": id(tensor.kind), "shape": tensor.dims,
+            "type": tensor.kind.name(), "type_id": known_id(tensor.kind), "shape": tensor.dims,
             "offset": start, "bytes": tensor.data.len(), "section": section,
         });
         listed.insert(tensor.name.clone(), entry);

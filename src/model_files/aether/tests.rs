@@ -2,7 +2,9 @@ use super::fixture::{Expert, file, sections};
 use super::{AetherProblem, parse};
 use crate::chat::{MISTRAL5, QWEN4};
 use crate::model_files::fixture::{Spec, gguf, parts, spec};
-use crate::model_files::{Listing, MakeError, ModelFiles, NumberFormat, Value};
+use crate::model_files::{
+    FileError, Listing, MakeError, ModelFiles, NumberFormat, Problem, Value, first_of,
+};
 use crate::quant::basalt::{Form, Part};
 use crate::quant::dequantize;
 use crate::quant::fixture::{drawn_interleaved, drawn_nvfp4, drawn_packed};
@@ -137,7 +139,7 @@ fn edited(
 
 /// What is wrong with the file of `sections`.
 fn why(sections: &[(String, Vec<u8>)]) -> AetherProblem {
-    parse(&file(sections)).err().unwrap()
+    parse(&[&file(sections)]).err().unwrap()
 }
 
 /// The file of `sections` as Basalt writes it, in `version` of the container and as part `part` with `more` after it.
@@ -182,7 +184,7 @@ fn a_file_gives_its_settings_and_tensors() {
     );
 }
 
-/// A file of Basalt's holds what one of Aether's does, in either version of the container; one in parts says so.
+/// A file of Basalt's holds what one of Aether's does, in either version of the container.
 #[test]
 fn a_file_of_basalts_is_read_as_aethers() {
     let (sections, held) = model();
@@ -197,10 +199,122 @@ fn a_file_of_basalts_is_read_as_aethers() {
             assert!(got.mapped() == Some(&tensor.data), "{}", tensor.name);
         }
     }
-    let why = |version, parts| parse(&basalts(&sections, version, parts)).err();
+    let why = |version, parts| parse(&[&basalts(&sections, version, parts)]).err();
     assert_eq!(why(4, [0, 0]), Some(AetherProblem::Version(4)));
-    assert_eq!(why(3, [0, 1]), Some(AetherProblem::Parts));
-    assert_eq!(why(3, [1, 0]), Some(AetherProblem::Parts));
+}
+
+/// `sections` in two files of Basalt's, those that `later` names in the second.
+fn halved(sections: &[(String, Vec<u8>)], later: &[&str]) -> [Vec<u8>; 2] {
+    let model = [7; 32];
+    let (second, first): (Vec<_>, Vec<_>) =
+        (sections.iter().cloned()).partition(|(name, _)| later.contains(&name.as_str()));
+    let mut parts = [basalts(&first, 3, [0, 1]), basalts(&second, 3, [1, 1])];
+    for part in &mut parts {
+        part[32..64].copy_from_slice(&model);
+    }
+    let [first, second] = &mut parts;
+    // The first file's table goes on with the second's, whose entries name that file, and with its record.
+    let entries = |file: &[u8]| file[64..][..128 * usize::from(file[12])].to_vec();
+    let (own, mut others) = (entries(first), entries(second));
+    for entry in others.as_chunks_mut::<128>().0 {
+        entry[112] = 1;
+    }
+    let more = (others.len() + 40).next_multiple_of(64);
+    let mut table = own.clone();
+    for entry in table.as_chunks_mut::<128>().0 {
+        let start = u64::from_le_bytes(*entry[64..].first_chunk().unwrap());
+        entry[64..72].copy_from_slice(&(start + more as u64).to_le_bytes());
+    }
+    table.extend(others);
+    table.extend((second.len() as u64).to_le_bytes());
+    table.extend(model);
+    table.resize(own.len() + more, 0);
+    first.splice(64..64 + own.len(), table);
+    first[12] += second[12];
+    let len = first.len() as u64;
+    first[16..24].copy_from_slice(&len.to_le_bytes());
+    parts
+}
+
+/// A model in two files is read whole by the first, each tensor out of the file that holds its section.
+#[test]
+fn a_model_of_basalts_in_two_files_is_read_by_the_first() {
+    let (sections, held) = model();
+    let parts = halved(&sections, &["gguf", "dense", "meta"]);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["made-01.basalt", "made-02.basalt"].map(|name| dir.path().join(name));
+    for (path, part) in paths.iter().zip(&parts) {
+        fs::write(path, part).unwrap();
+    }
+    let model = ModelFiles::open(&paths[0]).unwrap();
+    assert_eq!(model.paths().collect::<Vec<_>>(), [&paths[0], &paths[1]]);
+    assert_eq!(model.tensors().count(), held.len());
+    for tensor in &held {
+        let got = model.tensor(&tensor.name).unwrap();
+        assert!(got.mapped() == Some(&tensor.data), "{}", tensor.name);
+    }
+    assert_eq!(first_of(&paths[1]), Some(paths[0].clone()));
+    assert_eq!(first_of(&paths[0]), None);
+}
+
+/// A model in several files tells why it cannot be read: opened by a later file, under a name that does not lead to the
+/// others, or beside one that is not there, of another model or cut short.
+#[test]
+fn a_model_of_basalts_in_two_files_says_what_is_wrong() {
+    let [first, second] = halved(&model().0, &["gguf", "dense", "meta"]);
+    let dir = tempfile::tempdir().unwrap();
+    let why = |name: &str, second: Option<&[u8]>| {
+        let later = dir.path().join("made-02.basalt");
+        let _ = fs::remove_file(&later);
+        if let Some(second) = second {
+            fs::write(&later, second).unwrap();
+        }
+        let path = dir.path().join(name);
+        if name != "made-02.basalt" {
+            fs::write(&path, &first).unwrap();
+        }
+        match ModelFiles::open(&path) {
+            Err(FileError::Invalid {
+                problem: Problem::Aether(problem),
+                ..
+            }) => problem,
+            other => panic!("{other:?}"),
+        }
+    };
+    let is_first = AetherProblem::Later("made-01.basalt".to_owned());
+    assert_eq!(why("made-02.basalt", Some(&second)), is_first);
+    assert_eq!(why("made.basalt", Some(&second)), AetherProblem::PartName);
+    let mut others = second.clone();
+    others[40] ^= 1;
+    for (second, told) in [
+        (None, "cannot read"),
+        (Some(&others[..]), "it is of another model"),
+        (Some(&second[..second.len() - 1]), "the file has"),
+        (Some(&first), "it is not as long as"),
+    ] {
+        let problem = why("made-01.basalt", second);
+        let AetherProblem::Part { why, .. } = &problem else {
+            panic!("{problem:?}")
+        };
+        assert!(why.starts_with(told), "{why}");
+    }
+}
+
+/// A table whose rows are runs of 32 FP8 codes behind a power of two is told from one of codes alone by its bytes.
+#[test]
+fn a_table_in_fp8_is_told_by_its_bytes() {
+    const NAME: &str = "per_layer_token_embd.weight";
+    let mut rng = StdRng::seed_from_u64(47);
+    for kind in [NumberFormat::E8M0_E4M3, NumberFormat::F8_E4M3] {
+        let table = made(NAME, kind, &[WIDTH, 5], &mut rng);
+        let settings = json!({"general.architecture": "made"});
+        let mut sections = sections(&settings, &[("engram", table.clone())], &[], &[]);
+        sections.retain(|(name, _)| !name.starts_with("experts"));
+        let own = format!("\"{}\"", kind.name());
+        let sections = edited(&sections, "meta", &own, "\"F8_E4M3_RAW\"");
+        let read = parse(&[&file(&sections)]).unwrap().tensors;
+        assert_eq!(read[0].kind, kind);
+    }
 }
 
 /// A tensor that a file holds in two forms is the one apart from its list of tensors: among the floats, or as the head
@@ -221,7 +335,7 @@ fn a_tensor_in_two_forms_is_the_one_apart_from_the_list() {
         (of_floats, "token_embd.weight", NumberFormat::BF16),
         (file(&sections), "output.weight", NumberFormat::Q8_F32),
     ] {
-        let read = parse(&file).unwrap().tensors;
+        let read = parse(&[&file]).unwrap().tensors;
         assert_eq!(read.len(), held.len());
         let mut found = read.iter().filter(|tensor| tensor.name == name);
         assert_eq!(found.next().unwrap().kind, kind);
@@ -240,7 +354,7 @@ fn a_file_that_names_its_chat_format_is_given_the_template() {
         edited(&sections, "meta", from, &to)
     };
     let template = |sections: &[(String, Vec<u8>)]| {
-        let settings = parse(&file(sections)).ok().unwrap().metadata;
+        let settings = parse(&[&file(sections)]).ok().unwrap().metadata;
         settings
             .str("tokenizer.chat_template")
             .ok()
@@ -368,7 +482,7 @@ fn copies_in_8_bits_stand_for_their_tensors_when_asked() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copied.aether");
     let [aethers, basalts] = [b"AETHERH8", b"BASALTH8"];
-    let of_basalts = parse(&holding(copied(basalts, 1, &both))).unwrap();
+    let of_basalts = parse(&[&holding(copied(basalts, 1, &both))]).unwrap();
     assert_eq!(of_basalts.rounded.len(), 1);
     fs::write(&path, holding(copied(aethers, 1, &both))).unwrap();
     let mut model = ModelFiles::open(&path).unwrap();
@@ -388,7 +502,7 @@ fn copies_in_8_bits_stand_for_their_tensors_when_asked() {
             f32::from(level.cast_signed()) * scales[at / 32].to_f32()
         );
     }
-    let read = |section| parse(&holding(section));
+    let read = |section| parse(&[&holding(section)]);
     assert!(read(copied(aethers, 2, &both)).unwrap().rounded.is_empty());
     let padded = [(NAME, [3, 256, 16], &bytes[..])];
     assert_eq!(
@@ -500,7 +614,7 @@ fn a_head_of_8_bit_rows_holds_its_levels_under_their_scales() {
         let mut head = head.clone();
         head[key] = value;
         assert_eq!(
-            parse(&headed(&head, &levels, apart, &scales)).err(),
+            parse(&[&headed(&head, &levels, apart, &scales)]).err(),
             Some(problem)
         );
     }
@@ -539,7 +653,7 @@ fn matrices_of_8_bit_rows_hold_their_levels_under_their_scales() {
     sections.push(("dense_i8".to_owned(), section));
     let lines = "\na.weight 0 0 0 0 64 0 512 3 8 0 32 0 0 0 0 0 0 0\nb.weight 0 0 0 0 64 0 256 7 8 0 32 0 0 0 0 0 0 0\n";
     let written = file(&edited(&sections, "dense.index", "\n", lines));
-    assert_eq!(parse(&written).unwrap().tensors.len(), held.len() + 2);
+    assert_eq!(parse(&[&written]).unwrap().tensors.len(), held.len() + 2);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rows.aether");
     fs::write(&path, written).unwrap();
@@ -633,7 +747,7 @@ fn hyper_connections_in_fp8_are_read_in_bf16() {
             AetherProblem::Truncated(format!("`{NAME}`")),
         ),
     ] {
-        assert_eq!(parse(&written(told, section)).err(), Some(problem));
+        assert_eq!(parse(&[&written(told, section)]).err(), Some(problem));
     }
 }
 
@@ -755,7 +869,7 @@ fn packed_matrices_that_do_not_add_up_are_refused() {
         let mut told = both.clone();
         *told.pointer_mut(at).unwrap() = value;
         assert_eq!(
-            parse(&packing(&parts, &[("both", &told)])).err(),
+            parse(&[&packing(&parts, &[("both", &told)])]).err(),
             Some(problem),
             "{at}"
         );
@@ -970,14 +1084,14 @@ fn what_yas_does_not_know_is_named() {
     );
     let mut newer = file(&sections);
     newer[8] = 3;
-    assert_eq!(parse(&newer).err(), Some(AetherProblem::Version(3)));
+    assert_eq!(parse(&[&newer]).err(), Some(AetherProblem::Version(3)));
 }
 
 /// A download that stopped early is told from a damaged file.
 #[test]
 fn a_file_cut_short_says_so() {
     let whole = file(&model().0);
-    let problem = parse(&whole[..whole.len() - 1]).err();
+    let problem = parse(&[&whole[..whole.len() - 1]]).err();
     let (has, of) = (whole.len() as u64 - 1, whole.len() as u64);
     assert_eq!(problem, Some(AetherProblem::Short { has, of }));
 }
@@ -1001,7 +1115,7 @@ proptest! {
             let at = at.index(super::HEADER + sections.len() * super::ENTRY);
             bytes[at] ^= byte;
         }
-        if let Ok(header) = parse(&bytes) {
+        if let Ok(header) = parse(&[&bytes]) {
             for tensor in header.tensors {
                 prop_assert!(tensor.bytes.start <= tensor.bytes.end && tensor.bytes.end <= bytes.len());
             }
