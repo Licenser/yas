@@ -280,7 +280,7 @@ impl<'a> Model<'a> {
 /// A layer queued up to its routes: its routed experts' work.
 pub(super) enum Waiting<'g> {
     /// The routes on their way to the host, and the rows the experts run.
-    Routed { early: Early<'g>, x: Formed },
+    Routed { early: Early<'g>, x: Box<Formed> },
     /// The picks of a few tokens, of which the GPU runs those it holds by itself, and the shared expert's output.
     Picked {
         picking: Picking<'g>,
@@ -470,6 +470,7 @@ impl<'p, 'a> Pass<'p, 'a> {
         let mut early = held.start(moe, x.tokens(), x.tokens())?;
         // The shared expert runs while the host waits for the routes.
         early.add_to(run_shared()?);
+        let x = Box::new(x);
         Ok(Waiting::Routed { early, x })
     }
 

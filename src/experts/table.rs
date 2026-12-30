@@ -233,7 +233,8 @@ fn grow(gap: &mut Option<Arc<Buffer<u8>>>, gpu: &Gpu, bytes: usize) -> Result<()
 pub struct Picking<'g> {
     /// The picks' weighted outputs, a row each in the routes' order, zeros for an expert elsewhere.
     products: Buffer<f32>,
-    /// How many experts each token picks.
+    /// How many tokens there are, and how many experts each picks.
+    tokens: usize,
     used: usize,
     /// The bytes the card goes over for them.
     pub(super) bytes: Bytes,
@@ -244,17 +245,16 @@ impl Picking<'_> {
     /// Whether the rest of them waits for the routes, as experts of the layer lie elsewhere.
     #[must_use]
     pub fn waits(&self) -> bool {
-        self.back
-            .as_ref()
-            .is_some_and(|back| back.missing.is_some())
+        matches!(self.back, Some(Back::Whole(_)))
     }
 }
 
 /// What of a few tokens' picks is on its way to the host.
-struct Back<'g> {
-    ids: Download<'g, u32>,
-    /// The picks' weights and the tokens' rows, when experts of the layer lie elsewhere.
-    missing: Option<[Download<'g, f32>; 2]>,
+enum Back<'g> {
+    /// The picks' ids, where the card runs the whole layer.
+    Ids(Download<'g, u32>),
+    /// The ids' bits, the weights and the tokens' rows, where experts of the layer lie elsewhere.
+    Whole(Download<'g, f32>),
 }
 
 /// What the host knows of a layer's picks once they are complete.
@@ -282,12 +282,11 @@ impl<'a> Moe<'a> {
         let (gpu, dim) = (card.gpu, self.width());
         let (tokens, used) = (x.len() / dim, self.router.picking.used);
         let floats = x.floats().expect("the tokens in f32");
-        let missing =
-            || Ok::<_, GpuError>([gpu.queue_download(weights)?, gpu.queue_download(floats)?]);
         let back = || {
-            Ok::<_, GpuError>(Back {
-                ids: gpu.queue_download(ids)?,
-                missing: (!whole).then(missing).transpose()?,
+            Ok::<_, GpuError>(if whole {
+                Back::Ids(gpu.queue_download(ids)?)
+            } else {
+                Back::Whole(card.kernels.picks_and_rows(ids, weights, floats)?)
             })
         };
         // The card changes engines for a copy, so in a capture its kernels go on without waiting for these.
@@ -305,6 +304,7 @@ impl<'a> Moe<'a> {
         let products = || table.products(&card.kernels, &rows, picks, weights);
         Ok(Picking {
             products: (card.timings(tokens)).time(gpu, Lane::Work, bytes, products)?,
+            tokens,
             used,
             bytes,
             back,
@@ -322,22 +322,24 @@ impl<'a> Moe<'a> {
     ) -> Result<(Buffer<f32>, Known<'a>), GpuError> {
         let Picking {
             mut products,
+            tokens,
             used,
             back,
             ..
         } = picking;
-        let Some(Back { ids, missing }) = back else {
-            return Ok((products, Known::Nothing));
-        };
-        let Some([weights, rows]) = missing else {
-            return Ok((products, Known::Later(ids)));
+        let back = match back {
+            Some(Back::Whole(back)) => back,
+            Some(Back::Ids(ids)) => return Ok((products, Known::Later(ids))),
+            None => return Ok((products, Known::Nothing)),
         };
         #[cfg(feature = "glados-program")]
         program::queued(gpu);
-        let chosen = ids.read()?.iter().zip(weights.read()?);
+        let (ids, rest) = back.read()?.split_at(tokens * used);
+        let (weights, rows) = rest.split_at(tokens * used);
+        let chosen = ids.iter().zip(weights);
         let chosen: Vec<Choice> = chosen
-            .map(|(&id, &weight)| Choice {
-                expert: ExpertId(id as usize),
+            .map(|(id, &weight)| Choice {
+                expert: ExpertId(id.to_bits() as usize),
                 weight,
             })
             .collect();
@@ -354,7 +356,7 @@ impl<'a> Moe<'a> {
             .collect();
         let mut host = None;
         if !elsewhere.is_empty() {
-            let (rows, dim) = (rows.read()?, self.width());
+            let dim = self.width();
             let mut sums = vec![0.0; rows.len()];
             let ((), took) = self.add_routed(
                 &elsewhere,
@@ -367,12 +369,10 @@ impl<'a> Moe<'a> {
             host = self.hosted(&elsewhere, &spread).map(|bytes| (bytes, took));
             #[cfg(feature = "glados-program")]
             program::queues(gpu);
-            let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;
-            for (token, route) in routes.iter().enumerate() {
+            for (token, (route, sums)) in routes.iter().zip(sums.chunks_exact(dim)).enumerate() {
                 if let Some(pick) = route.iter().position(|choice| lacks(choice.expert)) {
                     let row = (token * used + pick) * dim;
-                    let mut to = products.slice_mut(row..row + dim);
-                    gpu.copy_into(&sums.slice(token * dim..(token + 1) * dim), &mut to)?;
+                    gpu.upload_into(sums, &mut products.slice_mut(row..row + dim))?;
                 }
             }
         }

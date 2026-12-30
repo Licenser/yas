@@ -1107,6 +1107,38 @@ impl<'g> RowKernels<'g> {
         Ok(to)
     }
 
+    /// The bits of the picks `ids`, their `weights` and then the values of `rows`, on their way to the host together.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When there are not as many weights as picks.
+    pub fn picks_and_rows(
+        &self,
+        ids: &Slice<u32>,
+        weights: &Slice<f32>,
+        rows: &Slice<f32>,
+    ) -> Result<Download<'g, f32>, GpuError> {
+        assert_eq!(ids.len(), weights.len(), "a weight for each pick");
+        let all = 2 * ids.len() + rows.len();
+        self.gpu.queue_written(all, |to| {
+            let [picks, n] = [ids.len(), rows.len()].map(int);
+            let mut launch = self.gpu.launcher(&self.functions.picks_and_rows);
+            launch.arg(ids).arg(weights).arg(rows);
+            launch.arg(&picks).arg(&n).arg(&to);
+            self.gpu
+                .timed(c"picks_and_rows", all * size_of::<f32>(), || {
+                    // SAFETY: a thread copies a word of one of the three to its place at `to`, for which `queue_written`
+                    // holds room.
+                    unsafe { launch.launch(spread(all)) }?;
+                    Ok(())
+                })
+        })
+    }
+
     /// Each row of `from`, `width` floats, `copies` times, one after another.
     ///
     /// # Errors

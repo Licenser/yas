@@ -518,6 +518,16 @@ extern "C" __global__ void gather_rows(const uint32_t* from, const unsigned* row
     }
 }
 
+// Copies the `picks` words of `ids`, those of `weights` and the `n` of `rows` one after another to `to`, which may lie in
+// the host's memory. A thread a word.
+extern "C" __global__ void picks_and_rows(const uint32_t* ids, const uint32_t* weights, const uint32_t* rows, int picks,
+                                          int n, uint32_t* to) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, row = i - 2 * picks;
+    if (row < n) {
+        to[i] = row >= 0 ? rows[row] : i < picks ? ids[i] : weights[i - picks];
+    }
+}
+
 // Copies each row of `from`, `width` floats, to `copies` rows of `to` one after another, `n` floats
 // in all. A thread a float of `to`.
 extern "C" __global__ void repeat_rows(const float* from, float* to, int width, int copies, size_t n) {

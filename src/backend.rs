@@ -607,6 +607,7 @@ group! {
         write_streams,
         write_and_read_streams,
         gather_rows,
+        picks_and_rows,
         repeat_rows,
         scatter_add_rows,
         add_picks,

@@ -412,6 +412,16 @@ KERNEL void gather_rows(__global const uint* from, __global const uint* rows, __
     }
 }
 
+// Copies the `picks` words of `ids`, those of `weights` and the `n` of `rows` one after another to `to`, which may lie in
+// the host's memory. A thread a word.
+KERNEL void picks_and_rows(__global const uint* ids, __global const uint* weights, __global const uint* rows, int picks,
+                           int n, __global uint* to) {
+    const int i = blockIdx_x * blockDim_x + threadIdx_x, row = i - 2 * picks;
+    if (row < n) {
+        to[i] = row >= 0 ? rows[row] : i < picks ? ids[i] : weights[i - picks];
+    }
+}
+
 // Copies each row of `from`, `width` floats, to `copies` rows of `to` one after another, `n` floats
 // in all. A thread a float of `to`.
 KERNEL void repeat_rows(__global const float* from, __global float* to, int width, int copies, ulong n) {

@@ -686,6 +686,21 @@ proptest! {
         prop_assert_eq!(gpu.download(&got).unwrap(), halves(&want));
     }
 
+    /// Picks, their weights and rows reach the host as they are, bit by bit, one after another.
+    #[test]
+    fn picks_and_rows_reach_the_host_together(
+        architecture in architecture(),
+        (picks, rows) in (vec((any::<u32>(), any::<u32>()), 1..70), vec(any::<u32>(), 0..3000)),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let (ids, weights): (Vec<u32>, Vec<u32>) = picks.into_iter().unzip();
+        let floats = |bits: &[u32]| bits.iter().copied().map(f32::from_bits).collect::<Vec<_>>();
+        let [weights_there, rows_there] = [&weights, &rows].map(|bits| gpu.upload(&floats(bits)).unwrap());
+        let sent = kernels.picks_and_rows(&gpu.upload(&ids).unwrap(), &weights_there, &rows_there);
+        prop_assert_eq!(bits(&sent.unwrap().values().unwrap()), [ids, weights, rows].concat());
+    }
+
     /// Each row adds to the row its name gives, which no other row of the list names; the rows not
     /// named keep their values. Picked rows add to their token's row, or up from zero, in the order
     /// picked.
