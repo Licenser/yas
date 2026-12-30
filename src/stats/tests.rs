@@ -397,8 +397,8 @@ fn the_host_tells_the_memory_the_process_holds() {
     assert!(0 < resident && resident <= total, "{resident} of {total}");
 }
 
-/// The experts of each layer lie in the section of the place a single token runs them in, the
-/// hottest by the placing profile first: the cards, in their order, and the host's memory.
+/// The experts of each layer lie in the section of the fastest place that holds them, the hottest by
+/// the placing profile first: the cards, in their order, and the host's memory.
 /// A section tells its place's kind and name, its experts and the share of a layer's picks they
 /// take; the page reads all of it under these names.
 #[test]
@@ -544,7 +544,7 @@ fn the_board_gives_the_experts_it_was_told_last() {
     assert_eq!(board.experts(None), later.experts(Telling(2), None));
 }
 
-/// Layers of as many experts on up to four cards and the host, each expert with a place and its
+/// Layers of as many experts on up to four cards, the host and the disk, each expert with a place and its
 /// picks by a profile, in the session, in its steps and in its longer passes, a layer's picks given
 /// as its experts' shares of them.
 fn placements() -> impl Strategy<Value = Placement> {
@@ -564,7 +564,7 @@ fn placements() -> impl Strategy<Value = Placement> {
     let picks = || 0..4u32;
     let lying = move |cards| {
         (
-            (0..=cards).prop_map(PlaceId),
+            (0..=cards + 1).prop_map(PlaceId),
             picks(),
             picks(),
             picks(),

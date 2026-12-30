@@ -988,6 +988,29 @@ fn experts_on_disk_run_as_those_in_memory() {
     }
 }
 
+/// The experts that the disk alone holds lie in the place behind memory's, also once a pass has changed which.
+#[test]
+fn experts_on_disk_lie_behind_those_in_memory() {
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(900 + seed)).collect();
+    let (places, layers) = laid_by(&files, None, half_on_disk);
+    let behind = || -> Vec<Owner> {
+        let lie = places.places();
+        let experts = (lie.iter().enumerate())
+            .flat_map(|(row, lie)| (0..lie.len()).map(move |id| (row, ExpertId(id))));
+        experts
+            .filter(|&(row, id)| lie[row][id.0] == PlaceId(1))
+            .collect()
+    };
+    let there = behind();
+    assert_eq!(there.len(), files.len() * EXPERTS / 2);
+    let x = tokens(3, &mut StdRng::seed_from_u64(23));
+    for (row, layer) in layers.iter().enumerate() {
+        run(&places, row, layer, &x);
+        assert_eq!(behind(), places.on_disk());
+    }
+    assert_ne!(behind(), there);
+}
+
 /// Experts that a file holds in planes give the outputs of the same experts in blocks, whether the load
 /// brings them to memory or to a card, or a pass that picks them from disk.
 #[test]

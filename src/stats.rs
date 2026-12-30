@@ -378,7 +378,7 @@ pub enum Heat {
 pub struct Placement {
     /// The CUDA ordinals of the cards, the places in front of the host's memory and disk.
     cards: Vec<Ordinal>,
-    /// Where a single token runs each layer's experts.
+    /// The fastest place that holds each of a layer's experts.
     places: Vec<Vec<PlaceId>>,
     /// The bytes each expert takes, in the same order as `places`. Empty in a test that does not care.
     sizes: Vec<Vec<Bytes>>,
@@ -403,7 +403,7 @@ enum Kind {
     Disk,
 }
 
-/// A place a single token runs experts in, and what it holds of all layers' experts.
+/// A place, and the experts of all layers that no faster one holds.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Section {
     kind: Kind,
@@ -430,8 +430,7 @@ pub struct Row {
     share: PartsPerMillion,
 }
 
-/// The model's experts by layer and by the place a single token runs them in, as the page draws
-/// them.
+/// The model's experts by layer and by the fastest place that holds them, as the page draws them.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Experts {
     /// The telling they are of.

@@ -265,7 +265,7 @@ pub struct LayerExperts {
     pub layer_type: LayerType,
 }
 
-/// What `/api/experts` says of them: each layer's in each place, the cards first and then memory, with their shares of its picks.
+/// What `/api/experts` says of them: each layer's in each place, the cards, then memory, then the disk, with their shares of its picks.
 #[derive(Deserialize)]
 struct Picked {
     layers: Vec<Vec<Row>>,

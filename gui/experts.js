@@ -1,4 +1,4 @@
-// The experts' heatmap: each layer's experts by the place a single token runs them in, hottest
+// The experts' heatmap: each layer's experts by the fastest place that holds them, hottest
 // first, drawn as SVG with a table of the same figures under it.
 import { fill, html, label, svg } from "./charts.js";
 
@@ -107,7 +107,12 @@ export function heatmap(figure, choose) {
 
   // Draws `experts`, or that there are none yet.
   function draw(experts) {
-    const { places: sections = [], layers = [], heats = [], heat, scale = [] } = experts ?? {};
+    const { places = [], layers: every = [], heats = [], heat, scale = [] } = experts ?? {};
+    // The disk, the last place, is drawn while it alone holds experts.
+    const last = places.at(-1);
+    const count = places.length - (last?.kind === "disk" && !last.experts ? 1 : 0);
+    const sections = places.slice(0, count);
+    const layers = every.map((layer) => layer.slice(0, count));
     const { cell, starts, width } = lay(layers, sections.length, plot.clientWidth);
     const height = HEAD + Math.max(layers.length * PITCH, 60) + 4;
     picture.setAttribute("width", width);
@@ -120,7 +125,7 @@ export function heatmap(figure, choose) {
       explain(legend, scale);
     }
     if (!layers.length) {
-      subtitle.textContent = "by layer and by where a single token runs them";
+      subtitle.textContent = "by layer and by the fastest place that holds them";
       picture.setAttribute("aria-label", "Experts: none yet");
       const middle = [width / 2, height / 2];
       picture.replaceChildren(label("chart__empty", ...middle, "No experts yet", "middle"));
@@ -130,7 +135,7 @@ export function heatmap(figure, choose) {
     }
 
     subtitle.textContent =
-      `by layer and by where a single token runs them, hottest first by ${HEATS[heat]}`;
+      `by layer and by the fastest place that holds them, hottest first by ${HEATS[heat]}`;
     // Experts of one step side by side are one mark, and all marks of a step one path.
     const marks = scale.map(() => []);
     layers.forEach((layer, row) => {

@@ -275,6 +275,19 @@ fn a_card_without_tables_has_no_rows() {
     assert_eq!(live.setup.machine.devices[1].row, None);
 }
 
+/// The places told of are the cards, then memory, then the disk.
+#[test]
+fn an_expert_in_the_place_behind_memory_lies_on_disk() {
+    let mut experts = experts();
+    experts["layers"][0] = json!([
+        {"experts": [2, 0], "shares_ppm": [500_000, 300_000]},
+        {"experts": [3], "shares_ppm": [200_000]},
+        {"experts": [1], "shares_ppm": [0]},
+    ]);
+    let lies = made(&stats(), &experts).unwrap().setup.lies;
+    assert_eq!(lies[..4], [pool_of(0), DISK, pool_of(0), HOST]);
+}
+
 /// Picks told of other experts than the layers hold make no setup.
 #[test]
 fn every_expert_must_be_told_of() {
