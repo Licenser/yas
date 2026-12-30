@@ -3,7 +3,7 @@
 //! moves one back.
 
 pub mod basis;
-mod contents;
+pub mod contents;
 pub(super) mod disk;
 #[cfg(test)]
 mod fixture;
@@ -35,7 +35,7 @@ use crate::experts::placement::{
     seats_within, tell_less,
 };
 pub use crate::experts::places::contents::Contents;
-use crate::experts::places::contents::contents;
+use crate::experts::places::contents::{Lying, contents};
 use crate::experts::places::disk::{Disk, Fetch, READERS, gives};
 use crate::experts::places::foretold::{Map, Read, Scoring};
 use crate::experts::places::lent::{Change, LONG, Lent, Memory};
@@ -1026,14 +1026,29 @@ impl<'a> Places<'a> {
     /// What each place holds of the experts by [`PlaceId`], the disk what it alone holds.
     #[must_use]
     pub fn contents(&self) -> Vec<Contents> {
+        // TODO: tell how much of DeepSeek's engram tables lies in memory and how much on disk.
         let state = self.state();
         let experts = state.experts().map(|(row, id)| {
             let layer = state.layer(row);
-            let on_cards = state.cards.iter().map(move |card| card.holds((row, id)));
-            let in_memory = state.backed((row, id)) == Backed::Yes;
+            let on_cards = state.cards.iter().map(move |card| card.lying((row, id)));
+            let in_memory = (state.backed((row, id)) == Backed::Yes).then_some(Lying::Fixed);
             (layer.needs(id), on_cards.chain([in_memory]))
         });
-        contents(state.cards.len() + 1, experts)
+        contents(state.cards.iter().map(Card::slots), experts)
+    }
+
+    /// Whether each expert's fastest place is memory lent to a card, by the row of its layer.
+    #[must_use]
+    pub fn lent(&self) -> Vec<Vec<bool>> {
+        let state = self.state();
+        let lent = |expert: Owner| {
+            let fastest = state.cards.iter().find_map(|card| card.lying(expert));
+            fastest == Some(Lying::Lent)
+        };
+        state.by_row(|row, layer| {
+            let ids = (0..layer.routed.count()).map(ExpertId);
+            ids.map(|id| lent((row, id))).collect()
+        })
     }
 
     /// Each expert's share of its layer's picks by the profile the places started from, by rows.

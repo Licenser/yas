@@ -400,7 +400,8 @@ fn the_host_tells_the_memory_the_process_holds() {
 /// The experts of each layer lie in the section of the fastest place that holds them, the hottest by
 /// the placing profile first: the cards, in their order, and the host's memory.
 /// A section tells its place's kind and name, its experts, the copies beside them, the bytes of both and
-/// the share of a layer's picks the experts take, all under these names.
+/// the share of a layer's picks the experts take, a card's also what lies in its slots and in memory lent to it, and
+/// a row which of its experts lie in such memory, all under these names.
 #[test]
 fn experts_lie_in_their_places_sections_hottest_first() {
     let told = placement().experts(Telling(7), None);
@@ -410,23 +411,25 @@ fn experts_lie_in_their_places_sections_hottest_first() {
         "heats": ["profile", "session", "steps", "passes"],
         "scale": NAMES,
         "places": [
-            {"kind": "card", "name": "GPU 3", "experts": 4, "copies": 0, "bytes": 40, "share_ppm": 325_000},
-            {"kind": "card", "name": "GPU 0", "experts": 1, "copies": 0, "bytes": 10, "share_ppm": 200_000},
+            {"kind": "card", "name": "GPU 3", "experts": 4, "copies": 0, "bytes": 40, "share_ppm": 325_000,
+             "fixed": {"slots": 3, "bytes": 36, "experts": 3}, "lent": {"experts": 1, "bytes": 10}},
+            {"kind": "card", "name": "GPU 0", "experts": 1, "copies": 0, "bytes": 10, "share_ppm": 200_000,
+             "fixed": {"slots": 2, "bytes": 24, "experts": 1}, "lent": {"experts": 0, "bytes": 0}},
             {"kind": "memory", "name": "Host", "experts": 3, "copies": 2, "bytes": 50, "share_ppm": 475_000},
             {"kind": "disk", "name": "Disk", "experts": 0, "copies": 0, "bytes": 0, "share_ppm": 0},
         ],
         "layers": [
             [
-                {"experts": [2, 0], "shares_ppm": [300_000, 100_000], "steps": [4, 3], "share_ppm": 400_000},
-                {"experts": [3], "shares_ppm": [400_000], "steps": [4], "share_ppm": 400_000},
-                {"experts": [1], "shares_ppm": [200_000], "steps": [3], "share_ppm": 200_000},
-                {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0},
+                {"experts": [2, 0], "shares_ppm": [300_000, 100_000], "steps": [4, 3], "share_ppm": 400_000, "lent": [0]},
+                {"experts": [3], "shares_ppm": [400_000], "steps": [4], "share_ppm": 400_000, "lent": []},
+                {"experts": [1], "shares_ppm": [200_000], "steps": [3], "share_ppm": 200_000, "lent": []},
+                {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0, "lent": []},
             ],
             [
-                {"experts": [0, 3], "shares_ppm": [250_000, 0], "steps": [4, 0], "share_ppm": 250_000},
-                {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0},
-                {"experts": [2, 1], "shares_ppm": [500_000, 250_000], "steps": [4, 4], "share_ppm": 750_000},
-                {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0},
+                {"experts": [0, 3], "shares_ppm": [250_000, 0], "steps": [4, 0], "share_ppm": 250_000, "lent": []},
+                {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0, "lent": []},
+                {"experts": [2, 1], "shares_ppm": [500_000, 250_000], "steps": [4, 4], "share_ppm": 750_000, "lent": []},
+                {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0, "lent": []},
             ],
         ],
     });
@@ -443,7 +446,7 @@ fn the_sessions_heat_orders_experts_by_their_picks_since_the_load() {
         .map(|section| &section["share_ppm"])
         .collect();
     assert_eq!(shares, [1_000_000, 0, 0, 0]);
-    let first = json!({"experts": [2, 0], "shares_ppm": [1_000_000, 0], "steps": [5, 0], "share_ppm": 1_000_000});
+    let first = json!({"experts": [2, 0], "shares_ppm": [1_000_000, 0], "steps": [5, 0], "share_ppm": 1_000_000, "lent": [0]});
     assert_eq!(told["layers"][0][0], first);
     assert_eq!(told["layers"][1][2]["experts"], json!([1, 2]));
 }
@@ -483,6 +486,7 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
             },
             Contents::default(),
         ],
+        lent: vec![vec![false; 3]],
         profile: None,
         session: vec![vec![0.5, 0.0, 0.5]],
         steps: vec![vec![0.0; 3]],
@@ -561,7 +565,7 @@ fn the_board_gives_the_experts_it_was_told_last() {
 /// picks by a profile, in the session, in its steps and in its longer passes, a layer's picks given
 /// as its experts' shares of them.
 fn placements() -> impl Strategy<Value = Placement> {
-    type Lying = (PlaceId, u32, u32, u32, u32);
+    type Lying = (PlaceId, u32, u32, u32, u32, bool);
     let shares = |picks: &Vec<Lying>, of: fn(&Lying) -> u32| {
         let total: f64 = picks.iter().map(|expert| f64::from(of(expert))).sum();
         let share = |expert| {
@@ -582,6 +586,7 @@ fn placements() -> impl Strategy<Value = Placement> {
             picks(),
             picks(),
             picks(),
+            any::<bool>(),
         )
     };
     let layer = move |cards, experts| vec(lying(cards), experts);
@@ -593,6 +598,9 @@ fn placements() -> impl Strategy<Value = Placement> {
                 .map(|layer| layer.iter().map(|expert| expert.0).collect())
                 .collect(),
             contents: vec![Contents::default(); cards + 2],
+            lent: (layers.iter())
+                .map(|layer| layer.iter().map(|expert| expert.5).collect())
+                .collect(),
             profile: Some(layers.iter().map(|layer| shares(layer, |e| e.1)).collect()),
             session: layers.iter().map(|layer| shares(layer, |e| e.2)).collect(),
             steps: layers.iter().map(|layer| shares(layer, |e| e.3)).collect(),
@@ -625,12 +633,15 @@ proptest! {
         };
         let mut counts = vec![0; sections];
         let mut picked = 0;
-        for ((rows, places), shares) in told.layers.iter().zip(&placement.places).zip(shares) {
+        let layers = told.layers.iter().zip(&placement.places).zip(&placement.lent);
+        for (((rows, places), lent), shares) in layers.zip(shares) {
             prop_assert_eq!(rows.len(), sections);
             let mut seen = vec![0; places.len()];
             let mut sum = 0;
             for ((row, place), count) in rows.iter().zip((0..).map(PlaceId)).zip(&mut counts) {
                 prop_assert_eq!(row.experts.len(), row.shares.len());
+                let on_loan = row.experts.iter().filter(|id| lent[id.0]);
+                prop_assert!(on_loan.eq(&row.lent));
                 *count += row.experts.len();
                 for (id, share) in row.experts.iter().zip(&row.shares) {
                     seen[id.0] += 1;

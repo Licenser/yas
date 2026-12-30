@@ -971,6 +971,12 @@ fn a_model_tells_where_its_experts_lie() {
         let tokens = tokens(&Reference::open("model.gguf"));
         logits(&model, &tokens, &[1; 2]);
         assert!(counts(&model, 3)[0] > experts, "copies between long passes");
+        let lent = counts(&model, 3)[0] - experts;
+        let card = model.places().contents()[0].card.unwrap();
+        assert_eq!(card.fixed.slots.count.0, experts);
+        assert_eq!((card.fixed.experts.0, card.lent.experts.0), (experts, lent));
+        let marked = model.places().lent().concat();
+        assert_eq!(marked.iter().filter(|lent| **lent).count(), lent);
         for (layer, shares) in model.places().picked().iter().enumerate() {
             let all: f64 = shares.iter().sum();
             assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");

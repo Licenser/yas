@@ -2,6 +2,7 @@
 
 use crate::experts::costs::{Alike, CardLanes, Link, Rate, Runs, told};
 use crate::experts::heat::Heat;
+use crate::experts::places::contents::{Lying, Slots};
 use crate::experts::table::Table;
 use crate::experts::{Copies, Expert, ExpertId, Owner};
 use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, Marker, Slot};
@@ -161,6 +162,8 @@ pub(crate) struct Card<'a> {
     layers: Vec<Copies<'a>>,
     /// Each layer's copies, in use or on their way, by their experts.
     kept: Vec<Vec<Option<Kept>>>,
+    /// The slots it has for good, which the load makes.
+    slots: Slots,
     /// The copies in use of experts that memory holds too, and those of the others.
     backed: Coldest,
     alone: Coldest,
@@ -190,6 +193,7 @@ impl<'a> Card<'a> {
             kernels: RowKernels::new(gpu)?,
             layers: Vec::new(),
             kept: Vec::new(),
+            slots: Slots::default(),
             backed: Coldest::default(),
             alone: Coldest::default(),
             arriving: Vec::new(),
@@ -352,6 +356,21 @@ impl<'a> Card<'a> {
         self.kept[row][id.0].is_some()
     }
 
+    /// How the copy of `expert` lies here, in use or on its way, if one does.
+    pub(super) fn lying(&self, (row, id): Owner) -> Option<Lying> {
+        let kept = self.kept[row][id.0].as_ref()?;
+        Some(if kept.place.lasts {
+            Lying::Fixed
+        } else {
+            Lying::Lent
+        })
+    }
+
+    /// The slots it has for good.
+    pub(super) fn slots(&self) -> Slots {
+        self.slots
+    }
+
     /// Whether a copy of `expert` is in use here.
     pub(super) fn runs(&self, (row, id): Owner) -> bool {
         self.layers[row].get(id).is_some()
@@ -386,8 +405,10 @@ impl<'a> Card<'a> {
         Some(self.kept[row][id.0].as_ref()?.place.slot.size())
     }
 
-    /// Holds `copy` of `expert` in `slot`, in use at once.
+    /// Holds `copy` of `expert` in `slot`, a new one of the card's for good, in use at once.
     pub(super) fn put(&mut self, (row, id): Owner, slot: Slot, copy: Expert<'a>) {
+        self.slots.count.0 += 1;
+        self.slots.bytes.0 += slot.size().0;
         self.kept[row][id.0] = Some(Kept {
             place: Place { slot, lasts: true },
             arriving: false,

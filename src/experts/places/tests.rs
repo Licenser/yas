@@ -1006,6 +1006,7 @@ fn experts_on_disk_lie_behind_those_in_memory() {
     let half = Contents {
         copies: ExpertCount(0),
         bytes: Bytes(there.len() * bytes(files[0])),
+        card: None,
     };
     assert_eq!(places.contents(), [half; 2]);
     let x = tokens(3, &mut StdRng::seed_from_u64(23));

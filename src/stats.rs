@@ -10,6 +10,7 @@ mod tests;
 
 use crate::drafting::DraftTook;
 use crate::experts::places::Places;
+use crate::experts::places::contents::OnCard;
 use crate::experts::{Contents, ExpertId, Lanes, PickedIn, PlaceId, Planning};
 use crate::generate::{Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
@@ -382,6 +383,8 @@ pub struct Placement {
     places: Vec<Vec<PlaceId>>,
     /// What each place holds, the disk as the last.
     contents: Vec<Contents>,
+    /// Whether each of a layer's experts lies there in memory lent to a card.
+    lent: Vec<Vec<bool>>,
     /// Each layer's experts' shares of its picks by the profile that places them, with one.
     profile: Option<Vec<Vec<f64>>>,
     /// Each layer's experts' shares of its picks since the model was loaded.
@@ -416,6 +419,9 @@ pub struct Section {
     /// The share of a layer's picks that its experts take, over the layers with picks.
     #[serde(rename = "share_ppm")]
     share: PartsPerMillion,
+    /// Of a card, what lies in its slots and in memory lent to it.
+    #[serde(flatten)]
+    card: Option<OnCard>,
 }
 
 /// A layer's experts in one place, hottest first.
@@ -430,6 +436,8 @@ pub struct Row {
     /// Their share together.
     #[serde(rename = "share_ppm")]
     share: PartsPerMillion,
+    /// Those of them in memory lent to a card.
+    lent: Vec<ExpertId>,
 }
 
 /// The model's experts by layer and by the fastest place that holds them, as the page draws them.
@@ -457,6 +465,7 @@ impl Placement {
             cards: all.cards(),
             places,
             contents: all.contents(),
+            lent: all.lent(),
             profile: all.shares(),
             session: all.picked(),
             steps: all.picked_in(PickedIn::Steps),
@@ -478,33 +487,38 @@ impl Placement {
         let mut sums = vec![0.0; places];
         // The layers with picks, whose experts' shares sum to one.
         let mut picked = 0.0;
-        let mut layer = |(lie, shares): (&Vec<PlaceId>, &Vec<f64>)| -> Vec<Row> {
-            let mut held: Vec<Vec<(ExpertId, f64)>> = vec![Vec::new(); places];
-            for (id, (place, share)) in lie.iter().zip(shares).enumerate() {
-                held[place.0].push((ExpertId(id), *share));
-            }
-            if shares.iter().any(|share| *share > 0.0) {
-                picked += 1.0;
-            }
-            let row = |(place, mut held): (usize, Vec<(ExpertId, f64)>)| {
-                held.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                let share: f64 = held.iter().map(|(_, share)| share).sum();
-                counts[place] += held.len();
-                sums[place] += share;
-                Row {
-                    experts: held.iter().map(|(id, _)| *id).collect(),
-                    shares: (held.iter())
-                        .map(|(_, share)| PartsPerMillion::of(*share))
-                        .collect(),
-                    steps: (held.iter())
-                        .map(|(_, share)| Step::of(*share, shares.len()))
-                        .collect(),
-                    share: PartsPerMillion::of(share),
+        let mut layer =
+            |((lie, lent), shares): ((&Vec<PlaceId>, &Vec<bool>), &Vec<f64>)| -> Vec<Row> {
+                let mut held: Vec<Vec<(ExpertId, f64)>> = vec![Vec::new(); places];
+                for (id, (place, share)) in lie.iter().zip(shares).enumerate() {
+                    held[place.0].push((ExpertId(id), *share));
                 }
+                if shares.iter().any(|share| *share > 0.0) {
+                    picked += 1.0;
+                }
+                let row = |(place, mut held): (usize, Vec<(ExpertId, f64)>)| {
+                    held.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    let share: f64 = held.iter().map(|(_, share)| share).sum();
+                    counts[place] += held.len();
+                    sums[place] += share;
+                    Row {
+                        experts: held.iter().map(|(id, _)| *id).collect(),
+                        shares: (held.iter())
+                            .map(|(_, share)| PartsPerMillion::of(*share))
+                            .collect(),
+                        steps: (held.iter())
+                            .map(|(_, share)| Step::of(*share, shares.len()))
+                            .collect(),
+                        share: PartsPerMillion::of(share),
+                        lent: (held.iter())
+                            .filter_map(|(id, _)| lent[id.0].then_some(*id))
+                            .collect(),
+                    }
+                };
+                held.into_iter().enumerate().map(row).collect()
             };
-            held.into_iter().enumerate().map(row).collect()
-        };
-        let layers = self.places.iter().zip(shares).map(&mut layer).collect();
+        let lies = self.places.iter().zip(&self.lent);
+        let layers = lies.zip(shares).map(&mut layer).collect();
         let cards = (self.cards.iter()).map(|gpu| (Kind::Card, format!("GPU {gpu}")));
         let named = cards.chain([
             (Kind::Memory, "Host".to_owned()),
@@ -518,6 +532,7 @@ impl Placement {
                 copies: held.copies,
                 bytes: held.bytes,
                 share: PartsPerMillion::of(if picked > 0.0 { sum / picked } else { 0.0 }),
+                card: held.card,
             };
         Experts {
             version,

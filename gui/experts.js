@@ -7,6 +7,8 @@ const TALL = 9;
 const PITCH = 11;
 // The room above the rows for the sections' names, and left of them for the layers' numbers.
 const HEAD = 56;
+// The height of the line at the foot of a lent expert's cell.
+const LINE = 2;
 const LEFT = 40;
 // The room between two sections, the least width of a section, which its name needs, and the
 // thinnest and the widest a cell is drawn.
@@ -59,16 +61,31 @@ function lay(layers, count, wide) {
   return { cell, starts, width };
 }
 
-// Draws in `legend` the steps of the server's `scale`, each a swatch beside what it stands for.
-function explain(legend, scale) {
+// The stretches of equal `values` side by side, each with its value, its start and its end.
+function stretches(values) {
+  const found = [];
+  for (let from = 0, to = 0; from < values.length; from = to) {
+    while (to < values.length && values[to] === values[from]) to += 1;
+    found.push([values[from], from, to]);
+  }
+  return found;
+}
+
+// Draws in `legend` the steps of the server's `scale`, each a swatch beside what it stands for, and the line under
+// lent experts where there are `cards`.
+function explain(legend, scale, cards) {
   legend.replaceChildren(html("span", "", "Picks against an even share of the layer's"));
-  scale.forEach((name, step) => {
+  const add = (name, ...drawn) => {
     const swatch = svg("svg", "heat__swatch", { width: 12, height: 12, "aria-hidden": "true" });
-    swatch.append(svg("rect", `heat__step--${step}`, { width: 12, height: 12, rx: 3 }));
+    swatch.append(...drawn);
     const key = html("span", "heat__key");
     key.append(swatch, html("span", "", name));
     legend.append(key);
+  };
+  scale.forEach((name, step) => {
+    add(name, svg("rect", `heat__step--${step}`, { width: 12, height: 12, rx: 3 }));
   });
+  if (cards) add("in memory lent to the GPU", svg("rect", "heat__lent", { y: 10, width: 12, height: LINE }));
 }
 
 // A heatmap in `figure` of the experts the server gives. Gives the function that draws them;
@@ -120,9 +137,11 @@ export function heatmap(figure, choose) {
     picture.setAttribute("viewBox", `0 0 ${width} ${height}`);
     press(heats, heat);
     tabulate(sections, layers);
-    if (explained !== scale.join()) {
-      explained = scale.join();
-      explain(legend, scale);
+    const cards = sections.some(({ kind }) => kind === "card");
+    const keys = [...scale, cards].join();
+    if (explained !== keys) {
+      explained = keys;
+      explain(legend, scale, cards);
     }
     if (!layers.length) {
       subtitle.textContent = "by layer and by the fastest place that holds them";
@@ -138,24 +157,30 @@ export function heatmap(figure, choose) {
       `by layer and by the fastest place that holds them, hottest first by ${HEATS[heat]}`;
     // Experts of one step side by side are one mark, and all marks of a step one path.
     const marks = scale.map(() => []);
+    const lines = [];
     layers.forEach((layer, row) => {
-      const top = HEAD + row * PITCH;
-      layer.forEach(({ steps }, at) => {
-        for (let from = 0, to = 0; from < steps.length; from = to) {
-          const step = steps[from];
-          while (to < steps.length && steps[to] === step) to += 1;
+      const foot = HEAD + row * PITCH + TALL;
+      layer.forEach(({ steps, experts, lent }, at) => {
+        const box = (from, to, tall) => {
           const [left, right] = [from, to].map((nth) => hundredth(starts[at] + nth * cell));
-          marks[step].push(`M${left} ${top}H${right}V${top + TALL}H${left}Z`);
+          return `M${left} ${foot - tall}H${right}V${foot}H${left}Z`;
+        };
+        for (const [step, from, to] of stretches(steps)) marks[step].push(box(from, to, TALL));
+        const onLoan = new Set(lent);
+        for (const [lies, from, to] of stretches(experts.map((id) => onLoan.has(id)))) {
+          if (lies) lines.push(box(from, to, LINE));
         }
       });
     });
     const parts = marks.flatMap((drawn, step) =>
       drawn.length ? [svg("path", `heat__cells heat__step--${step}`, { d: drawn.join("") })] : [],
     );
+    if (lines.length) parts.push(svg("path", "heat__cells heat__lent", { d: lines.join("") }));
+    const held = ({ experts, lent }) =>
+      `${whole(experts)} experts${lent?.experts ? `, ${whole(lent.experts)} lent` : ""}`;
     sections.forEach((section, at) => {
       parts.push(label("heat__name", starts[at], 9, section.name, "start"));
-      const held = `${whole(section.experts)} experts`;
-      parts.push(label("chart__tick", starts[at], 25, held, "start"));
+      parts.push(label("chart__tick", starts[at], 25, held(section), "start"));
       const picks = `${tenths(section.share_ppm)} of picks`;
       parts.push(label("chart__tick", starts[at], 39, picks, "start"));
     });
@@ -167,7 +192,7 @@ export function heatmap(figure, choose) {
     picture.replaceChildren(...parts, mark);
     const told = sections.map(
       (section) =>
-        `${section.name} ${whole(section.experts)} experts with ` +
+        `${section.name} ${held(section)} with ` +
         `${tenths(section.share_ppm)} of picks`,
     );
     const by = `Experts by place and by ${HEATS[heat]}`;
@@ -216,7 +241,7 @@ export function heatmap(figure, choose) {
   function point(at) {
     const { sections, layers, cell, starts, mark } = shown;
     over = at;
-    const { experts, shares_ppm: shares } = layers[at.row][at.section];
+    const { experts, shares_ppm: shares, lent } = layers[at.row][at.section];
     const left = starts[at.section] + at.index * cell;
     const top = HEAD + at.row * PITCH;
     const wide = Math.max(cell, 3);
@@ -226,7 +251,8 @@ export function heatmap(figure, choose) {
     mark.setAttribute("visibility", "visible");
     tipValue.textContent = `${percent(shares[at.index])} of the layer's picks`;
     const where = `${at.index + 1} of ${whole(experts.length)} in ${sections[at.section].name}`;
-    tipLabel.textContent = `layer ${at.row} · expert ${experts[at.index]} · ${where}`;
+    const loan = lent.includes(experts[at.index]) ? " · in lent memory" : "";
+    tipLabel.textContent = `layer ${at.row} · expert ${experts[at.index]} · ${where}${loan}`;
     tip.hidden = false;
     // The readout stands on the side of the cell that has the room, under its row or over it.
     const x = left - scroller.scrollLeft;
