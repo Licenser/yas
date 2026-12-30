@@ -281,27 +281,44 @@ struct StqLane {
     }
 };
 
-// How windows give weights, the masks as those of the lower and of the upper f16 of both weights.
+// What the stored weights are times for the tensor cores: as they are, small ones are subnormal.
+constexpr float STQ_SCALE = 4096.0f;
+
+// How windows give weights.
 struct StqCodebook {
-    uint32_t factor, turn, lower, upper;
+    uint32_t factor, turn, masks[2];
     __device__ __forceinline__ explicit StqCodebook(const StqPiece& piece) {
         factor = piece.factor;
         turn = piece.turn;
-        lower = __byte_perm(piece.masks[0], piece.masks[1], 0x5410);
-        upper = __byte_perm(piece.masks[0], piece.masks[1], 0x7632);
+        masks[0] = piece.masks[0];
+        masks[1] = piece.masks[1];
+    }
+    // The two f16 whose sum is a window's first weight as it is stored, and those of its second.
+    __device__ __forceinline__ void halves(uint32_t window, uint32_t& first, uint32_t& second) const {
+        const uint32_t product = window * factor;
+        first = product & masks[0];
+        second = __funnelshift_l(product, product, turn) & masks[1];
     }
     // The two weights of a window as they are stored, the first in the low half.
     __device__ __forceinline__ __half2 stored(uint32_t window) const {
-        const uint32_t product = window * factor, turned = __funnelshift_l(product, product, turn);
-        const __half2 low = stq_halves(__byte_perm(product, turned, 0x5410) & lower);
-        const __half2 high = stq_halves(__byte_perm(product, turned, 0x7632) & upper);
-        return __hadd2(low, high);
+        uint32_t first, second;
+        halves(window, first, second);
+        return __hadd2(stq_halves(__byte_perm(first, second, 0x5410)), stq_halves(__byte_perm(first, second, 0x7632)));
     }
-    // Those times 4,096: as stored, small weights are subnormal, which the tensor cores may flush to zero.
+    // Those times STQ_SCALE.
     __device__ __forceinline__ uint32_t weights(uint32_t window) const {
-        return stq_bits(__hmul2(stored(window), __float2half2_rn(4096.0f)));
+        return stq_bits(__hmul2(stored(window), __float2half2_rn(STQ_SCALE)));
     }
 };
+
+// Whether the tensor cores keep subnormal inputs, which PTX leaves open: asked of the card, with 16 of the least f16.
+template <Architecture Arch>
+__device__ __forceinline__ bool stq_keeps_subnormals() {
+    const uint32_t least = 0x00010001u, one = 0x3C003C00u, a[4] = {least, least, least, least};
+    float sums[4] = {};
+    Arch::mma_f16(sums, a, one, one);
+    return __all_sync(0xffffffffu, sums[0] == 0x1p-20f);
+}
 
 // What a lane fetches of a chunk: up to 32 bytes of its tiles, and its part of the tokens' fragments, of each 32 columns
 // the eight values that fill an `Eight`.
@@ -379,8 +396,9 @@ struct StqHalfSums {
 
 // Warp (32 rows, part of the columns, piece): the sums of the rows' stored weights with up to 8 EIGHTS tokens over
 // every `parts`-th chunk of columns, a part's `stride` floats after another's; `ahead` in a dependent's launch. Gives
-// whether it wrote them: not where one was beyond the range of `Sums`.
-template <Architecture Arch, typename Sums, int EIGHTS, int SPANS>
+// whether it wrote them: not where one was beyond the range of `Sums`. IN_HALVES has the tensor cores add the halves of
+// each weight, by multiplying either with the weight's column.
+template <Architecture Arch, typename Sums, int EIGHTS, int SPANS, bool IN_HALVES>
 __device__ __forceinline__ bool stq_sums(const StqPiece& piece, const __half* x, float* out, int rows, int cols,
                                          int parts, size_t stride, bool ahead, uint4 (&chunk)[64]) {
     const int unit = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, part = unit % parts, two_rows = unit / parts;
@@ -437,7 +455,7 @@ __device__ __forceinline__ bool stq_sums(const StqPiece& piece, const __half* x,
         for (int s = 0; s < STQ_CHUNK / STQ_SIDE; ++s) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                uint32_t a[4];
+                uint32_t a[4], second[4];
 #pragma unroll
                 for (int p = 0; p < SPANS; ++p) {
                     const uint64_t words = static_cast<uint64_t>(tile[at.high[p]]) << 32 | tile[at.low[p]];
@@ -445,13 +463,24 @@ __device__ __forceinline__ bool stq_sums(const StqPiece& piece, const __half* x,
 #pragma unroll
                     for (int j = 4 * p / SPANS; j < 4 * (p + 1) / SPANS; ++j) {
                         // The windows' weights: columns 2 t and 2 t + 8 of row g, then of row g + 8.
-                        a[j / 2 + 2 * (j % 2)] = codebook.weights(at.window(span, j));
+                        const int to = j / 2 + 2 * (j % 2);
+                        if constexpr (IN_HALVES) {
+                            codebook.halves(at.window(span, j), a[to], second[to]);
+                        } else {
+                            a[to] = codebook.weights(at.window(span, j));
+                        }
                     }
                 }
 #pragma unroll
                 for (int e = 0; e < EIGHTS; ++e) {
                     const uint4 two = b[e][s / 2];
-                    acc[h][e].add(a, s % 2 ? two.z : two.x, s % 2 ? two.w : two.y);
+                    const uint32_t b0 = s % 2 ? two.z : two.x, b1 = s % 2 ? two.w : two.y;
+                    if constexpr (IN_HALVES) {
+                        acc[h][e].add(a, __byte_perm(b0, b0, 0x1010), __byte_perm(b1, b1, 0x1010));
+                        acc[h][e].add(second, __byte_perm(b0, b0, 0x3232), __byte_perm(b1, b1, 0x3232));
+                    } else {
+                        acc[h][e].add(a, b0, b1);
+                    }
                 }
                 tile += piece.words;
             }
@@ -475,6 +504,7 @@ __device__ __forceinline__ bool stq_sums(const StqPiece& piece, const __half* x,
             return false;
         }
     }
+    constexpr float SCALE = IN_HALVES ? STQ_SCALE : 1.0f;
     float* to = out + part * stride + two_rows * STQ_ROWS + g;
 #pragma unroll
     for (int e = 0; e < EIGHTS; ++e) {
@@ -483,10 +513,10 @@ __device__ __forceinline__ bool stq_sums(const StqPiece& piece, const __half* x,
             const int token = 8 * e + 2 * t + i;
             if (token < count) {
                 float* its = to + static_cast<size_t>(piece.first + token) * rows;
-                its[0] = acc[0][e].all[i];
-                its[8] = acc[0][e].all[2 + i];
-                its[16] = acc[1][e].all[i];
-                its[24] = acc[1][e].all[2 + i];
+                its[0] = SCALE * acc[0][e].all[i];
+                its[8] = SCALE * acc[0][e].all[2 + i];
+                its[16] = SCALE * acc[1][e].all[i];
+                its[24] = SCALE * acc[1][e].all[2 + i];
             }
         }
     }
@@ -494,12 +524,26 @@ __device__ __forceinline__ bool stq_sums(const StqPiece& piece, const __half* x,
 }
 
 // The sums of a piece at any rate, and whether it wrote them.
-template <Architecture Arch, typename Sums, int EIGHTS>
+template <Architecture Arch, typename Sums, int EIGHTS, bool IN_HALVES = false>
 __device__ __forceinline__ bool stq_piece(StqPiece piece, const __half* x, float* out, int rows, int cols,
                                           int parts, size_t stride, bool ahead, uint4 (&chunk)[64]) {
     return piece.words <= STQ_NARROW
-               ? stq_sums<Arch, Sums, EIGHTS, 1>(piece, x, out, rows, cols, parts, stride, ahead, chunk)
-               : stq_sums<Arch, Sums, EIGHTS, 2>(piece, x, out, rows, cols, parts, stride, ahead, chunk);
+               ? stq_sums<Arch, Sums, EIGHTS, 1, IN_HALVES>(piece, x, out, rows, cols, parts, stride, ahead, chunk)
+               : stq_sums<Arch, Sums, EIGHTS, 2, IN_HALVES>(piece, x, out, rows, cols, parts, stride, ahead, chunk);
+}
+
+// Those in f32, with the weights in halves for up to 8 tokens, which leave the tensor cores time for that, on a card that
+// keeps small ones.
+template <Architecture Arch, int EIGHTS>
+__device__ __forceinline__ void stq_piece_in_f32(const StqPiece& piece, const __half* x, float* out, int rows, int cols,
+                                                 int parts, size_t stride, bool ahead, uint4 (&chunk)[64]) {
+    if constexpr (EIGHTS == 1) {
+        if (stq_keeps_subnormals<Arch>()) {
+            stq_piece<Arch, StqSums<Arch>, EIGHTS, true>(piece, x, out, rows, cols, parts, stride, ahead, chunk);
+            return;
+        }
+    }
+    stq_piece<Arch, StqSums<Arch>, EIGHTS>(piece, x, out, rows, cols, parts, stride, ahead, chunk);
 }
 
 // The blocks at once on a multiprocessor of a kernel that takes `BLOCKS` in the build that yas runs.
@@ -513,8 +557,8 @@ constexpr int STQ_BLOCKS = SIZED<BLOCKS, BLOCKS, BLOCKS, BLOCKS / 2>;
         name(const StqPiece* pieces, const __half* x, float* out, int rows, int cols, int parts, size_t stride, \
              int ahead) {                                                                                        \
         __shared__ uint4 chunk[64];                                                                              \
-        stq_piece<Arch, StqSums<Arch>, EIGHTS>(pieces[blockIdx.y], x, out, rows, cols, parts, stride,            \
-                                               ahead != 0, chunk);                                               \
+        stq_piece_in_f32<Arch, EIGHTS>(pieces[blockIdx.y], x, out, rows, cols, parts, stride, ahead != 0,        \
+                                       chunk);                                                                   \
     }
 
 // The same with sums in f16, and in f32 for the pieces that f16 does not hold those of.
@@ -539,7 +583,7 @@ constexpr int STQ_BLOCKS = SIZED<BLOCKS, BLOCKS, BLOCKS, BLOCKS / 2>;
         __shared__ uint4 chunk[64];                                                                                 \
         const StqPiece piece = stq_picked(table, ids, blockIdx.y, count, span);                                     \
         if (piece.count > 0) {                                                                                      \
-            stq_piece<Arch, StqSums<Arch>, 1>(piece, x, out, rows, cols, parts, stride, ahead != 0, chunk);         \
+            stq_piece_in_f32<Arch, 1>(piece, x, out, rows, cols, parts, stride, ahead != 0, chunk);                 \
         } else {                                                                                                    \
             Arch::start_dependents();                                                                               \
             Arch::wait_for_previous();                                                                              \

@@ -233,6 +233,41 @@ proptest! {
     }
 }
 
+/// The weights that a few tokens take, told by tokens of a single 1, round to those that many take, which are stored as
+/// f16, at every rate.
+#[test]
+fn weights_of_a_few_tokens_round_to_those_of_many() {
+    let shape @ [rows, cols] = [TURNED; 2];
+    let rng = &mut StdRng::seed_from_u64(7);
+    let ones: Vec<f16> = (0..cols * cols)
+        .map(|at| f16::from_f32(if at % (cols + 1) == 0 { 1.0 } else { 0.0 }))
+        .collect();
+    let drawn: Vec<_> = (0..=u8::MAX)
+        .filter_map(Rate::new)
+        .map(|rate| (rate, drawn_stq(1.0, rate, [cols, rows], rng)))
+        .collect();
+    for gpu in each_architecture() {
+        let tokens = gpu.upload(&ones).unwrap();
+        let kernels = gpu.stq_launches(Some(TileForm::Words)).unwrap();
+        for (rate, [tiles, scales]) in &drawn {
+            let matrix = Matrix::stq(*rate, [cols, rows], tiles, scales).unwrap();
+            let matrix = gpu.matrix(&matrix).unwrap();
+            let [few, many] = [FEW, MANY].map(|most| {
+                let pieces: Vec<_> = (0..cols)
+                    .step_by(most)
+                    .map(|first| (&matrix, (first, most)))
+                    .collect();
+                let split = kernels.split(&pieces, shape).unwrap();
+                let sums = kernels.multiply(&split, &tokens, shape, 1).unwrap();
+                gpu.download(&sums).unwrap()
+            });
+            let rounded = few.iter().map(|weight| f16::from_f32(weight / 4096.0));
+            let stored = many.iter().map(|weight| f16::from_f32(weight / 4096.0));
+            assert!(rounded.eq(stored), "{rate:?}");
+        }
+    }
+}
+
 /// Sums in f16 of tokens whose sums f16 holds are near those in f32, and where it does not hold them they are those in
 /// f32, bit for bit, in narrow tiles and in wide ones.
 #[test]
