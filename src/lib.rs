@@ -24,6 +24,7 @@ pub mod experts;
 #[cfg(test)]
 pub(crate) mod fixture;
 pub mod generate;
+pub mod glm;
 pub mod gpu;
 pub mod gui;
 mod host;
