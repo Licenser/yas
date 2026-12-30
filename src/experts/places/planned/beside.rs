@@ -219,6 +219,7 @@ fn planned(
     let moves = match Hottest::new(machine, model) {
         Ok(planner) => {
             let near = Near::new(
+                model,
                 ask.told.experts.iter().map(|layer| layer.row),
                 ask.told.near,
             );

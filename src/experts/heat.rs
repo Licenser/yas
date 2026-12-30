@@ -276,6 +276,13 @@ impl Steps {
             .count();
     }
 
+    /// Takes in the run of row `row`, of the experts of a layer before it.
+    pub(super) fn repeat(&mut self, row: usize) {
+        self.heats.join(row, Vec::new());
+        let rows = self.clocks.len().max(row + 1);
+        self.clocks.resize(rows, Clock::default());
+    }
+
     /// Notes that a pass of `tokens` tokens runs through the layers of `rows`: a step where it runs any that
     /// run once a step.
     pub(super) fn pass(&mut self, tokens: usize, rows: Range<usize>) {

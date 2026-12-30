@@ -14,7 +14,8 @@
 //!
 //! A transition has no more copies than each lane does while a cycle runs its layers, going by the rates
 //! measured, and each is due by the first run of its layer at which it can be done. An expert leaves a pool
-//! at once, or after the copy that reads it from there, and whatever gets its place waits for that.
+//! at once, or after the copy that reads it from there, and whatever gets its place waits for that. An expert that
+//! more than one layer runs leaves between two of their runs, and is as hot as all of them make it.
 
 mod fill;
 mod reads;
@@ -24,8 +25,8 @@ mod tests;
 use crate::executor::Holdings;
 use crate::heat::{Heat, Heats};
 use crate::machine::{Adds, Alike, Lane, Machine, MachineError};
-use crate::model::{Model, ModelError};
-use crate::plan::{Action, Entry, Expiry, Item, Moment, Plan, Target, Transition};
+use crate::model::{Model, ModelError, Sizes};
+use crate::plan::{Action, Entry, Expiry, Gap, Item, Moment, Plan, Target, Transition};
 use crate::roles::{Free, Roles};
 use crate::units::{
     Bytes, Cycles, DeviceId, ExpertId, ExpertSet, LaneId, Layer, PoolId, Seconds, StepTokens,
@@ -34,7 +35,7 @@ use crate::units::{
 use fill::{Held, Move, Place, Places, Waiting};
 use reads::{Change, Goes, Layout, Lies, Reads};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use thiserror::Error;
 
 /// Why a machine cannot be planned for.
@@ -60,6 +61,7 @@ struct Card {
 pub struct Hottest<'a> {
     machine: &'a Machine,
     model: &'a Model,
+    sizes: Sizes,
     host: PoolId,
     cpu: DeviceId,
     read: LaneId,
@@ -82,22 +84,25 @@ pub struct Hottest<'a> {
     adds: Option<Adds>,
 }
 
-/// For each layer, those whose experts stay in memory while a prompt's read brings its own: the layers whose
-/// rows lie within a reach of its row, itself among them.
+/// For each layer, those whose experts stay in memory while a prompt's read brings its own: the layers that run
+/// within a reach of a run of it, itself among them.
 #[derive(Clone, Debug)]
 pub struct Near(Vec<Vec<usize>>);
 
 impl Near {
-    /// That of the layers at `rows`, one each in the model's order, near where they lie within `reach` rows.
-    pub fn new(rows: impl IntoIterator<Item = usize>, reach: usize) -> Self {
+    /// That of the layers of `model` at `rows`, one each in their order, near where they lie within `reach` rows.
+    pub fn new(model: &Model, rows: impl IntoIterator<Item = usize>, reach: usize) -> Self {
         let rows: Vec<usize> = rows.into_iter().collect();
-        let near = |&row: &usize| {
-            let layers = (0..)
-                .zip(&rows)
-                .filter(|(_, other)| row.abs_diff(**other) <= reach);
-            layers.map(|(layer, _)| layer).collect()
-        };
-        Self(rows.iter().map(near).collect())
+        let owners = model.layers.each();
+        let owners: Vec<usize> = owners.map(|layer| model.owner(layer).0 as usize).collect();
+        let mut near: Vec<BTreeSet<usize>> = (0..rows.len()).map(|own| [own].into()).collect();
+        for (row, &owner) in rows.iter().zip(&owners) {
+            let layers = rows.iter().zip(&owners);
+            let layers = layers.filter(|(other, _)| row.abs_diff(**other) <= reach);
+            near[owner].extend(layers.map(|(_, &other)| other));
+        }
+        let near = near.into_iter().map(|near| near.into_iter().collect());
+        Self(near.collect())
     }
 }
 
@@ -128,6 +133,7 @@ impl<'a> Hottest<'a> {
         Ok(Self {
             machine,
             model,
+            sizes: model.sizes(),
             host,
             cpu: runs(host),
             read,
@@ -143,7 +149,7 @@ impl<'a> Hottest<'a> {
                     .map(|alike| (alike.bytes.0, alike.count.0))
                     .collect(),
                 bytes: model.expert_bytes.iter().map(|bytes| bytes.0).collect(),
-                near: Near::new(0..model.layers.0 as usize, 0).0,
+                near: Near::new(model, 0..model.layers.0 as usize, 0).0,
             },
             adds: None,
         })
@@ -399,18 +405,31 @@ impl<'a> Hottest<'a> {
         self.starts[layer.0 as usize] + fixed
     }
 
-    /// The first run of `layer` that starts once `after` has passed since the cycle began.
-    fn due(&self, layer: Layer, after: Seconds) -> Expiry {
-        let late = after.0 - self.starts[layer.0 as usize].0;
-        let cycles = if self.cycle.0 > 0.0 {
-            (late / self.cycle.0).ceil().max(0.0) as u32
-        } else {
-            1
+    /// The first run of the experts of `owner` that starts once `after` has passed since the cycle began.
+    fn due(&self, owner: Layer, after: Seconds) -> Expiry {
+        let due = |run: &Layer| {
+            let late = after.0 - self.starts[run.0 as usize].0;
+            let cycles = if self.cycle.0 > 0.0 {
+                (late / self.cycle.0).ceil().max(0.0) as u32
+            } else {
+                1
+            };
+            Expiry {
+                cycles: Cycles(cycles),
+                moment: Moment::start(*run),
+            }
         };
-        Expiry {
-            cycles: Cycles(cycles),
-            moment: Moment::start(layer),
-        }
+        let runs = self.sizes.runs(owner).iter().map(due);
+        runs.min().expect("a run of the layer")
+    }
+
+    /// The part of a cycle in which an expert of `owner` can leave a pool that a copy has read it from by `read`, and
+    /// how long after the cycle's start; none where that is in no part of the first cycle or right after it.
+    fn gap(&self, owner: Layer, read: Seconds) -> Option<(Gap, Seconds)> {
+        let due = self.due(owner, read);
+        let gap = Gap::all(self.sizes.runs(owner)).find(|gap| gap.until == due)?;
+        let from = gap.after.map(|run| self.end(run));
+        Some((gap, from.map_or(read, |from| read.max(from))))
     }
 }
 
@@ -475,10 +494,8 @@ fn goes(expert: ExpertId, to: Lies) -> Goes {
 #[derive(Clone, Copy, Debug)]
 enum Leaves {
     AtOnce,
-    /// Once a copy has read it, which is so long after the cycle's start and before its layer runs.
-    Before(Seconds),
-    /// As `Before`, but once its layer ran.
-    After(Seconds),
+    /// Once a copy has read it and no layer runs it, in that part of a cycle and so long after the cycle's start.
+    In(Gap, Seconds),
 }
 
 impl Leaves {
@@ -486,7 +503,7 @@ impl Leaves {
     fn at(self) -> Seconds {
         match self {
             Self::AtOnce => Seconds(0.0),
-            Self::Before(at) | Self::After(at) => at,
+            Self::In(_, at) => at,
         }
     }
 }
@@ -614,25 +631,21 @@ impl<'a, 'p> Draft<'a, 'p> {
         let Some(&read) = self.read.get(&(pool, expert)) else {
             return Some(Leaves::AtOnce);
         };
-        match self.of.due(expert.layer, read).cycles {
-            Cycles(0) => Some(Leaves::Before(read)),
-            Cycles(1) => Some(Leaves::After(read.max(self.of.end(expert.layer)))),
-            _ => None,
-        }
+        let gap = self.of.gap(expert.layer, read);
+        gap.map(|(gap, at)| Leaves::In(gap, at))
     }
 
     /// Has `expert` leave `pool` as `leaves` says.
     fn leave(&mut self, pool: PoolId, expert: ExpertId, leaves: Leaves) {
         self.after.clear(pool, expert);
-        let (starts, ends) = (Moment::start(expert.layer), Moment::end(expert.layer));
         let (gate, expiry) = match leaves {
-            Leaves::AtOnce | Leaves::Before(_) => (Moment::FIRST, Expiry::within(starts)),
-            Leaves::After(_) => (ends, Expiry::next(starts)),
+            Leaves::AtOnce => (Moment::FIRST, Expiry::within(Moment::start(expert.layer))),
+            Leaves::In(gap, _) => (gap.begins(), gap.until),
         };
         let steps = self.steps(expert);
         let at = match leaves {
             Leaves::AtOnce => 0,
-            Leaves::Before(_) | Leaves::After(_) => steps.len(),
+            Leaves::In(..) => steps.len(),
         };
         let target = Target::Dropped { pool };
         steps.insert(

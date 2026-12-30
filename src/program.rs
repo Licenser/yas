@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::experts::{ExpertId, Owner};
+use crate::experts::ExpertId;
 use crate::gpu::{Gpu, GpuError, Ordinal, Reached};
 use crate::payoff::Plan;
 use std::cell::RefCell;
@@ -372,7 +372,7 @@ pub(crate) fn host_ran(since: Instant) {
 pub(crate) fn picked(
     row: usize,
     experts: impl IntoIterator<Item = ExpertId>,
-    card: impl Fn(Owner) -> Option<usize>,
+    card: impl Fn(ExpertId) -> Option<usize>,
 ) {
     note(|recorder| {
         let item = recorder.item(Some(row));
@@ -388,7 +388,7 @@ pub(crate) fn picked(
         };
         for id in experts {
             // The CPU is the first device and each card comes after it.
-            let device = card((row, id)).map_or(0, |card| card + 1);
+            let device = card(id).map_or(0, |card| card + 1);
             if picked.len() <= device {
                 picked.resize(device + 1, 0);
             }

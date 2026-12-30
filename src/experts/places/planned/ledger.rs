@@ -13,7 +13,7 @@ use yas_plan::executor::{
 };
 use yas_plan::flow::{By, Flows, Shown};
 use yas_plan::live::{DISK, card_of, pool_of};
-use yas_plan::plan::{Item, Plan, Transition};
+use yas_plan::plan::{Plan, Transition};
 use yas_plan::units::{self, LaneId};
 
 /// What the places are to do for a plan, in turn.
@@ -62,7 +62,7 @@ struct Underway {
 /// The executor of a plan and what its moves come to so far.
 #[derive(Debug)]
 pub(super) struct Ledger {
-    /// The rows of the layers that have experts, by the plan's layers.
+    /// The rows of the runs that have experts, by the plan's layers.
     rows: Vec<usize>,
     executor: Executor,
     underway: Vec<Underway>,
@@ -95,7 +95,7 @@ impl Ledger {
         &self.executor
     }
 
-    /// The rows of the layers that have experts, by the plan's layers.
+    /// The rows of the runs that have experts, by the plan's layers.
     pub(super) fn rows(&self) -> &[usize] {
         &self.rows
     }
@@ -203,15 +203,8 @@ impl Ledger {
 
     /// Whether the layer of `expert` runs now, so that its experts stay where they are.
     pub(super) fn runs(&self, expert: Owner) -> bool {
-        let running = [self.executor.computing(), self.executor.again()];
         let layer = self.layer(expert.0);
-        let runs = |layer| {
-            running
-                .iter()
-                .flatten()
-                .any(|run| run.item == Item::Layer(layer))
-        };
-        layer.is_some_and(runs)
+        layer.is_some_and(|layer| self.executor.runs(layer))
     }
 
     /// Whether moves are on their way or wait to start.

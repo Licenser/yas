@@ -173,10 +173,12 @@ impl State<'_> {
         let card = &self.cards[streaming.card];
         let room = Bytes(streaming.ahead[0].size().0 + streaming.routed.size().0);
         let weight = self.read_heats.weight();
-        let mut rates = Vec::with_capacity(rows.len() * experts.0 as usize);
+        let each_layer = experts.0 as usize;
+        let mut rates = vec![0.0; rows.len() * each_layer];
         for &row in rows {
-            let layer = self.layer(row);
-            let rate = |id| self.read_heats.rate((row, id), weight);
+            let owner = self.owner(row);
+            let layer = self.layer(owner);
+            let rate = |id| self.read_heats.rate((owner, id), weight);
             let ids = || (0..layer.routed.count()).map(ExpertId);
             let tokens = self.long.tokens.min(layer.runs.reads.0 as usize);
             let (before, after) = self.long.besides(row, tokens).unwrap_or_default();
@@ -202,11 +204,12 @@ impl State<'_> {
                 ahead: rows.first() != Some(&row) && tokens >= PREFETCH_TOKENS,
                 room,
             };
-            let mut own = vec![0.0; experts.0 as usize];
+            let at = rows.binary_search(&owner).ok()? * each_layer;
+            let own = &mut rates[at..at + each_layer];
             let saved = saved(takes, expected.clone(), &card.link.up.prices, &self.host)?;
             let save = saved.iter().filter(|(_, saved)| *saved > 0.0).count();
             for (id, saved) in saved {
-                own[id.0] = order(saved, expected[id.0].tokens);
+                own[id.0] += order(saved, expected[id.0].tokens);
             }
             tracing::debug!(
                 "a long pass of {tokens} tokens takes the card {:.0} ms for layer {row}, {:.0} before its routes, and \
@@ -214,7 +217,6 @@ impl State<'_> {
                 takes.card * 1e3,
                 before * 1e3
             );
-            rates.extend(own);
         }
         Some(Heats::at_rates(experts, rates))
     }

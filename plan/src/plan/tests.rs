@@ -1,5 +1,5 @@
 use super::{Action, Edge, Entry, Expiry, Item, Moment, Plan, PlanError, Target};
-use crate::example::{Settings, Skew, example_plan, model, one_card};
+use crate::example::{Settings, Skew, example_plan, model, one_card, repeating};
 use crate::machine::{Alike, Capacity};
 use crate::units::{Bytes, ExpertId, LaneId, Layer, Layers, PlaceCount, PoolId, Rank, Step};
 
@@ -239,6 +239,43 @@ fn an_expert_does_not_leave_while_its_layer_may_run() {
         (starts, within(ends)),
         (starts, next(starts)),
         (ends, next(ends)),
+    ] {
+        assert_eq!(drop(gate, expiry), refused, "{gate:?} {expiry:?}");
+    }
+}
+
+/// An expert that two layers run leaves before the first, between them or after the second, and is gone by the next run.
+#[test]
+fn an_expert_leaves_between_two_runs_of_it() {
+    let model = repeating(model(Skew::Even, 1), Layer(6), Layer(2));
+    let drop = |gate, expiry| {
+        let target = Target::Dropped { pool: HOST };
+        let action = Action {
+            target,
+            gate,
+            expiry,
+        };
+        let (expert, steps) = (ExpertId::new(2, 0), vec![action]);
+        Plan::new(model.layers, vec![Entry { expert, steps }]).check(&one_card(), &model)
+    };
+    let starts = |layer| Moment::start(Layer(layer));
+    let ends = |layer| Moment::end(Layer(layer));
+    let (within, next) = (Expiry::within, Expiry::next);
+    for (gate, expiry) in [
+        (starts(1), within(starts(2))),
+        (ends(2), within(starts(6))),
+        (starts(4), within(ends(5))),
+        (ends(6), next(starts(2))),
+    ] {
+        assert_eq!(drop(gate, expiry), Ok(()), "{gate:?} {expiry:?}");
+    }
+    let refused = Err(PlanError::DropsWhileRunning(Rank(0), Step(0)));
+    for (gate, expiry) in [
+        (starts(1), within(starts(6))),
+        (ends(2), within(ends(6))),
+        (ends(2), next(starts(2))),
+        (starts(6), next(starts(2))),
+        (ends(6), next(starts(6))),
     ] {
         assert_eq!(drop(gate, expiry), refused, "{gate:?} {expiry:?}");
     }

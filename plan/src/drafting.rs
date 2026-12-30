@@ -60,7 +60,7 @@ impl StepCosts {
             })
             .collect();
         let mut over = Over::none(machine, most);
-        let once = |layer: &_| model.layer_type(*layer) == LayerType::Once;
+        let once = |layer: &_| model.layer_type(*layer) != LayerType::Looped;
         for layer in model.layers.each().filter(once) {
             over.layer(machine, model, heats, layer, &holds);
             for (tokens, all) in (1..).map(StepTokens).zip(&mut all) {
@@ -135,8 +135,8 @@ impl Over {
         }
     }
 
-    /// Takes in `layer` in place of the one before, its experts picked by `heats` and each run from the fastest
-    /// pool that `holds` it.
+    /// Takes in `layer` in place of the one before, the experts it runs picked by `heats`, as often in each of their
+    /// layers, and each run from the fastest pool that `holds` it.
     pub(crate) fn layer(
         &mut self,
         machine: &Machine,
@@ -149,8 +149,10 @@ impl Over {
             .iter_mut()
             .for_each(|devices| devices.fill(0.0));
         self.reads.fill(0.0);
+        let owner = model.owner(layer);
+        let runs = model.runs(owner) as f64;
         for index in 0..model.experts.0 {
-            let expert = ExpertId::new(layer.0, index);
+            let expert = ExpertId::new(owner.0, index);
             let bytes = model.bytes(expert);
             let Some(run) = machine.fastest(bytes, |pool| holds(pool, expert)) else {
                 continue;
@@ -161,7 +163,7 @@ impl Over {
                 .read
                 .map_or(0.0, |lane| bytes.at(machine.lane(lane).rates.at(1)).0);
             // TODO: take a token's chance from the share of steps that pick it.
-            let picked = heats.rate(expert).clamp(0.0, 1.0);
+            let picked = (heats.rate(expert) / runs).clamp(0.0, 1.0);
             let (mut unpicked, mut tokens) = (1.0, 0.0);
             for (over, reads) in self.devices.iter_mut().zip(&mut self.reads) {
                 unpicked *= 1.0 - picked;

@@ -24,7 +24,7 @@ use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, LayerTime, Part, Ran, Turn};
 use crate::experts::card::{Backed, Card, Copied, Place};
 use crate::experts::costs::{
-    Alike, AtOnce, Costs, HostLanes, Lanes, LayerExperts, PerToken, Prices, Rate, Told, Worth,
+    Alike, AtOnce, Costs, HostLanes, Lanes, PerToken, Prices, Rate, Told, Worth,
 };
 use crate::experts::heat::{self, Heat, Heats, ReadHeats, Steps, Weight};
 use crate::experts::limits::{AT_ONCE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS};
@@ -49,7 +49,7 @@ use crate::experts::routed::{Home, Routed};
 use crate::experts::table::{Known, Picking};
 use crate::experts::{
     Copies, Early, Expert, ExpertBonus, ExpertId, Finished, FirstTokens, Moe, Owner, Picked,
-    PickedIn, Picks, PlaceId, Spread,
+    PickedIn, Picks, PlaceId, Run, Spread,
 };
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Graph, Lane, Launched, Ordinal, Running,
@@ -279,8 +279,10 @@ struct State<'a> {
     planned: Option<Box<ByPlan<'a>>>,
     /// The experts' files, where memory lacks some that no card holds.
     disk: Option<Disk<'a>>,
-    /// The layers by their rows in a profile.
+    /// The layers by their rows in a profile, none where a run of a layer before it is one more.
     layers: Vec<Option<Layer<'a>>>,
+    /// The rows of those runs, each with the row of its layer.
+    again: BTreeMap<usize, usize>,
     heats: Heats,
     /// How hot the experts are in steps of a few tokens, which a planner plans by.
     step_heats: Steps,
@@ -434,6 +436,7 @@ impl<'a> Places<'a> {
             state: Mutex::new(State {
                 cards: cards.collect::<Result<_, _>>()?,
                 layers: Vec::new(),
+                again: BTreeMap::new(),
                 heats: Heats::default(),
                 step_heats: Steps::default(),
                 read_heats: ReadHeats::default(),
@@ -514,7 +517,7 @@ impl<'a> Places<'a> {
     ///
     /// When a token goes to more experts than fit in `u32`.
     pub fn join(&self, files: &'a ModelFiles, row: usize, moe: &mut Moe<'a>, runs: Runs) {
-        moe.row = row;
+        moe.run = Run { row, owner: row };
         moe.bonus = self.bonus;
         let experts = moe.routed.count();
         let used = u32::try_from(moe.router.used()).expect("picks fit in u32");
@@ -552,6 +555,34 @@ impl<'a> Places<'a> {
             backed: vec![Backed::No; experts],
             runs,
         });
+    }
+
+    /// The layer of `moe`, which joined, as each pass runs it once more: as the run of row `row`, on as many of a
+    /// prompt's tokens.
+    ///
+    /// # Panics
+    ///
+    /// Unless `row` comes after the layer's own and is free.
+    #[must_use]
+    pub fn again(&self, row: usize, moe: &Moe<'a>) -> Moe<'a> {
+        let owner = moe.run.owner;
+        let mut state = self.state();
+        assert!(
+            owner < row && state.layers[owner].is_some(),
+            "a layer that joined, before the run"
+        );
+        if state.layers.len() <= row {
+            state.layers.resize_with(row + 1, || None);
+        }
+        let taken = state.layers[row].is_some() || state.again.insert(row, owner).is_some();
+        assert!(!taken, "a row of its own");
+        state.heats.join(row, Vec::new());
+        state.step_heats.repeat(row);
+        state.read_heats.join(row, Vec::new());
+        for card in &mut state.cards {
+            card.join(row, 0);
+        }
+        moe.again(row)
     }
 
     /// The most tokens of a pass on `gpu`, among `passes`, whose `room` there leaves every expert that
@@ -804,8 +835,9 @@ impl<'a> Places<'a> {
         if before.counts {
             state.score_read(step);
             state.make_room(tokens, lending)?;
+            let layers = state.joined(rows.clone()).len();
             state.long.pass(tokens);
-            state.heats.pass(tokens, rows.len());
+            state.heats.pass(tokens, layers);
             if step {
                 state.step_heats.pass(tokens, rows.clone());
             } else {
@@ -813,7 +845,7 @@ impl<'a> Places<'a> {
                     state.keep_hot(rows.clone(), TokenCount::of(tokens));
                 }
                 if let Some(read) = &mut state.read {
-                    read.pass(tokens, rows.len());
+                    read.pass(tokens, layers);
                 }
             }
         }
@@ -824,7 +856,8 @@ impl<'a> Places<'a> {
             state.by_plan(ByPlan::begin)?;
         }
         // A step's layers ask the crew for their host experts in quick succession.
-        let awake = step && !settled && rows.clone().any(|row| !state.on_cards(row));
+        let mut layers = state.joined(rows.clone()).into_iter();
+        let awake = step && !settled && layers.any(|row| !state.on_cards(row));
         let trades = step && !settled && !by_plan && !state.moves.nothing();
         Ok(Held {
             here,
@@ -1101,21 +1134,9 @@ impl<'a> Places<'a> {
             let here = streaming.filter(|streaming| streaming.card == c);
             here.map_or(Bytes(0), |streaming| streaming.lent.bytes())
         };
-        let layers = || state.layers.iter().enumerate();
-        let experts = layers().filter_map(|(row, layer)| {
-            let layer = layer.as_ref()?;
-            let (bytes, sizes) = layer.sizes();
-            Some(LayerExperts {
-                row,
-                experts: ExpertCount(layer.routed.count()),
-                bytes,
-                sizes,
-                picks: ExpertCount(layer.used),
-                layer_type: layer.runs.steps,
-            })
-        });
+        let experts = state.layer_experts(&state.runs_in(0..state.layers.len()));
         // Every layer's experts lie in the same places.
-        let layer = layers().find_map(|(_, layer)| layer.as_ref());
+        let layer = state.layers.iter().flatten().next();
         let rooms: Vec<Bytes> = layer.map_or_else(Vec::new, |layer| layer.routed.rooms().collect());
         Lanes {
             cards: (state.cards.iter().enumerate())
@@ -1137,7 +1158,7 @@ impl<'a> Places<'a> {
             // TODO: tell first prices from the trial's times until the steps tell theirs.
             mib_copied_adds: state.added.copied(),
             mib_on_host_adds: state.added.on_host(),
-            experts: experts.collect(),
+            experts,
         }
     }
 }
@@ -2188,18 +2209,20 @@ impl<'a> State<'a> {
             .collect()
     }
 
-    /// Where the experts of the layer of row `row` lie for a pass on card `here` that copies none.
-    fn spread(&mut self, here: usize, row: usize) -> Spread<'_, 'a> {
+    /// Where the experts of `run` lie for a pass on card `here` that copies none.
+    fn spread(&mut self, here: usize, run: Run) -> Spread<'_, 'a> {
         let (cards, heats) = (&*self.cards, &self.heats);
         Spread {
             cards,
             here,
-            row,
+            row: run.owner,
             disk: self.disk.as_mut().map(|disk| Fetch {
                 disk,
                 layers: &mut self.layers,
                 cards,
                 heats,
+                run: run.row,
+                again: &self.again,
                 worth: &mut self.worth,
                 reads: &mut self.reads,
                 next: None,
@@ -2211,7 +2234,7 @@ impl<'a> State<'a> {
 
     /// Keeps the experts that a read of `tokens` tokens through `rows` leaves out hot for steps, a drafter's after them too.
     fn keep_hot(&mut self, rows: Range<usize>, tokens: TokenCount) {
-        for row in self.with_looped(rows) {
+        for row in self.joined(self.with_looped(rows)) {
             let layer = self.layer(row);
             if layer.read_picks() == ExpertCount(0) {
                 self.heats.left_out(row, tokens, ExpertCount(layer.used));
@@ -2219,13 +2242,13 @@ impl<'a> State<'a> {
         }
     }
 
-    /// Learns that the layer of row `row` ran `tokens` tokens, which picked `picked`; the first card
-    /// wants those it lacks, unless copies fill a memory or the pass goes `by_plan`. A trial teaches nothing.
-    fn learn(&mut self, row: usize, tokens: usize, picked: Vec<Picked>, by_plan: bool) {
+    /// Learns that `run` ran `tokens` tokens, which picked `picked`; the first card wants those it lacks, unless
+    /// copies fill a memory or the pass goes `by_plan`. A trial teaches nothing.
+    fn learn(&mut self, run: Run, tokens: usize, picked: Vec<Picked>, by_plan: bool) {
         if self.moves.nothing() {
             return;
         }
-        probes::layer_picked(row, tokens);
+        probes::layer_picked(run.row, tokens);
         let filling = self.filling();
         let weight = Weight::of(tokens);
         for Picked {
@@ -2234,8 +2257,8 @@ impl<'a> State<'a> {
             first,
         } in picked
         {
-            probes::expert_picked(row, expert.0, picks.0, first.0);
-            let expert = (row, expert);
+            probes::expert_picked(run.row, expert.0, picks.0, first.0);
+            let expert = (run.owner, expert);
             self.heats.picked(expert, picks, weight);
             if self.is_step(tokens) {
                 self.step_heats.picked(expert);
@@ -2280,16 +2303,16 @@ pub struct Held<'p, 'a> {
     way: Way,
     /// Whether the pass is still to choose its trades.
     trades: bool,
-    /// Copies of layers' experts queued ahead of them, by the layers' rows, and their bytes.
-    ahead: Vec<(usize, Copies<'a>, Bytes)>,
+    /// Copies of layers' experts queued ahead of their runs, and their bytes.
+    ahead: Vec<(Run, Copies<'a>, Bytes)>,
     /// The layer after the one finished next, when copies go over ahead of it.
     next: Option<Next<'a>>,
     /// The copies ahead of it once some may be queued.
     begun: Option<Ahead<'a>>,
     /// What the layer run last picked, out of how many tokens, until it is learned from.
-    picked: Option<(usize, usize, Vec<Picked>)>,
+    picked: Option<(Run, usize, Vec<Picked>)>,
     /// The same of layers whose picks are still on their way, for the pass's end.
-    later: Vec<(usize, usize, Download<'a, u32>)>,
+    later: Vec<(Run, usize, Download<'a, u32>)>,
     /// The layer it is to time.
     turn: Option<Turn>,
     /// The layer under way in a long pass.
@@ -2303,20 +2326,21 @@ impl<'a> Held<'_, 'a> {
     /// Whether the pass's card runs every expert of the layer of `moe`, those of work captured until its launch.
     fn whole(&self, moe: &Moe) -> bool {
         let card = &self.state.cards[self.here];
-        card.copies(moe.row).count() == moe.routed.count()
+        card.copies(moe.run.owner).count() == moe.routed.count()
             && (!card.gpu.is_capturing() || self.still(moe))
     }
 
     /// Whether the experts of `moe` stay where they are until the pass has run it.
     pub(super) fn still(&self, moe: &Moe) -> bool {
-        (self.state.planned.as_ref()).is_none_or(|planned| planned.still(moe.row))
+        (self.state.planned.as_ref()).is_none_or(|planned| planned.still(moe.run.owner))
     }
 
     /// Whether captured work picks by the table of `moe` as the plan's moves leave it: the table stays where it
     /// is as long as one expert does, those of a layer being alike.
     fn keeps_table(&self, moe: &Moe) -> bool {
-        let moves = (self.state.planned.as_ref()).map_or(0, |planned| planned.moves_of(moe.row));
-        self.state.cards[self.here].copies(moe.row).count() > moves
+        let moves =
+            (self.state.planned.as_ref()).map_or(0, |planned| planned.moves_of(moe.run.owner));
+        self.state.cards[self.here].copies(moe.run.owner).count() > moves
     }
 
     /// Has the tokens `pictured` of the pass routed as a picture's.
@@ -2362,7 +2386,7 @@ impl<'a> Held<'_, 'a> {
         for moe in moes {
             moe.router.bias_on(card.gpu)?;
             if changed {
-                card.ready(moe.row)?;
+                card.ready(moe.run.owner)?;
             }
         }
         Ok(())
@@ -2379,7 +2403,7 @@ impl<'a> Held<'_, 'a> {
             return true;
         }
         let card = &self.state.cards[self.here];
-        let timed = (card.table(moe.row))
+        let timed = (card.table(moe.run.owner))
             .is_some_and(|table| card.prices(tokens, table.over(tokens, moe.router.used())));
         (self.settled || timed) && (self.still(moe) || self.keeps_table(moe))
     }
@@ -2388,9 +2412,9 @@ impl<'a> Held<'_, 'a> {
     /// [`Held::start_picks`]: a layer readied, of a few tokens whose picks no bonus steers.
     #[must_use]
     pub fn picks_here(&self, moe: &Moe, tokens: usize) -> bool {
-        let table = || self.state.cards[self.here].table(moe.row).is_some();
+        let table = || self.state.cards[self.here].table(moe.run.owner).is_some();
         // TODO: steer picks on the card too, for layers with a bonus.
-        let steered = || moe.bonus.is_some() && !self.state.on_cards(moe.row);
+        let steered = || moe.bonus.is_some() && !self.state.on_cards(moe.run.owner);
         tokens <= STEP_TOKENS && table() && !steered()
     }
 
@@ -2429,28 +2453,28 @@ impl<'a> Held<'_, 'a> {
     ) -> Result<Buffer<f32>, GpuError> {
         self.keep_up()?;
         debug_assert!(
-            self.state.cards[self.here].table(moe.row).is_some(),
+            self.state.cards[self.here].table(moe.run.owner).is_some(),
             "a layer's experts stay while it runs"
         );
         let here = self.state.cards[self.here].gpu;
-        let spread = self.state.spread(self.here, moe.row);
+        let spread = self.state.spread(self.here, moe.run);
         let bytes = picking.bytes;
         let (products, known) = moe.finish_picks(here, picking, spread)?;
         let (picked, host) = match &known {
             Known::Picked(picked, host) => (&picked[..], *host),
             Known::Later(_) | Known::Nothing => (&[][..], None),
         };
-        self.ran(moe.row, Some(bytes), picked, host);
+        self.ran(moe.run, Some(bytes), picked, host);
         match known {
             Known::Picked(picked, host) => {
                 if let Some((bytes, took)) = host {
                     self.state.steps.push(bytes, took);
                 }
                 #[cfg(feature = "glados-program")]
-                self.tell_picked(moe.row, &picked);
-                self.picked = Some((moe.row, tokens, picked));
+                self.tell_picked(moe.run, &picked);
+                self.picked = Some((moe.run, tokens, picked));
             }
-            Known::Later(ids) => self.later.push((moe.row, tokens, ids)),
+            Known::Later(ids) => self.later.push((moe.run, tokens, ids)),
             Known::Nothing => {}
         }
         Ok(products)
@@ -2471,8 +2495,8 @@ impl<'a> Held<'_, 'a> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or queue them.
     pub fn copy_ahead(&mut self, moe: &Moe<'a>, tokens: usize) -> Result<(), GpuError> {
-        let row = moe.row;
-        if tokens < PREFETCH_TOKENS || self.ahead.iter().any(|&(ahead, ..)| ahead == row) {
+        let run = moe.run;
+        if tokens < PREFETCH_TOKENS || self.ahead.iter().any(|&(ahead, ..)| ahead == run) {
             return Ok(());
         }
         let State {
@@ -2487,8 +2511,8 @@ impl<'a> Held<'_, 'a> {
             return Ok(());
         };
         let gpu = cards[self.here].gpu;
-        let memory = &mut streaming.ahead[row % 2];
-        let begun = self.begun.take().filter(|ahead| ahead.row() == row);
+        let memory = &mut streaming.ahead[run.row % 2];
+        let begun = self.begun.take().filter(|ahead| ahead.run() == run);
         let mut ahead = if let Some(begun) = begun {
             begun
         } else {
@@ -2504,8 +2528,8 @@ impl<'a> Held<'_, 'a> {
         ahead.rest(gpu, memory)?;
         ahead.tell(&mut cards[self.here].link)?;
         let (bytes, copies) = (ahead.bytes(), ahead.copies(gpu, memory));
-        watched.count_ahead(self.here, row, &moe.routed, &copies);
-        self.ahead.push((row, copies, bytes));
+        watched.count_ahead(self.here, run.owner, &moe.routed, &copies);
+        self.ahead.push((run, copies, bytes));
         Ok(())
     }
 
@@ -2524,7 +2548,7 @@ impl<'a> Held<'_, 'a> {
     ) -> Result<(), GpuError> {
         let Some(gpu) = self.state.cards.get(self.here).map(|card| card.gpu) else {
             let pictured = self.pictured_last(x.len() / moe.width());
-            return moe.apply(by, x, out, &pictured, self.state.spread(self.here, moe.row));
+            return moe.apply(by, x, out, &pictured, self.state.spread(self.here, moe.run));
         };
         let (by, x) = (gpu.upload(by)?, gpu.upload(x)?);
         let early = self.start(moe, (&by).into(), (&x).into())?;
@@ -2577,12 +2601,9 @@ impl<'a> Held<'_, 'a> {
         early: Early,
     ) -> Result<Buffer<f32>, GpuError> {
         self.keep_up()?;
-        let (row, tokens) = (moe.row, x.len() / moe.width());
-        if let Some(layer) = self.long.take() {
-            let reached = self.state.cards[self.here].gpu.reached()?;
-            self.long = Some(layer.routed(tokens, reached));
-        }
-        let ahead = self.ahead.iter().position(|&(ahead, ..)| ahead == row);
+        let (run, tokens) = (moe.run, x.len() / moe.width());
+        self.routed(tokens)?;
+        let ahead = self.ahead.iter().position(|&(ahead, ..)| ahead == run);
         let ahead = ahead.map(|i| self.ahead.swap_remove(i));
         let (next, running) = (self.next.take(), self.running.take());
         let step = self.state.is_step(tokens);
@@ -2596,6 +2617,7 @@ impl<'a> Held<'_, 'a> {
             worth,
             reads,
             layers,
+            again,
             disk,
             watched,
             ..
@@ -2617,7 +2639,7 @@ impl<'a> Held<'_, 'a> {
         let spread = Spread {
             cards,
             here: self.here,
-            row,
+            row: run.owner,
             ahead: ahead.as_ref().map(|(_, copies, _)| copies),
             routed,
             costs: copies.then(|| Costs::of(&card.link, host)),
@@ -2628,9 +2650,11 @@ impl<'a> Held<'_, 'a> {
                 layers,
                 cards,
                 heats,
+                run: run.row,
+                again,
                 worth,
                 reads,
-                next: next.as_ref().map(|next| next.row),
+                next: next.as_ref().map(|next| next.run.owner),
                 counts: watched.counts(),
             }),
         };
@@ -2643,7 +2667,7 @@ impl<'a> Held<'_, 'a> {
             let layer = next?;
             Some(Handing {
                 gpu,
-                memory: &mut memories[layer.row % 2],
+                memory: &mut memories[layer.run.row % 2],
                 hottest: Some(Hottest {
                     layer,
                     cards,
@@ -2669,13 +2693,22 @@ impl<'a> Held<'_, 'a> {
             let prices = if step { steps } else { host };
             prices.push(bytes, took);
         }
-        self.ran(row, None, &picked, timed.host);
+        self.ran(run, None, &picked, timed.host);
         self.summed()?;
         #[cfg(feature = "glados-program")]
-        self.tell_picked(row, &picked);
-        (self.state.watched).count_copies(self.here, row, &moe.routed, over);
-        self.picked = Some((row, tokens, picked));
+        self.tell_picked(run, &picked);
+        (self.state.watched).count_copies(self.here, run.owner, &moe.routed, over);
+        self.picked = Some((run, tokens, picked));
         Ok(out)
+    }
+
+    /// Notes in a timed read's layer that the routes of its `tokens` are known.
+    fn routed(&mut self, tokens: usize) -> Result<(), GpuError> {
+        if let Some(layer) = self.long.take() {
+            let reached = self.state.cards[self.here].gpu.reached()?;
+            self.long = Some(layer.routed(tokens, reached));
+        }
+        Ok(())
     }
 
     /// Notes in a timed read's layer that the outputs of its experts are summed.
@@ -2687,18 +2720,20 @@ impl<'a> Held<'_, 'a> {
         Ok(())
     }
 
-    /// Tells the step's program which place ran each of the experts `picked` in the layer of row `row`.
+    /// Tells the step's program which place ran each of the experts `picked` in `run`.
     #[cfg(feature = "glados-program")]
-    fn tell_picked(&self, row: usize, picked: &[Picked]) {
-        let runs = |expert: Owner| self.state.cards.iter().position(|card| card.runs(expert));
-        program::picked(row, picked.iter().map(|picked| picked.expert), runs);
+    fn tell_picked(&self, run: Run, picked: &[Picked]) {
+        let runs = |id| {
+            let mut cards = self.state.cards.iter();
+            cards.position(|card| card.runs((run.owner, id)))
+        };
+        program::picked(run.row, picked.iter().map(|picked| picked.expert), runs);
     }
 
-    /// Notes what ran the experts of the layer of row `row`, for a page that watches and where that is to be
-    /// timed: the host as `host` says, and each card the `picked` ones it holds, the pass's `here` bytes where told.
+    /// Notes what ran the experts of `run`, for a page that watches and where that is to be timed: the host as `host` says, and each card the `picked` ones it holds, the pass's `here` bytes where told.
     fn ran(
         &mut self,
-        row: usize,
+        run: Run,
         here: Option<Bytes>,
         picked: &[Picked],
         host: Option<(Bytes, Duration)>,
@@ -2708,7 +2743,7 @@ impl<'a> Held<'_, 'a> {
         {
             step.on_host.0 += bytes.0;
         }
-        let timed = (self.turn.as_ref()).is_some_and(|turn| turn.times(Part::Layer(row)));
+        let timed = (self.turn.as_ref()).is_some_and(|turn| turn.times(Part::Layer(run.row)));
         if !timed && !self.state.watched.counting() {
             return;
         }
@@ -2719,8 +2754,8 @@ impl<'a> Held<'_, 'a> {
             state.cards.len(),
             self.here,
             here,
-            |c, id| state.cards[c].runs((row, id)),
-            |id| state.needs((row, id)),
+            |c, id| state.cards[c].runs((run.owner, id)),
+            |id| state.needs((run.owner, id)),
         );
         let State { cards, watched, .. } = &mut *self.state;
         let takes = |c: usize, bytes| cards[c].takes(tokens, bytes);
@@ -2736,7 +2771,7 @@ impl<'a> Held<'_, 'a> {
                 .filter(|(_, bytes)| bytes.0 > 0)
                 .collect(),
         };
-        turn.ran(row, ran);
+        turn.ran(run.row, ran);
     }
 
     /// Goes on to the layer of `moe`, or past the last: a part that this pass times ends there, and the
@@ -2749,7 +2784,7 @@ impl<'a> Held<'_, 'a> {
         if self.under_way().is_some() {
             self.timed()?;
         }
-        let (row, way) = (moe.map(|moe| moe.row), self.way);
+        let (row, way) = (moe.map(|moe| moe.run.row), self.way);
         #[cfg(feature = "glados-program")]
         if let Some(card) = self.state.cards.get(self.here) {
             program::queued(card.gpu);
@@ -2819,8 +2854,8 @@ impl<'a> Held<'_, 'a> {
             }
         }
         if self.way != Way::Picks {
-            if let Some((row, tokens, picked)) = self.picked.take() {
-                state.learn(row, tokens, picked, true);
+            if let Some((run, tokens, picked)) = self.picked.take() {
+                state.learn(run, tokens, picked, true);
             }
             // A layer whole on the card ends within its capture, which takes in no copies.
             if state.cards[self.here].gpu.is_capturing() {
@@ -2831,20 +2866,20 @@ impl<'a> Held<'_, 'a> {
         if mem::take(&mut self.trades) {
             state.choose_trades();
         }
-        let Some((row, tokens, picked)) = self.picked.take() else {
+        let Some((run, tokens, picked)) = self.picked.take() else {
             return Ok(());
         };
         if !state.filling() {
-            let run = row + 1 - self.rows.start;
-            state.queue_trades(run, self.rows.len())?;
+            let ran = run.row + 1 - self.rows.start;
+            state.queue_trades(ran, self.rows.len())?;
         }
-        state.learn(row, tokens, picked, false);
+        state.learn(run, tokens, picked, false);
         Ok(())
     }
 
     /// Counts the picks of the layers that were still on their way, and learns from them.
     fn catch_up(&mut self) -> Result<(), GpuError> {
-        for (row, tokens, ids) in mem::take(&mut self.later) {
+        for (run, tokens, ids) in mem::take(&mut self.later) {
             let ids = ids.values()?;
             let each = (ids.len() / tokens.max(1)).max(1);
             let mut ids: Vec<(u32, usize)> = (ids.iter().enumerate())
@@ -2859,13 +2894,13 @@ impl<'a> Held<'_, 'a> {
                 })
                 .collect();
             #[cfg(feature = "glados-program")]
-            self.tell_picked(row, &picked);
+            self.tell_picked(run, &picked);
             for Picked { expert, tokens, .. } in &picked {
-                let routed = &self.state.layer(row).routed;
+                let routed = &self.state.layer(run.owner).routed;
                 routed.count_picks(*expert, *tokens, PickedIn::Steps);
             }
             self.state
-                .learn(row, tokens, picked, self.way != Way::Picks);
+                .learn(run, tokens, picked, self.way != Way::Picks);
         }
         Ok(())
     }

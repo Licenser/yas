@@ -206,7 +206,7 @@ pub fn forecast(
             read: Seconds(0.0),
         };
         if let Item::Layer(layer) = item
-            && model.layer_type(layer) == LayerType::Once
+            && model.layer_type(layer) != LayerType::Looped
         {
             over.layer(machine, model, heats, layer, &holds);
             let takes = over.takes(machine, tokens);
@@ -230,9 +230,11 @@ fn picks(
     holds: impl Fn(PoolId, ExpertId) -> bool,
 ) -> Vec<f64> {
     let mut picks = vec![0.0; machine.devices.len()];
-    for expert in (0..model.experts.0).map(|index| ExpertId::new(layer.0, index)) {
+    let owner = model.owner(layer);
+    let runs = model.runs(owner) as f64;
+    for expert in (0..model.experts.0).map(|index| ExpertId::new(owner.0, index)) {
         if let Some(run) = machine.fastest(model.bytes(expert), |pool| holds(pool, expert)) {
-            let unpicked = 1.0 - heats.rate(expert).clamp(0.0, 1.0);
+            let unpicked = 1.0 - (heats.rate(expert) / runs).clamp(0.0, 1.0);
             let any = 1.0 - unpicked.powf(f64::from(tokens.0));
             picks[usize::from(run.device.0)] += any;
         }

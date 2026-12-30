@@ -237,7 +237,7 @@ impl<'m> Run<'m> {
             }
         }
         if let Item::Layer(layer) = item {
-            let row = self.ledger.rows()[layer.0 as usize];
+            let row = self.ledger.rows()[self.model.owner(layer).0 as usize];
             let stale = self.places.stale.iter().find(|(_, of)| *of == row);
             assert!(stale.is_none(), "{layer:?} runs by the old table {stale:?}");
         }
@@ -308,6 +308,12 @@ fn lay(held: &mut Holdings, transition: &Transition) {
     }
 }
 
+/// The example model with picks drawn from `seed`, a layer of which runs twice a cycle.
+fn model(seed: u64) -> Model {
+    let model = example::model(Skew::Zipf { exponent: 1.1 }, seed);
+    example::repeating(model, units::Layer(14), units::Layer(6))
+}
+
 /// Carried out as the places do, with moves coming in any order, a ledger's orders put every expert where the
 /// transitions say, run a layer only by a table that its card brought up to date after its experts last
 /// changed, take a copy from lent memory only while its layer is still, give no place out twice, and leave
@@ -317,11 +323,11 @@ fn orders_make_the_moves_and_keep_tables_up_to_date_and_places_whole() {
     for machine in [example::one_card(), example::two_cards()] {
         let mut kinds = HashSet::new();
         for seed in 0..3 {
-            let model = example::model(Skew::Zipf { exponent: 1.1 }, seed);
-            let mut run = Run::new(&machine, &model, seed);
+            let picked = model(seed);
+            let mut run = Run::new(&machine, &picked, seed);
             assert!(!run.places.lent.is_empty());
             run.settle();
-            let other = example::model(Skew::Zipf { exponent: 1.1 }, seed + 100);
+            let other = model(seed + 100);
             run.cycle(Some(&Heats::steady(&other)));
             run.settle();
             assert!(run.places.coming.is_empty() && run.places.landed.is_empty());

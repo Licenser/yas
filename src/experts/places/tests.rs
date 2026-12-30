@@ -10,11 +10,11 @@ use crate::experts::fixture::{
     on, read_dense, step, stq_decoded, wait_for_copies,
 };
 use crate::experts::heat::Heat;
-use crate::experts::limits::AHEAD_SHARE;
+use crate::experts::limits::{AHEAD_SHARE, DECODED};
 use crate::experts::pictured::Pictured;
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
-use crate::experts::{ExpertId, FirstTokens, Moe, Owner, Picked, Picks, PlaceId, STEP_TOKENS};
+use crate::experts::{ExpertId, FirstTokens, Moe, Owner, Picked, Picks, PlaceId, Run, STEP_TOKENS};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
 use crate::matrix::Matrix;
 use crate::model_files::fixture::in_planes;
@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, iter, slice};
 use yas_plan::model::LayerType;
-use yas_plan::units::StepTokens;
+use yas_plan::units::{Layer, StepTokens};
 
 /// The first card twice, as what places do with experts is the same on any card.
 pub(super) fn one_card() -> impl Iterator<Item = [&'static Gpu; 2]> {
@@ -602,7 +602,7 @@ fn copies_ahead_are_the_hottest_by_the_read_heats() {
         let laid = loaded(file, [card], 2, None);
         let mut state = laid.places.state();
         let next = laid.moe.next();
-        let (row, routed) = (next.row, Arc::clone(&next.routed));
+        let (row, routed) = (next.run.owner, Arc::clone(&next.routed));
         for id in (0..routed.count()).map(ExpertId) {
             state
                 .read_heats
@@ -677,7 +677,7 @@ fn long_passes_copy_ahead_while_a_layer_waits() {
                 held.announce(&layers[1], LONG);
                 held.apply(&layers[0], &x, &x, &mut out).unwrap();
                 assert_near(&out, &want[0], "the first layer");
-                assert!(held.begun.iter().all(|ahead| ahead.row() == 1));
+                assert!(held.begun.iter().all(|ahead| ahead.run().row == 1));
                 held.copy_ahead(&layers[1], LONG).unwrap();
                 held.apply(&layers[1], &x, &x, &mut out).unwrap();
                 assert_near(&out, &want[1], "the second layer");
@@ -922,7 +922,7 @@ proptest! {
                 tokens: Picks(u32::try_from(2 * count).unwrap()),
                 first: FirstTokens::default(),
             };
-            places.state().learn(0, count, vec![picked], false);
+            places.state().learn(Run::default(), count, vec![picked], false);
             let rates: Vec<f64> = places.rates().iter().map(|row| row.iter().sum()).collect();
             let [trunk, drafter] = rates[..] else { panic!("two layers") };
             prop_assert!((drafter / trunk - 1.0).abs() < 1e-9, "{drafter} for {trunk}");
@@ -939,6 +939,54 @@ proptest! {
     }
 }
 
+/// A layer that runs twice a pass gives the same outputs in both runs, and its experts get the picks of both.
+#[test]
+fn a_layer_runs_again_with_its_own_experts() {
+    let files = [layer(960), layer(961)];
+    let (places, layers) = laid_by(&files, None, |_| MEMORY);
+    let again = places.again(2, &layers[0]);
+    let x = tokens(5, &mut StdRng::seed_from_u64(7));
+    let mut held = places.pass(None, 0..3, 5, None).unwrap();
+    let outs = [&layers[0], &layers[1], &again].map(|layer| {
+        let mut out = vec![0.0; x.len()];
+        held.enter(Some(layer)).unwrap();
+        held.apply(layer, &x, &x, &mut out).unwrap();
+        out
+    });
+    held.end().unwrap();
+    assert_eq!(outs[2], outs[0]);
+    assert_ne!(outs[1], outs[0]);
+    let picks = places.take_picks();
+    let of = |row: usize| picks[row].iter().map(|picks| picks.0).sum::<u32>();
+    let run: u32 = 5 * 2 * DECODED.0;
+    assert_eq!([0, 1, 2].map(of), [2 * run, run, 0]);
+}
+
+/// The runs of a pass are its layers and those that run one of them once more, which have no experts of their own.
+#[test]
+fn a_run_names_the_layer_it_repeats() {
+    let files = [layer(960), layer(961), layer(962)];
+    let (places, layers) = laid_by(&files, None, |_| MEMORY);
+    let _again = places.again(4, &layers[1]);
+    let state = places.state();
+    let runs = state.runs_in(0..5);
+    assert_eq!(
+        (&runs[..], state.joined(0..5)),
+        (&[0, 1, 2, 4][..], vec![0, 1, 2])
+    );
+    assert_eq!(state.runs_in(2..5), [2], "without the layer it repeats");
+    let told = state.layer_experts(&runs);
+    let [first, .., last] = &told[..] else {
+        panic!("four runs")
+    };
+    assert_eq!((first.experts.0, last.experts.0), (EXPERTS, 0));
+    assert_eq!(
+        (first.layer_type, first.picks),
+        (LayerType::Once, last.picks)
+    );
+    assert_eq!(last.layer_type, LayerType::Repeats(Layer(1)));
+}
+
 /// A plan that readies places for a read counts no picks of a layer that reads run none of the experts of.
 #[test]
 fn a_read_picks_none_of_a_drafters_experts() {
@@ -952,6 +1000,33 @@ fn a_read_picks_none_of_a_drafters_experts() {
 /// Half of each layer's experts on disk, the rest in memory.
 fn half_on_disk((_, ExpertId(id)): Owner) -> Seat {
     if id % 2 == 0 { DISK } else { MEMORY }
+}
+
+/// Experts make way for a run's by where the runs of their layers stand in the pass: none that a run beside it
+/// runs, and first those of layers that no later run runs.
+#[test]
+fn experts_make_way_by_the_runs_of_their_layers() {
+    let files: Vec<&ModelFiles> = (0..8).map(|seed| layer(900 + seed)).collect();
+    let (places, layers) = laid_by(&files, None, half_on_disk);
+    let _runs = [(8, 2), (9, 3), (10, 4)].map(|(row, of)| places.again(row, &layers[of]));
+    let mut state = places.state();
+    for (row, last, first) in [
+        (1, vec![3, 4, 5, 6, 7], vec![]),
+        (4, vec![2, 6, 7], vec![0, 1]),
+        (8, vec![4], vec![0, 1, 5, 6]),
+        (10, vec![], vec![0, 1, 2, 5, 6, 7]),
+    ] {
+        let owner = state.owner(row);
+        let mut spread = state.spread(0, Run { row, owner });
+        let fetch = spread.disk.as_mut().expect("experts on disk");
+        fetch.next = Some(0);
+        let (leaving, _) = fetch.leaving();
+        let rows: Vec<usize> = leaving.iter().map(|&(_, (row, _), _)| row).collect();
+        let from = rows.iter().position(|row| first.contains(row));
+        let (late, soon) = rows.split_at(from.unwrap_or(rows.len()));
+        let of = |rows: &[usize]| BTreeSet::from_iter(rows.iter().copied());
+        assert_eq!((of(late), of(soon)), (of(&last), of(&first)), "run {row}");
+    }
 }
 
 /// Experts on disk give the outputs of experts in memory, on the host alone and beside a GPU, for one
@@ -1522,7 +1597,8 @@ fn the_last_tokens_of_a_pass_keep_their_kind() {
     let mut moe = layer_in(file, 2, 0.0);
     // Far enough apart that each token of a picture goes to the first two experts.
     let bias = (0..moe.routed.count()).map(|id| if id < 2 { 100.0 } else { 0.0 });
-    moe.router = moe.router.with_pictures(bias.collect());
+    let router = Arc::into_inner(moe.router).expect("a router of one run");
+    moe.router = Arc::new(router.with_pictures(bias.collect()));
     let laid = Laid::new(file, moe, [], Settings::default(), |_| MEMORY);
     let run = |x: &[f32], of: usize, picture: Range<usize>| {
         let shown: Vec<TokenId> = (0..of)

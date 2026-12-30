@@ -695,13 +695,17 @@ impl<'a, 'p> Sim<'a, 'p> {
 
     fn route(&mut self, cycle: Cycle, layer: Layer) -> Result<(), SimError> {
         let picks = self.picks(layer);
+        let owner = self.model.owner(layer);
         self.free.fill(self.now);
         if let Some(span) = self.items.last_mut() {
             span.routed = self.now;
         }
         let (mut ready, mut together) = (Vec::new(), vec![Bytes(0); self.free.len()]);
         for (index, tokens) in picks {
-            let expert = ExpertId { layer, index };
+            let expert = ExpertId {
+                layer: owner,
+                index,
+            };
             self.heats.picked(expert);
             let (run, places) = self.executor.run(expert)?;
             self.running.push((expert, run.from));
@@ -779,7 +783,7 @@ impl<'a, 'p> Sim<'a, 'p> {
         *free = start + cost;
         self.runs.push(RunMark {
             cycle,
-            layer: expert.layer,
+            layer: self.running_layer(pick),
             expert,
             device: run.device,
             from: run.from,
@@ -787,6 +791,14 @@ impl<'a, 'p> Sim<'a, 'p> {
             cost,
             places,
         });
+    }
+
+    /// The layer computed, which runs `pick`.
+    fn running_layer(&self, pick: Pick) -> Layer {
+        match self.items.last().map(|span| span.item) {
+            Some(Item::Layer(layer)) => layer,
+            _ => pick.expert.layer,
+        }
     }
 
     /// Plans the layer's end for when its slowest device is done, unless picks are still read.
@@ -815,7 +827,7 @@ impl<'a, 'p> Sim<'a, 'p> {
     /// likely as its chance says.
     fn draw(&mut self, layer: Layer) {
         self.keys.clear();
-        for (index, chance) in (0u32..).zip(self.model.chances(layer)) {
+        for (index, chance) in (0u32..).zip(self.model.chances(self.model.owner(layer))) {
             if chance.0 > 0.0 {
                 let ticket: f64 = self.rng.random();
                 self.keys.push((ticket.ln() / chance.0, index));
@@ -883,7 +895,7 @@ impl<'a, 'p> Sim<'a, 'p> {
                     let routed = self.items.last().map_or(now, |span| span.routed);
                     self.picks_read.seconds += now - routed;
                     self.start(pick, None);
-                    self.end_once_read(pick.cycle, pick.expert.layer);
+                    self.end_once_read(pick.cycle, self.running_layer(pick));
                 }
             }
         }

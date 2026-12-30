@@ -217,6 +217,7 @@ impl<'a> State<'a> {
     #[cfg(feature = "glados-program")]
     fn lie(&self, row: usize) -> Vec<(PoolId, u32)> {
         let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
+        let row = self.owner(row);
         let cards = self.cards.iter().enumerate();
         let cards = cards.map(|(c, card)| (pool_of(c), count(card.copies(row).count())));
         let ids = || (0..self.layer(row).routed.count()).map(ExpertId);
@@ -279,8 +280,8 @@ impl<'a> State<'a> {
             tracing::trace!("no plan yet: experts are read ahead of a layer");
             return Ok(false);
         }
-        let joined = self.joined(rows.clone());
-        let told = self.told(&joined, Vec::new(), vec![Vec::new(); self.cards.len()]);
+        let runs = self.runs_in(rows.clone());
+        let told = self.told(&runs, Vec::new(), vec![Vec::new(); self.cards.len()]);
         if let Err(err) = machine_of(&told, self.sampled()) {
             tracing::trace!("no plan yet: {err}");
             return Ok(false);
@@ -291,7 +292,7 @@ impl<'a> State<'a> {
             self.vacate()?;
             return Ok(false);
         }
-        match self.planned(rows.clone(), joined) {
+        match self.planned(rows.clone(), runs) {
             Ok(planned) => {
                 tracing::debug!("steps go by a plan");
                 self.planned = Some(Box::new(planned));
@@ -420,9 +421,9 @@ impl<'a> State<'a> {
         self.give_back_empty()
     }
 
-    /// The plan that moves nothing yet, for steps through `range`, whose layers of `rows` have experts.
+    /// The plan that moves nothing yet, for steps through `range`, whose runs of `rows` have experts.
     fn planned(&mut self, range: Range<usize>, rows: Vec<usize>) -> Result<Planned<'a>, Unplanned> {
-        let reads = self.pool_up(&rows)?;
+        let reads = self.pool_up(&self.joined(range.clone()))?;
         let Basis {
             setup, held, sizes, ..
         } = self.basis(range.clone())?;
@@ -506,10 +507,12 @@ impl<'a> State<'a> {
         let (rows, experts) = (planned.ledger.rows(), planned.experts);
         let places = iter::once(&planned.memory).chain(&planned.cards).flatten();
         let places: usize = places.map(|alike| alike.count.0 as usize).sum();
-        let all = rows.iter().map(|&row| self.layer(row).routed.count()).sum();
+        let layers = rows.iter().filter_map(|&row| self.layers[row].as_ref());
+        let all = layers.map(|layer| layer.routed.count()).sum();
         let saved = (places >= all).then(|| self.saved_in_reads(rows, experts));
         saved.flatten().unwrap_or_else(|| {
-            let picks = |row| self.layer(row).read_picks().0;
+            let runs = |owner| rows.iter().filter(|&&row| self.owner(row) == owner).count();
+            let picks = |row| self.layer(row).read_picks().0 * runs(row);
             let weight = self.read_heats.weight();
             self.read_heats.told(rows, experts, weight, picks)
         })

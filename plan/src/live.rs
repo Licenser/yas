@@ -645,7 +645,7 @@ fn sizes(told: &Told) -> Vec<StepTimes> {
         match (time, layer.layer_type) {
             (Some(time), _) => Some(Seconds::ms(time.took.milliseconds)),
             (None, LayerType::Looped) => Some(Seconds(0.0)),
-            (None, LayerType::Once) => None,
+            (None, LayerType::Once | LayerType::Repeats(_)) => None,
         }
     };
     let times = |tokens: u32| {

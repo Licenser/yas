@@ -226,7 +226,7 @@ fn a_router_reads_rows_of_a_width_of_its_own() {
             for cards in cards() {
                 let want = drawn_on(file, cards, seat).run(&x);
                 let mut moe = layer_in(file, 2, 0.0);
-                moe.router.project = Weights::Mapped(wide);
+                *moe.router_mut() = Weights::Mapped(wide);
                 let layer = Laid::new(file, moe, cards, Settings::default(), seat);
                 let what = format!("{tokens} tokens on {:?}, {what}", cards[0]);
                 assert_close(&layer.run_by(&by, &x), &want, 1e-5, &what);

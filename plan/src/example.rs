@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
-use crate::model::Model;
+use crate::model::{LayerType, Model, Own};
 use crate::plan::{Action, Entry, Expiry, Moment, Plan, Target, Transition};
 use crate::roles::{Free, Roles};
 use crate::units::{
@@ -58,6 +58,21 @@ pub fn model(skew: Skew, seed: u64) -> Model {
         types: Vec::new(),
         own: Vec::new(),
     }
+}
+
+/// `model` with `layer` running the experts of `owner` once more in place of its own.
+pub fn repeating(mut model: Model, layer: Layer, owner: Layer) -> Model {
+    let (at, each) = (layer.0 as usize, model.experts.0 as usize);
+    model.types.resize(model.layers.0 as usize, LayerType::Once);
+    model.types[at] = LayerType::Repeats(owner);
+    model.own = model.layers.each().map(|layer| model.own(layer)).collect();
+    model.own[at] = Own {
+        experts: Experts(0),
+        ..model.own(owner)
+    };
+    model.chances[at * each..][..each].fill(Chance(0.0));
+    model.expert_bytes[at] = model.expert_bytes[owner.0 as usize];
+    model
 }
 
 /// Shuffles `items` evenly.

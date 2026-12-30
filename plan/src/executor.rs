@@ -42,6 +42,9 @@
 //! its expert from where that lies: a layer waits only for experts it could not run otherwise. The steps an
 //! event had to wait for are counted.
 //!
+//! An expert that more than one layer runs stays in its places while any of them does, and its owner's rows are ready
+//! before each.
+//!
 //! A looped layer runs once more as often as it is asked to, beside the item computed. Such a run starts once
 //! its rows name no expert that left, and its experts leave no pool and its rows stay as they are until it
 //! ends.
@@ -911,7 +914,7 @@ impl Executor {
             Moment {
                 item: Item::Layer(layer),
                 edge: Edge::Start,
-            } => self.rows.ready(layer, event),
+            } => self.rows.ready(self.sizes.owner(layer), event),
             _ => true,
         }
     }
@@ -919,6 +922,31 @@ impl Executor {
     /// Whether `event` is the start of a layer that is to run once more first, or does.
     fn held_by_again(&self, event: Event) -> bool {
         (self.again).is_some_and(|again| event.moment == Moment::start(again.layer))
+    }
+
+    /// The layer whose experts run from `moment` on, where a layer starts then.
+    fn owner_at(&self, moment: Moment) -> Option<Layer> {
+        match moment {
+            Moment {
+                item: Item::Layer(layer),
+                edge: Edge::Start,
+            } => Some(self.sizes.owner(layer)),
+            _ => None,
+        }
+    }
+
+    /// The layer whose experts are computed and the looped one that runs once more, if they do.
+    fn runs_now(&self) -> [Option<Layer>; 2] {
+        let computed = self.computing().and_then(|computing| match computing.item {
+            Item::Layer(layer) => Some(self.sizes.owner(layer)),
+            _ => None,
+        });
+        [computed, self.runs_again()]
+    }
+
+    /// Whether the experts of `layer` run now, so that they stay where they are.
+    pub fn runs(&self, layer: Layer) -> bool {
+        self.runs_now().contains(&Some(layer))
     }
 
     /// The looped layer that runs once more, if one does.
@@ -949,14 +977,15 @@ impl Executor {
         out.extend(again.computing().map(Output::Compute));
     }
 
-    /// The start of the next run of `layer`, of the one under way until it ends.
-    fn next_run(&self, layer: Layer) -> Event {
-        let ended = self.seen.is_some_and(|seen| {
-            seen.cycle == self.place.cycle && seen.moment >= Moment::end(layer)
-        });
+    /// The start of the next run of the experts of `owner`, of the one under way until it ends.
+    fn next_run(&self, owner: Layer) -> Event {
+        let runs = self.sizes.runs(owner);
+        let seen = self.seen.filter(|seen| seen.cycle == self.place.cycle);
+        let left = |run: &&Layer| seen.is_none_or(|seen| seen.moment < Moment::end(**run));
+        let next = runs.iter().find(left);
         Event {
-            cycle: self.place.cycle + Cycles(u32::from(ended)),
-            moment: Moment::start(layer),
+            cycle: self.place.cycle + Cycles(u32::from(next.is_none())),
+            moment: Moment::start(*next.unwrap_or(&runs[0])),
         }
     }
 
@@ -965,7 +994,7 @@ impl Executor {
     fn update(&mut self, out: &mut Vec<Output>) {
         for (pool, _) in self.machine.pool_ids() {
             let layers = self.rows.rows[usize::from(pool.0)].len() as u32;
-            for layer in (0..layers).map(Layer) {
+            for layer in Layers(layers).each() {
                 if !self.rows.of(pool, layer).is_some_and(|row| row.pending()) {
                     continue;
                 }
@@ -1067,7 +1096,7 @@ impl Executor {
             edge: Edge::End,
         } = event.moment
         {
-            self.rows.ran(layer);
+            self.rows.ran(self.sizes.owner(layer));
         }
         self.leave(out);
         self.walk(out);
@@ -1306,9 +1335,8 @@ impl Executor {
         let Some(Event { moment, .. }) = self.seen else {
             return;
         };
-        let again = self.runs_again();
-        let runs =
-            |expert: ExpertId| moment == Moment::start(expert.layer) || again == Some(expert.layer);
+        let running = [self.owner_at(moment), self.runs_again()];
+        let runs = |expert: ExpertId| running.contains(&Some(expert.layer));
         let leaving = mem::take(&mut self.state.leaving);
         for (instance, expert, pool) in leaving {
             if runs(expert) {
@@ -1335,11 +1363,7 @@ impl Executor {
         let Some(seen) = self.seen else {
             return;
         };
-        let computed = self.computing().and_then(|computing| match computing.item {
-            Item::Layer(layer) => Some(layer),
-            _ => None,
-        });
-        let runs = [computed, self.runs_again()];
+        let runs = self.runs_now();
         loop {
             self.state.rooms.begin();
             let mut walk = Walk {
@@ -1386,7 +1410,7 @@ struct Walk<'a> {
     /// The bytes of each expert.
     sizes: &'a Sizes,
     seen: Event,
-    /// The layer computed and the looped one that runs once more, if they do.
+    /// The layer whose experts are computed and the looped one that runs once more, if they do.
     runs: [Option<Layer>; 2],
     kept: &'a mut bool,
     state: &'a mut State,

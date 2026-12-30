@@ -293,7 +293,7 @@ impl<'a> Moe<'a> {
         // The card changes engines for a copy, so in a capture its kernels go on without waiting for these.
         let back = learns.then(|| gpu.fork(back)).transpose()?;
         let back = back.map(Beside::leave);
-        let table = card.table(self.row).expect("a layer with a table");
+        let table = card.table(self.run.owner).expect("a layer with a table");
         let rows = table.read(gpu, x, dim)?;
         let picks = TokenPicks {
             ids,

@@ -259,6 +259,7 @@ impl Reader {
                     run.picks.push((expert.index, tokens));
                 }
                 Telling::Step => {
+                    // TODO: tell the runs of a layer that a cycle repeats apart, whose picks all name the first.
                     let picks = &mut self.recording.steps.last_mut()?.picks;
                     let of_layer = picks[expert.layer.0 as usize..].iter_mut().step_by(layers);
                     for (_, picks) in (0..u64::BITS)
@@ -340,7 +341,7 @@ impl Recording {
         }
         let layers = model.layers.each();
         let once =
-            |layer: &Layer| model.layer_type(*layer) == LayerType::Once && self.tells(*layer);
+            |layer: &Layer| model.layer_type(*layer) != LayerType::Looped && self.tells(*layer);
         let told: Vec<Layer> = layers.filter(once).collect();
         for (cycle, token) in (0..).map(Cycle).zip(&self.tokens) {
             let read = self.steps.get(token.step);

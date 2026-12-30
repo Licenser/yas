@@ -182,7 +182,7 @@ fn planner<'s>(told: &Told, setup: &'s Setup) -> Hottest<'s> {
     let rows = told.experts.iter().map(|layer| layer.row);
     let planner = Hottest::new(&setup.machine, &setup.model).unwrap();
     let planner = planner.for_steps_of(StepTokens::ONE).reading(Bytes(1000));
-    planner.near(Near::new(rows, told.near))
+    planner.near(Near::new(&setup.model, rows, told.near))
 }
 
 /// Readying two cards short of memory ends, by the planner's rest or by a plan that leads back to a layout.

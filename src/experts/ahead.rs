@@ -6,7 +6,7 @@ use crate::experts::costs::{Copying, Link};
 use crate::experts::heat::ReadHeats;
 use crate::experts::limits::AHEAD_SHARE;
 use crate::experts::routed::{Coming, Routed};
-use crate::experts::{Copies, ExpertId};
+use crate::experts::{Copies, ExpertId, Run};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Lane, Marker};
 use crate::probes;
 use crate::tokens::TokenCount;
@@ -22,10 +22,10 @@ const PIECE: Bytes = Bytes::mib(2);
 /// The most pieces on their way: one being copied, and one for the link to go on with.
 const UNDER_WAY: usize = 2;
 
-/// A layer whose experts go over ahead of it, by its row.
+/// A run of a layer whose experts go over ahead of it.
 #[derive(Debug)]
 pub(super) struct Next<'a> {
-    pub(super) row: usize,
+    pub(super) run: Run,
     pub(super) routed: Arc<Routed<'a>>,
 }
 
@@ -57,11 +57,11 @@ pub(super) struct Hottest<'s, 'a> {
 impl<'a> Hottest<'_, 'a> {
     /// Those to copy into memory of `size`, the hottest first, as many as `most` allows.
     pub(super) fn chosen(&self, size: Bytes) -> Vec<ExpertId> {
-        let Next { row, routed } = &self.layer;
+        let Next { run, routed } = &self.layer;
         let off = |&id: &ExpertId| {
-            routed.space(id).is_some() && !self.cards.iter().any(|card| card.runs((*row, id)))
+            routed.space(id).is_some() && !self.cards.iter().any(|card| card.runs((run.owner, id)))
         };
-        let rate = |id: ExpertId| self.reads.rate((*row, id), self.weight);
+        let rate = |id: ExpertId| self.reads.rate((run.owner, id), self.weight);
         let mut rated: Vec<(f64, ExpertId)> = (0..routed.count())
             .map(ExpertId)
             .filter(off)
@@ -88,9 +88,9 @@ impl<'a> Hottest<'_, 'a> {
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub(super) fn laid(self, gpu: &Gpu, memory: &mut CopyMemory) -> Result<Ahead<'a>, GpuError> {
         let ids = self.chosen(memory.size());
-        let Next { row, routed } = &self.layer;
+        let Next { run, routed } = &self.layer;
         let bytes = Bytes(ids.iter().map(|&id| routed.apart(id).0).sum());
-        probes::copied_ahead(*row, bytes);
+        probes::copied_ahead(run.row, bytes);
         let coming = Coming::laid(gpu, &[(&**routed, ids)], memory)?;
         Ok(Ahead {
             layer: self.layer,
@@ -104,9 +104,9 @@ impl<'a> Hottest<'_, 'a> {
 }
 
 impl Ahead<'_> {
-    /// The row of the layer they are of.
-    pub(super) fn row(&self) -> usize {
-        self.layer.row
+    /// The run they go over ahead of.
+    pub(super) fn run(&self) -> Run {
+        self.layer.run
     }
 
     /// Whether all are queued.

@@ -21,6 +21,7 @@ use crate::timings;
 use crate::weights::plan::ReadError;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
@@ -349,6 +350,10 @@ pub(in crate::experts) struct Fetch<'p, 'a> {
     pub(super) layers: &'p mut [Option<Layer<'a>>],
     pub(super) cards: &'p [Card<'a>],
     pub(super) heats: &'p Heats,
+    /// The row of the run that waits for them.
+    pub(super) run: usize,
+    /// The rows of the runs that run a layer once more, each with that of the layer.
+    pub(super) again: &'p BTreeMap<usize, usize>,
     pub(super) worth: &'p mut Worth,
     /// What the reads a layer waits for take by themselves.
     pub(super) reads: &'p mut AtOnce,
@@ -396,7 +401,7 @@ impl<'a> Fetch<'_, 'a> {
                 self.give_back(reading.expert);
             }
         }
-        let (mut leaving, mut kept) = self.leaving(row);
+        let (mut leaving, mut kept) = self.leaving();
         let late = coming.len() + missing.len();
         self.disk.waited += usize::from(late + started.len() > 0);
         let homes = missing.into_iter().try_for_each(|id| {
@@ -593,16 +598,21 @@ impl<'a> Fetch<'_, 'a> {
         Some(Coming { id, home, left })
     }
 
-    /// The experts that may make way while the layer of row `row` runs, and those that do only where
+    /// The experts that may make way while the fetch's run goes on, and those that do only where
     /// none of these is left. First go spare ones that a card runs too, the hottest before the others,
     /// as swaps need it last; then those that no card holds, the coldest first, and in a long pass
     /// those of the layers behind before them. The others that a card runs too go where reading the
-    /// next again costs more than their swaps save. Copies of the experts of that layer and of those
+    /// next again costs more than their swaps save. Copies of the experts of that run and of those
     /// beside it may be on their way to a GPU, so they stay.
-    fn leaving(&self, row: usize) -> (Leaving, Leaving) {
+    pub(super) fn leaving(&self) -> (Leaving, Leaving) {
+        let run = self.run;
+        let near = |other: usize| {
+            let mut beside = self.again.range(run.saturating_sub(NEAR)..=run + NEAR);
+            other.abs_diff(run) <= NEAR || beside.any(|(_, &owner)| owner == other)
+        };
         let (mut leaving, mut twice) = (Leaving::new(), Leaving::new());
         for (other, layer) in self.layers.iter().enumerate() {
-            let Some(layer) = layer.as_ref().filter(|_| other.abs_diff(row) > NEAR) else {
+            let Some(layer) = layer.as_ref().filter(|_| !near(other)) else {
                 continue;
             };
             for id in (0..layer.routed.count()).map(ExpertId) {
@@ -620,7 +630,12 @@ impl<'a> Fetch<'_, 'a> {
                 }
             }
         }
-        let behind = |other: usize| self.next.is_some() && other < row;
+        let later: BTreeSet<usize> = self
+            .again
+            .range(run + 1..)
+            .map(|(_, &owner)| owner)
+            .collect();
+        let behind = |other: usize| self.next.is_some() && other < run && !later.contains(&other);
         leaving
             .sort_unstable_by_key(|&(heat, expert, _)| (behind(expert.0), Reverse((heat, expert))));
         twice.sort_unstable();

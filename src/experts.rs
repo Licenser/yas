@@ -76,6 +76,15 @@ pub struct ExpertId(pub usize);
 /// An expert: the row of its layer in a profile, and its id there.
 pub(crate) type Owner = (usize, ExpertId);
 
+/// A run of a layer's experts in a pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Run {
+    /// Its row among the pass's.
+    row: usize,
+    /// The row of the layer that has the experts: the same, unless the run is one more of that layer.
+    owner: usize,
+}
+
 /// A place experts lie in: the GPUs in the order of `--gpu`, then the host's memory, then disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
@@ -220,11 +229,11 @@ pub struct Expert<'a> {
 /// The routed experts of a layer and its shared expert, unless the model runs that itself.
 #[derive(Debug)]
 pub struct Moe<'a> {
-    router: Router<'a>,
+    router: Arc<Router<'a>>,
     routed: Arc<Routed<'a>>,
-    shared: Option<Expert<'a>>,
-    /// The layer's row in a profile, once it joined its [`places::Places`].
-    row: usize,
+    shared: Option<Arc<Expert<'a>>>,
+    /// Its run in a pass, once it joined its [`places::Places`].
+    run: Run,
     /// The bonus that steers a step's picks to the experts on the GPUs, if any.
     bonus: Option<ExpertBonus>,
 }
@@ -1541,6 +1550,11 @@ impl<'g> Copies<'g> {
     }
 }
 
+/// What is in `shared`, which no other run of its layer shares yet.
+fn own<T>(shared: &mut Arc<T>) -> &mut T {
+    Arc::get_mut(shared).expect("weights of one run alone")
+}
+
 impl<'a> Moe<'a> {
     /// # Panics
     ///
@@ -1553,11 +1567,22 @@ impl<'a> Moe<'a> {
         let width = widths.next();
         assert!(widths.all(|other| Some(other) == width), "one width");
         Self {
-            router,
+            router: Arc::new(router),
             routed: Arc::new(Routed::new(experts)),
-            shared,
-            row: 0,
+            shared: shared.map(Arc::new),
+            run: Run::default(),
             bonus: None,
+        }
+    }
+
+    /// The layer as it runs once more in a pass, as the run of row `row`.
+    fn again(&self, row: usize) -> Self {
+        Self {
+            router: Arc::clone(&self.router),
+            routed: Arc::clone(&self.routed),
+            shared: self.shared.clone(),
+            run: Run { row, ..self.run },
+            bonus: self.bonus,
         }
     }
 
@@ -1638,14 +1663,23 @@ impl<'a> Moe<'a> {
     }
 
     /// The matrix that scores the experts.
+    ///
+    /// # Panics
+    ///
+    /// When another run of the layer shares it.
     pub(crate) fn router_mut(&mut self) -> &mut Weights<'a> {
-        &mut self.router.project
+        &mut own(&mut self.router).project
     }
 
     /// The matrices every token is multiplied with, the router's and any shared expert's.
+    ///
+    /// # Panics
+    ///
+    /// When another run of the layer shares them.
     pub fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
-        let shared = self.shared.iter_mut().flat_map(Expert::weights_mut);
-        std::iter::once(&mut self.router.project).chain(shared)
+        let shared = self.shared.iter_mut().map(own);
+        std::iter::once(&mut own(&mut self.router).project)
+            .chain(shared.flat_map(Expert::weights_mut))
     }
 
     /// Writes into `out` the experts' weighted outputs for each token of `x`, plus any shared one, all
@@ -1942,7 +1976,7 @@ impl<'a> Moe<'a> {
     /// The layer, for copies of its experts to go over ahead of it.
     fn next(&self) -> Next<'a> {
         Next {
-            row: self.row,
+            run: self.run,
             routed: Arc::clone(&self.routed),
         }
     }

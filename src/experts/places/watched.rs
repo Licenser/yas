@@ -316,6 +316,7 @@ impl State<'_> {
         }
         let watch = self.watched.shared()?;
         let rows = self.joined(0..self.layers.len());
+        let runs = self.runs_in(0..self.layers.len());
         let experts = || {
             let of = |&row: &usize| {
                 (0..self.layer(row).routed.count()).map(move |id| (row, ExpertId(id)))
@@ -343,7 +344,7 @@ impl State<'_> {
         });
         let cards: Vec<Room> = cards.collect();
         let places = cards.iter().map(|card| card.places.clone()).collect();
-        let told = self.told(&rows, memory.places, places);
+        let told = self.told(&runs, memory.places, places);
         let machine = machine_to_view(&told, self.sampled()).ok()?;
         let running = vec![MoveCount(0); machine.lanes.len()];
         let taken = [Vec::new(), memory.taken].into_iter();
@@ -386,7 +387,7 @@ impl Held<'_, '_> {
         };
         let device = self.device();
         let state = &mut *self.state;
-        let layer = state.layers[..row].iter().flatten().count();
+        let layer = state.runs_in(0..row).len();
         let layer = units::Layer(u32::try_from(layer).expect("layers fit in u32"));
         state.watched.flows.computed(device, Item::Layer(layer));
     }

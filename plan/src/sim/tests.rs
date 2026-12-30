@@ -1,5 +1,5 @@
 use super::{SimError, Start, Workload, drafting_experts, simulate_by};
-use crate::example::{self, Settings, Skew, example_plan};
+use crate::example::{self, Settings, Skew, example_plan, repeating};
 use crate::executor::{ExecutorError, Holdings, Wait};
 use crate::heat::Heats;
 use crate::machine::{Alike, Capacity, Device, Drafter, Lane, Machine, Pool, StepTimes};
@@ -1058,4 +1058,17 @@ fn a_run_starts_from_where_the_experts_lie() {
     let mut goes_on = |_: Cycle, _: &Holdings, _: &Heats| None;
     let trace = simulate_by(&machine, &model, start, &mut goes_on, &workload(3, 1), None).unwrap();
     assert_eq!((trace.summary.picks_read.count, trace.copies.len()), (0, 0));
+}
+
+/// A layer that repeats another runs that one's experts, as its own share of the cycle.
+#[test]
+fn a_layer_runs_the_experts_of_the_one_it_repeats() {
+    let model = repeating(model(4, 2), Layer(1), Layer(0));
+    let trace = simulate(&machine(1), &model, &reads(4), &workload(3, 1)).unwrap();
+    assert!(trace.broken.is_empty());
+    assert!(trace.runs.iter().all(|run| run.expert.layer == Layer(0)));
+    for layer in [0, 1].map(Layer) {
+        let runs = trace.runs.iter().filter(|run| run.layer == layer);
+        assert_eq!(runs.count(), 3 * 2, "{layer:?}");
+    }
 }

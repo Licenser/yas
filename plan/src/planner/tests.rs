@@ -1,10 +1,10 @@
 use super::{Hottest, Near};
-use crate::example::{Skew, machines, model as example_model};
+use crate::example::{Skew, machines, model as example_model, repeating};
 use crate::executor::Holdings;
 use crate::heat::{HalvedOver, Heats};
 use crate::machine::{Adds, Alike, Capacity, Device, Lane, Machine, Pool, StepTimes};
 use crate::model::Model;
-use crate::plan::{Entry, Plan, Target, Transition};
+use crate::plan::{Entry, Expiry, Moment, Plan, Target, Transition};
 use crate::sim::{Start, Workload, simulate_by};
 use crate::trace::Trace;
 use crate::units::{
@@ -431,7 +431,7 @@ fn a_near_layer_takes_no_place_that_a_read_needs() {
     let moves = |planner: Hottest| told(&planner.next(&base, &heats).unwrap().0.moves);
     let planner = || Hottest::new(&machine, &model).unwrap();
     assert_eq!(moves(planner()), [(1, 1, vec![(HOST, Some(2))])]);
-    let moves = moves(planner().near(Near::new(0..3, 1)));
+    let moves = moves(planner().near(Near::new(&model, 0..3, 1)));
     assert!(moves.contains(&(1, 1, vec![(HOST, Some(1))])), "{moves:?}");
     assert!(moves.contains(&(0, 2, vec![(HOST, None)])), "{moves:?}");
     assert_eq!(moves.len(), 2, "{moves:?}");
@@ -511,7 +511,7 @@ fn a_read_finds_each_layer_its_places_wherever_a_transition_ends() {
         }
         let reach = rng.random_range(0..=2);
         let planner = Hottest::new(&machine, &model).unwrap();
-        let planner = planner.near(Near::new(rows.iter().copied(), reach));
+        let planner = planner.near(Near::new(&model, rows.iter().copied(), reach));
         let Some((transition, plan)) = planner.next(&base, &Heats::steady(&model)) else {
             continue;
         };
@@ -777,4 +777,92 @@ fn a_longer_step_has_more_copies() {
         copies(1),
         copies(4)
     );
+}
+
+/// `model` with its two layers once more, of which the first runs the experts of the first again.
+fn with_repeat(mut model: Model) -> Model {
+    model.layers = Layers(4);
+    model.expert_bytes.extend_from_within(..);
+    model.chances.extend_from_within(..);
+    repeating(model, Layer(2), Layer(0))
+}
+
+/// Of experts picked alike each time their layer runs, those whose layer runs twice a cycle get a card's places.
+#[test]
+fn experts_that_run_twice_are_hotter() {
+    let mut machine = machine(&[(1, 6)], &[&[(1, 2)]], 10.0);
+    machine.layer_fixed = vec![Seconds::ms(1.0); 4];
+    let model = with_repeat(model([1, 1], [1.0; 4]));
+    let planner = Hottest::new(&machine, &model).unwrap();
+    let (transition, _) = planner.first(&Heats::steady(&model));
+    let on_card = told(&transition.moves).into_iter();
+    let on_card = on_card.filter(|(_, _, steps)| steps.iter().any(|(pool, _)| *pool == CARD));
+    let layers: Vec<u32> = on_card.map(|(layer, ..)| layer).collect();
+    assert_eq!(layers, [0, 0]);
+}
+
+/// Each layer is near those that run within the reach of any run of it.
+#[test]
+fn a_layer_is_near_what_runs_beside_either_run() {
+    let mut five = model([1, 1], [1.0; 10]);
+    (five.layers, five.experts) = (Layers(5), Experts(2));
+    five.expert_bytes = vec![mb(1); 5];
+    let model = repeating(five, Layer(4), Layer(0));
+    let near = Near::new(&model, 0..5, 1).0;
+    assert_eq!(
+        near[..4],
+        [vec![0, 1, 3], vec![0, 1, 2], vec![1, 2, 3], vec![0, 2, 3]]
+    );
+}
+
+/// On any machine nothing breaks a limit where a layer runs twice a cycle, and experts leave between its runs too.
+#[test]
+fn experts_leave_between_the_runs_of_their_layer() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut left = [0, 0];
+    for round in 0..300 {
+        let mut counts = || [1, 2, 3].map(|mb| (mb, rng.random_range(0..4u32)));
+        let (host, cards) = (counts(), [counts(), counts()]);
+        let cards = [&cards[0][..], &cards[1][..]];
+        let many = rng.random_range(0..=2);
+        let mut machine = machine(&host, &cards[..many], rng.random_range(0.2..5.0));
+        machine.layer_fixed = vec![Seconds::ms(1.0); 4];
+        let sizes = [0, 1].map(|_| rng.random_range(1..=3));
+        let mut text = || {
+            with_repeat(model(
+                sizes,
+                std::array::from_fn::<_, 12, _>(|_| rng.random()),
+            ))
+        };
+        let (told, text) = (text(), text());
+        let planner = Hottest::new(&machine, &told).unwrap();
+        let first = Start::cold(&machine, &text, planner.first(&Heats::steady(&told)));
+        let mut next = |_, base: &Holdings, heats: &Heats| {
+            let next = planner.next(base, heats)?;
+            assert_eq!(next.0.check(&next.1, &machine, &told), Ok(()), "{round}");
+            let steps = next.0.moves.iter().flat_map(|entry| &entry.steps);
+            for step in steps.filter(|step| matches!(step.target, Target::Dropped { .. })) {
+                let ends = [0, 2].map(|layer| Moment::end(Layer(layer)));
+                let gaps = [
+                    Expiry::within(Moment::start(Layer(2))),
+                    Expiry::next(Moment::start(Layer(0))),
+                ];
+                for (left, gap) in left.iter_mut().zip(ends.into_iter().zip(gaps)) {
+                    *left += u32::from((step.gate, step.expiry) == gap);
+                }
+            }
+            Some(next)
+        };
+        let workload = Workload {
+            tokens: Tokens(40),
+            drafts: Tokens(0),
+            chooses: false,
+            seed: 5,
+            jitter: Seconds(0.0),
+        };
+        let trace = simulate_by(&machine, &text, first, &mut next, &workload, None).unwrap();
+        assert!(trace.broken.is_empty(), "{round}");
+        assert_eq!(trace.tokens.len(), 40, "{round}");
+    }
+    assert!(left.iter().all(|&left| left > 0), "{left:?}");
 }

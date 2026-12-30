@@ -48,6 +48,8 @@ pub enum LayerType {
     Once,
     /// At its item, and once more as often as it is asked to: a drafter's layer.
     Looped,
+    /// Once, at its item, with the experts of that layer before it: one more run of it in the cycle.
+    Repeats(Layer),
 }
 
 /// What makes a model unusable.
@@ -69,6 +71,10 @@ pub enum ModelError {
     Own { got: usize, want: usize },
     #[error("layer {0:?} has more experts than any may, or a chance for one it lacks")]
     Lacks(Layer),
+    #[error(
+        "layer {0:?} repeats one that is not before it or runs otherwise than once, or has experts of its own"
+    )]
+    Repeats(Layer),
 }
 
 /// How many layers a model has, and how many experts each.
@@ -90,16 +96,30 @@ impl Shape {
     }
 }
 
-/// What each expert of a model of `shape` takes.
+/// What each expert of a model of `shape` takes, and which layers run it.
 #[derive(Clone, Debug)]
 pub(crate) struct Sizes {
     shape: Shape,
     each: Vec<Bytes>,
+    /// The layer whose experts each layer runs.
+    owners: Vec<Layer>,
+    /// The layers that run the experts of each layer, in a cycle's order.
+    runs: Vec<Vec<Layer>>,
 }
 
 impl Sizes {
     pub fn shape(&self) -> Shape {
         self.shape
+    }
+
+    /// The layer whose experts `layer` runs.
+    pub fn owner(&self, layer: Layer) -> Layer {
+        self.owners[layer.0 as usize]
+    }
+
+    /// The layers that run the experts of `owner`, in a cycle's order.
+    pub fn runs(&self, owner: Layer) -> &[Layer] {
+        &self.runs[owner.0 as usize]
     }
 
     /// The bytes of `expert`.
@@ -124,10 +144,31 @@ impl Model {
     pub(crate) fn sizes(&self) -> Sizes {
         let every = (self.layers.each())
             .flat_map(|layer| (0..self.experts.0).map(move |id| ExpertId::new(layer.0, id)));
+        let owners: Vec<Layer> = self.layers.each().map(|layer| self.owner(layer)).collect();
+        let mut runs = vec![Vec::new(); owners.len()];
+        for (layer, owner) in self.layers.each().zip(&owners) {
+            runs[owner.0 as usize].push(layer);
+        }
         Sizes {
             shape: self.shape(),
             each: every.map(|expert| self.bytes(expert)).collect(),
+            owners,
+            runs,
         }
+    }
+
+    /// The layer whose experts `layer` runs: the one it repeats, or itself.
+    pub fn owner(&self, layer: Layer) -> Layer {
+        match self.layer_type(layer) {
+            LayerType::Repeats(owner) => owner,
+            LayerType::Once | LayerType::Looped => layer,
+        }
+    }
+
+    /// How many layers of a cycle run the experts of `owner`.
+    pub fn runs(&self, owner: Layer) -> usize {
+        let layers = self.layers.each();
+        layers.filter(|&layer| self.owner(layer) == owner).count()
     }
 
     /// The chances of the experts of `layer`.
@@ -171,7 +212,8 @@ impl Model {
         }
     }
 
-    /// About how often a token picks `expert`: its share of its layer's chances, times the picks.
+    /// About how often a token picks `expert` each time its layer runs: its share of the layer's chances, times the
+    /// picks.
     pub fn heat(&self, expert: ExpertId) -> f64 {
         let chances = self.chances(expert.layer);
         let total: f64 = chances.iter().map(|chance| chance.0).sum();
@@ -224,6 +266,12 @@ impl Model {
             let fair = |chance: &Chance| chance.0.is_finite() && chance.0 >= 0.0;
             if !chances.iter().all(fair) {
                 return Err(ModelError::Chance(layer));
+            }
+            if let LayerType::Repeats(owner) = self.layer_type(layer) {
+                let once = owner < layer && self.layer_type(owner) == LayerType::Once;
+                if !once || self.own(layer).experts.0 > 0 {
+                    return Err(ModelError::Repeats(layer));
+                }
             }
         }
         Ok(())

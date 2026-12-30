@@ -19,6 +19,7 @@ use crate::model::{Model, Sizes};
 use crate::units::{Bytes, Cycle, Cycles, ExpertId, LaneId, Layer, Layers, PoolId, Rank, Step};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use thiserror::Error;
 
 /// What a cycle computes, and the moves around it: lives for as long as its cycles go round.
@@ -260,7 +261,7 @@ pub enum PlanError {
     GateBack(Rank, Step),
     #[error("step {1:?} of entry {0:?} expires no later than its gate")]
     ExpiresFirst(Rank, Step),
-    #[error("step {1:?} of entry {0:?} may drop its expert while its layer runs")]
+    #[error("step {1:?} of entry {0:?} may drop its expert while a layer runs it")]
     DropsWhileRunning(Rank, Step),
     #[error("entry {0:?} of the transition may still move its expert when the plan first does")]
     Late(Rank),
@@ -283,7 +284,7 @@ impl Plan {
     /// Fails unless each item reads what the one before it gives, the first what the last one gives,
     /// and none is there twice; and unless every entry names an expert of `model` once, its steps name
     /// pools and lanes of `machine` that fit, their gates do not go back within a cycle, each expires
-    /// after its gate, and no expert may be dropped while its layer runs.
+    /// after its gate, and no expert may be dropped while a layer runs it.
     ///
     /// This does not check that space is freed before it is wanted; see the crate's notes on why.
     pub fn check(&self, machine: &Machine, model: &Model) -> Result<(), PlanError> {
@@ -357,8 +358,8 @@ fn check_entries(
         let mut gate = Moment::FIRST;
         for (step, action) in (0u32..).map(Step).zip(&entry.steps) {
             let bytes = sizes.of(entry.expert);
-            check_action(machine, items, entry.expert, bytes, action)
-                .map_err(|error| error(rank, step))?;
+            let runs = sizes.runs(entry.expert.layer);
+            check_action(machine, items, runs, bytes, action).map_err(|error| error(rank, step))?;
             if action.gate < gate {
                 return Err(PlanError::GateBack(rank, step));
             }
@@ -368,12 +369,12 @@ fn check_entries(
     Ok(())
 }
 
-/// Fails unless `action` of `expert`, of `bytes`, fits `machine` and names only `items`; the error wants
-/// the rank and step.
+/// Fails unless `action` of an expert of `bytes` that the layers `runs` run, in a cycle's order, fits `machine` and
+/// names only `items`; the error wants the rank and step.
 fn check_action(
     machine: &Machine,
     items: &HashSet<Item>,
-    expert: ExpertId,
+    runs: &[Layer],
     bytes: Bytes,
     action: &Action,
 ) -> Result<(), fn(Rank, Step) -> PlanError> {
@@ -430,13 +431,39 @@ fn check_action(
     if action.expiry <= gate {
         return Err(PlanError::ExpiresFirst);
     }
-    if matches!(action.target, Target::Dropped { .. }) {
-        let (starts, ends) = (Moment::start(expert.layer), Moment::end(expert.layer));
-        let before = action.gate < starts && action.expiry <= Expiry::within(starts);
-        let after = action.gate >= ends && action.expiry <= Expiry::next(starts);
-        if !(before || after) {
-            return Err(PlanError::DropsWhileRunning);
-        }
+    let dropped = matches!(action.target, Target::Dropped { .. });
+    if dropped && !Gap::all(runs).any(|gap| gap.holds(action)) {
+        return Err(PlanError::DropsWhileRunning);
     }
     Ok(())
+}
+
+/// A part of a cycle in which no layer runs a certain expert: from the end of one of its runs to the start of the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gap {
+    /// The run before, unless the cycle starts with it.
+    pub after: Option<Layer>,
+    /// The start of the run after it, in the next cycle after the last run.
+    pub until: Expiry,
+}
+
+impl Gap {
+    /// Those of an expert that the layers `runs` run, in a cycle's order.
+    pub fn all(runs: &[Layer]) -> impl Iterator<Item = Self> {
+        let starts = runs.iter().map(|&run| Expiry::within(Moment::start(run)));
+        let next = runs.first().map(|&run| Expiry::next(Moment::start(run)));
+        let ends = iter::once(None).chain(runs.iter().copied().map(Some));
+        let gaps = ends.zip(starts.chain(next));
+        gaps.map(|(after, until)| Self { after, until })
+    }
+
+    /// The moment it begins.
+    pub fn begins(self) -> Moment {
+        self.after.map_or(Moment::FIRST, Moment::end)
+    }
+
+    /// Whether `action` starts and is due within it.
+    fn holds(self, action: &Action) -> bool {
+        action.gate >= self.begins() && action.expiry <= self.until
+    }
 }

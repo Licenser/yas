@@ -11,7 +11,8 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::json;
 use std::sync::Arc;
-use yas_plan::live::{HOST, LiveError, Told, Took, pool_of};
+use yas_plan::live::{HOST, LayerExperts, LayerTime, LiveError, Told, Took, pool_of};
+use yas_plan::model::LayerType;
 use yas_plan::plan::{Action, Entry};
 use yas_plan::planner::Hottest;
 use yas_plan::units;
@@ -221,5 +222,45 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+/// One more run of a layer comes to a layer of the plan without experts, and its picks to the heats of that layer.
+#[test]
+fn a_planner_gets_a_run_as_a_layer_that_repeats_another() {
+    let (mut facts, mut told, mut heats) = (facts(), told(), Heats::default());
+    facts.layers.push(Shape {
+        row: 5,
+        experts: Vec::new(),
+    });
+    let owner = units::Layer(1);
+    told.experts.push(LayerExperts {
+        row: 5,
+        experts: 0,
+        sizes: Vec::new(),
+        layer_type: LayerType::Repeats(owner),
+        ..told.experts[1].clone()
+    });
+    told.layers.push(LayerTime {
+        row: 5,
+        ..told.layers[1]
+    });
+    for (row, experts) in [(1, 4), (3, 4), (5, 0)] {
+        heats.join(row, vec![Heat::steady(0.5); experts]);
+    }
+    let sampled = Some(Took {
+        milliseconds: 0.05,
+        age_seconds: 1.0,
+    });
+    let Basis { setup, heats, .. } = Basis::of(facts, told, sampled, &heats).unwrap();
+    let again = units::Layer(2);
+    assert_eq!(
+        (setup.model.owner(again), setup.model.runs(owner)),
+        (owner, 2)
+    );
+    assert_eq!(setup.model.experts_of(again).count(), 0);
+    assert_eq!(setup.machine.layer_fixed.len(), 3);
+    for expert in setup.model.every() {
+        assert!((heats.rate(expert) - 0.5).abs() < 1e-9, "{expert:?}");
     }
 }

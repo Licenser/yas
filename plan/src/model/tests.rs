@@ -1,4 +1,5 @@
 use super::{LayerType, Model, ModelError, Own};
+use crate::example::repeating;
 use crate::units::{Bytes, Chance, Experts, Layer, Layers, Picks};
 
 /// A model of 2 layers of 2 experts with layers of `types`.
@@ -68,4 +69,32 @@ fn a_layer_has_chances_for_its_own_experts_alone() {
     assert_eq!(model.check(), Err(ModelError::Lacks(Layer(1))));
     model.own.pop();
     assert_eq!(model.check(), Err(ModelError::Own { got: 1, want: 2 }));
+}
+
+/// A layer repeats one before it that runs once, and has no experts of its own.
+#[test]
+fn a_layer_repeats_one_before_it() {
+    let three = || Model {
+        layers: Layers(3),
+        expert_bytes: vec![Bytes::mib(1); 3],
+        chances: vec![Chance(1.0); 6],
+        ..typed(Vec::new())
+    };
+    let model = repeating(three(), Layer(2), Layer(0));
+    assert_eq!(model.check(), Ok(()));
+    let owners = [0, 1, 2].map(|layer| model.owner(Layer(layer)).0);
+    assert_eq!(owners, [0, 1, 0]);
+    assert_eq!([0, 1, 2].map(|layer| model.runs(Layer(layer))), [2, 1, 0]);
+    assert_eq!(model.every().count(), 4);
+    let refused = Err(ModelError::Repeats(Layer(1)));
+    for owner in [1, 2] {
+        let model = repeating(three(), Layer(1), Layer(owner));
+        assert_eq!(model.check(), refused, "{owner}");
+    }
+    let mut looped = repeating(three(), Layer(1), Layer(0));
+    looped.types[0] = LayerType::Looped;
+    assert_eq!(looped.check(), refused);
+    let mut own = repeating(three(), Layer(1), Layer(0));
+    own.own.clear();
+    assert_eq!(own.check(), refused);
 }

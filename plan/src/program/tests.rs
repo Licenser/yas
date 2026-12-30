@@ -1,6 +1,6 @@
 use super::{Busy, Draft, MoveRan, Part, PartRan, Program, Ran, Span, StepName, forecast};
 use crate::drafting::StepCosts;
-use crate::example::{Skew, model, one_card};
+use crate::example::{Skew, model, one_card, repeating};
 use crate::executor::{Executor, Holdings, Input};
 use crate::heat::Heats;
 use crate::plan::{Action, Entry, Expiry, Item, Moment, Plan, Target, Transition};
@@ -175,4 +175,21 @@ fn the_parts_of_a_forecast_come_to_the_whole() {
             .sum();
         assert!((all - costs.of(tokens).0).abs() < 1e-9, "{all} {costs:?}");
     }
+}
+
+/// A layer that runs the experts of another once more is forecast as that one is.
+#[test]
+fn both_runs_of_a_layer_are_forecast_alike() {
+    let (owner, again) = (Layer(2), Layer(6));
+    let mut machine = one_card();
+    machine.layer_fixed.fill(Seconds::ms(1.0));
+    let model = repeating(model(Skew::Zipf { exponent: 1.0 }, 1), again, owner);
+    let heats = Heats::steady(&model);
+    let holds = |pool, expert: ExpertId| pool == CARD && expert.index.0 < 9 || pool == HOST;
+    let parts = forecast(&machine, &model, &heats, StepTokens(3), holds);
+    let of = |layer| {
+        let part = parts.iter().find(|(item, _)| *item == Item::Layer(layer));
+        format!("{:?}", part.unwrap().1)
+    };
+    assert_eq!(of(again), of(owner));
 }

@@ -2,7 +2,7 @@ use super::{
     Computing, Copying, Executor, ExecutorError, Holdings, Input, Instance, List, Output, Updating,
     Wait, undone,
 };
-use crate::example::{self, Skew};
+use crate::example::{self, Skew, repeating};
 use crate::heat::Heats;
 use crate::machine::{Alike, Capacity, Device, Lane, Machine, Pool};
 use crate::model::{LayerType, Model};
@@ -1917,4 +1917,81 @@ fn no_layer_waits_for_ever_for_a_transition_that_is_taken() {
         }
     }
     assert!(taken > 100 && refused > 100, "{taken} {refused}");
+}
+
+/// Whatever the moves and whenever they are done, each of two layers that run the same experts reads a row that names
+/// only experts the card holds from its start to its end.
+#[test]
+fn an_expert_stays_while_either_of_its_layers_runs() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let layers = [Layer(0), Layer(2)];
+    let comes = [
+        raised(0, start(0)),
+        raised(0, Moment::FIRST),
+        raised(2, end(0)),
+    ];
+    let mut left = [0, 0];
+    for round in 0..300 {
+        let entry = |index| {
+            let between = rng.random_bool(0.5);
+            let (gate, expiry) = if between {
+                (end(0), Expiry::within(start(2)))
+            } else {
+                (end(2), Expiry::next(start(0)))
+            };
+            let drop = Action {
+                expiry,
+                ..dropped(CARD, gate)
+            };
+            let come = comes[rng.random_range(1..if between { 2 } else { 3 })];
+            of(0, index, vec![come, drop])
+        };
+        let entries = (0..4).map(entry).collect();
+        let mut executor = hosted_in(repeating(model(), layers[1], layers[0]), entries, 8);
+        let (mut holds, mut row) = (HashSet::new(), HashSet::new());
+        let (mut copying, mut updating) = (Vec::new(), Vec::new());
+        let (mut running, mut ran) = (None, None);
+        for _ in 0..200 {
+            let out = match rng.random_range(0..3) {
+                0 if executor.computing().is_some() || executor.awaits().is_some() => {
+                    ran = running.take().or(ran);
+                    go_on(&mut executor)
+                }
+                1 if !copying.is_empty() => {
+                    let copy: Copying = copying.remove(0);
+                    holds.insert(copy.expert.index.0);
+                    feed(&mut executor, Input::Copied(copy.instance))
+                }
+                2 if !updating.is_empty() => {
+                    let (update, names) = updating.remove(0);
+                    row = names;
+                    feed(&mut executor, Input::Updated(update))
+                }
+                _ => continue,
+            };
+            for output in out {
+                match output {
+                    Output::Copy(copy) => copying.push(copy),
+                    Output::Drop(drop) if drop.pool == CARD => {
+                        assert_eq!(running, None, "{round}: {drop:?}");
+                        left[usize::from(ran == Some(layers[1]))] += 1;
+                        holds.remove(&drop.expert.index.0);
+                    }
+                    Output::Update(update) => {
+                        assert_eq!(running, None, "{round}: {update:?}");
+                        updating.push((update, holds.clone()));
+                    }
+                    Output::Compute(Computing {
+                        item: Item::Layer(layer),
+                        ..
+                    }) if layers.contains(&layer) => {
+                        assert!(row.is_subset(&holds), "{round}: {row:?} of {holds:?}");
+                        running = Some(layer);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(left.iter().all(|&left| left > 100), "{left:?}");
 }

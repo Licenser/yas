@@ -90,7 +90,7 @@ impl Heats {
             let chances = model.chances(layer);
             let all: f64 = chances.iter().map(|chance| chance.0).sum();
             let each = if all > 0.0 {
-                f64::from(model.own(layer).picks.0) / all
+                f64::from(model.own(layer).picks.0) * model.runs(layer) as f64 / all
             } else {
                 0.0
             };

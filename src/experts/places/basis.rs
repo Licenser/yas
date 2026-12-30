@@ -6,16 +6,19 @@ pub(super) mod tests;
 use super::disk::{Disk, NEAR, READERS};
 use super::{Places, State, Streaming};
 use crate::experts::card::{Backed, Place};
+use crate::experts::costs;
 use crate::experts::costs::told::{self, counted, sized};
 use crate::experts::heat::Heats;
 use crate::experts::{ExpertId, Owner};
 use crate::gpu::{Bytes, Slot};
 use crate::matrix::Space;
+use crate::stats::ExpertCount;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use yas_plan::executor::Holdings;
 use yas_plan::live::{HOST, LayerExperts, LiveError, Setup, Told, Took, pool_of, setup_of};
 use yas_plan::machine::Alike;
+use yas_plan::model::LayerType;
 use yas_plan::units::{self, Chance, PlaceCount};
 
 /// What a planner makes plans of.
@@ -220,11 +223,29 @@ impl State<'_> {
             .collect()
     }
 
+    /// The row of the layer whose experts the run of row `row` runs.
+    pub(super) fn owner(&self, row: usize) -> usize {
+        self.again.get(&row).copied().unwrap_or(row)
+    }
+
+    /// The rows of `rows` that have a layer or run one of these once more.
+    pub(super) fn runs_in(&self, rows: Range<usize>) -> Vec<usize> {
+        let mut runs = self.joined(rows.clone());
+        let again = self.again.range(rows.clone());
+        runs.extend(
+            again
+                .filter(|(_, owner)| rows.contains(owner))
+                .map(|(&row, _)| row),
+        );
+        runs.sort_unstable();
+        runs
+    }
+
     pub(super) fn basis(&self, rows: Range<usize>) -> Result<Basis, BasisError> {
         if self.moving() {
             return Err(BasisError::Moving);
         }
-        let rows = self.joined(rows);
+        let rows = self.runs_in(rows);
         let shape = |&row: &usize| Shape {
             row,
             experts: self.fits(row),
@@ -269,9 +290,11 @@ impl State<'_> {
             || self.disk.as_ref().is_some_and(Disk::reads_ahead)
     }
 
-    /// What each expert of the layer of row `row` takes of a place.
+    /// What each expert of the layer of row `row` takes of a place, none where it is one more run of another.
     fn fits(&self, row: usize) -> Vec<Fits> {
-        let layer = self.layer(row);
+        let Some(layer) = &self.layers[row] else {
+            return Vec::new();
+        };
         let fits = |id| Fits {
             memory: layer.needs(id),
             card: Slot::span(layer.routed.sizes(id).each()),
@@ -309,18 +332,17 @@ impl State<'_> {
     /// What was timed of late, of steps through the layers of `rows` and of memory and the cards with the
     /// places `memory` and those of `cards`.
     pub(super) fn told(&self, rows: &[usize], memory: Vec<Alike>, cards: Vec<Vec<Alike>>) -> Told {
-        let experts = rows.iter().map(|&row| {
-            let layer = self.layer(row);
-            let (most, sizes) = layer.sizes();
-            LayerExperts {
-                row,
-                experts: counted(layer.routed.count()),
-                bytes: sized(most).0,
-                sizes: sizes.into_iter().map(|size| sized(size).0).collect(),
-                picks: counted(layer.used),
-                layer_type: layer.runs.steps,
-            }
-        });
+        let experts = self
+            .layer_experts(rows)
+            .into_iter()
+            .map(|layer| LayerExperts {
+                row: layer.row,
+                experts: counted(layer.experts.0),
+                bytes: sized(layer.bytes).0,
+                sizes: layer.sizes.into_iter().map(|size| sized(size).0).collect(),
+                picks: counted(layer.picks.0),
+                layer_type: layer.layer_type,
+            });
         let cards = self.cards.iter().zip(cards);
         Told {
             cards: cards.map(|(card, places)| card.told(places)).collect(),
@@ -334,6 +356,30 @@ impl State<'_> {
             step: self.step_heats.tokens(),
             near: NEAR,
         }
+    }
+
+    /// The experts that each run of `rows` has and picks among: one more run of a layer has none, and names that one
+    /// by its place in `rows`.
+    pub(super) fn layer_experts(&self, rows: &[usize]) -> Vec<costs::LayerExperts> {
+        let experts = |&row: &usize| {
+            let owner = self.owner(row);
+            let layer = self.layer(owner);
+            let (bytes, sizes) = layer.sizes();
+            let again = (owner != row).then(|| {
+                let at = rows.binary_search(&owner).expect("a layer run before");
+                LayerType::Repeats(units::Layer(counted(at)))
+            });
+            let own = |count| if again.is_some() { 0 } else { count };
+            costs::LayerExperts {
+                row,
+                experts: ExpertCount(own(layer.routed.count())),
+                bytes,
+                sizes: if again.is_some() { Vec::new() } else { sizes },
+                picks: ExpertCount(layer.used),
+                layer_type: again.unwrap_or(layer.runs.steps),
+            }
+        };
+        rows.iter().map(experts).collect()
     }
 
     /// What followed the heads of steps of late until the next began.
