@@ -36,6 +36,7 @@ pub mod logits;
 pub mod logprobs;
 pub mod lookup;
 pub mod lora;
+pub mod losses;
 pub mod markdown;
 pub mod matrix;
 pub mod model;

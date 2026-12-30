@@ -1,0 +1,76 @@
+/// A memory that holds copies between long passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Memory {
+    /// A piece of a conversation's memory, by its place among those lent.
+    Piece(usize),
+    /// One of long passes, by the order copies fill them in.
+    Long(usize),
+}
+
+/// The experts to come into a memory, the hottest first.
+pub(super) type Fill = (Memory, Vec<Owner>);
+
+/// How a loan changes to become what a conversation leaves unused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Change {
+    pub(super) back: Bytes,
+    pub(super) more: Bytes,
+}
+
+/// Copies still to come between long passes, some a pass.
+#[derive(Debug)]
+struct Filling {
+    /// The bytes still to lend them.
+    more: usize,
+    /// The bytes of the largest, which fits every piece lent.
+    largest: usize,
+    /// Their experts, the hottest first.
+    hottest: VecDeque<Owner>,
+}
+
+impl Filling {
+    /// Whether they are lent more memory.
+    fn borrows(&self) -> bool {
+        self.more > 0 && self.more >= self.largest
+    }
+
+    /// Takes the hottest that fit into `room` one after another, of those that still may come.
+    fn take(
+        &mut self,
+        mut room: usize,
+        may_come: &impl Fn(Owner) -> bool,
+        bytes: &impl Fn(Owner) -> Bytes,
+    ) -> Vec<Owner> {
+        let mut taken = Vec::new();
+        while let Some(&expert) = self.hottest.front() {
+            if may_come(expert) {
+                let size = bytes(expert).0;
+                if size > room {
+                    break;
+                }
+                room -= size;
+                taken.push(expert);
+            }
+            self.hottest.pop_front();
+        }
+        taken
+    }
+}
+
+/// The memory that holds copies between long passes.
+#[derive(Debug)]
+pub(super) struct Lent {
+    /// The bytes of long passes' memories, in the order copies fill them; none on a card that runs only experts.
+    long: Vec<Bytes>,
+    /// The bytes of each piece of a conversation's memory lent to experts.
+    pieces: Vec<Bytes>,
+    /// The sequence's room the loan was counted beside, unless that was to grow.
+    beside: Option<usize>,
+    /// How many of the memories of long passes hold copies, there or on their way; all once none are
+    /// left to come.
+    filled: usize,
+    /// The copies still to come.
+    filling: Option<Filling>,
+    /// The copies after which a pass leaves the rest to the next.
+    at_once: usize,
+}
