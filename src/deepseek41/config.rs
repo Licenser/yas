@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::attention::kept::{Form, KeepsRows, KeptRows};
+use crate::engram::{self, EngramSizes};
 use crate::model_files::{Metadata, Value};
 use crate::rows::Score;
 pub use crate::settings::ConfigError;
@@ -143,19 +144,6 @@ pub struct Hyper {
     pub eps: f32,
 }
 
-/// The engram: n-gram hash lookups added to the stream at some layers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EngramSizes {
-    /// The longest n-gram hashed; each position hashes the 2-grams up to it.
-    pub max_ngram: usize,
-    /// Hash heads per n-gram size.
-    pub heads: usize,
-    /// Width of one looked-up row.
-    pub head_dim: usize,
-    /// The token that fills n-gram slots before the sequence starts.
-    pub pad: TokenId,
-}
-
 /// One block's settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
@@ -246,7 +234,7 @@ impl Config {
             attention,
             moe: moe(read)?,
             hyper: hyper(read)?,
-            engram: engram_layers.is_some().then(|| engram(read)).transpose()?,
+            engram: (engram_layers.is_some().then(|| engram::load::sizes(read))).transpose()?,
             picture: picture(metadata),
             dense_in_tiles: 0,
             layers: layers(
@@ -430,17 +418,6 @@ fn engram_layers(read: &Settings) -> Result<Option<Vec<usize>>, ConfigError> {
         Some(false) => Ok(None),
         None => read.optional("ple.layers", Settings::sizes),
     }
-}
-
-fn engram(read: &Settings) -> Result<EngramSizes, ConfigError> {
-    let max_ngram = read.size("ple.ngram_size")?;
-    read.check("ple.ngram_size", max_ngram >= 2, "must be at least 2")?;
-    Ok(EngramSizes {
-        max_ngram,
-        heads: read.size("ple.heads_per_ngram")?,
-        head_dim: read.size("embedding_length_per_layer_input")?,
-        pad: TokenId(read.integer("engram.pad_token_id")?),
-    })
 }
 
 /// Each layer's settings, with its role in the attention state that layers share.

@@ -7,12 +7,12 @@ mod tests;
 
 use crate::deepseek41::attention::{Attention, GpuHandoff, Handoff, Memory, Vectors, key_bytes};
 use crate::deepseek41::config::{self, Config};
-use crate::deepseek41::engram::Engram;
 use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{
     COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES, averaged,
 };
 use crate::deepseek41::load::{LoadError, Loader, Sublayer, mixes_for_sublayers};
+use crate::engram::Engram;
 use crate::experts::limits::{LENT_AHEAD, STEP_TOKENS};
 use crate::experts::pictured::Pictured;
 use crate::experts::placement::{Cut, place_routers, plan_weights};

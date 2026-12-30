@@ -1,10 +1,10 @@
 //! The engram: hashes the n-grams that end at each token into rows of a table, and adds what
 //! those rows hold to each copy of the residual stream, as far as the copy matches it.
 
+pub(crate) mod load;
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::config::Config;
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{Buffer, GpuError, Slice};
 use crate::lookup::{Lookup, LookupTable};
@@ -12,10 +12,48 @@ use crate::matrix::Table;
 use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
 use crate::rows::{Match, Ngrams, RowKernels};
+use crate::tokens::TokenId;
 use crate::weights::Weights;
 
 /// The smallest magnitude the gate's signed square root takes, as the reference trains with.
 const GATE_FLOOR: f32 = 1e-6;
+
+/// The engram: n-gram hash lookups added to the stream at some layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngramSizes {
+    /// The longest n-gram hashed; each position hashes the 2-grams up to it.
+    pub max_ngram: usize,
+    /// Hash heads per n-gram size.
+    pub heads: usize,
+    /// Width of one looked-up row.
+    pub head_dim: usize,
+    /// The token that fills n-gram slots before the sequence starts.
+    pub pad: TokenId,
+}
+
+impl EngramSizes {
+    /// The rows a token looks up in a layer's table.
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        (self.max_ngram - 1) * self.heads
+    }
+
+    /// The floats of the rows a token looks up in a layer's table.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.cols() * self.head_dim
+    }
+}
+
+/// The residual streams that an engram adds to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Copies {
+    /// The copies of a token's stream.
+    pub count: usize,
+    /// The width of each.
+    pub dim: usize,
+    pub norm_eps: f32,
+}
 
 /// The weights of one layer's engram.
 #[derive(Debug)]
@@ -45,36 +83,45 @@ pub struct Engram<'a> {
 }
 
 impl<'a> Engram<'a> {
-    /// Layer `layer`'s engram.
+    /// The engram of `sizes` that is the model's `index`-th, over the streams of `copies`.
     ///
     /// # Panics
     ///
-    /// When the layer has no engram or the weights do not fit `config`'s sizes.
+    /// When the weights do not fit `sizes` or `copies`.
     #[must_use]
-    pub fn new(weights: EngramWeights<'a>, config: &Config, layer: usize) -> Self {
+    pub fn new(
+        weights: EngramWeights<'a>,
+        sizes: &EngramSizes,
+        copies: Copies,
+        index: usize,
+    ) -> Self {
         let EngramWeights { table, kv, gate } = weights;
-        let sizes = config.engram.as_ref().expect("a model with an engram");
-        assert!(config.layers[layer].engram, "layer {layer} has no engram");
-        let copies = config.hyper.copies;
+        let Copies {
+            count,
+            dim,
+            norm_eps,
+        } = copies;
         assert_eq!(table.cols(), sizes.head_dim, "table: {table:?}");
-        let looked_up = (sizes.max_ngram - 1) * sizes.heads * sizes.head_dim;
-        let kv_rows = (copies + 1) * config.dim;
-        assert!(kv.cols() == looked_up && kv.rows() == kv_rows, "kv: {kv:?}");
-        assert_eq!(gate.len(), copies * config.dim, "gate");
+        let kv_rows = (count + 1) * dim;
+        assert!(
+            kv.cols() == sizes.width() && kv.rows() == kv_rows,
+            "kv: {kv:?}"
+        );
+        assert_eq!(gate.len(), count * dim, "gate");
         #[expect(clippy::cast_precision_loss, reason = "model widths are small")]
         #[expect(
             clippy::cast_possible_truncation,
             reason = "the reference scales in f32"
         )]
-        let scale = (config.dim as f64).powf(-0.5) as f32;
+        let scale = (dim as f64).powf(-0.5) as f32;
         Self {
             table: LookupTable::new(table, sizes.heads),
             kv,
             weight: gate,
             weight_on_gpu: PerGpu::default(),
-            index: config.layers[..layer].iter().filter(|l| l.engram).count(),
-            copies,
-            norm_eps: config.norm_eps,
+            index,
+            copies: count,
+            norm_eps,
             scale,
         }
     }
@@ -154,8 +201,8 @@ impl<'a> Engram<'a> {
         }
     }
 
-    /// [`Engram::apply`] on the GPU of `kernels`, to `streams` there, of the rows `looked_up`
-    /// holds of [`Engram::lookup`].
+    /// [`Engram::apply`] on the GPU of `kernels`, to `streams` there, of the rows `looked_up` holds of
+    /// [`Engram::lookup`].
     ///
     /// # Errors
     ///
@@ -176,8 +223,8 @@ impl<'a> Engram<'a> {
             looked_up.len() * self.weight.len(),
             "a stream per token"
         );
-        let keys_and_values = self.kv.apply_on_gpu(gpu, looked_up)?;
         let weight = (self.weight_on_gpu).get(gpu.ordinal(), || gpu.upload(&self.weight))?;
+        let keys_and_values = self.kv.apply_on_gpu(gpu, looked_up)?;
         let ngrams = Ngrams {
             keys: keys_and_values.slice(..),
             key_stride: self.kv.rows(),

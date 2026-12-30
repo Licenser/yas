@@ -6,11 +6,12 @@ mod tests;
 
 use crate::deepseek41::attention::{Attention, AttentionWeights};
 use crate::deepseek41::compressor::CompressorWeights;
-use crate::deepseek41::config::{self, Config, ConfigError, EngramSizes};
-use crate::deepseek41::engram::{Engram, EngramWeights};
+use crate::deepseek41::config::{self, Config, ConfigError};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusion};
+use crate::engram::load::{self as engram_load, JOINT_TABLE};
+use crate::engram::{Copies, Engram, EngramSizes, EngramWeights};
 use crate::experts::activation::Activation;
 use crate::experts::matrices::Matrices;
 use crate::experts::{Expert, Moe, Picking, Router};
@@ -18,7 +19,7 @@ use crate::gpu::GpuError;
 use crate::lora::Loras;
 use crate::matrix::Matrix;
 use crate::model_files::{Metadata, ModelFiles};
-use crate::ngram::{Before, HashTables, NgramHash, NgramRules};
+use crate::ngram::{HashTables, NgramHash};
 use crate::rows::Score;
 use crate::settings::Settings;
 use crate::tensors::{TensorError, Tensors};
@@ -40,28 +41,12 @@ pub enum LoadError {
     Pad { pad: u32, vocab: usize },
     #[error(transparent)]
     Config(#[from] ConfigError),
-    #[error("metadata `{key}` holds {found} values, where the model's settings make it {expected}")]
-    Count {
-        key: String,
-        found: usize,
-        expected: usize,
-    },
-    #[error("metadata `{key}` holds {value} at {index}, where {expected}")]
-    Setting {
-        key: String,
-        index: usize,
-        value: u64,
-        expected: &'static str,
-    },
     #[error(transparent)]
     Read(#[from] ReadError),
 }
 
 /// The tensor older conversions store the engram's token map in.
 const TOKEN_MAP: &str = "engram_token_map.weight";
-
-/// The table that holds every engram layer's rows, one layer's after another's, in files that keep them together.
-pub(crate) const JOINT_TABLE: &str = "per_layer_token_embd.weight";
 
 /// The name of the table that layer `layer`'s engram looks rows up in, where it has one of its own.
 // TODO: read tables in I8, whose rows are 256 values in F8_E4M3 and 8 exponents.
@@ -489,26 +474,20 @@ impl<'a> Loader<'a> {
         let tables = if self.tensors.has(TOKEN_MAP) {
             self.hash_tensors(sizes, vocab)?
         } else {
-            self.hash_settings(sizes, vocab)?
+            engram_load::hash_tables(&self.settings, sizes, self.engrams(), vocab)?
         };
-        let rules = NgramRules {
-            max_ngram: sizes.max_ngram,
-            heads: sizes.heads,
-            before: Before::Pad(sizes.pad),
-            picture: self.config.picture,
-        };
-        Ok(Some(NgramHash::new(tables, &rules)))
+        let picture = self.config.picture;
+        Ok(Some(engram_load::ngram_hash(tables, sizes, picture)))
     }
 
-    /// How many layers have an engram, and each one's hash columns, per n-gram length and head.
-    fn hash_layout(&self, sizes: &EngramSizes) -> (usize, usize) {
-        let layers = self.config.layers.iter().filter(|l| l.engram).count();
-        (layers, (sizes.max_ngram - 1) * sizes.heads)
+    /// How many layers have an engram.
+    fn engrams(&self) -> usize {
+        self.config.layers.iter().filter(|l| l.engram).count()
     }
 
     /// The hash tables as older conversions store them, as tensors.
     fn hash_tensors(&self, sizes: &EngramSizes, vocab: usize) -> Result<HashTables, LoadError> {
-        let (layers, cols) = self.hash_layout(sizes);
+        let (layers, cols) = (self.engrams(), sizes.cols());
         let ids = self.tensors.integers(TOKEN_MAP, &[vocab])?;
         let token_map = ids.iter().enumerate().map(|(index, id)| {
             u32::try_from(*id).map_err(|_| TensorError::Value {
@@ -538,75 +517,6 @@ impl<'a> Loader<'a> {
         })
     }
 
-    /// The hash tables as newer conversions store them, as settings whose offsets run on through
-    /// one table of every layer's rows; each layer's offsets here count from its own first row.
-    fn hash_settings(&self, sizes: &EngramSizes, vocab: usize) -> Result<HashTables, LoadError> {
-        let (layers, cols) = self.hash_layout(sizes);
-        let mut offsets: Vec<i64> = self.hash_setting(
-            "ple.head_offsets",
-            cols * layers,
-            0,
-            "first rows fit in i64",
-        )?;
-        for layer in offsets.chunks_exact_mut(cols) {
-            let first = layer.iter().copied().min().unwrap_or(0);
-            for offset in layer {
-                *offset -= first;
-            }
-        }
-        Ok(HashTables {
-            token_map: Some(self.hash_setting(
-                "engram.token_map",
-                vocab,
-                0,
-                "token ids fit in u32",
-            )?),
-            multipliers: self.hash_setting(
-                "ple.layer_multipliers",
-                sizes.max_ngram * layers,
-                0,
-                "multipliers fit in i64",
-            )?,
-            primes: self.hash_setting(
-                "ple.head_vocab_sizes",
-                cols * layers,
-                1,
-                "bucket counts are positive and fit in i64",
-            )?,
-            offsets,
-        })
-    }
-
-    /// Setting `name` of the engram's hash tables: `count` integers, each at least `least` and in
-    /// `T`'s range.
-    fn hash_setting<T: TryFrom<u64>>(
-        &self,
-        name: &str,
-        count: usize,
-        least: u64,
-        rule: &'static str,
-    ) -> Result<Vec<T>, LoadError> {
-        let key = self.settings.key(name);
-        let values: Vec<u64> = self.settings.integers(name)?;
-        if values.len() != count {
-            return Err(LoadError::Count {
-                key,
-                found: values.len(),
-                expected: count,
-            });
-        }
-        let checked = values.iter().enumerate().map(|(index, &value)| {
-            let fits = (value >= least).then(|| T::try_from(value).ok()).flatten();
-            fits.ok_or_else(|| LoadError::Setting {
-                key: key.clone(),
-                index,
-                value,
-                expected: rule,
-            })
-        });
-        checked.collect()
-    }
-
     /// Layer `layer`'s engram, whose table must hold every row `ngrams` hashes to, when the layer
     /// has one.
     ///
@@ -624,25 +534,26 @@ impl<'a> Loader<'a> {
         };
         let name = |part: &str| format!("blk.{layer}.engram_{part}.weight");
         let index = config.layers[..layer].iter().filter(|l| l.engram).count();
-        let copies = config.hyper.copies;
-        let looked_up = (sizes.max_ngram - 1) * sizes.heads * sizes.head_dim;
+        let copies = Copies {
+            count: config.hyper.copies,
+            dim: config.dim,
+            norm_eps: config.norm_eps,
+        };
         let kv = self.tensors.first(&[name("kv"), name("wkv")])?;
-        let (own, cols, reach) = (table(layer), sizes.head_dim, ngrams.reach(index));
+        let (own, cols) = (table(layer), sizes.head_dim);
         let table = if self.tensors.first(&[own.clone(), JOINT_TABLE.to_owned()])? == own {
-            self.tensors.table(&own, cols, reach)?
+            self.tensors.table(&own, cols, ngrams.reach(index))?
         } else {
-            let first = (0..index).map(|before| ngrams.reach(before)).sum();
-            let joint = self.tensors.table(JOINT_TABLE, cols, first + reach)?;
-            joint.part(first..first + reach)
+            engram_load::joint_rows(&self.tensors, cols, ngrams, index)?
         };
         let weights = EngramWeights {
             table,
             kv: self
                 .tensors
-                .weights(&kv, looked_up, (copies + 1) * config.dim)?,
+                .weights(&kv, sizes.width(), (copies.count + 1) * config.dim)?,
             gate: self.engram_gate(layer)?,
         };
-        Ok(Some(Engram::new(weights, config, layer)))
+        Ok(Some(Engram::new(weights, sizes, copies, index)))
     }
 
     /// Layer `layer`'s engram gate weights: one tensor in newer conversions, the product of two

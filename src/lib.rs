@@ -20,6 +20,7 @@ pub mod download;
 pub mod downloads;
 pub mod drafting;
 pub mod engine;
+pub mod engram;
 pub mod experts;
 #[cfg(test)]
 pub(crate) mod fixture;

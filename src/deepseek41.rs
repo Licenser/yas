@@ -4,7 +4,6 @@
 pub mod attention;
 pub mod compressor;
 pub mod config;
-pub mod engram;
 #[cfg(test)]
 pub(crate) mod fixture;
 pub mod hyper;

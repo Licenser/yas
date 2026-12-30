@@ -5,8 +5,8 @@ mod tests;
 
 use super::{Architecture, LoadError};
 use crate::deepseek41;
-use crate::deepseek41::load::JOINT_TABLE;
 use crate::deepseek41::model::draft;
+use crate::engram::load::JOINT_TABLE;
 use crate::model_files::{Absent, ModelFiles};
 use crate::qwen4;
 use crate::vision;

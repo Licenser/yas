@@ -21,6 +21,19 @@ pub enum ConfigError {
     Invalid { key: String, reason: &'static str },
     #[error("layer {layer}: {reason}")]
     Layer { layer: usize, reason: &'static str },
+    #[error("metadata `{key}` holds {found} values, where the model's settings make it {expected}")]
+    Count {
+        key: String,
+        found: usize,
+        expected: usize,
+    },
+    #[error("metadata `{key}` holds {value} at {index}, where {expected}")]
+    Value {
+        key: String,
+        index: usize,
+        value: u64,
+        expected: &'static str,
+    },
 }
 
 /// Says in the log which settings of its architecture a file's `metadata` states that nothing read.
@@ -141,6 +154,35 @@ impl<'a> Settings<'a> {
         (self.metadata.u64s(&self.require(name)?)?.into_iter())
             .map(|n| T::try_from(n).map_err(|_| self.invalid(name, "is too large")))
             .collect()
+    }
+
+    /// Setting `name` as `count` integers, each at least `least` and in `T`'s range, as `rule` says.
+    pub(crate) fn listed<T: TryFrom<u64>>(
+        &self,
+        name: &str,
+        count: usize,
+        least: u64,
+        rule: &'static str,
+    ) -> Result<Vec<T>, ConfigError> {
+        let key = self.require(name)?;
+        let values = self.metadata.u64s(&key)?;
+        if values.len() != count {
+            return Err(ConfigError::Count {
+                key,
+                found: values.len(),
+                expected: count,
+            });
+        }
+        let checked = values.iter().enumerate().map(|(index, &value)| {
+            let fits = (value >= least).then(|| T::try_from(value).ok()).flatten();
+            fits.ok_or_else(|| ConfigError::Value {
+                key: key.clone(),
+                index,
+                value,
+                expected: rule,
+            })
+        });
+        checked.collect()
     }
 
     pub(crate) fn size(&self, name: &str) -> Result<usize, ConfigError> {

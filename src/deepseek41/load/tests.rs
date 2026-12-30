@@ -1,6 +1,7 @@
-use super::{JOINT_TABLE, LoadError, Loader, Sublayer, head_mix, mixes_for_sublayers, tables};
+use super::{LoadError, Loader, Sublayer, head_mix, mixes_for_sublayers, tables};
 use crate::deepseek41::config::{Config, ConfigError};
 use crate::deepseek41::fixture::Reference;
+use crate::engram::load::JOINT_TABLE;
 use crate::model_files::{Metadata, NumberFormat, Shape, Source, TensorRef, Value};
 use crate::ngram::{Lookback, NgramHash};
 use crate::tensors::{TensorError, Tensors};
@@ -282,11 +283,11 @@ fn a_hash_setting_of_the_wrong_length_is_named() {
         let shorter = Value::Array(values[1..].to_vec());
         let settings = newer.changed(key, Some(shorter));
         let error = newer.loader(&tiny, &settings).ngram_hash().unwrap_err();
-        let LoadError::Count {
+        let LoadError::Config(ConfigError::Count {
             key: at,
             found,
             expected,
-        } = &error
+        }) = &error
         else {
             panic!("{key}: {error}");
         };
@@ -322,12 +323,12 @@ fn hash_setting_values_out_of_range_are_named() {
         values[index] = Value::U64(value);
         let settings = newer.changed(key, Some(Value::Array(values)));
         let error = newer.loader(&tiny, &settings).ngram_hash().unwrap_err();
-        let LoadError::Setting {
+        let LoadError::Config(ConfigError::Value {
             key: at,
             index: found,
             value: held,
             ..
-        } = &error
+        }) = &error
         else {
             panic!("{key}: {error}");
         };
