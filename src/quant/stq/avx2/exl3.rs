@@ -13,7 +13,7 @@ use std::arch::x86_64::{
 };
 
 /// Vectors of windows in a tile, two to each group of them: a row of the upper half, and the row eight below it.
-const VECTORS: usize = 2 * GROUPS;
+pub(in crate::quant::stq) const VECTORS: usize = 2 * GROUPS;
 
 /// The pair of windows of its vector's eight in each 32 bits: those of the one row, then those of the other.
 const PAIRS: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
@@ -21,15 +21,15 @@ const PAIRS: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
 /// Where the windows of a tile lie: those of each half of a vector are picked from 16 bytes of the tile.
 /// Its vectors come first and from a cache line on, so that none crosses one.
 #[repr(C, align(64))]
-struct Windows {
+pub(in crate::quant::stq) struct Windows {
     /// The bytes that hold each pair of windows, the first on top.
-    picks: [[u8; 32]; VECTORS],
+    pub(in crate::quant::stq) picks: [[u8; 32]; VECTORS],
     /// How many bits of those come before the pair.
-    before: [[u32; 8]; VECTORS],
+    pub(in crate::quant::stq) before: [[u32; 8]; VECTORS],
     /// The byte that the 16 start at.
-    starts: [[usize; 2]; VECTORS],
+    pub(in crate::quant::stq) starts: [[usize; 2]; VECTORS],
     /// Whether those of each half of the first vector are the tile's last four and its first twelve.
-    round: [bool; 2],
+    pub(in crate::quant::stq) round: [bool; 2],
 }
 
 impl Windows {
@@ -94,7 +94,7 @@ impl Windows {
 }
 
 /// The windows of each count of bits.
-static WINDOWS: [Windows; Bits::ALL.len()] = {
+pub(in crate::quant::stq) static WINDOWS: [Windows; Bits::ALL.len()] = {
     let mut windows = [const { Windows::of(Bits::ALL[0]) }; Bits::ALL.len()];
     let mut at = 1;
     while at < Bits::ALL.len() {

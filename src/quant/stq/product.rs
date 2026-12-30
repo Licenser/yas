@@ -283,11 +283,7 @@ pub(super) fn kernels(on: Runnable, code: Code) -> &'static [(Windows, Kernel)] 
         InstructionSet::Portable => &[(Windows::One, portable)],
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
-            X86::Sse41 => match code {
-                Code::Stq(_) => &sse41::KERNELS,
-                // TODO: multiply EXL3 in vectors of 16 bytes, which such a CPU does a weight at a time.
-                Code::Exl3(_) => &[],
-            },
+            X86::Sse41 => &sse41::KERNELS,
             X86::Avx2 => match code {
                 Code::Stq(_) => &avx2::KERNELS,
                 Code::Exl3(_) => &avx2::EXL3_KERNELS,

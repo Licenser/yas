@@ -1,8 +1,10 @@
-//! The products in SSE4.1 vectors, with the eight windows of a tile's row in one, each step done for a run of tiles.
+//! The products in SSE4.1 vectors, with eight windows of a tile's row in one, each step done for a run of tiles.
+
+mod exl3;
 
 use super::avx2::sixteen::{GROUPS, WINDOWS, Windows as Places};
 use super::product::{ACROSS, Kernel, Tokens, Windows, inverse};
-use super::{Code, Codebook, Rate, SIDE, SUMMED, TURNED, UNITS};
+use super::{Code, Codebook, Rate, SIDE, SUMMED, TURNED};
 use std::arch::x86_64::{
     __m128, __m128i, _mm_add_epi16, _mm_add_epi32, _mm_add_ps, _mm_and_si128, _mm_andnot_ps,
     _mm_cvtepi32_ps, _mm_cvtps_epi32, _mm_cvtss_f32, _mm_hadd_ps, _mm_insert_epi32, _mm_loadu_ps,
@@ -13,18 +15,18 @@ use std::arch::x86_64::{
     _mm_unpacklo_epi32,
 };
 
-/// The kernel for tiles in STQ, for a CPU with SSE4.1.
+/// The kernel, for a CPU with SSE4.1.
 pub(super) const KERNELS: [(Windows, Kernel); 1] =
     [(Windows::Eight, |code, tiles, tokens, out| {
-        let Code::Stq(rate) = code else {
-            panic!("tiles in STQ, not {code:?}");
-        };
         // SAFETY: the CPU has SSE4.1.
-        unsafe { products(rate, tiles, tokens, out) }
+        unsafe { products(code, tiles, tokens, out) }
     })];
 
 /// A vector for each row of two tiles, by the tiles across a run.
 type Vectors<T> = [[T; SUMMED]; ACROSS];
+
+/// Room for the windows of a run, of which tiles in STQ take half.
+type Room = [__m128i; 2 * SUMMED * ACROSS];
 
 /// Rounds a `run` of a token for a matrix in `code` into `values` and gives its scale.
 #[target_feature(enable = "sse4.1")]
@@ -69,19 +71,18 @@ pub(super) fn rounded(code: Code, run: &[f32; TURNED], values: &mut [i16; TURNED
 
 /// Fills `out` with the products of two rows of tiles with `tokens`.
 #[target_feature(enable = "sse4.1")]
-fn products(rate: Rate, tiles: &[u8], tokens: &Tokens, out: &mut [f32]) {
-    let decoder = Decoder::of(rate);
+fn products(code: Code, tiles: &[u8], tokens: &Tokens, out: &mut [f32]) {
+    let decoder = AnyDecoder::of(code);
     let count = tokens.count();
     let zero = _mm_setzero_si128();
     let mut sums = vec![[_mm_setzero_ps(); SUMMED]; count];
     let mut totals = vec![[zero; SUMMED]; count];
     // Each step is done for a whole run before the next, as a tile's next step would wait for the last.
-    let mut windows = [[zero; SUMMED]; ACROSS];
+    let mut windows: Room = [zero; _];
     let mut weights = [[[zero; 2]; SUMMED]; ACROSS];
-    let runs = tiles.chunks_exact(2 * ACROSS * rate.tile_bytes());
-    for (run, tiles) in runs.enumerate() {
+    for run in 0..tokens.cols() / (ACROSS * SIDE) {
         totals.fill([zero; SUMMED]);
-        decoder.extract(tiles, &mut windows);
+        decoder.extract(tiles, run, &mut windows);
         if let [totals] = &mut totals[..] {
             for (inputs, _) in tokens.runs(run) {
                 decoder.multiply(&windows, inputs, totals);
@@ -93,7 +94,7 @@ fn products(rate: Rate, tiles: &[u8], tokens: &Tokens, out: &mut [f32]) {
             }
         }
         for (((_, scale), totals), sums) in tokens.runs(run).zip(&totals).zip(&mut sums) {
-            let scale = _mm_set1_ps(scale / UNITS);
+            let scale = _mm_set1_ps(scale * code.unit());
             for (sum, &total) in sums.iter_mut().zip(totals) {
                 *sum = _mm_add_ps(*sum, _mm_mul_ps(_mm_cvtepi32_ps(total), scale));
             }
@@ -104,6 +105,65 @@ fn products(rate: Rate, tiles: &[u8], tokens: &Tokens, out: &mut [f32]) {
             out[row * count + token] = row_sum(sum);
         }
     }
+}
+
+/// What turns the windows of tiles in a code into weights.
+enum AnyDecoder {
+    Stq(Decoder),
+    Exl3(exl3::Decoder),
+}
+
+impl AnyDecoder {
+    #[target_feature(enable = "sse4.1")]
+    fn of(code: Code) -> Self {
+        match code {
+            Code::Stq(rate) => Self::Stq(Decoder::of(rate)),
+            Code::Exl3(bits) => Self::Exl3(exl3::Decoder::of(bits)),
+        }
+    }
+
+    /// Fills `windows` with those of run `run` of two rows of `tiles`.
+    #[target_feature(enable = "sse4.1")]
+    fn extract(&self, tiles: &[u8], run: usize, windows: &mut Room) {
+        match self {
+            Self::Stq(decoder) => {
+                let bytes = 2 * ACROSS * decoder.rate.tile_bytes();
+                let (windows, _) = windows.as_chunks_mut().0.as_chunks_mut();
+                decoder.extract(&tiles[run * bytes..][..bytes], &mut windows[0]);
+            }
+            Self::Exl3(decoder) => decoder.extract(tiles, run, windows.as_chunks_mut().0),
+        }
+    }
+
+    /// Fills `weights` with those of `windows` in units.
+    #[target_feature(enable = "sse4.1")]
+    fn decode(&self, windows: &Room, weights: &mut Vectors<[__m128i; 2]>) {
+        match self {
+            Self::Stq(decoder) => decoder.decode(in_stq(windows), weights),
+            Self::Exl3(decoder) => {
+                decoder.decode(windows.as_chunks().0, weights.as_flattened_mut());
+            }
+        }
+    }
+
+    /// Adds the products of the weights of `windows` with a token's `inputs` to `totals`.
+    #[target_feature(enable = "sse4.1")]
+    fn multiply(
+        &self,
+        windows: &Room,
+        inputs: &[[i16; SIDE]; ACROSS],
+        totals: &mut [__m128i; SUMMED],
+    ) {
+        match self {
+            Self::Stq(decoder) => decoder.multiply(in_stq(windows), inputs, totals),
+            Self::Exl3(decoder) => decoder.multiply(windows.as_chunks().0, inputs, totals),
+        }
+    }
+}
+
+/// The windows of tiles in STQ, which take the first half of the room.
+fn in_stq(windows: &Room) -> &Vectors<__m128i> {
+    &windows.as_chunks().0.as_chunks().0[0]
 }
 
 /// What turns the windows of tiles at a rate into weights.

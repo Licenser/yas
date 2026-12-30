@@ -1,7 +1,7 @@
 //! The products in AVX2 vectors, in two forms.
 
 mod eight;
-mod exl3;
+pub(super) mod exl3;
 pub(super) mod sixteen;
 
 use super::product::{Kernel, Windows, inverse};
@@ -26,6 +26,7 @@ pub(super) const KERNELS: [(Windows, Kernel); 2] = [
 ];
 
 /// The kernels for tiles in EXL3, for the same.
+// TODO: a form with eight windows in a vector: STQ's multiplies 8 tokens 1.7 times as fast as that with 16 (3960X).
 pub(super) const EXL3_KERNELS: [(Windows, Kernel); 1] = [SIXTEEN];
 
 const SIXTEEN: (Windows, Kernel) = (Windows::Sixteen, |code, tiles, tokens, out| {
