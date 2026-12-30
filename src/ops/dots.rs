@@ -73,7 +73,7 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
                 // SAFETY: the CPU has AVX-512.
                 unsafe { avx512::dots(x, others, out) }
             },
-            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
         },
     })
 }

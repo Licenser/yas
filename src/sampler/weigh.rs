@@ -55,7 +55,7 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
                 unsafe { vectors::avx512(runs, max, temperature) };
                 each(rest, max, temperature);
             },
-            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
         },
     })
 }

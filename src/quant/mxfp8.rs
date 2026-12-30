@@ -57,7 +57,7 @@ fn decoder_in(on: Runnable) -> Option<Decode> {
                 // SAFETY: the CPU has AVX-512.
                 unsafe { avx512::decode(bytes, out) }
             },
-            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
         },
     })
 }

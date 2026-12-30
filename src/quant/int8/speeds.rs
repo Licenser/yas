@@ -92,7 +92,7 @@ impl Weights {
 
 /// The forms that this CPU runs for rows of `kind` with `count` tokens.
 fn all_forms(kind: WeightType, count: usize) -> Vec<Form> {
-    let sets = Runnable::choices().iter();
+    let sets = Runnable::all().iter();
     sets.flat_map(|on| forms(*on, kind, count)).collect()
 }
 

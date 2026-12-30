@@ -24,6 +24,8 @@ mod avx_vnni;
 mod blocks;
 mod forms;
 mod native;
+#[cfg(target_arch = "x86_64")]
+mod sse41;
 
 pub use blocks::Q8Blocks;
 pub use forms::{Products, product};
@@ -94,6 +96,8 @@ fn quantize_in(on: Runnable) -> Option<Quantize> {
         InstructionSet::Portable => |x, minimums| quantized(x, minimums),
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            // SAFETY: the CPU has SSE4.1.
+            X86::Sse41 => |x, minimums| unsafe { sse41::quantize(x, minimums) },
             // SAFETY: the CPU has AVX2.
             X86::Avx2 => |x, minimums| unsafe { avx2::quantize(x, minimums) },
             // SAFETY: the CPU has AVX-512.

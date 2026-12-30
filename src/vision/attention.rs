@@ -154,7 +154,7 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
             X86::Avx512 => |head, queries, scores, out| unsafe {
                 vectors::avx512(head, queries, scores, out);
             },
-            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
         },
     })
 }

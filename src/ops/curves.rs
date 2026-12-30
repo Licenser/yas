@@ -69,7 +69,7 @@ fn kernel_in(on: Runnable) -> Option<Kernel> {
             X86::Avx2 => |values| unsafe { vectors::avx2(values) },
             // SAFETY: the CPU has AVX-512.
             X86::Avx512 => |values| unsafe { vectors::avx512(values) },
-            X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+            X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
         },
     })
 }

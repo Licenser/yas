@@ -2,7 +2,7 @@
 
 use super::{BLOCK, GROUP, Product, Q8Token, native};
 #[cfg(target_arch = "x86_64")]
-use super::{avx_vnni, avx2, avx512};
+use super::{avx_vnni, avx2, avx512, sse41};
 #[cfg(target_arch = "x86_64")]
 use crate::instructions::X86;
 use crate::instructions::{InstructionSet, Runnable};
@@ -102,6 +102,7 @@ pub(super) fn forms(on: Runnable, kind: WeightType, count: usize) -> impl Iterat
         InstructionSet::Portable => [(GROUP, 1, native::product(kind)), (GROUP, 1, None)],
         #[cfg(target_arch = "x86_64")]
         InstructionSet::X86(set) => match set {
+            X86::Sse41 => few(sse41::product(kind)),
             X86::Avx2 => few(avx2::product(kind)),
             // TODO: offer these on CPUs with AVX-512 and VNNI too, whose clock may stay higher with them.
             X86::AvxVnni => few(avx_vnni::product(kind)),

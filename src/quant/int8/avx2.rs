@@ -515,43 +515,53 @@ impl Simd for Avx2 {
     }
 }
 
-/// The words that [`trellis::numbers`] gives, computed in vectors, each in all four lanes.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn numbers<const LEVELS: usize>(block: &[u8], sub: usize) -> [__m128i; trellis::BITS] {
-    let word = |plane: usize, sub: usize| {
-        let at = trellis::place::<LEVELS>(plane, sub);
-        _mm_set1_epi32(i32::from_le_bytes(
-            *block[at..].first_chunk().expect("a word"),
-        ))
-    };
-    let path = word(0, sub);
-    // The path begins with zeros in each block.
-    let before = if sub == 0 {
-        _mm_setzero_si128()
-    } else {
-        word(0, sub - 1)
-    };
-    let both = _mm_unpacklo_epi32(before, path);
-    let both = _mm_unpacklo_epi64(both, both);
-    let lowest = _mm_xor_si128(back::<2>(both), back::<4>(both));
-    let second = _mm_xor_si128(path, _mm_xor_si128(back::<5>(both), back::<6>(both)));
-    let upper = |plane: usize| {
-        if plane < trellis::planes(LEVELS) {
-            word(plane, sub)
-        } else {
-            _mm_setzero_si128()
+/// The numbers of a trellis in vectors of 16 bytes, compiled for `$features`.
+macro_rules! numbers_in {
+    (#[$features:meta]) => {
+        /// The words that [`trellis::numbers`] gives, computed in vectors, each in all four lanes.
+        #[inline]
+        #[$features]
+        fn numbers<const LEVELS: usize>(block: &[u8], sub: usize) -> [__m128i; trellis::BITS] {
+            let word = |plane: usize, sub: usize| {
+                let at = trellis::place::<LEVELS>(plane, sub);
+                _mm_set1_epi32(i32::from_le_bytes(
+                    *block[at..].first_chunk().expect("a word"),
+                ))
+            };
+            let path = word(0, sub);
+            // The path begins with zeros in each block.
+            let before = if sub == 0 {
+                _mm_setzero_si128()
+            } else {
+                word(0, sub - 1)
+            };
+            let both = _mm_unpacklo_epi32(before, path);
+            let both = _mm_unpacklo_epi64(both, both);
+            let lowest = _mm_xor_si128(back::<2>(both), back::<4>(both));
+            let second = _mm_xor_si128(path, _mm_xor_si128(back::<5>(both), back::<6>(both)));
+            let upper = |plane: usize| {
+                if plane < trellis::planes(LEVELS) {
+                    word(plane, sub)
+                } else {
+                    _mm_setzero_si128()
+                }
+            };
+            [lowest, second, upper(1), upper(2), upper(3), upper(4)]
+        }
+
+        /// The path moved back by `BY` values, in all four lanes, from `both`: the word before it and its own, twice.
+        #[inline]
+        #[$features]
+        fn back<const BY: i32>(both: __m128i) -> __m128i {
+            _mm_shuffle_epi32::<0b11_11_01_01>(_mm_slli_epi64::<BY>(both))
         }
     };
-    [lowest, second, upper(1), upper(2), upper(3), upper(4)]
 }
+pub(super) use numbers_in;
 
-/// The path moved back by `BY` values, in all four lanes, from `both`: the word before it and its own, twice.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn back<const BY: i32>(both: __m128i) -> __m128i {
-    _mm_shuffle_epi32::<0b11_11_01_01>(_mm_slli_epi64::<BY>(both))
-}
+numbers_in!(
+    #[target_feature(enable = "avx2")]
+);
 
 /// All ones in each byte `j` of `spread` whose bit `j % 8` is set, zeros in the others.
 #[inline]

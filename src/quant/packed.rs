@@ -296,7 +296,8 @@ impl Kernels {
                         avx512::write_columns(runs, scales, out, width);
                     },
                 },
-                X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
+                // TODO: compile it for SSE4.1.
+                X86::Sse41 | X86::AvxVnni | X86::Avx512Vnni | X86::Avx512Vbmi => return None,
             },
         })
     }
