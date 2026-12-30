@@ -39,6 +39,37 @@ fn drafts_that_miss_are_left_to_tests() {
     assert!((30..=36).contains(&late), "{late} tests in 1000 steps");
 }
 
+/// The share of `steps` that draft, on a text whose drafts hit `rate` times as often as their chances say.
+fn drafts_on(drafting: &mut Drafting, rate: f64, steps: usize, rng: &mut StdRng) -> f64 {
+    let (costs, drafter) = (costs(10.0, 2.0), drafter(3.0, 0.0));
+    let mut drafted = 0;
+    for _ in 0..steps {
+        let Some(choice) = drafting.choose(costs.clone(), drafter) else {
+            drafting.rested(Seconds::ms(10.0));
+            continue;
+        };
+        let chance = rng.random_range(0.6..1.0);
+        let read = choice.reads([Belief(chance)]);
+        let hits = usize::from(rng.random_bool(chance * rate)).min(read);
+        drafting.drafted(Some(&choice), &[Belief(chance)], read, hits);
+        drafted += 1;
+    }
+    f64::from(drafted) / steps as f64
+}
+
+/// Where the text turns to one whose drafts hit a fifth as often as said, most steps leave them within some tens.
+#[test]
+fn a_text_that_drafts_worse_is_soon_left() {
+    let mut rng = StdRng::seed_from_u64(3);
+    for _ in 0..50 {
+        let mut drafting = Drafting::default();
+        assert!(drafts_on(&mut drafting, 1.0, 300, &mut rng) > 0.9);
+        drafts_on(&mut drafting, 0.2, 40, &mut rng);
+        let late = drafts_on(&mut drafting, 0.2, 100, &mut rng);
+        assert!(late < 0.6, "{late} of the steps draft");
+    }
+}
+
 /// Drafts whose reading costs more, as more of their experts lie off the card, are read no further.
 #[test]
 fn dearer_drafts_are_read_no_further() {

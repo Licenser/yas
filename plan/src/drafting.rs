@@ -19,6 +19,9 @@ const TRUSTED: f64 = 4.0;
 /// The weight a draft loses with each later one, in what chances are worth and further drafts gain.
 const TRUST_FADES: f64 = 1.0 / 64.0;
 
+/// Drafts that hit as often as believed, taken for seen before the first.
+const BELIEVED: f64 = 16.0;
+
 /// The weight a drafted step loses with each later one, in what drafted steps give.
 const FADES: f64 = 1.0 / 16.0;
 
@@ -232,9 +235,11 @@ pub struct Drafting {
     gains: [Average; SPANS],
     /// The weight of the latest drafted steps by the drafts they read.
     sizes: Vec<f64>,
-    /// The drafts they made after the first, and the tokens they are worth.
+    /// The drafts they made after the first, and how many of those they read were believed to hit.
     further: f64,
-    tokens: f64,
+    believed: f64,
+    /// The drafts that hit of late, and those believed to.
+    kept: Average,
     drafted: u32,
     /// The time since a step drafted.
     since: f64,
@@ -331,8 +336,7 @@ impl Drafting {
         let plain = costs.with(0);
         let drafted = self.token(&costs, drafter).map(|token| token.0);
         if let Some(drafted) = drafted {
-            let steps: f64 = self.sizes.iter().sum();
-            let lost = (drafted - plain) * self.tokens / steps;
+            let lost = (drafted - plain) * self.tokens() / self.steps();
             if lost > self.since * SPENT {
                 return None;
             }
@@ -416,7 +420,8 @@ impl Drafting {
         }
         let chances_read = &chances[..read];
         let worth = |chance: &Belief| chance.0 * self.worth(span(*chance));
-        let tokens = 1.0 + chances_read.iter().map(worth).sum::<f64>();
+        let believed: f64 = chances_read.iter().map(worth).sum();
+        self.kept.push(kept as f64, believed);
         for (at, chance) in chances_read.iter().enumerate() {
             let hit = f64::from(u8::from(at < kept));
             self.trust[span(*chance)].push(hit, chance.0);
@@ -430,7 +435,7 @@ impl Drafting {
         self.sizes[read] += 1.0;
         let further = chances.len().saturating_sub(1) as f64;
         self.further = self.further * (1.0 - FADES) + further;
-        self.tokens = self.tokens * (1.0 - FADES) + tokens;
+        self.believed = self.believed * (1.0 - FADES) + believed;
         self.drafted += u32::from(choice.is_some());
         self.since = 0.0;
     }
@@ -443,7 +448,17 @@ impl Drafting {
             .map(|(drafts, weight)| weight * (costs.with(drafts) + first))
             .sum();
         let all = steps + self.further * drafter.further.0;
-        (self.tokens > 0.0).then_some(Seconds(all / self.tokens))
+        (!self.sizes.is_empty()).then(|| Seconds(all / self.tokens()))
+    }
+
+    /// The weight of all the latest drafted steps.
+    fn steps(&self) -> f64 {
+        self.sizes.iter().sum()
+    }
+
+    /// The tokens they gave: one each, and the drafts believed to hit by the share of such that did of late.
+    fn tokens(&self) -> f64 {
+        self.steps() + self.believed * self.kept.with(BELIEVED, BELIEVED)
     }
 
     /// How often copied drafts are taken to hit.
