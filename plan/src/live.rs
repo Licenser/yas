@@ -227,6 +227,9 @@ pub struct Host {
     pub times_over: u32,
     pub from_disk: Vec<AtOnce>,
     pub steps: Vec<Sized>,
+    /// What a layer's rows took to it and their sums back.
+    #[serde(default)]
+    pub trip: Option<Took>,
 }
 
 /// How fast work of `bytes` up to twice as many went.
@@ -531,13 +534,17 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         slots: Slots(told.host.reads_at_once),
         over: None,
     }];
+    let trip = told.host.trip.map(|trip| {
+        ages.note("a layer's trip to the host", trip.age_seconds);
+        Seconds::ms(trip.milliseconds)
+    });
     let mut devices = vec![Device {
         name: "cpu".to_owned(),
         pool: host,
         rates: ages.rates("experts run by the host in steps", sized(&told.host.steps))?,
         times: told.host.times_over,
         row: None,
-        trip: None,
+        trip,
     }];
     let layer_mean = |layer: &LayerExperts| {
         let each = layer.sizes.iter().sum::<u64>();

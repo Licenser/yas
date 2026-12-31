@@ -270,17 +270,20 @@ fn what_is_not_measured_is_named() {
     ));
 }
 
-/// A card has the trip that was timed, and none where a yas tells of none.
+/// The host and a card have the trips that were timed, and none where a yas tells of none.
 #[test]
-fn a_card_has_the_trip_that_was_timed() {
-    let trip = |stats: &Value| {
+fn places_have_the_trips_that_were_timed() {
+    let trips = |stats: &Value| {
         let setup = made(stats, &experts()).unwrap().setup;
-        setup.machine.devices[1].trip
+        [0, 1].map(|device: usize| setup.machine.devices[device].trip)
     };
     let mut stats = stats();
-    assert_eq!(trip(&stats), None);
-    stats["lanes"]["cards"][0]["trip"] = json!({"milliseconds": 0.044, "age_seconds": 1.0});
-    assert_eq!(trip(&stats), Some(Seconds::ms(0.044)));
+    assert_eq!(trips(&stats), [None; 2]);
+    let took = |milliseconds: f64| json!({"milliseconds": milliseconds, "age_seconds": 1.0});
+    stats["lanes"]["host"]["trip"] = took(0.06);
+    stats["lanes"]["cards"][0]["trip"] = took(0.044);
+    let timed = [0.06, 0.044].map(|ms| Some(Seconds::ms(ms)));
+    assert_eq!(trips(&stats), timed);
 }
 
 /// On a card that picks by no tables a layer has no row to wait for.

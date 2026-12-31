@@ -433,7 +433,7 @@ fn a_card_tells_its_link_and_its_runs() {
         [Bytes(70), Bytes(30)],
         Alike::of([40, 30, 30].map(Bytes)),
         (48, &updates),
-        &trips,
+        trips.took(),
     );
     let told = serde_json::to_value(&card).unwrap();
     let near = |value: &Value, want: f64| (value.as_f64().unwrap() / want - 1.0).abs() < 1e-6;
@@ -466,7 +466,7 @@ fn a_card_tells_its_link_and_its_runs() {
         [Bytes(0); 2],
         Vec::new(),
         (0, &Rate::default()),
-        &Trips::default(),
+        None,
     );
     let expected = json!({
         "ordinal": 0,

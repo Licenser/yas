@@ -350,6 +350,7 @@ fn the_lanes_are_what_was_told_last() {
             "from_disk": [],
             "passes": [],
             "steps": [],
+            "trip": null,
         },
         "begins": [],
         "layers": [],

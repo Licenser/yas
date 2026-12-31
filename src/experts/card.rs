@@ -7,6 +7,7 @@ use crate::experts::table::Table;
 use crate::experts::{Copies, Expert, ExpertId, Owner};
 use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, Marker, Slot};
 use crate::rows::RowKernels;
+use crate::stats::Took;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::ops::RangeBounds;
@@ -269,9 +270,14 @@ impl<'a> Card<'a> {
         self.steps.learn()
     }
 
+    /// What a layer's trip to it took by its own runs, once enough were timed.
+    pub(super) fn trip(&self) -> Option<Took> {
+        self.trips.took()
+    }
+
     /// The room for experts in its slots and the `lent` memory, and how fast its copies and its runs of
-    /// them went of late.
-    pub(super) fn lanes(&self, lent: Bytes) -> CardLanes {
+    /// them went of late, with the `trip` there.
+    pub(super) fn lanes(&self, lent: Bytes, trip: Option<Took>) -> CardLanes {
         let runs = [&self.passes.prices, &self.steps.prices];
         let kept = || self.kept.iter().flatten().flatten();
         let places = Alike::of(kept().map(|kept| kept.place.slot.size()));
@@ -284,7 +290,7 @@ impl<'a> Card<'a> {
             [room, lent],
             places,
             self.tabled(),
-            &self.trips,
+            trip,
         )
     }
 
@@ -295,10 +301,10 @@ impl<'a> Card<'a> {
     }
 
     /// The card as a planner takes it, which has `places` for the experts planned.
-    pub(super) fn told(&self, places: Vec<machine::Alike>) -> live::Card {
+    pub(super) fn told(&self, places: Vec<machine::Alike>, trip: Option<Took>) -> live::Card {
         let steps = &self.steps.prices;
         let (gpu, tabled) = (self.gpu.ordinal(), self.tabled());
-        told::card(gpu, places, &self.link, steps, tabled, &self.trips)
+        told::card(gpu, places, &self.link, steps, tabled, trip)
     }
 
     /// The copies in use of the layer of row `row`.

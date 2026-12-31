@@ -1,4 +1,4 @@
-use super::{Besides, Part, Ran};
+use super::{Besides, Elsewhere, Part, Ran};
 use crate::gpu::Bytes;
 use crate::tokens::TokenCount;
 use proptest::prelude::*;
@@ -37,6 +37,41 @@ proptest! {
         let told = layers[0].took.milliseconds.0;
         prop_assert!((told - Duration::from_micros(besides_them).as_secs_f64() * 1e3).abs() < 1e-6, "{told}");
         prop_assert_eq!(besides.layers(unpriced).is_empty(), !cards.is_empty());
+    }
+
+    /// The trip to a place is what a layer takes longer with some of its experts there, besides their run, by the layers
+    /// that were timed both ways: neither those that a third place ran some of nor those always on one side tell it.
+    #[test]
+    fn a_layers_trip_to_a_place_is_what_it_takes_longer(
+        besides_them in prop::collection::vec(100_u64..1000, 1..5),
+        (to_host, to_card) in (0_u64..500, 0_u64..500),
+        (host, bytes) in (1_u64..1000, 1_usize..1000),
+    ) {
+        let price = |card: usize, bytes: Bytes| Some(Duration::from_micros((bytes.0 * (1 + card)) as u64));
+        let runs = bytes as u64;
+        let mut besides = Besides::default();
+        let mut push = |row, micros: u64, host: u64, cards: &[usize]| for _ in 0..3 {
+            let ran = Ran {
+                host: Duration::from_micros(host),
+                cards: cards.iter().map(|&card| (card, Bytes(bytes))).collect(),
+            };
+            besides.push(TokenCount(1), Part::Layer(row), Duration::from_micros(micros), ran);
+        };
+        let rows = besides_them.len();
+        for (row, own) in besides_them.into_iter().enumerate() {
+            push(row, own + runs, 0, &[0]);
+            push(row, own + to_host + host.max(runs), host, &[0]);
+            push(row, own + to_card + 2 * runs, 0, &[0, 1]);
+            push(row, own + 5000, host, &[0, 1]);
+        }
+        push(rows, 9000, host, &[0]);
+        push(rows + 1, 10, 0, &[0]);
+        for (beside, trip) in [(Elsewhere::Host, to_host), (Elsewhere::Card(1), to_card)] {
+            let told = besides.trip(TokenCount(1), beside, price).expect("a trip").milliseconds.0;
+            prop_assert!((told - Duration::from_micros(trip).as_secs_f64() * 1e3).abs() < 1e-6, "{told}");
+            prop_assert!(besides.trip(TokenCount(2), beside, price).is_none());
+        }
+        prop_assert!(besides.trip(TokenCount(1), Elsewhere::Card(2), price).is_none());
     }
 
     /// Passes of each number of tokens time every layer, what comes before the first and what comes after

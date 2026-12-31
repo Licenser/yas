@@ -21,7 +21,7 @@ mod watched;
 
 use crate::experts::added::{Added, Stepped};
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
-use crate::experts::besides::{Besides, LayerTime, Part, Ran, Turn};
+use crate::experts::besides::{Besides, Elsewhere, LayerTime, Part, Ran, Turn};
 use crate::experts::card::{Backed, Card, Copied, Place};
 use crate::experts::costs::{
     Alike, AtOnce, Copying, Costs, HostLanes, Lanes, PerToken, Prices, Rate, Spare, Told, Worth,
@@ -1293,7 +1293,7 @@ impl<'a> Places<'a> {
         let rooms: Vec<Bytes> = layer.map_or_else(Vec::new, |layer| layer.routed.rooms().collect());
         Lanes {
             cards: (state.cards.iter().enumerate())
-                .map(|(c, card)| card.lanes(lent(c)))
+                .map(|(c, card)| card.lanes(lent(c), state.trip(Elsewhere::Card(c))))
                 .collect(),
             host: HostLanes {
                 room: Bytes(rooms.iter().map(|room| room.0).sum()),
@@ -1303,6 +1303,7 @@ impl<'a> Places<'a> {
                 from_disk: state.reads.speeds(),
                 passes: state.host.speeds(),
                 steps: state.steps.speeds(),
+                trip: state.trip(Elsewhere::Host),
                 ..HostLanes::default()
             },
             begins: state.besides.begins(),
@@ -1321,6 +1322,18 @@ impl<'a> State<'a> {
     fn layer_times(&self) -> Vec<LayerTime> {
         let cards = &self.cards;
         (self.besides).layers(|c, tokens, bytes| cards[c].takes(tokens.0 as usize, bytes))
+    }
+
+    /// What a layer of a step of a token waits for `beside` besides its run of experts: by layers that ran with and without
+    /// it, or for a card by its own runs until there are such.
+    fn trip(&self, beside: Elsewhere) -> Option<Took> {
+        let cards = &self.cards;
+        let price = |c: usize, bytes| cards[c].takes(1, bytes);
+        let by_layers = self.besides.trip(TokenCount(1), beside, price);
+        by_layers.or_else(|| match beside {
+            Elsewhere::Host => None,
+            Elsewhere::Card(c) => cards[c].trip(),
+        })
     }
 
     /// How many layers have waited for the disk.

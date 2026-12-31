@@ -907,7 +907,7 @@ pub struct CardLanes {
 impl CardLanes {
     /// Those of GPU `ordinal`, whose copies from memory went over `link` and whose runs `passes` and
     /// `steps` priced, with `room` for experts and `lent` to them in `places`, and with `tables`, whose
-    /// `updates` were timed, as were its `trips`.
+    /// `updates` were timed, and with the `trip` there.
     pub(super) fn of(
         ordinal: Ordinal,
         link: &Link,
@@ -915,7 +915,7 @@ impl CardLanes {
         [room, lent]: [Bytes; 2],
         places: Vec<Alike>,
         (tables, updates): (usize, &Rate),
-        trips: &Trips,
+        trip: Option<Took>,
     ) -> Self {
         Self {
             ordinal,
@@ -931,7 +931,7 @@ impl CardLanes {
             steps: steps.speeds(),
             tables,
             table_update: updates.took(),
-            trip: trips.took(),
+            trip,
         }
     }
 }
@@ -955,6 +955,8 @@ pub struct HostLanes {
     /// Its runs of experts in passes of many tokens, and in steps, by the bytes they went over.
     pub(super) passes: Vec<Sized>,
     pub(super) steps: Vec<Sized>,
+    /// What a layer's rows took to it and their sums back, in steps of a token.
+    pub(super) trip: Option<Took>,
 }
 
 impl Default for HostLanes {
@@ -968,6 +970,7 @@ impl Default for HostLanes {
             from_disk: Vec::new(),
             passes: Vec::new(),
             steps: Vec::new(),
+            trip: None,
         }
     }
 }

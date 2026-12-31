@@ -5,6 +5,7 @@ pub(super) mod tests;
 
 use super::disk::{Disk, NEAR, READERS};
 use super::{Places, State};
+use crate::experts::besides::Elsewhere;
 use crate::experts::card::{Backed, Place};
 use crate::experts::costs;
 use crate::experts::costs::told::{self, counted, sized};
@@ -342,10 +343,17 @@ impl State<'_> {
                 picks: counted(layer.picks.0),
                 layer_type: layer.layer_type,
             });
-        let cards = self.cards.iter().zip(cards);
+        let cards = self.cards.iter().zip(cards).enumerate();
         Told {
-            cards: cards.map(|(card, places)| card.told(places)).collect(),
-            host: told::host(memory, (&self.reads, READERS), &self.steps),
+            cards: cards
+                .map(|(c, (card, places))| card.told(places, self.trip(Elsewhere::Card(c))))
+                .collect(),
+            host: told::host(
+                memory,
+                (&self.reads, READERS),
+                &self.steps,
+                self.trip(Elsewhere::Host),
+            ),
             begins: self.besides.begins().into_iter().map(Into::into).collect(),
             layers: self.layer_times().into_iter().map(Into::into).collect(),
             heads: self.besides.heads().into_iter().map(Into::into).collect(),

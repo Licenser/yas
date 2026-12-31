@@ -1,6 +1,6 @@
 //! What a planner takes of the speeds measured.
 
-use super::{AtOnce, Link, Loose, Prices, Rate, ReadAtOnce, Sized, Trips};
+use super::{AtOnce, Link, Loose, Prices, Rate, ReadAtOnce, Sized};
 use crate::gpu::{Bytes, Lane, Ordinal};
 use crate::stats::{Speed, Took};
 use yas_plan::live;
@@ -60,14 +60,14 @@ impl Prices {
 }
 
 /// GPU `ordinal` as a planner takes it, which has `places` for the experts planned: its copies went over
-/// `link`, `steps` priced its runs, `updates` timed those of its `tables` tables, and `trips` its layers' trips.
+/// `link`, `steps` priced its runs, `updates` timed those of its `tables` tables, with its layers' `trip`.
 pub(in crate::experts) fn card(
     ordinal: Ordinal,
     places: Vec<Alike>,
     link: &Link,
     steps: &Prices,
     (tables, updates): (usize, &Rate),
-    trips: &Trips,
+    trip: Option<Took>,
 ) -> live::Card {
     live::Card {
         ordinal: counted(ordinal.0),
@@ -79,16 +79,18 @@ pub(in crate::experts) fn card(
         steps: steps.told(),
         tables: counted(tables),
         table_update: updates.took().map(Into::into),
-        trip: trips.took().map(Into::into),
+        trip: trip.map(Into::into),
     }
 }
 
 /// The host as a planner takes it, whose memory has `places` for the experts planned: `reads` timed what
-/// came from disk, at most `at_once` experts together, and `steps` priced its runs.
+/// came from disk, at most `at_once` experts together, `steps` priced its runs, and a layer's rows take `trip` to it and
+/// back.
 pub(in crate::experts) fn host(
     places: Vec<Alike>,
     (reads, at_once): (&AtOnce, usize),
     steps: &Prices,
+    trip: Option<Took>,
 ) -> live::Host {
     live::Host {
         places,
@@ -96,5 +98,6 @@ pub(in crate::experts) fn host(
         times_over: counted(Loose::ONE.on_host().0),
         from_disk: reads.speeds().into_iter().map(Into::into).collect(),
         steps: steps.told(),
+        trip: trip.map(Into::into),
     }
 }

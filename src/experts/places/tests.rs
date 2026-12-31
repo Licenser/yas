@@ -1368,6 +1368,7 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
             "from_disk": [],
             "passes": [],
             "steps": [],
+            "trip": null,
         },
         "begins": [],
         "layers": [],

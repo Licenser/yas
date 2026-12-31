@@ -19,6 +19,9 @@ use yas_plan::live;
 const HELD: usize = 15;
 const ENOUGH: usize = 3;
 
+/// The most layers whose waits for a place are compared.
+const LAYERS: usize = 256;
+
 /// The latest times of each part of a pass, by the tokens of the passes.
 #[derive(Debug, Default)]
 pub(super) struct Besides {
@@ -121,7 +124,46 @@ impl Ran {
     }
 }
 
+/// A place that runs experts beside the card that runs the pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Elsewhere {
+    Host,
+    Card(usize),
+}
+
+impl Ran {
+    /// The places beside the first card that ran some.
+    fn beside(&self) -> impl Iterator<Item = Elsewhere> {
+        let host = (!self.host.is_zero()).then_some(Elsewhere::Host);
+        let cards = self
+            .cards
+            .iter()
+            .map(|&(card, _)| card)
+            .filter(|&card| card > 0);
+        host.into_iter().chain(cards.map(Elsewhere::Card))
+    }
+}
+
 impl Times {
+    /// How many seconds longer the part takes besides its experts where `beside` runs some than where the first card runs
+    /// all, once both were timed often enough.
+    fn trip(
+        &self,
+        beside: Elsewhere,
+        price: impl Fn(usize, Bytes) -> Option<Duration>,
+    ) -> Option<f64> {
+        let typical = |places: &[Elsewhere]| {
+            let mut times = Timings::<ENOUGH, HELD>::default();
+            for (took, ran) in &self.latest {
+                if ran.beside().eq(places.iter().copied()) {
+                    times.push(took.saturating_sub(ran.longest(&price)?).as_secs_f64());
+                }
+            }
+            times.typical()
+        };
+        Some((typical(&[beside])? - typical(&[])?).max(0.0))
+    }
+
     /// Adds the latest, which takes the place of the oldest once `HELD` are there.
     fn push(&mut self, took: Duration, ran: Ran) {
         if self.latest.len() == HELD {
@@ -256,6 +298,28 @@ impl Besides {
                 Part::Begin | Part::Head => None,
             });
         layers.collect()
+    }
+
+    /// What a layer of a pass of `tokens` tokens waits for `beside` besides its run of experts, which `price` gives for a
+    /// card's: for the rows' way there and the sums' way back.
+    pub(super) fn trip(
+        &self,
+        tokens: TokenCount,
+        beside: Elsewhere,
+        price: impl Fn(usize, Bytes) -> Option<Duration>,
+    ) -> Option<Took> {
+        let mut trips = Timings::<1, LAYERS>::default();
+        let mut timed = None;
+        for (part, times) in &self.passes.get(&tokens)?.parts {
+            if let (Part::Layer(_), Some(trip)) = (part, times.trip(beside, &price)) {
+                trips.push(trip);
+                timed = timed.max(times.last);
+            }
+        }
+        Some(Took {
+            milliseconds: Milliseconds(trips.typical()? * 1e3),
+            timed: timed?,
+        })
     }
 
     /// The time passes take before their first layer, by their tokens.
