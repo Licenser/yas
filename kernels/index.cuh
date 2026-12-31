@@ -741,30 +741,73 @@ __device__ __forceinline__ float exact_score(const float* query, const float* we
     return sum;
 }
 
-// As the index_pick kernels, from the f16 `scores` of index_tiles_near: the keys surely among the `k` highest, and of those near the
-// last of them the ones that index_scores scores highest. Block t, 256 threads; the token's heads and what weighs them lie
-// in dynamic shared memory. Its row of `scores` has room for a float and a quarter byte a key, for the keys near the cut.
-extern "C" __global__ void __launch_bounds__(256)
-    index_pick_near(uint16_t* scores, int stride, const float2* longest, const float* queries, const float* weights,
-                    const float* keys, int heads, float scale, unsigned* picks, int* counts, int k, int key_count,
-                    int start, int ratio) {
+// The block, one a token, that takes the token's keys alone in pick_near. A type in its place says how a group of
+// blocks takes them together.
+struct Alone {
+    struct Shared {
+        int of_warps[8], found[2];
+    };
+    Shared& shared;
+
+    __device__ __forceinline__ static int token() { return blockIdx.x; }
+    // The blocks that share the token's keys, and which of them this one is.
+    __device__ __forceinline__ static int blocks() { return 1; }
+    __device__ __forceinline__ static int own() { return 0; }
+
+    // Readies what the blocks tell each other by, before all else.
+    __device__ __forceinline__ void begin() {}
+    // Tells the others that this block has come here with what it wrote; `wait` waits until all blocks have.
+    __device__ __forceinline__ void arrive() {}
+    __device__ __forceinline__ void wait() { __syncthreads(); }
+
+    // As nth_in, of the blocks' counts added up.
+    template <int N>
+    __device__ __forceinline__ int2 nth(const int* count, int nth) {
+        return nth_in<N>(count, nth, shared.of_warps, shared.found);
+    }
+
+    // Has each of `values` be the sum of those of the threads before this one, the blocks before its own too, and gives
+    // the sums of all; the blocks wait for each other.
+    template <int M>
+    __device__ __forceinline__ void before(int (&values)[M], int (&all)[M]) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            values[m] = before_in_block(values[m], shared.of_warps, all[m]);
+        }
+    }
+};
+
+// As the index_pick kernels, from the f16 `scores` of index_tiles_near: the keys surely among the `k` highest, and of
+// those near the last of them the ones that index_scores scores highest. The blocks of `Group` for each token, 256
+// threads each; the token's heads and what weighs them lie in dynamic shared memory. Its row of `scores` has room for a
+// float and a quarter byte a key, for the keys near the cut.
+template <typename Group>
+__device__ __forceinline__ void pick_near(uint16_t* scores, int stride, const float2* longest, const float* queries,
+                                          const float* weights, const float* keys, int heads, float scale,
+                                          unsigned* picks, int* counts, int k, int key_count, int start, int ratio) {
     constexpr int D = NEAR_DIMS, THREADS = 256, WARPS = 8, AHEAD = 2, PARTS = NEAR_PARTS, DIGITS = 1 << NEAR_BITS;
     extern __shared__ __align__(16) float near_query[];
     __shared__ __align__(16) int count[PARTS];
-    __shared__ int of_warps[WARPS], found[2];
+    __shared__ typename Group::Shared shared;
     __shared__ float sizes[WARPS][5];
+    Group group{shared};
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
-    const int token = blockIdx.x, n = seen(start + token, ratio, key_count);
+    const int token = Group::token(), n = seen(start + token, ratio, key_count);
+    const int among = Group::own() * THREADS + tid, threads = Group::blocks() * THREADS;
     unsigned* out = picks + static_cast<size_t>(token) * k;
-    if (tid == 0) {
+    if (among == 0) {
         counts[token] = min(n, k);
     }
     if (n <= k) {
-        for (int i = tid; i < n; i += THREADS) {
+        for (int i = among; i < n; i += threads) {
             out[i] = i;
         }
         return;
     }
+    group.begin();
+    // The block's run of keys, whole words of flags.
+    const int run = Group::blocks() == 1 ? n : ((n + Group::blocks() - 1) / Group::blocks() + 15) / 16 * 16;
+    const int first_key = min(n, Group::own() * run), end = min(n, first_key + run);
     // The heads, the lengths that weigh above and below zero, and that of what f16 leaves of them.
     float* weigh = near_query + heads * D;
     float over = 0.0f, under = 0.0f, rests = 0.0f, length = 0.0f, rest = 0.0f;
@@ -826,17 +869,17 @@ extern "C" __global__ void __launch_bounds__(256)
     const auto value = [](uint16_t bits) { return __half2float(__ushort_as_half(bits)); };
     // Gives `take` each four scores of this thread, those past the last as well, and the first one's key.
     const auto each_four = [&](const auto& take) {
-        for (int i = 4 * tid; i < n; i += 4 * THREADS * AHEAD) {
+        for (int i = first_key + 4 * tid; i < end; i += 4 * THREADS * AHEAD) {
             ushort4 v[AHEAD];
 #pragma unroll
             for (int a = 0; a < AHEAD; ++a) {
                 const int at = i + 4 * THREADS * a;
-                v[a] = *reinterpret_cast<const ushort4*>(row + (at < n ? at : i));
+                v[a] = *reinterpret_cast<const ushort4*>(row + (at < end ? at : i));
             }
 #pragma unroll
             for (int a = 0; a < AHEAD; ++a) {
                 const uint16_t bits[4] = {v[a].x, v[a].y, v[a].z, v[a].w};
-                if (i + 4 * THREADS * a < n) {
+                if (i + 4 * THREADS * a < end) {
                     take(i + 4 * THREADS * a, bits);
                 }
             }
@@ -853,15 +896,16 @@ extern "C" __global__ void __launch_bounds__(256)
     });
     __syncthreads();
     // The k-th highest f16 score lies in its part, the k-th highest f32 score at most `off` from that, f16's rounding in it.
-    const float upper = top - nth_in<PARTS>(count, k, of_warps, found).x * width + width * 0x1p-8f;
+    const float upper = top - group.template nth<PARTS>(count, k).x * width + width * 0x1p-8f;
     const float lower = upper - width * (1.0f + 0x1p-7f);
     off = 1.01f * (off + 0x1p-10f * (fmaxf(fabsf(upper), fabsf(lower)) + 2.0f * off) + 0x1p-24f);
     const float high = upper + 2.0f * off, low = lower - 2.0f * off;
     // A byte for each four keys: a bit each that is picked, and one each that is near the cut; both where it scores zero.
     constexpr unsigned PICKED = 1, NEAR = 16, LOW = 0x0f0f0f0fu;
     float* near_scores = reinterpret_cast<float*>(row);
-    const bool fit = n <= 16 * (PARTS - DIGITS);
-    unsigned* word = reinterpret_cast<unsigned*>(fit ? count : reinterpret_cast<int*>(near_scores) + (n + 3) / 4 * 4);
+    const bool fit = end - first_key <= 16 * (PARTS - DIGITS);
+    int* behind = reinterpret_cast<int*>(near_scores) + (n + 3) / 4 * 4 + first_key / 16;
+    unsigned* word = reinterpret_cast<unsigned*>(fit ? count : behind);
     uint8_t* flags = reinterpret_cast<uint8_t*>(word);
     each_four([&](int at, const uint16_t (&bits)[4]) {
         unsigned flag = 0;
@@ -872,44 +916,45 @@ extern "C" __global__ void __launch_bounds__(256)
             const unsigned near = bits[j] == SURE_ZERO && bounded ? PICKED | NEAR : NEAR;
             flag |= (at + j >= n || (s < low && !past_f16) ? 0u : s > high && !past_f16 ? PICKED : near) << j;
         }
-        flags[at / 4] = flag;
+        flags[(at - first_key) / 4] = flag;
     });
     __syncthreads();
-    const int bytes = (n + 3) / 4, words = (bytes + 3) / 4, each = (words + THREADS - 1) / THREADS;
+    const int bytes = (end - first_key + 3) / 4, words = (bytes + 3) / 4, each = (words + THREADS - 1) / THREADS;
     const int from = min(words, each * tid), to = min(words, from + each);
     if (tid < words * 4 - bytes) {
         flags[bytes + tid] = 0;
     }
     __syncthreads();
-    int picked = 0, near = 0, zeros = 0;
+    // Those surely picked, those near and those that score zero, before the thread's keys and in all.
+    int before[3] = {}, all[3];
     for (int w = from; w < to; ++w) {
         const unsigned a = word[w] & LOW, b = word[w] >> 4 & LOW;
-        picked += __popc(a & ~b);
-        near += __popc(b & ~a);
-        zeros += __popc(a & b);
+        before[0] += __popc(a & ~b);
+        before[1] += __popc(b & ~a);
+        before[2] += __popc(a & b);
     }
-    int all_picked, all_near, all_zeros;
-    before_in_block(picked, of_warps, all_picked);
-    before_in_block(zeros, of_warps, all_zeros);
-    const int first = before_in_block(near, of_warps, all_near);
+    // All blocks have read their f16 scores then, whose place the near keys take.
+    group.before(before, all);
+    const int first = before[1], all_picked = all[0], all_near = all[1], all_zeros = all[2];
     // The key of a bit of word `w`, which has a byte's bits for each four.
-    const auto key_of = [](int w, unsigned bits) {
+    const auto key_of = [&](int w, unsigned bits) {
         const int bit = __ffs(bits) - 1;
-        return 16 * w + bit / 8 * 4 + bit % 8;
+        return first_key + 16 * w + bit / 8 * 4 + bit % 8;
     };
-    // The near keys in the row, then their scores in their places.
+    // The near keys in the row, then their scores in their places, shared out evenly among the blocks.
     // TODO: score those within `off` of the last picked first: all near keys' scores are 0.19 of the pick's 0.47 ms (A40).
     for (int w = from, at = first; w < to; ++w) {
         for (unsigned bits = word[w] >> 4 & LOW & ~word[w]; bits != 0; bits &= bits - 1) {
             reinterpret_cast<int*>(near_scores)[at++] = key_of(w, bits);
         }
     }
-    __syncthreads();
-    for (int i = tid; i < all_near; i += THREADS) {
+    group.arrive();
+    group.wait();
+    for (int i = among; i < all_near; i += threads) {
         const float* key = keys + static_cast<size_t>(reinterpret_cast<const int*>(near_scores)[i]) * D;
         near_scores[i] = exact_score(near_query, weigh, key, heads);
     }
-    __syncthreads();
+    group.arrive();
     // The last picked of them and the zeros, NEAR_BITS at a time from the first in which they may differ.
     int left = k - all_picked;
     const unsigned base = in_f16 ? ordered(low - off) : 0u, span = in_f16 ? ordered(high + off) - base : ~0u;
@@ -928,21 +973,22 @@ extern "C" __global__ void __launch_bounds__(256)
                 atomicAdd(&digits[DIGITS - 1 - (u >> shift & (DIGITS - 1))], times);
             }
         };
-        for (int i = tid; i < all_near; i += THREADS) {
+        for (int i = among; i < all_near; i += threads) {
             counts_in(of(near_scores[i]), 1);
         }
-        if (tid == 0) {
+        if (among == 0) {
             counts_in(of(0.0f), all_zeros);
         }
         __syncthreads();
-        const int2 at = nth_in<DIGITS>(digits, left, of_warps, found);
+        const int2 at = group.template nth<DIGITS>(digits, left);
         left -= at.y;
         last = (known == 0 ? 0u : last << (bits - shift)) | (DIGITS - 1 - at.x);
         bits = shift;
     }
+    // The other blocks' near scores are in the row.
+    group.wait();
     // Those above it are picked, and the first `left` of its equals, which both bits mark.
-    int equal = 0, all;
-    picked = 0;
+    int taken[2] = {}, taken_by_all[2];
     for (int w = from, at = first; w < to; ++w) {
         const unsigned a = word[w] & LOW, b = word[w] >> 4 & LOW, zero = of(0.0f);
         unsigned above = (a & ~b) | (zero > last ? a & b : 0u), equals = zero == last ? a & b : 0u;
@@ -951,18 +997,27 @@ extern "C" __global__ void __launch_bounds__(256)
             above |= u > last ? bit : 0u;
             equals |= u == last ? bit : 0u;
         }
-        picked += __popc(above);
-        equal += __popc(equals);
+        taken[0] += __popc(above);
+        taken[1] += __popc(equals);
         word[w] = above | equals | equals << 4;
     }
-    int before = before_in_block(equal, of_warps, all);
-    int place = before_in_block(picked, of_warps, all) + min(before, left);
+    group.before(taken, taken_by_all);
+    int equals_before = taken[1], place = taken[0] + min(equals_before, left);
     for (int w = from; w < to; ++w) {
         const unsigned a = word[w] & LOW, b = word[w] >> 4 & LOW;
         for (unsigned bits = a; bits != 0; bits &= bits - 1) {
-            if ((b & bits & -bits) == 0 || before++ < left) {
+            if ((b & bits & -bits) == 0 || equals_before++ < left) {
                 out[place++] = key_of(w, bits);
             }
         }
     }
+}
+
+// Block t, 256 threads: pick_near for token t.
+extern "C" __global__ void __launch_bounds__(256)
+    index_pick_near(uint16_t* scores, int stride, const float2* longest, const float* queries, const float* weights,
+                    const float* keys, int heads, float scale, unsigned* picks, int* counts, int k, int key_count,
+                    int start, int ratio) {
+    pick_near<Alone>(scores, stride, longest, queries, weights, keys, heads, scale, picks, counts, k, key_count, start,
+                     ratio);
 }

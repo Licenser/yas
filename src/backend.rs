@@ -2029,6 +2029,8 @@ pub(crate) struct Clustered {
     pub(crate) write_and_read_streams: Entry,
     /// [`Index::index_pick_8`] and [`Index::index_pick_16`] with a cluster to each token.
     pub(crate) index_pick: [Entry; 2],
+    /// `index_pick_near`, the second of [`IndexWide::Tiles`]'s `near`, with a cluster to each token.
+    pub(crate) index_pick_near: Entry,
     /// [`DeepSeek::candidate_pick_8`] and [`DeepSeek::candidate_pick_16`] with a cluster to each token.
     pub(crate) candidate_pick: [Entry; 2],
     /// [`DeepSeek::candidate_blocks_8`] and [`DeepSeek::candidate_blocks_16`] with a cluster to each token.

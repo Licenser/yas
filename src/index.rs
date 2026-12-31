@@ -141,6 +141,7 @@ pub struct IndexKernels<'g> {
     functions: Index<Function>,
     /// By how many scores a thread loads at once: 8 or 16.
     pick_in_cluster: Option<[Function; 2]>,
+    pick_near_in_cluster: Option<Function>,
     /// What a block of `index_scores` takes.
     block: ScoreBlock,
     /// How it scores keys [`INDEX_TILE_DIMS`] wide that f16 holds.
@@ -165,6 +166,9 @@ impl<'g> IndexKernels<'g> {
                 Ok::<_, GpuError>([load(eight)?, load(sixteen)?])
             })
             .transpose()?;
+        let pick_near_in_cluster = clustered
+            .map(|kernels| load(kernels.index_pick_near))
+            .transpose()?;
         let wide = match gpu.backend().index_wide() {
             IndexWide::Tiles {
                 all,
@@ -183,6 +187,7 @@ impl<'g> IndexKernels<'g> {
             gpu,
             functions,
             pick_in_cluster,
+            pick_near_in_cluster,
             block,
             wide,
         })
@@ -247,7 +252,6 @@ impl<'g> IndexKernels<'g> {
         // TODO: check at the start that the card's tensor cores round as the bound of `index_pick_near` takes them to, at most 2^-23 of the largest value a product, and score in f32 where they do not.
         // TODO: have yas time from which counts it does, once its trials have indexers pick: 2,048 tokens take 7 us longer so at
         // 1,024 keys and 15 us less at 1,280 (A40).
-        // TODO: pick by a cluster from these scores too, as from ones in f32: 4 tokens take a block each 95 us at 33,877 keys, and 160 from f32 (A40).
         if let IndexWide::Tiles {
             near, near_from, ..
         } = &self.wide
@@ -476,22 +480,37 @@ impl<'g> IndexKernels<'g> {
                 unsafe { launch.launch(config) }?;
                 Ok(())
             })?;
-            let config = LaunchConfig {
-                grid_dim: (blocks(seen.tokens), 1, 1),
-                block_dim: (THREADS, 1, 1),
-                shared_mem_bytes: near_shared(heads.count),
+            let choice = Choice::NearKeys {
+                keys: blocks(seen.keys.next_power_of_two()),
             };
-            let mut launch = gpu.launcher(pick);
-            launch.arg(&mut scores).arg(&stride).arg(&longest);
-            launch.arg(&queries).arg(&weights).arg(keys);
-            launch.arg(&count).arg(&heads.scale);
-            launch.arg(picks).arg(counts).arg(&most);
-            launch.arg(&key_count).arg(&start).arg(&ratio);
-            gpu.timed(c"index_pick_near", 0, || {
-                // SAFETY: a block reads its token's heads and weights, the keys and their lengths, and writes
-                // its token's scores, picks and count.
-                unsafe { launch.launch(config) }?;
-                Ok(())
+            let clustered = self.pick_near_in_cluster.as_ref();
+            let begun = begun_pick(gpu, clustered.is_some(), (seen.tokens, seen.keys));
+            let runs = |way| way == Way::Spread || (way == Way::InCluster && clustered.is_some());
+            gpu.choose(choice, seen.tokens, begun, runs, |way| {
+                let each = gpu.cluster(CLUSTER);
+                let (mut launch, grid_dim) = match clustered {
+                    Some(function) if way == Way::InCluster => (
+                        gpu.clustered_launcher(function, each),
+                        (each, blocks(seen.tokens), 1),
+                    ),
+                    _ => (gpu.launcher(pick), (blocks(seen.tokens), 1, 1)),
+                };
+                let config = LaunchConfig {
+                    grid_dim,
+                    block_dim: (THREADS, 1, 1),
+                    shared_mem_bytes: near_shared(heads.count),
+                };
+                launch.arg(&mut scores).arg(&stride).arg(&longest);
+                launch.arg(&queries).arg(&weights).arg(keys);
+                launch.arg(&count).arg(&heads.scale);
+                launch.arg(picks).arg(counts).arg(&most);
+                launch.arg(&key_count).arg(&start).arg(&ratio);
+                gpu.timed(c"index_pick_near", 0, || {
+                    // SAFETY: a block, or a cluster of them, reads its token's heads and weights, the keys and their
+                    // lengths, and writes its token's scores, picks and count.
+                    unsafe { launch.launch(config) }?;
+                    Ok(())
+                })
             })?;
         }
         Ok(())
@@ -552,6 +571,16 @@ impl<'g> IndexKernels<'g> {
 /// Values from which a pick begins in a cluster: more than 8 for each thread of a block.
 const CLUSTER_FROM: usize = 2048;
 
+/// The way that picks of up to `keys` keys for each of `tokens` tokens begin with, before yas has timed any: in
+/// clusters, where there are such kernels, of many keys and while the clusters of all tokens run at once.
+fn begun_pick(gpu: &Gpu, clustered: bool, (tokens, keys): (usize, usize)) -> Way {
+    if clustered && keys > CLUSTER_FROM && gpu.runs_clusters(tokens) {
+        Way::InCluster
+    } else {
+        Way::Spread
+    }
+}
+
 /// Picks the best of up to `keys` keys for each of `tokens` tokens by `launch_by`: given a launch of the one of `forms`
 /// that [`picking`] gives, a block a token, or of one that takes a cluster, whichever is sooner by the times of the
 /// `choice` for that many keys, a power of two.
@@ -570,11 +599,7 @@ pub(crate) fn pick_keys<'a>(
         shared_mem_bytes: 0,
     };
     let choice = choice(count(keys.next_power_of_two()));
-    let begun = if clustered.is_some() && keys > CLUSTER_FROM && gpu.runs_clusters(tokens) {
-        Way::InCluster
-    } else {
-        Way::Spread
-    };
+    let begun = begun_pick(gpu, clustered.is_some(), (tokens, keys));
     let runs = |way| way == Way::Spread || (way == Way::InCluster && clustered.is_some());
     gpu.choose(choice, tokens, begun, runs, |way| match clustered {
         Some([eight, sixteen]) if way == Way::InCluster => {

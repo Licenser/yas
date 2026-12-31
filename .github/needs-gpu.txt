@@ -73,6 +73,7 @@ gpu::tests::tokens_of_a_batch_multiply_as_in_any_other
 gpu::tests::tokens_rounded_beforehand_multiply_as_alone
 gpu::tests::values_come_back_as_they_went_up
 gpu::tests::values_land_where_they_are_copied
+index::tests::a_cluster_picks_the_best_keys_by_the_f32_scores
 index::tests::a_cluster_picks_the_keys_that_a_block_picks
 index::tests::a_token_scores_alike_in_passes_of_any_length
 index::tests::the_best_keys_are_those_of_the_f32_scores

@@ -1,10 +1,10 @@
 use super::{
-    Best, Exact, INDEX_TILE_DIMS, IndexHeads, IndexKernels, IndexWide, MOST_SCORES, Seen, THREADS,
-    picking, runs, top,
+    Best, CLUSTER_FROM, Exact, INDEX_TILE_DIMS, IndexHeads, IndexKernels, IndexWide, MOST_SCORES,
+    Seen, THREADS, begun_pick, picking, runs, top,
 };
 use crate::fixture::values;
 use crate::gpu::{
-    Architecture, LaunchConfig, Slice, architecture, each_architecture, own_blackwell,
+    Architecture, LaunchConfig, Slice, Way, architecture, each_architecture, own_blackwell,
 };
 use crate::ops::dot;
 use crate::tokens::Position;
@@ -112,8 +112,11 @@ enum Odd {
 /// The largest f16.
 const MOST: f32 = 65504.0;
 
-/// Cases of heads and keys that f16 rounds or cannot hold, by which their scores tie or lie close to each other.
-fn close_cases() -> impl Strategy<Value = Case> {
+/// Cases of `sizes`, the heads, tokens and keys, whose values f16 rounds or cannot hold, by which their scores tie or
+/// lie close to each other.
+fn close_cases(
+    sizes: impl Strategy<Value = (usize, usize, usize)>,
+) -> impl Strategy<Value = Case> {
     let lie = prop_oneof![
         Just(Keys::Apart),
         (1_usize..400).prop_map(Keys::Repeated),
@@ -131,7 +134,6 @@ fn close_cases() -> impl Strategy<Value = Case> {
     ];
     // Of 1e-6 and 1e4 f16 loses the scores, of 1e6 the keys too.
     let size = select(vec![1.0_f32, 1.0, 1e-6, 1e4, 1e6]);
-    let sizes = (1_usize..7, 1_usize..70, 1_usize..3000);
     let seen = (0_usize..6000, 1_usize..3);
     (lie, odd, size, sizes, seen, any::<u64>()).prop_map(
         |(lie, odd, size, (count, tokens, keys), (start, ratio), seed)| {
@@ -247,6 +249,47 @@ impl Case {
     /// How many keys token `token` sees.
     fn visible(&self, token: usize) -> usize {
         visible(self.start + token, self.ratio, self.keys)
+    }
+
+    /// Checks that `kernels` pick for each token the `k` keys it sees with the highest f32 scores, from ones in f16
+    /// where they have those.
+    fn picks_its_best(&self, kernels: &IndexKernels, k: usize) -> Result<(), TestCaseError> {
+        let gpu = kernels.gpu;
+        let on_gpu = |values: &[f32]| gpu.upload(values).unwrap();
+        let (queries, weights) = (on_gpu(&self.queries), on_gpu(&self.weights));
+        let rows = on_gpu(&self.rows);
+        let seen = Seen {
+            start: Position(u32::try_from(self.start).unwrap()),
+            tokens: self.tokens,
+            ratio: self.ratio,
+            keys: self.keys,
+        };
+        let mut picks = gpu.zeroed::<u32>(self.tokens * k).unwrap();
+        let mut counts = gpu.zeroed::<i32>(self.tokens).unwrap();
+        let best = Best {
+            k,
+            picks: &mut picks,
+            counts: &mut counts,
+        };
+        match &kernels.wide {
+            IndexWide::Tiles { near, .. } => {
+                kernels.best_near(near, [&queries, &weights, &rows], self.shape, seen, best)
+            }
+            IndexWide::Scores => {
+                kernels.best(&queries, &weights, &rows, self.shape, seen, best)
+            }
+        }
+        .unwrap();
+        let picks = gpu.download(&picks).unwrap();
+        let counts = gpu.download(&counts).unwrap();
+        let scores = self.scores(kernels, 0..self.tokens);
+        for token in 0..self.tokens {
+            let want = highest(&scores[token * self.keys..][..self.visible(token)], k);
+            let count = usize::try_from(counts[token]).unwrap();
+            prop_assert_eq!(count, want.len(), "token {}", token);
+            prop_assert_eq!(&picks[token * k..][..want.len()], &want[..], "token {}", token);
+        }
+        Ok(())
     }
 
     /// The scores of a pass of `tokens` on the GPU, a row of [`Case::keys`] a token.
@@ -552,35 +595,23 @@ proptest! {
     #[test]
     fn the_best_keys_are_those_of_the_f32_scores(
         architecture in architecture(),
-        case in close_cases(),
+        case in close_cases((1_usize..7, 1_usize..70, 1_usize..3000)),
         k in 1_usize..1200,
     ) {
-        let kernels = kernels_of(architecture);
-        let gpu = kernels.gpu;
-        let on_gpu = |values: &[f32]| gpu.upload(values).unwrap();
-        let (queries, weights, rows) = (on_gpu(&case.queries), on_gpu(&case.weights), on_gpu(&case.rows));
-        let seen = Seen {
-            start: Position(u32::try_from(case.start).unwrap()),
-            tokens: case.tokens,
-            ratio: case.ratio,
-            keys: case.keys,
-        };
-        let mut picks = gpu.zeroed::<u32>(case.tokens * k).unwrap();
-        let mut counts = gpu.zeroed::<i32>(case.tokens).unwrap();
-        let best = Best { k, picks: &mut picks, counts: &mut counts };
-        match &kernels.wide {
-            IndexWide::Tiles { near, .. } => {
-                kernels.best_near(near, [&queries, &weights, &rows], case.shape, seen, best).unwrap();
-            }
-            IndexWide::Scores => kernels.best(&queries, &weights, &rows, case.shape, seen, best).unwrap(),
-        }
-        let (picks, counts) = (gpu.download(&picks).unwrap(), gpu.download(&counts).unwrap());
-        let scores = case.scores(kernels, 0..case.tokens);
-        for token in 0..case.tokens {
-            let want = highest(&scores[token * case.keys..][..case.visible(token)], k);
-            prop_assert_eq!(usize::try_from(counts[token]).unwrap(), want.len(), "token {}", token);
-            prop_assert_eq!(&picks[token * k..][..want.len()], &want[..], "token {}", token);
-        }
+        case.picks_its_best(kernels_of(architecture), k)?;
+    }
+
+    /// So are those that a cluster of blocks picks for each token.
+    #[test]
+    fn a_cluster_picks_the_best_keys_by_the_f32_scores(
+        case in close_cases((1_usize..7, 1_usize..4, CLUSTER_FROM + 1..5000)),
+        k in 1_usize..1200,
+    ) {
+        let Some(kernels) = &*KERNELS_IN_CLUSTERS else { return Ok(()) };
+        let clustered = kernels.pick_near_in_cluster.is_some();
+        let begun = begun_pick(kernels.gpu, clustered, (case.tokens, case.keys));
+        prop_assert_eq!(begun, Way::InCluster);
+        case.picks_its_best(kernels, k)?;
     }
 }
 

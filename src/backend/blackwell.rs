@@ -264,6 +264,7 @@ impl Backend for Blackwell {
                 index::INDEX_PICK_IN_CLUSTER_8,
                 index::INDEX_PICK_IN_CLUSTER_16,
             ],
+            index_pick_near: index::INDEX_PICK_NEAR_IN_CLUSTER,
             candidate_pick: [
                 deepseek::CANDIDATE_PICK_IN_CLUSTER_8,
                 deepseek::CANDIDATE_PICK_IN_CLUSTER_16,

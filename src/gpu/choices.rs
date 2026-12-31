@@ -201,6 +201,8 @@ pub enum Choice {
     /// Tokens' best index keys among up to `keys`, a power of two, a launch a pass, or among those of the blocks that an
     /// earlier indexer kept.
     PickedKeys { keys: u32, of_blocks: bool },
+    /// The first of these from scores in f16.
+    NearKeys { keys: u32 },
     /// The blocks of index keys that tokens' later indexers may pick from, among up to `blocks`, a power of two.
     KeptBlocks { blocks: u32 },
     /// The index keys of compressed groups, a token each, by a matrix.
@@ -572,6 +574,7 @@ impl Choice {
             Self::LikeliestToken { .. }
             | Self::LikeliestCandidate { .. }
             | Self::PickedKeys { .. }
+            | Self::NearKeys { .. }
             | Self::KeptBlocks { .. }
             | Self::IndexKeys { .. }
             | Self::DeltaSteps { .. } => &[Way::Spread, Way::InCluster],
