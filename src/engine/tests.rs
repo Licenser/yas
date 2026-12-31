@@ -1621,6 +1621,7 @@ fn a_demanded_form_holds_with_drafts_as_without() {
                 &mut Idle::default(),
                 &TOKENIZER,
                 CONTEXT,
+                &mut untold(),
             );
             (conversation.counts().read, conversation.read, sent(events))
         };
@@ -1655,6 +1656,7 @@ fn an_answer_without_a_choice_takes_fewer_passes() {
             &mut Idle::default(),
             &TOKENIZER,
             CONTEXT,
+            &mut untold(),
         );
         let texts = sent(events).into_iter().filter_map(|event| match event {
             Event::Text(text) => Some(text),

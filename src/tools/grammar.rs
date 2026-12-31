@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{DSML, GIVEN, STEPS, Syntax, referred, takes};
+use super::{DSML, GIVEN, KEY, STEPS, Syntax, VALUE, referred, takes};
 use crate::grammar::{GrammarError, literal, value_of};
 use crate::openai::Tool;
 use serde_json::{Map, Value, json};
@@ -68,7 +68,16 @@ impl Syntax {
             let tool = &tools[index];
             let arguments = if is_strict(tool) {
                 let arguments = match self {
-                    Self::Qwen => rules.qwen(index, tool),
+                    Self::Qwen => rules.tagged(
+                        index,
+                        tool,
+                        |name| format!("<parameter={name}>\n"),
+                        QWEN_END,
+                    ),
+                    Self::Glm => {
+                        let tag = |name: &str| format!("{}{name}{}{}", KEY[0], KEY[1], VALUE[0]);
+                        rules.tagged(index, tool, tag, VALUE[1])
+                    }
                     Self::DeepSeek => rules.deepseek(index, tool),
                     Self::Mistral => Ok(value_of(&object(tool.function.parameters.as_ref()))),
                 };
@@ -87,6 +96,7 @@ impl Syntax {
                     format!(r#"open {tag} {arguments} "\n"? close "invoke>""#)
                 }
                 Self::Mistral => format!("{} {arguments}", literal(&format!("{name}{GIVEN}"))),
+                Self::Glm => format!("{} {arguments}", literal(name)),
             };
             rules.add(&rule_of(index), &call);
         }
@@ -135,6 +145,10 @@ impl Rules {
                 self.add("block", "call");
                 Some("")
             }
+            Syntax::Glm => {
+                self.add("block", r#"call "</tool_call>""#);
+                Some("")
+            }
         };
         let opener = literal(syntax.opener());
         let more = between.filter(|_| !once);
@@ -159,16 +173,30 @@ impl Rules {
                 self.add("free", &format!(r#"( open {name} ( {written} ) "\n" )*"#));
             }
             Syntax::Mistral => self.add("free", &value_of(&json!({"type": "object"}))),
+            Syntax::Glm => {
+                self.add("free_value[lazy]", &format!("{ANY} {}", literal(VALUE[1])));
+                let (begin, end) = (literal(KEY[0]), literal(&[KEY[1], VALUE[0]].concat()));
+                self.add(
+                    "free",
+                    &format!("( {begin} /[^<>\\n]+/ {end} free_value )*"),
+                );
+            }
         }
     }
 
-    /// Adds the rules for the arguments of `tool`, at `index`, as Qwen4 writes them, and gives what they make
-    /// together: a text as it is, any other value as JSON.
-    fn qwen(&mut self, index: usize, tool: &Tool) -> Result<String, GrammarError> {
+    /// Adds the rules for the arguments of `tool`, at `index`, as Qwen4 and GLM write them, and gives what they make
+    /// together: after the `tag` of its name a text as it is, any other value as JSON, and `end`.
+    fn tagged(
+        &mut self,
+        index: usize,
+        tool: &Tool,
+        tag: impl Fn(&str) -> String,
+        end: &str,
+    ) -> Result<String, GrammarError> {
+        let end = literal(end);
         let mut arguments = Vec::new();
         for (at, parameter) in parameters(tool)?.into_iter().enumerate() {
             let rule = format!("{}_{at}", rule_of(index));
-            let end = literal(QWEN_END);
             if parameter.takes("string") {
                 let Texts { mut texts, null } = parameter.texts()?;
                 texts.extend(null.then(|| literal("null")));
@@ -181,14 +209,14 @@ impl Rules {
                 let value = value_of(&parameter.schema);
                 self.add(&format!("{rule}_value"), &format!("{value} {end}"));
             }
-            let tag = literal(&format!("<parameter={}>\n", parameter.name));
+            let tag = literal(&tag(parameter.name));
             self.add(&rule, &format!("{tag} {rule}_value"));
             arguments.push(parameter.optional(rule));
         }
         Ok(arguments.join(" "))
     }
 
-    /// [`Self::qwen`] as DeepSeek-V4.1 and V4 write them. A text whose form no pattern here tells is written as
+    /// [`Self::tagged`] as DeepSeek-V4.1 and V4 write them. A text whose form no pattern here tells is written as
     /// JSON, in which its schema is enforced.
     fn deepseek(&mut self, index: usize, tool: &Tool) -> Result<String, GrammarError> {
         let mut arguments = Vec::new();
