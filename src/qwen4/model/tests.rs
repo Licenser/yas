@@ -800,7 +800,7 @@ fn decoding_with_drafts_gives_the_logits_of_plain_decoding() {
             let ahead = drafting.ahead().first().filter(|_| step % 3 != 0);
             let token = *ahead.unwrap_or(token);
             let want = model.forward(&[token], &mut plain).unwrap();
-            let got = drafting.next(model, &mut sequence, token, Phase::Answer, Needs::All);
+            let got = drafting.next(model, &mut sequence, token, Phase::Answer, Needs::All, None);
             assert!(bits(got.unwrap().all()) == bits(&want), "step {step}");
         }
         let counts = drafting.counts();

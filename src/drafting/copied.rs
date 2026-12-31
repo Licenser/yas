@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::gpu::Bytes;
+use crate::grammar::Grammar;
 use crate::payoff::Copies;
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::cmp::Reverse;
@@ -43,6 +44,16 @@ impl Copied {
     #[must_use]
     pub fn all(&self) -> Copies {
         self.first(self.tokens.len())
+    }
+
+    /// Those of them that `grammar`, where there is one, lets follow after `read`; none where it lets none.
+    #[must_use]
+    pub fn within(mut self, grammar: &mut Option<&mut Grammar>, read: &[TokenId]) -> Option<Self> {
+        if let Some(grammar) = grammar {
+            let fit = grammar.follows(&[read, &self.tokens].concat());
+            self.tokens.truncate(fit.saturating_sub(read.len()));
+        }
+        (!self.tokens.is_empty()).then_some(self)
     }
 
     /// The first `drafts` of them.

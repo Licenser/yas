@@ -38,6 +38,7 @@ pub enum GrammarError {
 /// A model's vocabulary as grammars read it.
 pub struct Vocabulary {
     factory: ParserFactory,
+    count: TokenCount,
 }
 
 impl Vocabulary {
@@ -48,12 +49,13 @@ impl Vocabulary {
     /// [`GrammarError::Unreadable`] when the library does not take it.
     pub fn new(tokenizer: Arc<Tokenizer>, ends: &[TokenId]) -> Result<Self, GrammarError> {
         let unread = |err: &dyn fmt::Display| GrammarError::Unreadable(err.to_string());
+        let count = tokenizer.count();
         let tokens: TokEnv = Arc::new(Tokens::new(tokenizer, ends).map_err(|err| unread(&err))?);
         let mut factory = ParserFactory::new_simple(&tokens).map_err(|err| unread(&err))?;
         // The log lines of the library would go to the terminal.
         factory.quiet();
         factory.limits_mut().verbose_errors = false;
-        Ok(Self { factory })
+        Ok(Self { factory, count })
     }
 
     /// The grammar that `source` writes in the library's dialect of Lark.
@@ -71,6 +73,7 @@ impl Vocabulary {
             unenforced: matcher.grammar_warnings(),
             matcher,
             allowed: SimpleVob::new(),
+            count: self.count,
         })
     }
 }
@@ -93,6 +96,8 @@ pub struct Grammar {
     unenforced: Vec<String>,
     /// The tokens last allowed.
     allowed: SimpleVob,
+    /// The tokens of the vocabulary.
+    count: TokenCount,
 }
 
 impl Grammar {
@@ -143,6 +148,24 @@ impl Grammar {
     pub fn take_text(&mut self, text: &str) -> bool {
         let tokens = (self.matcher.tok_env()).map(|env| env.tokenize_bytes(text.as_bytes()));
         tokens.is_ok_and(|tokens| self.matcher.consume_tokens(&tokens).is_ok())
+    }
+
+    /// The tokens that must follow, up to where the answer has a choice.
+    pub fn forced(&mut self) -> Vec<TokenId> {
+        let tokens = self.matcher.compute_ff_tokens();
+        tokens.into_iter().map(TokenId).collect()
+    }
+
+    /// How many of `tokens` may follow one after another.
+    pub fn follows(&mut self, tokens: &[TokenId]) -> usize {
+        // The library gives up on a token outside the vocabulary, which logits may be told for.
+        let TokenCount(count) = self.count;
+        let known = tokens
+            .iter()
+            .map(|token| token.0)
+            .take_while(|token| *token < count);
+        let known: Vec<u32> = known.collect();
+        self.matcher.validate_tokens(&known).unwrap_or(0)
     }
 
     /// Whether the answer is complete and nothing but its end may follow.

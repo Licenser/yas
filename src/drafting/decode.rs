@@ -8,6 +8,7 @@ use super::copied::Text;
 use super::{DraftCounts, DraftTimes, DraftTook, Pass};
 use crate::experts::STEP_TOKENS;
 use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::grammar::Grammar;
 use crate::logits::{Logits, Needs};
 use crate::payoff::{Chooser, Copies, Phase, Plan, Step};
 use crate::probes;
@@ -147,6 +148,8 @@ struct Ahead<P> {
     pass: P,
     /// How many fed tokens the sampler has picked.
     taken: usize,
+    /// Whether it tells what steps take and save: one whose made drafts gave way to tokens that must follow does not.
+    tells: bool,
 }
 
 /// A drafting in host memory.
@@ -300,6 +303,8 @@ impl<D: Drafts> Drafting<D> {
     /// Feeds `token` of `phase`, the one the sampler picked, to `sequence` in `model` and gives the
     /// logits after it: from the step's pass when it is the next draft read, else from a pass of it
     /// and the drafts after it, made or copied from the text, whose logits are given as far as `needs` says.
+    /// A `grammar`, which has taken `token`, cuts the drafts where it lets them not follow, and tokens that must
+    /// follow are drafts of their own.
     ///
     /// # Errors
     ///
@@ -311,6 +316,7 @@ impl<D: Drafts> Drafting<D> {
         token: TokenId,
         phase: Phase,
         needs: Needs,
+        mut grammar: Option<&mut Grammar>,
     ) -> Result<Logits, GpuError> {
         self.text.read(&[token]);
         if self.ahead().first() == Some(&token) {
@@ -331,7 +337,9 @@ impl<D: Drafts> Drafting<D> {
                 first: ahead.first,
                 further: ahead.further,
             };
-            self.chooser.push(ahead.phase, step);
+            if ahead.tells {
+                self.chooser.push(ahead.phase, step);
+            }
         }
         self.counts.steps += 1;
         #[cfg(feature = "glados-program")]
@@ -344,8 +352,11 @@ impl<D: Drafts> Drafting<D> {
         let mut fed = vec![token];
         // TODO: copy further than STEP_TOKENS once longer steps are timed.
         let few = most.min(STEP_TOKENS - 1);
+        let mut must = (grammar.as_deref_mut()).map_or_else(Vec::new, Grammar::forced);
+        must.truncate(few);
         let mut copied = None;
-        if let Some(found) = self.text.after(&[], few) {
+        let found = self.text.after(&[], few);
+        if let Some(found) = found.and_then(|found| found.within(&mut grammar, &[])) {
             let read = (self.chooser).alone(phase, few, foreseen.as_ref(), found.all());
             fed.extend_from_slice(&found.tokens[..read]);
             copied = Some(found.first(read));
@@ -354,7 +365,9 @@ impl<D: Drafts> Drafting<D> {
                 program::copied_drafts(few, read);
             }
         }
-        let plan = (most > 0 && fed.len() == 1)
+        // Tokens that must follow and fill the step leave nothing to draft.
+        let open = must.len() < few || must.is_empty();
+        let plan = (most > 0 && fed.len() == 1 && open)
             .then(|| self.chooser.plan(phase, most, foreseen.as_ref()))
             .flatten();
         let plan = plan.filter(|plan| *plan != Plan::Count(0));
@@ -365,16 +378,22 @@ impl<D: Drafts> Drafting<D> {
             let made =
                 (self.drafter).draft(model, sequence, token, most, plan, &mut self.memory)?;
             probes::draft_done(made.as_ref().map_or(0, |made| made.tokens.len()));
-            if let Some(made) = made {
+            if let Some(mut made) = made {
                 let took = drafting.elapsed();
                 (self.times).push(made.tokens.len(), took, made.further);
                 first = took.saturating_sub(made.further);
                 for (token, chance) in made.tokens.iter().zip(&made.chances) {
                     probes::draft_made(*token, *chance);
                 }
-                let read = plan.reads(&made.chances).min(most);
+                let fit = (grammar.as_deref_mut())
+                    .map_or(made.tokens.len(), |grammar| grammar.follows(&made.tokens));
+                if fit < made.tokens.len() {
+                    made.chances[fit..].fill(0.0);
+                }
+                let read = plan.reads(&made.chances).min(most).min(fit);
                 fed.extend_from_slice(&made.tokens[..read]);
-                if let Some(found) = self.text.after(&fed[1..], few.saturating_sub(read)) {
+                let found = self.text.after(&fed[1..], few.saturating_sub(read));
+                if let Some(found) = found.and_then(|found| found.within(&mut grammar, &fed[1..])) {
                     let on = plan.reads_on(read, &made.chances, found.all());
                     if on > 0 {
                         fed.extend_from_slice(&found.tokens[..on]);
@@ -385,6 +404,14 @@ impl<D: Drafts> Drafting<D> {
                 program::drafts(most, plan, &made.chances, fed.len() - 1);
                 (chances, further) = (Some(made.chances), made.further);
             }
+        }
+        let mut tells = true;
+        if !fed[1..].starts_with(&must) {
+            // TODO: go on after them with what followed them in the text before.
+            tells = chances.is_none();
+            copied = None;
+            fed.truncate(1);
+            fed.append(&mut must);
         }
         let pass = self.drafter.pass(model, sequence, &fed, needs)?;
         self.counts.read += usize::from(fed.len() > 1);
@@ -403,6 +430,7 @@ impl<D: Drafts> Drafting<D> {
             fed,
             pass,
             taken: 0,
+            tells,
         });
         Ok(self.taken())
     }

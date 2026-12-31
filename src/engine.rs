@@ -27,8 +27,8 @@ use crate::drafting::{DraftCounts, DraftTook, Pass};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Full, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
-use crate::grammar::GrammarError;
 use crate::grammar::answer::{Held, Refused, demanded};
+use crate::grammar::{Grammar, GrammarError};
 use crate::host;
 use crate::logits::{Logits, Needs};
 use crate::lookup::given::Given;
@@ -610,6 +610,20 @@ impl<'d, 'a> Conversation<'d, 'a> {
         model: &Model,
         marks: &Marks,
     ) -> Result<Logits, GpuError> {
+        self.feed_within(tokens, phase, needs, model, marks, None)
+    }
+
+    /// As [`Self::feed`], the drafts after a token the sampler picked being those that `grammar`, which has taken
+    /// that token, lets follow.
+    fn feed_within(
+        &mut self,
+        tokens: &[TokenId],
+        phase: Phase,
+        needs: Needs,
+        model: &Model,
+        marks: &Marks,
+        grammar: Option<&mut Grammar>,
+    ) -> Result<Logits, GpuError> {
         let held = self.read.len();
         let reached = Position::after(held + tokens.len());
         if tokens.is_empty() {
@@ -624,7 +638,9 @@ impl<'d, 'a> Conversation<'d, 'a> {
         {
             probes::token_next(*token, phase == Phase::Thinking);
             return match &mut self.drafts {
-                Some(drafting) => drafting.next(model, &mut self.sequence, *token, phase, needs),
+                Some(drafting) => {
+                    drafting.next(model, &mut self.sequence, *token, phase, needs, grammar)
+                }
                 None => model.forward_for(tokens, &mut self.sequence, needs),
             };
         }
@@ -1317,42 +1333,49 @@ fn answer<'d, 'a>(
     (model.places()).answers();
     let mut before = conversation.counts();
     let mut gave: Option<Instant> = None;
-    let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase, needs| {
-        model.places().logits_given(gave);
-        let mut feed = |conversation: &mut Conversation<'d, 'a>, tokens: &[TokenId]| {
-            let held = conversation.read.len();
-            let reads = Position::after(held)..Position::after(held + tokens.len());
-            idle.fit(model, &mut conversation.sequence, &reads);
-            conversation.feed(tokens, phase, needs, model, &marks)
-        };
-        let mut logits = feed(conversation, tokens);
-        if let Err(err @ GpuError::GaveUp) = &logits {
-            tracing::warn!("{err}; the conversation is read again from its last mark");
-            let again = conversation.undo(model);
-            before = conversation.counts();
-            logits = feed(conversation, &again);
-        }
-        let logits = match logits {
-            Ok(logits) => logits,
-            Err(err) if err.is_full() => {
-                let held = TokenCount(conversation.sequence.next().0);
-                tracing::warn!("{err}: the conversation ends after {} tokens", held.0);
-                conversation.restart(model);
+    let mut answered = generate::answer(
+        job,
+        read,
+        tokenizer,
+        context,
+        |tokens, phase, needs, mut grammar| {
+            model.places().logits_given(gave);
+            let mut feed = |conversation: &mut Conversation<'d, 'a>, tokens: &[TokenId]| {
+                let held = conversation.read.len();
+                let reads = Position::after(held)..Position::after(held + tokens.len());
+                idle.fit(model, &mut conversation.sequence, &reads);
+                let grammar = grammar.as_deref_mut();
+                conversation.feed_within(tokens, phase, needs, model, &marks, grammar)
+            };
+            let mut logits = feed(conversation, tokens);
+            if let Err(err @ GpuError::GaveUp) = &logits {
+                tracing::warn!("{err}; the conversation is read again from its last mark");
+                let again = conversation.undo(model);
                 before = conversation.counts();
-                return Err(Full(held));
+                logits = feed(conversation, &again);
             }
-            Err(err) => panic!("the GPU cannot run the pass: {err}"),
-        };
-        let now = Instant::now();
-        if let Some(before) = gave {
-            model
-                .places()
-                .wrote(TokenCount::of(tokens.len()), now - before);
-        }
-        gave = Some(now);
-        teller.during(model.places(), now);
-        Ok(logits)
-    });
+            let logits = match logits {
+                Ok(logits) => logits,
+                Err(err) if err.is_full() => {
+                    let held = TokenCount(conversation.sequence.next().0);
+                    tracing::warn!("{err}: the conversation ends after {} tokens", held.0);
+                    conversation.restart(model);
+                    before = conversation.counts();
+                    return Err(Full(held));
+                }
+                Err(err) => panic!("the GPU cannot run the pass: {err}"),
+            };
+            let now = Instant::now();
+            if let Some(before) = gave {
+                model
+                    .places()
+                    .wrote(TokenCount::of(tokens.len()), now - before);
+            }
+            gave = Some(now);
+            teller.during(model.places(), now);
+            Ok(logits)
+        },
+    );
     let drafts = match conversation.settle(model, before) {
         Ok(drafts) => drafts,
         Err(err) if err.is_full() => {

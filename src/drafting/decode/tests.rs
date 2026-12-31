@@ -1,6 +1,8 @@
 use super::{Drafting, Drafts, Made};
 use crate::fixture::needed;
 use crate::gpu::{Gpu, GpuError};
+use crate::grammar::Grammar;
+use crate::grammar::fixture::WORDS;
 use crate::logits::{Logits, Needs};
 use crate::payoff::{Chooser, Phase, Plan, Step};
 use crate::sequence::{Parts, Sequence, Walk};
@@ -259,7 +261,7 @@ fn decoding_with_drafts_is_decoding_without() {
                     read.push(token);
                     picked += 1;
                     let before = drafting.counts();
-                    let got = drafting.next(&(), &mut sequence, token, Phase::Answer, needs);
+                    let got = drafting.next(&(), &mut sequence, token, Phase::Answer, needs, None);
                     prop_assert_eq!(got.unwrap(), needed(&logits(&read), needs));
                     let counts = drafting.counts();
                     prop_assert_eq!(counts.steps + counts.kept, picked);
@@ -302,7 +304,7 @@ fn decoding_with_drafts_is_decoding_without() {
 /// Has `drafting` start a step in `sequence` that keeps no draft of the one before, and gives
 /// whether it read drafts.
 fn fails(drafting: &mut Drafting<Toy>, sequence: &mut Sequence<Read>) -> bool {
-    (drafting.next(&(), sequence, TokenId(8), Phase::Answer, Needs::All)).unwrap();
+    (drafting.next(&(), sequence, TokenId(8), Phase::Answer, Needs::All, None)).unwrap();
     !drafting.ahead().is_empty()
 }
 
@@ -328,6 +330,11 @@ fn a_tuned_rule_is_learned_from_the_steps_of_every_drafting() {
 
 /// The drafts left ahead by a step after `text` whose drafter makes `drafts`.
 fn ahead(drafts: usize, text: &[u32]) -> Vec<u32> {
+    ahead_within(drafts, text, None)
+}
+
+/// As [`ahead`], where the tokens after `text` are those of `grammar`.
+fn ahead_within(drafts: usize, text: &[u32], grammar: Option<&mut Grammar>) -> Vec<u32> {
     let toy = Toy {
         drafts,
         foreseen: true,
@@ -337,8 +344,67 @@ fn ahead(drafts: usize, text: &[u32]) -> Vec<u32> {
     let text: Vec<_> = text.iter().copied().map(TokenId).collect();
     let (last, before) = text.split_last().unwrap();
     drafting.read(&(), &mut sequence, before).unwrap();
-    (drafting.next(&(), &mut sequence, *last, Phase::Answer, Needs::All)).unwrap();
+    let next = drafting.next(
+        &(),
+        &mut sequence,
+        *last,
+        Phase::Answer,
+        Needs::All,
+        grammar,
+    );
+    next.unwrap();
     drafting.ahead().iter().map(|token| token.0).collect()
+}
+
+/// The grammar of `source`, whose tokens are those of the test vocabulary: 3 to 6 are `!`, `"`, `#` and `$`.
+fn grammar(source: &str) -> Grammar {
+    WORDS.grammar(format!("start: {source}")).unwrap()
+}
+
+/// Drafts end in front of the first that may not follow, those of the drafter and those copied from the text.
+#[test]
+fn drafts_that_may_not_follow_are_not_read() {
+    let (made, text) = ([8, 8, 3], [1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4]);
+    for (source, drafted, copied) in [
+        (r##"/[!"#$%&]*/"##, vec![3, 6, 5], vec![5, 6, 7, 8]),
+        ("/[!$]*/", vec![3, 6], vec![]),
+        ("/[#$]*/", vec![], vec![5, 6]),
+    ] {
+        assert_eq!(ahead_within(3, &made, Some(&mut grammar(source))), drafted);
+        assert_eq!(ahead_within(0, &text, Some(&mut grammar(source))), copied);
+    }
+}
+
+/// Tokens that must follow are read ahead whatever a drafter makes or the text held, as many as a step takes.
+#[test]
+fn tokens_that_must_follow_are_drafts() {
+    let mut must = grammar(r#""the colour of the house is a good one""#).forced();
+    must.truncate(Read::BACK - 1);
+    let must: Vec<u32> = must.iter().map(|token| token.0).collect();
+    assert_eq!(must.len(), Read::BACK - 1);
+    for (drafts, text) in [
+        (0, vec![8]),
+        (3, vec![8, 8, 3]),
+        (0, vec![1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4]),
+    ] {
+        let mut grammar = grammar(r#""the colour of the house is a good one""#);
+        assert_eq!(ahead_within(drafts, &text, Some(&mut grammar)), must);
+    }
+}
+
+/// Drafts that hold the tokens which must follow go on after them.
+#[test]
+fn drafts_go_on_after_tokens_that_must_follow() {
+    let made = [8, 8, 3];
+    let source = r##""!$" /[#%]/"##;
+    let must: Vec<u32> = (grammar(source).forced().iter())
+        .map(|token| token.0)
+        .collect();
+    assert_eq!(must, [3, 6]);
+    assert_eq!(
+        ahead_within(3, &made, Some(&mut grammar(source))),
+        [3, 6, 5]
+    );
 }
 
 /// A step whose text ends as it did before reads what followed then, without a drafter's drafts.

@@ -52,13 +52,15 @@ impl Held {
     ///
     /// As [`Grammar::allowed`].
     pub fn allowed(&mut self, also: Option<TokenId>) -> Result<Option<Allowed<'_>>, GrammarError> {
+        let grammar = self.grammar();
+        grammar.map(|grammar| grammar.allowed(also)).transpose()
+    }
+
+    /// The grammar of what the answer is in; none where every token may follow.
+    pub fn grammar(&mut self) -> Option<&mut Grammar> {
         match self {
-            Self::Whole(grammar)
-            | Self::Calls {
-                within: Some(grammar),
-                ..
-            } => grammar.allowed(also).map(Some),
-            Self::Calls { within: None, .. } => Ok(None),
+            Self::Whole(grammar) => Some(grammar),
+            Self::Calls { within, .. } => within.as_mut(),
         }
     }
 

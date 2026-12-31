@@ -6,8 +6,8 @@ mod tests;
 
 use crate::drafting::DraftTook;
 use crate::engine::{Event, Job, Reply};
-use crate::grammar::GrammarError;
 use crate::grammar::answer::Held;
+use crate::grammar::{Grammar, GrammarError};
 use crate::logits::{Logits, Needs};
 use crate::logprobs::Scores;
 use crate::openai::{FinishReason, ReasoningBudget, Stop, Timings};
@@ -47,14 +47,14 @@ pub struct Full(pub TokenCount);
 
 /// Answers `job` with the model behind `next`, which has read the prompt's first `read` tokens,
 /// reads what follows, told its phase, and gives the logits after it as far as it is told the answer
-/// needs them; `context` bounds prompt and answer together, as GPUs that are [`Full`] do. Gives what
+/// needs them, and is given the grammar that what comes then is in; `context` bounds prompt and answer together, as GPUs that are [`Full`] do. Gives what
 /// the answer came to.
 pub fn answer(
     job: Job,
     read: TokenCount,
     tokenizer: &Tokenizer,
     context: TokenCount,
-    mut next: impl FnMut(&[TokenId], Phase, Needs) -> Result<Logits, Full>,
+    mut next: impl FnMut(&[TokenId], Phase, Needs, Option<&mut Grammar>) -> Result<Logits, Full>,
 ) -> Answered {
     let Job {
         mut request,
@@ -95,8 +95,10 @@ pub fn answer(
         kept: read,
         ..Pace::default()
     };
-    let ended = generation.run(unread, |tokens, phase, needs| {
-        pace.time(tokens, &mut |tokens: &[TokenId]| next(tokens, phase, needs))
+    let ended = generation.run(unread, |tokens, phase, needs, mut grammar| {
+        pace.time(tokens, &mut |tokens: &[TokenId]| {
+            next(tokens, phase, needs, grammar.as_deref_mut())
+        })
     });
     if pace.prefill.is_some() {
         tracing::info!("{pace}");
@@ -289,7 +291,7 @@ impl Generation<'_> {
     fn run(
         mut self,
         unread: Vec<TokenId>,
-        mut next: impl FnMut(&[TokenId], Phase, Needs) -> Result<Logits, Full>,
+        mut next: impl FnMut(&[TokenId], Phase, Needs, Option<&mut Grammar>) -> Result<Logits, Full>,
     ) -> Result<(FinishReason, TokenCount), Cut> {
         let mut fed = unread;
         // Log probabilities are shares of the whole vocabulary's, and a grammar may allow any part of it.
@@ -304,7 +306,8 @@ impl Generation<'_> {
                 return self.end(FinishReason::Length);
             }
             let phase = self.stage.phase();
-            let mut logits = match next(&fed, phase, needs) {
+            let held = self.held.as_mut().filter(|_| self.stage == Stage::Text);
+            let mut logits = match next(&fed, phase, needs, held.and_then(Held::grammar)) {
                 Ok(logits) => logits,
                 Err(full) if self.completion == TokenCount(0) => return Err(Cut::Full(full)),
                 Err(_) => return self.end(FinishReason::Length),

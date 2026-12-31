@@ -1641,6 +1641,38 @@ fn a_demanded_form_holds_with_drafts_as_without() {
     });
 }
 
+/// Where the form leaves no choice the answer is read ahead, by a model without a drafter too.
+#[test]
+fn an_answer_without_a_choice_takes_fewer_passes() {
+    let whole = "abababababababab";
+    let schema = json!({"type": "json_schema", "json_schema": {"schema": {"const": whole}}});
+    on_each(|tiny| {
+        let (model, drafter) = (&mut tiny.model, tiny.drafter.as_ref());
+        let mut conversation = Conversation::new(model, drafts_of(model, drafter, true));
+        let demanding = json!({"response_format": schema});
+        let (job, events) = asking_for(ids(&[2, 3, 4, 5]), 50, &demanding);
+        answer(
+            job,
+            model,
+            &mut conversation,
+            &mut Idle::default(),
+            &TOKENIZER,
+            CONTEXT,
+        );
+        let texts = sent(events).into_iter().filter_map(|event| match event {
+            Event::Text(text) => Some(text),
+            _ => None,
+        });
+        assert_eq!(texts.collect::<String>(), format!("\"{whole}\""));
+        let counts = conversation.counts();
+        assert!(counts.kept > 0, "{counts:?}");
+        assert_eq!(
+            counts.drafted, counts.kept,
+            "each token read ahead is picked"
+        );
+    });
+}
+
 /// The token a limit ends the reasoning with stands where the pick would: the drafts read past it
 /// are dropped, and the answer is the one without drafts.
 #[test]

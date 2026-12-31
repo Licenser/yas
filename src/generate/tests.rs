@@ -1,6 +1,7 @@
 use super::{Answered, Full, Pace, answer};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, QueueDepth};
+use crate::grammar::Grammar;
 use crate::logits::Logits;
 use crate::openai::{
     ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob,
@@ -179,7 +180,7 @@ fn run_until(
     let (mut fed, mut phases) = (Vec::new(), Vec::new());
     // One logit beyond the vocabulary, so the model can give a token the tokenizer does not know.
     let vocab = VOCABULARY.tokens.len() + 1;
-    let model = |tokens: &[TokenId], phase, _| {
+    let model = |tokens: &[TokenId], phase, _, _: Option<&mut Grammar>| {
         if fed.len() == calls {
             return Err(FULL);
         }

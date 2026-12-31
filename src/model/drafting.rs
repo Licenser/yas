@@ -5,6 +5,7 @@ use crate::deepseek41::model::draft::Drafter;
 use crate::drafting::dflash2::Dflash2;
 use crate::drafting::{self, DraftCounts, DraftTook, Pass};
 use crate::gpu::{Bytes, GpuError};
+use crate::grammar::Grammar;
 use crate::logits::{Logits, Needs};
 use crate::payoff::{Chooser, Phase};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -183,9 +184,10 @@ impl Drafting<'_, '_> {
         token: TokenId,
         phase: Phase,
         needs: Needs,
+        grammar: Option<&mut Grammar>,
     ) -> Result<Logits, GpuError> {
         beside!(self, model, sequence, drafting => {
-            drafting.next(model, sequence, token, phase, needs)
+            drafting.next(model, sequence, token, phase, needs, grammar)
         })
     }
 

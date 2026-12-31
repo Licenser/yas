@@ -1,6 +1,7 @@
 use super::fixture::{END, WORDS, wandered, written};
 use super::{Grammar, GrammarError, literal, value_of};
 use crate::tokenizer::fixture::TOKENIZER;
+use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::subsequence;
@@ -93,6 +94,49 @@ fn the_name_of_a_control_token_is_text() {
     let text = "a\"b\\c\n\u{7f}é";
     let mut grammar = WORDS.grammar(format!("start: {}", literal(text))).unwrap();
     assert_eq!(written(&mut grammar, text), (text.len(), true));
+}
+
+/// Where the answer has no choice the tokens to come are told, which leaves it where it is, and each is then the
+/// only one allowed.
+#[test]
+fn the_tokens_that_must_follow_are_told() {
+    let whole = r#""colour of the house""#;
+    let mut grammar = of(&json!({"const": "colour of the house"})).unwrap();
+    let forced = grammar.forced();
+    assert!(forced.len() > 1);
+    assert_eq!(grammar.forced(), forced);
+    assert_eq!(grammar.follows(&forced), forced.len());
+    let mut text = Vec::new();
+    for token in forced {
+        let allowed = grammar.allowed(None).unwrap();
+        let all = (0..TOKENIZER.count().0).map(TokenId);
+        assert_eq!(all.filter(|token| allowed.holds(*token)).count(), 1);
+        assert!(allowed.holds(token));
+        grammar.take(token).unwrap();
+        text.extend_from_slice(TOKENIZER.bytes(token).unwrap());
+    }
+    assert!(whole.as_bytes().starts_with(&text));
+    assert_eq!(
+        of(&json!({"type": ["integer", "string"]}))
+            .unwrap()
+            .forced(),
+        []
+    );
+}
+
+/// Of tokens that would come one after another those in front of the first that is not allowed may follow, and
+/// one outside the vocabulary never does.
+#[test]
+fn the_tokens_that_may_follow_are_counted() {
+    let mut grammar = of(&person()).unwrap();
+    let tokens = |text: &str| TOKENIZER.encode(text).unwrap();
+    let (right, wrong) = (tokens(r#"{"name": "Al", "age": "#), tokens("true"));
+    assert_eq!(grammar.follows(&right), right.len());
+    assert_eq!(grammar.follows(&[&right[..], &wrong].concat()), right.len());
+    assert_eq!(grammar.follows(&wrong), 0);
+    let beyond = [&right[..], &[TokenId(u32::MAX)]].concat();
+    assert_eq!(grammar.follows(&beyond), right.len());
+    assert_eq!(grammar.follows(&right), right.len());
 }
 
 /// Schemas whose values are short, whatever is picked of them.

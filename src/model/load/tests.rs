@@ -356,7 +356,7 @@ fn a_drafters_file_brings_the_next_token_layer() {
         drafting.read(model, &mut sequence, prompt).unwrap();
         model.forward(prompt, &mut plain).unwrap();
         for &token in rest {
-            let got = drafting.next(model, &mut sequence, token, Phase::Answer, Needs::All);
+            let got = drafting.next(model, &mut sequence, token, Phase::Answer, Needs::All, None);
             let want = model.forward(&[token], &mut plain).unwrap();
             assert!(got.unwrap().all() == want, "the logits without drafts");
         }
