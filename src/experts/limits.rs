@@ -17,8 +17,8 @@ pub(super) const HOST_TOKENS: usize = 4;
 /// Passes of up to this many tokens send all their rows to the host while their routes come back.
 pub(super) const EARLY_TOKENS: usize = 8;
 
-/// Tokens of a pass from which each layer's streamed experts are copied a layer ahead, as nearly
-/// all of them run.
+/// Tokens of a pass from which it takes all the memory that holds copies between long passes for its own, as
+/// nearly all of a layer's experts run; a shorter prompt takes that of the coldest.
 // TODO: find the crossing on the card at hand; an A40's seemed to lie higher.
 pub(crate) const PREFETCH_TOKENS: usize = 1024;
 

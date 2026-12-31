@@ -1,6 +1,6 @@
 use super::{
-    Alike, AtOnce, CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told,
-    Trips, Worth,
+    Alike, AtOnce, CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Spare,
+    Told, Trips, Worth,
 };
 use crate::experts::ExpertId;
 use crate::gpu::{Bytes, Ordinal};
@@ -102,25 +102,54 @@ proptest! {
         }
     }
 
-    /// Where every layer leaves the link the same time before its routes are known, the copies ahead
-    /// come to take just that.
+    /// Where every layer leaves the link the same time before its routes are known, the copies ahead of likely
+    /// experts come to take just that, whatever went ahead before.
     #[test]
     fn copies_ahead_come_to_take_the_time_the_link_has(
         window in 1e-4_f64..1e-1,
         a_copy in 1e-11_f64..1e-9,
-        first in 0_usize..1 << 31,
+        ahead in vec(0_usize..1 << 31, 16),
+        (picked, saves) in (0.5_f64..1.0, 0.2_f64..1.0),
     ) {
-        let (mut link, mut now) = (link(a_copy), Instant::now());
-        let mut ahead = Bytes(first);
-        for _ in 0..4 {
-            link.queued(ahead, now);
+        let (mut link, mut now, mut spare) = (link(a_copy), Instant::now(), Spare::default());
+        prop_assert!(!spare.takes(Bytes(1), 1.0), "nothing told yet");
+        for bytes in ahead.into_iter().map(Bytes) {
+            link.queued(bytes, now);
             now += Duration::from_secs_f64(window);
             let idle = link.copied_in(link.idle(now).unwrap()).unwrap();
-            ahead = Told { idle, beyond: f64::NEG_INFINITY }.ahead(ahead);
+            spare.learn(Told { idle, beyond: f64::NEG_INFINITY, saves: Some(saves) }, bytes);
             now = now.max(link.done.unwrap());
         }
-        let takes = count(ahead.0) * a_copy;
-        prop_assert!((takes / window - 1.0).abs() < 0.01, "{takes} s of {window} s");
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "bytes of a link")]
+        let share = |of: f64| Bytes((window / a_copy * of) as usize);
+        prop_assert!(spare.takes(share(0.99), picked) && !spare.takes(share(1.01), picked));
+    }
+
+    /// An expert goes ahead only where the link had the time more often than not, and then so do a likelier one, one
+    /// that saves more and one with fewer bytes before it.
+    #[test]
+    fn an_expert_goes_ahead_where_it_likely_saves(
+        times in vec(0.0_f64..1e9, 1..20),
+        (bytes, picked, saves) in (0_usize..1 << 30, 0.0_f64..1.0, 0.0_f64..1.0),
+        (fewer, likelier, more) in (0.0_f64..1.0, 0.0_f64..1.0, 0.0_f64..1.0),
+    ) {
+        let spare = |saves| {
+            let mut spare = Spare::default();
+            for &idle in &times {
+                spare.learn(Told { idle, beyond: f64::NEG_INFINITY, saves: Some(saves) }, Bytes(0));
+            }
+            spare
+        };
+        if spare(saves).takes(Bytes(bytes), picked) {
+            let latest = &times[times.len().saturating_sub(16)..];
+            let in_time = latest.iter().filter(|&&time| time >= count(bytes)).count();
+            prop_assert!(2 * in_time > latest.len());
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "less than `bytes`")]
+            let fewer = Bytes((count(bytes) * fewer) as usize);
+            prop_assert!(spare(saves).takes(fewer, picked));
+            prop_assert!(spare(saves).takes(Bytes(bytes), picked + (1.0 - picked) * likelier));
+            prop_assert!(spare(saves + (1.0 - saves) * more).takes(Bytes(bytes), picked));
+        }
     }
 }
 
@@ -169,14 +198,21 @@ fn an_expert_of_many_tokens_is_copied_before_anything_was_timed() {
     assert_eq!((sharing.over, sharing.told), (vec![ExpertId(1)], None));
 }
 
-/// Copies ahead grow by what is left beyond the room, and shrink no further than to what the link has
-/// time for and what leaves the rest room.
+/// As much goes ahead as leaves the rest room, however late and unlikely, and no more of what comes late.
 #[test]
 fn copies_ahead_leave_the_rest_room() {
-    let told = |idle, beyond| Told { idle, beyond }.ahead(Bytes(100));
-    assert_eq!(told(-30.0, 20.0), Bytes(120));
-    assert_eq!(told(-30.0, -60.0), Bytes(70));
-    assert_eq!(told(-130.0, -160.0), Bytes(0));
+    let takes = |beyond, bytes| {
+        let mut spare = Spare::default();
+        let told = Told {
+            idle: -30.0,
+            beyond,
+            saves: None,
+        };
+        spare.learn(told, Bytes(100));
+        spare.takes(Bytes(bytes), 0.0)
+    };
+    assert!(takes(20.0, 120) && !takes(20.0, 121));
+    assert!(takes(-60.0, 40) && !takes(-60.0, 41));
 }
 
 /// Work of each doubling of bytes has a price of its own, and work of no bytes none.

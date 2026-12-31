@@ -147,15 +147,39 @@ fn a_loan_changes_by_the_difference() {
 fn a_long_pass_takes_its_memories_back() {
     let sizes = [256; 6];
     let mut lent = Lent::new([mib(256); LONG].to_vec(), 2);
-    assert!(!lent.clear(), "nothing lies there yet");
+    assert!(!lent.clear(0), "nothing lies there yet");
     lent.plan(mib(256), || hottest(&sizes));
     next(&mut lent, &sizes);
     assert!(lent.fills(), "more is to come");
-    assert!(lent.clear());
+    assert!(lent.clear(0));
     assert!(!lent.fills());
     assert_eq!(lent.loan(), mib(256));
     lent.plan(Bytes(0), || hottest(&sizes[1..]));
     assert_eq!(next(&mut lent, &sizes)[0].0, Memory::Long(0));
+}
+
+/// A shorter prompt takes the memories of the coldest alone, and the step after it plans copies into them anew;
+/// where nothing lies there yet, the copies still to come go on after it.
+#[test]
+fn a_shorter_prompt_takes_the_memories_of_the_coldest() {
+    let sizes = [256; 6];
+    let room = Some(1000);
+    let mut lent = Lent::new([mib(256); LONG].to_vec(), 1);
+    lent.counts_anew(2, room);
+    lent.plan(mib(256), || hottest(&sizes));
+    for _ in 0..3 {
+        next(&mut lent, &sizes);
+    }
+    assert!(!lent.clear(2), "nothing lies there yet");
+    assert!(lent.fills());
+    assert!(!lent.counts_anew(2, room));
+    next(&mut lent, &sizes);
+    assert!(lent.clear(2));
+    assert_eq!(lent.loan(), mib(256));
+    assert!(lent.counts_anew(2, room));
+    lent.plan(Bytes(0), || hottest(&sizes[3..]));
+    let fills = next(&mut lent, &sizes);
+    assert_eq!(fills, [(Memory::Long(2), vec![expert(0)])]);
 }
 
 /// Copies still to come are lent no more once memory is to go back, and fill long passes' alone.
@@ -216,7 +240,7 @@ fn a_plan_after_any_long_pass_cuts_what_its_memories_hold() {
         let mut lent = Lent::new(long.to_vec(), usize::MAX);
         lent.plan(Bytes(0), || hottest(&sizes));
         assert_eq!(next(&mut lent, &sizes).len(), LONG, "copies in each");
-        let empty = moves.before(PREFETCH_TOKENS).clears && lent.clear();
+        let empty = (moves.before(PREFETCH_TOKENS).takes_from).is_some_and(|from| lent.clear(from));
         let holds = if empty { long } else { [copied; LONG] };
         lent.give_back_empty(&[], &[false; LONG]);
         lent.plan(Bytes(0), || hottest(&sizes));
@@ -308,7 +332,7 @@ fn a_card_without_long_passes_fills_its_loan_alone() {
     assert_eq!(next(&mut lent, &sizes), want);
     assert!(!lent.fills(), "no memory is left for the last");
     assert_eq!((lent.loan(), lent.bytes()), (mib(300), mib(300)));
-    assert!(!lent.clear());
+    assert!(!lent.clear(0));
     assert_eq!(lent.give_back_empty(&[true], &[]), Vec::<usize>::new());
     assert_eq!(lent.change(Bytes(0)).back, mib(300));
 }

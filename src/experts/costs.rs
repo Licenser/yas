@@ -523,6 +523,9 @@ pub(super) struct Told {
     idle: f64,
     /// What of the copies once they were known had no room, or below zero the room left.
     beyond: f64,
+    /// What a byte of a picked expert copied ahead saves, by the time a layer waits for one that comes late; none
+    /// for a layer whose picked experts all lie on cards.
+    saves: Option<f64>,
 }
 
 impl Told {
@@ -530,12 +533,50 @@ impl Told {
     pub(super) fn late(&self) -> bool {
         self.idle < 0.0
     }
+}
 
-    /// The bytes to copy ahead of the next layer, after `last` ahead of the one that told: as many as
-    /// the link has time for, or more where the rest would find no room.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    pub(super) fn ahead(self, last: Bytes) -> Bytes {
-        Bytes((count(last.0) + self.idle.max(self.beyond)).max(0.0) as usize)
+/// What the latest layers of a pass tell of the copies ahead of the next.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Spare {
+    /// The bytes the link had time for ahead of each, the latest last.
+    bytes: VecDeque<f64>,
+    /// [`Told::saves`] of the latest that told.
+    saves: f64,
+    /// The bytes that go ahead in any case, as the rest would find no room.
+    least: f64,
+}
+
+impl Spare {
+    /// The layers whose times count: a copy that saves little beside a wait needs many that had the time.
+    const LATEST: usize = 16;
+
+    /// Takes in what a layer `told`, ahead of which `ahead` bytes went over.
+    pub(super) fn learn(&mut self, told: Told, ahead: Bytes) {
+        if self.bytes.len() == Self::LATEST {
+            self.bytes.pop_front();
+        }
+        self.bytes.push_back(count(ahead.0) + told.idle);
+        self.saves = told.saves.unwrap_or(self.saves);
+        self.least = count(ahead.0) + told.beyond;
+    }
+
+    /// Whether an expert that is picked with a chance of `picked`, with whose copy `bytes` go ahead of a layer, saves
+    /// more by the chance that the link has time for them than the layer waits by the chance that it has not.
+    pub(super) fn takes(&self, bytes: Bytes, picked: f64) -> bool {
+        let bytes = count(bytes.0);
+        let in_time = self.bytes.iter().filter(|spare| **spare >= bytes).count();
+        // The next layer counts as one without the time, until it told.
+        let late = self.bytes.len() + 1 - in_time;
+        bytes <= self.least || count(in_time) * picked * self.saves > count(late)
+    }
+
+    /// One that has `least` bytes go ahead and no more.
+    #[cfg(test)]
+    pub(super) fn at_least(least: Bytes) -> Self {
+        Self {
+            least: count(least.0),
+            ..Self::default()
+        }
     }
 }
 
@@ -562,11 +603,14 @@ impl<'c> Costs<'c> {
         let behind = idle.filter(|_| self.timed());
         let behind = behind.map_or(0.0, |idle| (-idle).max(0.0));
         let mut on_host = Bytes(loose.iter().map(|expert| expert.on_host().0).sum());
+        let all = Bytes(loose.iter().map(|expert| expert.bytes.0).sum());
         let mut split = Split {
             copies: behind,
             host: self.host(on_host),
             picks: loose.iter().map(|expert| expert.tokens).sum(),
         };
+        // The link and the host share a picked expert's bytes, so one less saves both a part of its time.
+        let saves = (all > Bytes(0)).then(|| split.host / (split.host + self.copies(all)));
         let row = self.copies(Bytes(rows.tokens * rows.row.0)) / count(rows.tokens.max(1));
         // The quickest split that the room holds, and that of a room without end.
         let (mut best, mut wanted) = ([split.time(rows, row); 2], [(0, 0); 2]);
@@ -590,7 +634,11 @@ impl<'c> Costs<'c> {
         let mut over: Vec<ExpertId> = order[..most].iter().map(|expert| expert.id).collect();
         over.sort_unstable();
         let beyond = count(wanted) - count(room.0);
-        let told = idle.map(|idle| Told { idle, beyond });
+        let told = idle.map(|idle| Told {
+            idle,
+            beyond,
+            saves,
+        });
         Sharing { over, told }
     }
 

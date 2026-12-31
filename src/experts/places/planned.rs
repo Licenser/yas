@@ -488,7 +488,7 @@ impl<'a> State<'a> {
             return Ok(false);
         };
         self.end_plan()?;
-        self.clear();
+        self.clear(0);
         // TODO: leave lent what the next read has no use for.
         self.give_back(Bytes(usize::MAX))?;
         if !self.go_by_plan(&range)? {

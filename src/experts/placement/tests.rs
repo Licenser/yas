@@ -1,6 +1,6 @@
 use super::{
-    Buffers, Cut, LAYERS, PASSES, Room, Seat, beside_copies, locked_per_table_byte, longest_pass,
-    making_way, place_routers, seats, seats_within,
+    Buffers, Cut, LAYERS, PASSES, Room, Seat, beside_copies, into_first, locked_per_table_byte,
+    longest_pass, making_way, place_routers, room_in_both, seats, seats_within,
 };
 use crate::experts::limits::MOST_ARRIVING;
 use crate::experts::matrices::Matrices;
@@ -302,12 +302,33 @@ proptest! {
             let here = order.iter().zip(&seated).filter(|(of, _)| of.0 == row);
             let off = here.filter(|(_, seat)| seat.card.is_none());
             let off: Vec<usize> = off.map(|(expert, _)| bytes(expert).1.0).collect();
-            prop_assert!(off.iter().sum::<usize>() <= buffers.ahead.0 + buffers.routed.0);
-            prop_assert!(off.iter().all(|&expert| expert <= buffers.ahead.0));
+            let largest = Bytes(off.iter().copied().max().unwrap_or(0));
+            let routed = room_in_both([buffers.routed; 2], largest);
+            prop_assert!(off.iter().sum::<usize>() <= buffers.ahead.0 + routed.0);
+            prop_assert!(largest <= buffers.ahead);
         }
         if sizes.iter().all(|&size| size == sizes[0]) {
             prop_assert_eq!(buffers, off(&seated));
         }
+    }
+}
+
+proptest! {
+    /// Experts that two memories are said to have room for fit into them, whatever their sizes and order: as many as
+    /// find room into the first, the others into the second.
+    #[test]
+    fn experts_fit_into_both_memories(
+        sizes in vec(1_usize..100, 0..40),
+        memories in [0_usize..900, 0..900],
+    ) {
+        let memories = memories.map(Bytes);
+        let largest = Bytes(sizes.iter().copied().max().unwrap_or(0));
+        let room = room_in_both(memories, largest);
+        let count = into_first(sizes.iter().copied().map(Bytes), room);
+        let experts = &sizes[..count];
+        let (first, second) = experts.split_at(into_first(experts.iter().copied().map(Bytes), memories[0]));
+        prop_assert!(first.iter().sum::<usize>() <= memories[0].0);
+        prop_assert!(second.iter().sum::<usize>() <= memories[1].0);
     }
 }
 

@@ -2,6 +2,7 @@ use super::{Heat, Heats, ReadHeats, Steps, Weight, halved_over};
 use crate::experts::limits::HALVED_OVER;
 use crate::experts::{ExpertId, Picks};
 use crate::stats::ExpertCount;
+use crate::timings::count;
 use crate::tokens::TokenCount;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -341,6 +342,35 @@ fn read_heats(prior: &[f64]) -> ReadHeats {
     let mut heats = ReadHeats::default();
     heats.join(0, prior.to_vec());
     heats
+}
+
+proptest! {
+    /// Each expert's chance to be picked grows with its picks and with the tokens, and those by one token add up to
+    /// what it picks, where none is sure; without any picks known all are alike.
+    #[test]
+    fn hotter_experts_are_likelier_picked(
+        prior in vec(0.0_f64..0.1, 8..64),
+        picks in vec(0_u32..50, 64),
+        (weight, used, tokens) in (1_u32..1000, 1_usize..5, 1_usize..500),
+    ) {
+        let mut heats = read_heats(&prior);
+        for (id, &picks) in picks.iter().enumerate().take(prior.len()) {
+            heats.picked((0, ExpertId(id)), Picks(picks));
+        }
+        let weight = TokenCount(weight);
+        let chances = |tokens| heats.chances(0, weight, ExpertCount(used), tokens);
+        let (one, some, more) = (chances(1), chances(tokens), chances(tokens + 1));
+        let all: f64 = one.iter().sum();
+        let sure = one.contains(&1.0);
+        prop_assert!(all <= count(used) * (1.0 + 1e-9) && (sure || all >= count(used) * (1.0 - 1e-9)));
+        for (a, &chance) in some.iter().enumerate() {
+            prop_assert!((0.0..=1.0).contains(&chance) && chance <= more[a]);
+            let rate = |id| heats.rate((0, ExpertId(id)), weight);
+            prop_assert!((0..prior.len()).all(|b| rate(b) > rate(a) || some[b] <= chance));
+        }
+        let cold = read_heats(&vec![0.0; prior.len()]).chances(0, weight, ExpertCount(used), tokens);
+        prop_assert!(cold.iter().all(|chance| chance.to_bits() == cold[0].to_bits() && *chance > 0.0));
+    }
 }
 
 /// Up to twelve experts' picks of a token by a profile, few values so that some tie.

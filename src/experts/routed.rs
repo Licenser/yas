@@ -2,6 +2,7 @@
 
 use crate::experts::activation::Activation;
 use crate::experts::matrices::Matrices;
+use crate::experts::placement::into_first;
 use crate::experts::{Copies, DECODED, Expert, ExpertId, PickedIn, Picks};
 use crate::gpu::{Arriving, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
 use crate::matrix::{Matrix, Space};
@@ -157,6 +158,25 @@ impl<'a> Routed<'a> {
         let matrices = self.file[id.0].with(matrices);
         let matrices = matrices.map(|matrix| Weights::Gpu(gpu, matrix));
         Expert::new(matrices, self.activations[id.0])
+    }
+
+    /// Copies on `gpu` of the experts `ids`, those that memory holds, queued on the GPU's copies into the first of
+    /// `memories` until one has no room there, and the others into the second.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or queue them.
+    pub(super) fn copy_into<'g>(
+        &self,
+        gpu: &'g Gpu,
+        mut ids: Vec<ExpertId>,
+        [first, second]: &mut [CopyMemory; 2],
+    ) -> Result<Copies<'g>, GpuError> {
+        let sizes = ids.iter().map(|&id| self.apart(id));
+        let rest = ids.split_off(into_first(sizes, first.size()));
+        let mut copies = copy_layers(gpu, &[(self, ids)], first)?.remove(0);
+        copies.join(copy_layers(gpu, &[(self, rest)], second)?.remove(0));
+        Ok(copies)
     }
 
     /// A copy of expert `id` on `gpu` in GPU memory of its own, queued on the GPU's copies.

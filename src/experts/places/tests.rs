@@ -2,9 +2,10 @@
 mod shared;
 
 use super::unused::{Unused, blank};
-use super::{Blocks, Contents, Lending, Places, Prices, Settings};
+use super::{Blocks, Contents, Lending, Places, Prices, Settings, Turns};
 use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Hottest};
+use crate::experts::costs::Spare;
 use crate::experts::fixture::{
     DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, drawn_joined, layer_in, layer_of,
     on, read_dense, step, stq_decoded, wait_for_copies,
@@ -529,14 +530,14 @@ fn long_passes_copy_ahead_what_the_link_has_time_for() {
                 takes(&mut state.cards[0].link.up.prices, link);
                 takes(&mut state.host, host);
             }
-            for _ in 0..2 {
+            for _ in 0..4 {
                 assert_near(&laid.run(&x), &want, "a long pass");
             }
             let state = laid.places.state();
             let streaming = state.loans[0].long.as_ref().unwrap();
-            let size = streaming.ahead[0].size();
-            let next = streaming.next.unwrap().min(size);
-            assert_eq!(next, if link > host { Bytes(0) } else { size });
+            let size = streaming.long.memories[0].size();
+            let spare = streaming.long.spare.as_ref().unwrap();
+            assert_eq!(spare.takes(size, 1.0), link < host);
         }
     }
 }
@@ -567,9 +568,9 @@ fn the_memory_for_copies_is_that_of_the_layer_most_off_the_card() {
         {
             let state = places.state();
             let streaming = state.loans[0].long.as_ref().unwrap();
-            let [first, second] = streaming.ahead.each_ref().map(CopyMemory::size);
-            assert_eq!([first, second], [Bytes(4 * small.0); 2]);
-            assert_eq!(streaming.routed.size(), Bytes(3 * small.0));
+            let sizes = |turns: &Turns| turns.memories.each_ref().map(CopyMemory::size);
+            assert_eq!(sizes(&streaming.long), [Bytes(4 * small.0); 2]);
+            assert_eq!(sizes(&streaming.short), [Bytes(2 * small.0); 2]);
         }
         for (row, (file, layer)) in files.into_iter().zip(&layers).enumerate() {
             let moe = layer_in(file, 2, 0.0);
@@ -593,7 +594,7 @@ fn copies_ahead_go_over_until_a_wait_ends() {
         for (polls, whole) in [(0, None), (2, Some(false)), (usize::MAX, Some(true))] {
             let mut held = laid.places.pass(Some(card), 0..1, LONG, None).unwrap();
             let state = &mut *held.state;
-            let memory = &mut state.loans[0].long.as_mut().unwrap().ahead[0];
+            let memory = &mut state.loans[0].long.as_mut().unwrap().long.memories[0];
             let mut handing = Handing {
                 gpu: card,
                 memory,
@@ -602,7 +603,8 @@ fn copies_ahead_go_over_until_a_wait_ends() {
                     cards: &state.cards,
                     reads: &state.read_heats,
                     weight: state.read_heats.weight(),
-                    most: None,
+                    tokens: LONG,
+                    spare: None,
                 }),
                 ahead: None,
             };
@@ -652,12 +654,14 @@ fn copies_ahead_are_the_hottest_by_the_read_heats() {
         );
         for most in [None, Some(Bytes(apart.0 * rng.random_range(0..=off.len())))] {
             let size = Bytes(apart.0 * rng.random_range(0..=off.len()));
+            let told = most.map(Spare::at_least);
             let hottest = Hottest {
                 layer: laid.moe.next(),
                 cards: &state.cards,
                 reads: &state.read_heats,
                 weight,
-                most,
+                tokens: LONG,
+                spare: told.as_ref(),
             };
             let chosen = hottest.chosen(size);
             assert!(chosen.iter().all(|id| off.contains(id)));

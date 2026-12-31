@@ -199,7 +199,7 @@ pub(super) fn making_way(
 pub(super) struct Buffers {
     /// For those copied ahead of their layer, for each of two layers in turn.
     pub(super) ahead: Bytes,
-    /// For those that a layer's routes pick of the rest.
+    /// For those that a layer's routes pick of the rest, in each of two memories.
     pub(super) routed: Bytes,
 }
 
@@ -215,19 +215,35 @@ impl Buffers {
         let most = layers.into_values().max().unwrap_or(0);
         Self {
             ahead: Bytes(AHEAD_SHARE.of(most) + expert),
-            routed: Bytes(AHEAD_SHARE.rest().of(most)),
+            // What the first has no room for leaves at most an expert's bytes there.
+            routed: Bytes((AHEAD_SHARE.rest().of(most) + expert).div_ceil(2)),
         }
     }
 
     /// The bytes they take in all.
     pub(super) fn size(self) -> Bytes {
-        Bytes(2 * self.ahead.0 + self.routed.0)
+        Bytes(2 * (self.ahead.0 + self.routed.0))
     }
 
     /// Whether they have room for what `others` are for.
     fn hold(self, others: Self) -> bool {
         others.ahead <= self.ahead && others.routed <= self.routed
     }
+}
+
+/// The bytes that experts of up to `largest` find room for in two memories of `sizes`, whichever they are: what the
+/// first has left once the next goes into the second is less than that one takes.
+pub(super) fn room_in_both([first, second]: [Bytes; 2], largest: Bytes) -> Bytes {
+    Bytes((first.0 + second.0).saturating_sub(largest.0))
+}
+
+/// How many of the experts of `sizes` go into the `first` of two memories, until one has no room there.
+pub(super) fn into_first(sizes: impl IntoIterator<Item = Bytes>, first: Bytes) -> usize {
+    let ends = sizes.into_iter().scan(0, |end, size| {
+        *end += size.0;
+        Some(*end)
+    });
+    ends.take_while(|&end| end <= first.0).count()
 }
 
 /// What `seat` gives beside the memory for copies of the experts it leaves `off` the cards, and that

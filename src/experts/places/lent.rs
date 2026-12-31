@@ -9,7 +9,6 @@ use crate::experts::limits::{LENT_PIECE, PREFETCH_TOKENS, STEP_TOKENS};
 use crate::gpu::Bytes;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
-use std::mem;
 
 /// A memory that holds copies between long passes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,10 +229,16 @@ impl Lent {
         Some((Memory::Long(next), size))
     }
 
-    /// Has long passes take their memories back; gives whether copies may lie there.
-    pub(super) fn clear(&mut self) -> bool {
-        self.filling = None;
-        mem::take(&mut self.filled) > 0
+    /// Has a pass take back the memories of long passes from the one at `from` on, for copies of its own; gives
+    /// whether others may lie there, which the loan then plans anew once the pass is done.
+    pub(super) fn clear(&mut self, from: usize) -> bool {
+        let lie = self.filled > from;
+        if lie || from == 0 {
+            self.filling = None;
+            self.beside = None;
+        }
+        self.filled = self.filled.min(from);
+        lie
     }
 
     /// Lends the copies to come no more memory.

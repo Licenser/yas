@@ -7,6 +7,7 @@ use crate::experts::limits::{HALVED_OVER, PICKS_HALVED};
 use crate::experts::{ExpertId, Owner, Picks};
 use crate::stats::ExpertCount;
 use crate::threads::crew;
+use crate::timings::count;
 use crate::tokens::TokenCount;
 use std::cmp::{Ordering, Reverse};
 use std::iter;
@@ -418,6 +419,25 @@ impl ReadHeats {
     /// many tokens.
     pub(super) fn rate(&self, (row, id): Owner, weight: TokenCount) -> f64 {
         self.picks[row][id.0] + f64::from(weight.0) * self.prior[row][id.0]
+    }
+
+    /// The chance of each expert of the layer of row `row`, of which a token picks `used`, to be picked by any of `tokens`
+    /// tokens, the prior weighing `weight`, and a token that picks all alike counting beside them.
+    pub(super) fn chances(
+        &self,
+        row: usize,
+        weight: TokenCount,
+        used: ExpertCount,
+        tokens: usize,
+    ) -> Vec<f64> {
+        let rates: Vec<f64> = (0..self.picks[row].len())
+            .map(|id| self.rate((row, ExpertId(id)), weight))
+            .collect();
+        let used = count(used.0);
+        let (alike, all) = (used / count(rates.len()), rates.iter().sum::<f64>());
+        let each = |rate: f64| ((rate + alike) / (all / used + 1.0)).min(1.0);
+        let missed = |rate: f64| (1.0 - each(rate)).powf(count(tokens));
+        rates.into_iter().map(|rate| 1.0 - missed(rate)).collect()
     }
 
     /// Those of the layers of `rows`, of `experts` experts each, the prior weighing `weight` tokens, as a planner

@@ -30,8 +30,9 @@ use crate::experts::limits::{EARLY_TOKENS, SPARE};
 use crate::experts::lists::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::matrices::Matrices;
 use crate::experts::pictured::Pictured;
+use crate::experts::placement::room_in_both;
 use crate::experts::places::disk::Fetch;
-use crate::experts::routed::{Routed, copy_layers};
+use crate::experts::routed::Routed;
 use crate::experts::squared::Squared;
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{
@@ -50,6 +51,7 @@ use crate::quant::int8::{BLOCK, Q8Blocks};
 use crate::quant::{Rounding, WeightType};
 use crate::rows::given::{GivenOrder, GivenRows, PickOrder, RowWeights};
 use crate::rows::{Activated, Biased, NearLogits, RoutedBy, RowKernels, Score};
+use crate::stats::ExpertCount;
 use crate::threads::crew;
 use crate::tokens::TokenCount;
 use crate::weights::Weights;
@@ -285,8 +287,8 @@ pub(crate) struct Spread<'p, 'a> {
     row: usize,
     /// Copies queued ahead of the layer on the pass's card.
     ahead: Option<&'p Copies<'a>>,
-    /// Memory for copies of the picked experts that no card holds.
-    routed: Option<&'p mut CopyMemory>,
+    /// Two memories for copies of the picked experts that no card holds.
+    routed: Option<&'p mut [CopyMemory; 2]>,
     /// What decides which of them the host runs, where the pass may copy them.
     costs: Option<Costs<'p>>,
     /// What brings those on disk into memory, where some lie there.
@@ -1599,6 +1601,15 @@ impl<'g> Copies<'g> {
         copy
     }
 
+    /// Holds the copies of `others` too.
+    fn join(&mut self, others: Self) {
+        for (id, copy) in others.experts.into_iter().enumerate() {
+            if let Some(copy) = copy {
+                self.put(ExpertId(id), copy);
+            }
+        }
+    }
+
     /// Holds `copy` as expert `id`'s.
     fn put(&mut self, id: ExpertId, copy: Expert<'g>) {
         let before = self.experts[id.0].replace(copy);
@@ -1880,9 +1891,10 @@ impl<'a> Moe<'a> {
         spread.bring(&groups)?;
         #[cfg(feature = "glados-program")]
         program::queues(gpu);
-        let memory = spread.routed.take();
+        let memories = spread.routed.take();
         // The experts that are copied over for this layer alone.
-        let room = memory.as_ref().map(|memory| memory.size());
+        let room = (memories.as_ref()).map(|both| self.room_in(both, &groups));
+        // TODO: find what takes 2 ms a layer from the routes to here where copies went ahead, 0.03 where none did.
         let Sharing { over, told } = self.sharing(&groups, tokens, &spread, room);
         self.tell_placed(&groups, tokens, &spread, &over);
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) = (groups.iter()).partition(|group| {
@@ -1909,10 +1921,9 @@ impl<'a> Moe<'a> {
         spread.show(&over);
         let running = spread.running.take();
         let queue = || {
-            let layers = [(&*self.routed, over)];
-            let coming = memory.map(|memory| copy_layers(gpu, &layers, memory));
+            let coming = memories.map(|memories| self.routed.copy_into(gpu, over, memories));
             let coming = coming.transpose()?;
-            let coming = coming.as_ref().map(|layers| &layers[0]);
+            let coming = coming.as_ref();
             // A run that waits for copies does not tell what its experts take.
             let alone = !told.as_ref().is_some_and(Told::late);
             let capacity = picks.len();
@@ -1970,6 +1981,13 @@ impl<'a> Moe<'a> {
         Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
         let host = self.hosted(&elsewhere, &spread).map(|bytes| (bytes, took));
         Ok(finished(out, copies, host, ahead))
+    }
+
+    /// The bytes that experts of `groups` find room for in both `memories`, whichever they are.
+    fn room_in(&self, memories: &[CopyMemory; 2], groups: &[&[Pick]]) -> Bytes {
+        let sizes = groups.iter().map(|group| self.routed.apart(group[0].0));
+        let largest = sizes.max().unwrap_or(Bytes(0));
+        room_in_both(memories.each_ref().map(CopyMemory::size), largest)
     }
 
     /// Those of `groups`, a chunk's picks of experts elsewhere, that each other card of `spread`
@@ -2033,6 +2051,7 @@ impl<'a> Moe<'a> {
         Next {
             run: self.run,
             routed: Arc::clone(&self.routed),
+            used: ExpertCount(self.router.used()),
         }
     }
 

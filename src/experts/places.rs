@@ -24,7 +24,7 @@ use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, LayerTime, Part, Ran, Turn};
 use crate::experts::card::{Backed, Card, Copied, Place};
 use crate::experts::costs::{
-    Alike, AtOnce, Costs, HostLanes, Lanes, PerToken, Prices, Rate, Told, Worth,
+    Alike, AtOnce, Costs, HostLanes, Lanes, PerToken, Prices, Rate, Spare, Told, Worth,
 };
 use crate::experts::heat::{self, Heat, Heats, ReadHeats, Steps, Weight};
 use crate::experts::limits::{AT_ONCE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS};
@@ -194,26 +194,64 @@ impl Layer<'_> {
     }
 }
 
-/// Memory of a GPU that long passes copy experts into ahead of their layers, two layers in turn, and
-/// once a layer's routes pick them.
+/// Two memories of a GPU that experts are copied into ahead of their layers, a layer in turn.
+#[derive(Debug)]
+struct Turns {
+    memories: [CopyMemory; 2],
+    /// What tells of the copies ahead of the next layer, once one told.
+    spare: Option<Spare>,
+}
+
+impl Turns {
+    /// Two of `bytes` each on `gpu`.
+    fn new(gpu: &Gpu, bytes: Bytes) -> Result<Self, GpuError> {
+        let memory = || CopyMemory::new(gpu, bytes.0);
+        Ok(Self {
+            memories: [memory()?, memory()?],
+            spare: None,
+        })
+    }
+}
+
+/// Memory of a GPU that prompts copy experts into.
 #[derive(Debug)]
 struct Streaming {
-    ahead: [CopyMemory; 2],
-    /// The bytes to copy ahead of the next layer, once one told.
-    next: Option<Bytes>,
-    routed: CopyMemory,
+    /// For those that a long pass copies ahead of its layers.
+    long: Turns,
+    /// For those that a shorter one does, and in a long pass for those that a layer's routes pick.
+    short: Turns,
 }
 
 impl Streaming {
-    /// The bytes of experts that a layer may have copied.
+    /// The memory from which on a pass of `tokens` tokens takes its memories, in the order copies fill them; none
+    /// for a step.
+    const fn taken_from(tokens: usize) -> Option<usize> {
+        match tokens {
+            ..=STEP_TOKENS => None,
+            PREFETCH_TOKENS.. => Some(0),
+            _ => Some(2),
+        }
+    }
+
+    /// Where a pass of `tokens` tokens copies experts ahead, and a long one those that a layer's routes pick.
+    fn of(&mut self, tokens: usize) -> (&mut Turns, Option<&mut [CopyMemory; 2]>) {
+        if tokens >= PREFETCH_TOKENS {
+            (&mut self.long, Some(&mut self.short.memories))
+        } else {
+            (&mut self.short, None)
+        }
+    }
+
+    /// The bytes of experts that a layer may have copied in a long pass.
     fn each_layer(&self) -> Bytes {
-        Bytes(self.ahead[0].size().0 + self.routed.size().0)
+        let [first, second] = self.short.memories.each_ref().map(CopyMemory::size);
+        Bytes(self.long.memories[0].size().0 + first.0 + second.0)
     }
 
     /// Its memories, in the order copies fill them.
-    fn memories(&self) -> [&CopyMemory; 3] {
-        let [first, second] = &self.ahead;
-        [first, second, &self.routed]
+    fn memories(&self) -> [&CopyMemory; 4] {
+        let ([first, second], [third, last]) = (&self.long.memories, &self.short.memories);
+        [first, second, third, last]
     }
 }
 
@@ -253,8 +291,10 @@ impl Loan {
             Memory::Piece(at) => &mut self.pieces[at],
             Memory::Long(at) => {
                 let long = self.long.as_mut().expect("memory of long passes");
-                let [first, second] = &mut long.ahead;
-                [first, second, &mut long.routed][at]
+                let Streaming { long, short } = long;
+                (long.memories.iter_mut().chain(&mut short.memories))
+                    .nth(at)
+                    .expect("one of its memories")
             }
         }
     }
@@ -419,7 +459,7 @@ impl Moves {
     /// What a pass of `tokens` tokens does before it runs.
     const fn before(self, tokens: usize) -> Before {
         Before {
-            clears: tokens >= PREFETCH_TOKENS,
+            takes_from: Streaming::taken_from(tokens),
             counts: !self.nothing(),
         }
     }
@@ -428,8 +468,8 @@ impl Moves {
 /// What a pass does before it runs.
 #[derive(Clone, Copy, Debug)]
 struct Before {
-    /// Whether lent copies leave the memories of long passes, as the pass copies experts there itself.
-    clears: bool,
+    /// The memory of long passes from which on lent copies leave them, if any, as the pass copies experts there itself.
+    takes_from: Option<usize>,
     /// Whether the loan follows its conversation, and the heats its picks.
     counts: bool,
 }
@@ -742,13 +782,9 @@ impl<'a> Places<'a> {
         tell_less(&seated, ram, self.ram);
         let here = |seat: &Seat| runs.is_some_and(|(runs, _)| seat.card == Some(runs));
         if let Some((card, Blocks { gpu, .. })) = runs.filter(|_| !seated.iter().all(here)) {
-            let [ahead, routed] = [buffers.ahead.0, buffers.routed.0];
-            let ahead = [CopyMemory::new(gpu, ahead)?, CopyMemory::new(gpu, ahead)?];
-            let routed = CopyMemory::new(gpu, routed)?;
             let long = Streaming {
-                ahead,
-                next: None,
-                routed,
+                long: Turns::new(gpu, buffers.ahead)?,
+                short: Turns::new(gpu, buffers.routed)?,
             };
             let sizes = long.memories().map(CopyMemory::size);
             state.loans.push(Loan {
@@ -889,8 +925,8 @@ impl<'a> Places<'a> {
         }
         state.arrive()?;
         let before = state.moves.before(tokens);
-        if before.clears {
-            state.clear();
+        if let Some(from) = before.takes_from {
+            state.clear(from);
         }
         if before.counts {
             state.score_read(step);
@@ -1556,14 +1592,18 @@ impl<'a> State<'a> {
         }
     }
 
-    /// Lets go of the copies in the memory that long passes copy experts into, and of those to come.
-    fn clear(&mut self) {
+    /// Lets go of the copies in the memories of long passes from the one at `from` on, for a pass to copy experts
+    /// there; the layers of a shorter one tell anew how many, as its tokens may be fewer or more.
+    fn clear(&mut self, from: usize) {
         for at in 0..self.loans.len() {
             let loan = &mut self.loans[at];
-            if loan.lent.clear() {
+            if loan.lent.clear(from) {
                 let c = loan.card;
-                let left = self.cards[c].leave(&loan.long());
+                let left = self.cards[c].leave(loan.long().get(from..).unwrap_or_default());
                 self.tell_left(c, &left);
+            }
+            if let Some(streaming) = &mut self.loans[at].long {
+                streaming.short.spare = Some(Spare::default());
             }
         }
     }
@@ -2596,20 +2636,25 @@ impl<'a> Held<'_, 'a> {
     /// Has the copies ahead of the layer of `moe`, through which `tokens` tokens run, go over while
     /// the layer finished next waits for other places; [`Held::copy_ahead`] queues the rest.
     pub fn announce(&mut self, moe: &Moe<'a>, tokens: usize) {
-        self.next = (tokens >= PREFETCH_TOKENS).then(|| moe.next());
+        self.next = self.copies_ahead(tokens).then(|| moe.next());
     }
 
-    /// Queues copies of the hottest experts of `moe` that no card holds ahead of the layer, when so
-    /// many `tokens` run through it that nearly all of them are picked: as many as the link copies
-    /// while the GPU is at the work before, once a layer told. Asked for once the layer before is
-    /// queued, as its own copies would otherwise wait behind these.
+    /// Whether experts are copied ahead of a layer that `tokens` tokens run through: those of a prompt pick many,
+    /// while a step's experts move by its plan.
+    fn copies_ahead(&self, tokens: usize) -> bool {
+        tokens > STEP_TOKENS && !self.settled
+    }
+
+    /// Queues copies of the hottest experts of `moe` that no card holds ahead of the layer, for the `tokens` of a
+    /// prompt that run through it: those that likely save more than the layer waits for them, once a layer
+    /// told. Asked for once the layer before is queued, as its own copies would otherwise wait behind these.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or queue them.
     pub fn copy_ahead(&mut self, moe: &Moe<'a>, tokens: usize) -> Result<(), GpuError> {
         let run = moe.run;
-        if tokens < PREFETCH_TOKENS || self.ahead.iter().any(|&(ahead, ..)| ahead == run) {
+        if !self.copies_ahead(tokens) || self.ahead.iter().any(|&(ahead, ..)| ahead == run) {
             return Ok(());
         }
         let State {
@@ -2623,7 +2668,8 @@ impl<'a> Held<'_, 'a> {
             return Ok(());
         };
         let gpu = cards[self.here].gpu;
-        let memory = &mut streaming.ahead[run.row % 2];
+        let (Turns { memories, spare }, _) = streaming.of(self.tokens);
+        let memory = &mut memories[run.row % 2];
         let begun = self.begun.take().filter(|ahead| ahead.run() == run);
         let mut ahead = if let Some(begun) = begun {
             begun
@@ -2633,7 +2679,8 @@ impl<'a> Held<'_, 'a> {
                 cards,
                 reads: read_heats,
                 weight: read_heats.weight(),
-                most: streaming.next,
+                tokens,
+                spare: spare.as_ref(),
             };
             hottest.laid(gpu, memory)?
         };
@@ -2719,6 +2766,7 @@ impl<'a> Held<'_, 'a> {
         let ahead = ahead.map(|i| self.ahead.swap_remove(i));
         let (next, running) = (self.next.take(), self.running.take());
         let step = self.state.is_step(tokens);
+        let ahead_of_it = self.copies_ahead(tokens);
         let State {
             cards,
             loans,
@@ -2736,10 +2784,8 @@ impl<'a> Held<'_, 'a> {
         } = &mut *self.state;
         let heats = &*heats;
         let (read_heats, weight) = (&*read_heats, read_heats.weight());
-        let streaming = Loan::streaming(loans, self.here).filter(|_| tokens >= PREFETCH_TOKENS);
-        let (memories, routed) = streaming
-            .map(|long| ((&mut long.ahead, &mut long.next), &mut long.routed))
-            .unzip();
+        let streaming = Loan::streaming(loans, self.here).filter(|_| ahead_of_it);
+        let (turns, routed) = streaming.map(|long| long.of(self.tokens)).unzip();
         let card = &cards[self.here];
         let copies = tokens > 1 && !self.settled && card.gpu.tracks();
         let mut over = Vec::new();
@@ -2748,7 +2794,7 @@ impl<'a> Held<'_, 'a> {
             here: self.here,
             row: run.owner,
             ahead: ahead.as_ref().map(|(_, copies, _)| copies),
-            routed,
+            routed: routed.flatten(),
             costs: copies.then(|| Costs::of(&card.link, host)),
             running,
             watched: watched.counting().then_some(&mut over),
@@ -2767,9 +2813,9 @@ impl<'a> Held<'_, 'a> {
         };
         let (own, gpu) = (ahead.as_ref().map(|&(.., own)| own), card.gpu);
         let begin = |told: Option<Told>| {
-            let (memories, most) = memories?;
+            let Turns { memories, spare } = turns?;
             if let Some((told, own)) = told.zip(own) {
-                *most = Some(told.ahead(own));
+                spare.get_or_insert_default().learn(told, own);
             }
             let layer = next?;
             Some(Handing {
@@ -2780,7 +2826,8 @@ impl<'a> Held<'_, 'a> {
                     cards,
                     reads: read_heats,
                     weight,
-                    most: *most,
+                    tokens,
+                    spare: spare.as_ref(),
                 }),
                 ahead: None,
             })
