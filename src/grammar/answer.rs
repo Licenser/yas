@@ -9,8 +9,6 @@ use crate::prompt::form::Form;
 use crate::sampler::Allowed;
 use crate::tokens::TokenId;
 use crate::tools::grammar::{is_strict, rule_of};
-use serde_json::{Value, json};
-use std::borrow::Cow;
 
 /// The new lines that models write in front of an answer, as after their reasoning.
 const LEAD: &str = r"( /\n{1,2}/ )?";
@@ -117,21 +115,18 @@ struct Schema {
 impl Schema {
     /// What `format` demands, if anything.
     fn of(format: &ResponseFormat) -> Option<Self> {
-        let (schema, param, strict) = match format {
+        let (param, strict) = match format {
             ResponseFormat::Text { .. } => return None,
-            ResponseFormat::JsonObject { schema, .. } => (schema, "response_format.schema", false),
+            ResponseFormat::JsonObject { .. } => ("response_format.schema", false),
             ResponseFormat::JsonSchema { json_schema, .. } => (
-                &json_schema.schema,
                 "response_format.json_schema.schema",
                 json_schema.strict == Some(true),
             ),
         };
-        let object = || Cow::Owned(json!({"type": "object"}));
-        let schema: Cow<'_, Value> = schema.as_ref().map_or_else(object, Cow::Borrowed);
         Some(Self {
             param: param.to_owned(),
             strict,
-            value: value_of(&schema),
+            value: value_of(&*format.schema()?),
         })
     }
 

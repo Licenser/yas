@@ -4,7 +4,8 @@ use crate::installed::{About, Family};
 use crate::stats::{Stretch, TokensPerSecond};
 use crate::tokens::{TokenCount, TokenId};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 use warning::UnreadFields;
@@ -462,6 +463,18 @@ pub struct JsonSchema {
 }
 
 impl ResponseFormat {
+    /// The schema an answer of this form follows, that of any object where the request gives none; none for any text.
+    #[must_use]
+    pub fn schema(&self) -> Option<Cow<'_, Value>> {
+        let given = match self {
+            Self::Text { .. } => return None,
+            Self::JsonObject { schema, .. } => schema,
+            Self::JsonSchema { json_schema, .. } => &json_schema.schema,
+        };
+        let object = || Cow::Owned(json!({"type": "object"}));
+        Some(given.as_ref().map_or_else(object, Cow::Borrowed))
+    }
+
     /// The fields yas does not read, each by its place in the request. OpenAI demands a `name` of a JSON schema,
     /// so that one is left out.
     fn unread(&self) -> Vec<String> {

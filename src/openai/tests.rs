@@ -429,6 +429,32 @@ fn the_form_of_an_answer_is_read() {
     }
 }
 
+/// An answer in JSON follows the request's schema, or is any object where there is none.
+#[test]
+fn a_form_in_json_has_a_schema() {
+    let schema = json!({"type": "array"});
+    let object = json!({"type": "object"});
+    for (format, follows) in [
+        (json!({"type": "text"}), None),
+        (json!({"type": "json_object"}), Some(&object)),
+        (
+            json!({"type": "json_object", "schema": schema}),
+            Some(&schema),
+        ),
+        (
+            json!({"type": "json_schema", "json_schema": {}}),
+            Some(&object),
+        ),
+        (
+            json!({"type": "json_schema", "json_schema": {"schema": schema}}),
+            Some(&schema),
+        ),
+    ] {
+        let format: ResponseFormat = serde_json::from_value(format).unwrap();
+        assert_eq!(format.schema().as_deref(), follows, "{format:?}");
+    }
+}
+
 /// Log probabilities are told only to a request that sets `logprobs`, with as many of the
 /// likeliest tokens as it asks for.
 #[test]
