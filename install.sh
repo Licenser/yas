@@ -81,12 +81,17 @@ curl -fsSL -o "$tmp/$name.tar.gz.sha256" "$repo/releases/download/v$version/$nam
 tar -xzf "$tmp/$name.tar.gz" -C "$tmp" || stop "the download could not be unpacked"
 
 mkdir -p "$dir" "$share"
-# Copied beside the old binary and then renamed over it, so a yas that is running keeps its file and is not left half
-# written.
-if ! { cp "$tmp/$name/yas" "$dir/.yas.new" && chmod 755 "$dir/.yas.new" && mv -f "$dir/.yas.new" "$dir/yas"; }; then
+[ ! -d "$dir/yas" ] || stop "$dir/yas is a folder; choose another place with --dir"
+# Copied beside the old binary and renamed over it once it starts here, so a running or working yas stays intact.
+if ! { cp "$tmp/$name/yas" "$dir/.yas.new" && chmod 755 "$dir/.yas.new"; }; then
     rm -f "$dir/.yas.new"
     stop "yas could not be copied to $dir"
 fi
+if ! "$dir/.yas.new" --version >/dev/null; then
+    rm -f "$dir/.yas.new"
+    stop "yas $version does not start on this system, so it was not installed"
+fi
+mv -f "$dir/.yas.new" "$dir/yas"
 rm -rf "$share/licenses"
 mkdir -p "$share/licenses"
 cp -R "$tmp/$name/LICENSE-MIT" "$tmp/$name/LICENSE-APACHE" "$tmp/$name/third_party" "$share/licenses/" || stop "the licenses could not be copied to $share"
