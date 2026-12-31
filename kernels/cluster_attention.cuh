@@ -17,7 +17,8 @@ constexpr int PARTS_TOGETHER = 32;
 // Cluster (key head, LIST_QUERIES queries of a token) of `gridDim.x` blocks: attend_lists_few and the merge_groups
 // after it, or where `part` is not 0 attend_lists with parts of as many rows and that, to their bits. A block takes
 // `run` parts of at most PARTS_TOGETHER in all, and keeps their outputs in shared memory behind its tiles; then the
-// warps of the cluster share out the heads, 32 values each, and merge the parts of these from the blocks that hold them.
+// warps of the cluster share out the heads, 32 values each, and merge the parts of these from the blocks that hold
+// them.
 template <Architecture Arch, typename Heads>
 __device__ __forceinline__ void attend_lists_together(const __half* queries, Heads keys, Heads values,
                                                       const float* gates, int gate_stride, int gate_offset,
@@ -29,6 +30,7 @@ __device__ __forceinline__ void attend_lists_together(const __half* queries, Hea
     static_assert(fit_beside<Arch>(3, 2 * GROUP_KEYS), "a tile of keys and one of values before the outputs");
     extern __shared__ __align__(16) uint16_t list_tiles[];
     float* kept = reinterpret_cast<float*>(list_tiles + 2 * GROUP_KEYS * GROUP_DIM);
+    Arch::follow();
     attend_lists_block<Arch, Heads, true, true>(queries, keys, values, gates, gate_stride, gate_offset, out, heads,
                                                 kv_heads, start, scale, kept, part, splits, run, blocks, counts,
                                                 slots, block_rows);

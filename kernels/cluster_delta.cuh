@@ -45,6 +45,7 @@ __device__ __forceinline__ void delta_scan_in_cluster(
     const int blocks = gridDim.x, part = blockIdx.x, head = blockIdx.y, threads = blockDim.x, tid = threadIdx.x;
     const int lane = tid % 32, warp = tid / 32, group = lane / COLUMNS;
     const int own = V / blocks, at = warp * COLUMNS + lane % COLUMNS, column = part * own + at;
+    Arch::follow();
 
     // The block's channels: the head's queries and keys, whose changes and inputs the first block stores, then the
     // values of its columns; -1 for none.

@@ -15,6 +15,7 @@ INDEX_TILES(Blackwell)
     extern "C" __global__ void __launch_bounds__(HIGHEST_THREADS)                                                \
         index_pick_in_cluster_##AHEAD(const float* scores, int stride, unsigned* picks, int* counts, int k,      \
                                       int key_count, int start, int ratio) {                                     \
+        Blackwell::follow();                                                                                     \
         const int token = blockIdx.y, n = seen(start + token, ratio, key_count);                                 \
         if (blockIdx.x == 0 && threadIdx.x == 0) {                                                               \
             counts[token] = min(n, k);                                                                           \
@@ -31,6 +32,7 @@ extern "C" __global__ void __launch_bounds__(256)
     index_pick_near_in_cluster(uint16_t* scores, int stride, const float2* longest, const float* queries,
                                const float* weights, const float* keys, int heads, float scale, unsigned* picks,
                                int* counts, int k, int key_count, int start, int ratio) {
+    Blackwell::follow();
     pick_near<Together<Blackwell>>(scores, stride, longest, queries, weights, keys, heads, scale, picks, counts, k,
                                    key_count, start, ratio);
 }

@@ -83,6 +83,7 @@ extern "C" __global__ void __launch_bounds__(PICK_THREADS)
     likeliest_in_cluster(float* __restrict__ logits, const float* __restrict__ bias, int n,
                          unsigned long long* __restrict__ best, float* __restrict__ shares, int parts) {
     Blackwell::cluster_arrive();
+    Blackwell::follow();
     const int thread = threadIdx.x, step = gridDim.x * PICK_THREADS;
     float* row = logits + static_cast<size_t>(blockIdx.y) * n;
     unsigned long long key = 0ull;
@@ -131,6 +132,7 @@ extern "C" __global__ void __launch_bounds__(PICK_THREADS)
                                    const unsigned long long* __restrict__ keys, const float* __restrict__ exact,
                                    int later, unsigned* __restrict__ pick, int parts) {
     Blackwell::cluster_arrive();
+    Blackwell::follow();
     const int own = blockIdx.x * PICK_THREADS + threadIdx.x, named = later + parts * CANDIDATES;
     unsigned long long key = 0ull;
     for (int i = own; i < named; i += gridDim.x * PICK_THREADS) {
@@ -179,6 +181,7 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     float4* const sums = room;
     float *const factors = shared_factors, *const of_warps = shared_squares;
     Blackwell::cluster_arrive();
+    Blackwell::follow();
     by_streams(count, [&]<int MOST>(int count) {
         const int blocks = gridDim.x, place = blockIdx.x, threads = blockDim.x;
         const int first = threadIdx.x * NEIGHBOURS, stretch = threads * NEIGHBOURS;

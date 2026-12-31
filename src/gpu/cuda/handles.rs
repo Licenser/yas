@@ -532,11 +532,12 @@ pub(crate) struct Function(pub(super) CudaFunction);
 pub(crate) enum Launch<'a> {
     /// Behind all the work queued before it.
     Plain(LaunchArgs<'a>),
-    /// As its attribute says.
+    /// As its attributes say.
     Attributed(Attributed<'a>),
 }
 
-/// A launch as a dependent of the kernels queued before it, which its kernel waits for itself, or in clusters of blocks.
+/// A launch as a dependent of the kernels queued before it, which its kernel waits for itself, in clusters of blocks,
+/// or both.
 ///
 /// The attributes derive from Aether's `pdl.hpp` and `sampler.cu`, which are Basalt's files, under the MIT licences in
 /// `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
@@ -544,7 +545,9 @@ pub(crate) struct Attributed<'a> {
     queue: &'a Queue,
     function: &'a Function,
     arguments: Vec<Argument>,
-    attribute: sys::CUlaunchAttribute,
+    /// Its attributes, the first `given` of these.
+    attributes: [sys::CUlaunchAttribute; ATTRIBUTES],
+    given: usize,
     /// Where it orders its memory's uses, the events that record behind the launch that they ended.
     uses: Option<Vec<(&'a CudaEvent, &'a CudaStream)>>,
 }
@@ -558,6 +561,31 @@ enum Argument {
 /// The arguments a launch has room for before its list grows.
 const ARGUMENTS: usize = 16;
 
+/// The most attributes that a launch has.
+const ATTRIBUTES: usize = 2;
+
+/// The attribute of a launch that may start while the kernels queued before it run.
+fn beside() -> sys::CUlaunchAttribute {
+    // SAFETY: zeros are an attribute.
+    let mut attribute: sys::CUlaunchAttribute = unsafe { mem::zeroed() };
+    attribute.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+    attribute.value.programmaticStreamSerializationAllowed = 1;
+    attribute
+}
+
+/// The attribute of a launch in clusters of `blocks` blocks along x.
+fn in_clusters(blocks: u32) -> sys::CUlaunchAttribute {
+    // SAFETY: zeros are an attribute.
+    let mut attribute: sys::CUlaunchAttribute = unsafe { mem::zeroed() };
+    attribute.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+    attribute.value.clusterDim = sys::CUlaunchAttributeValue_union__bindgen_ty_1 {
+        x: blocks,
+        y: 1,
+        z: 1,
+    };
+    attribute
+}
+
 impl<'a> Launch<'a> {
     /// A launch of `function` on `queue`.
     pub(crate) fn on(queue: &'a Queue, function: &'a Function) -> Self {
@@ -567,39 +595,40 @@ impl<'a> Launch<'a> {
     /// A launch of `function` on `queue` as a dependent of the kernels queued before it, while the
     /// queue's uses of memory are in the caller's order alone.
     pub(crate) fn dependent_on(queue: &'a Queue, function: &'a Function) -> Self {
-        // SAFETY: zeros are an attribute.
-        let mut attribute: sys::CUlaunchAttribute = unsafe { mem::zeroed() };
-        attribute.id =
-            sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
-        attribute.value.programmaticStreamSerializationAllowed = 1;
-        Self::attributed(queue, function, attribute, None)
+        Self::attributed(queue, function, &[beside()], None)
     }
 
     /// A launch of `function` on `queue` behind all the work queued before it, in clusters of `blocks` blocks along x.
     pub(crate) fn clustered_on(queue: &'a Queue, function: &'a Function, blocks: u32) -> Self {
-        // SAFETY: zeros are an attribute.
-        let mut attribute: sys::CUlaunchAttribute = unsafe { mem::zeroed() };
-        attribute.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
-        attribute.value.clusterDim = sys::CUlaunchAttributeValue_union__bindgen_ty_1 {
-            x: blocks,
-            y: 1,
-            z: 1,
-        };
         let uses = Vec::with_capacity(ARGUMENTS);
-        Self::attributed(queue, function, attribute, Some(uses))
+        Self::attributed(queue, function, &[in_clusters(blocks)], Some(uses))
+    }
+
+    /// A launch of `function` on `queue` in clusters of `blocks` blocks along x, as a dependent of the kernels queued
+    /// before it, while the queue's uses of memory are in the caller's order alone.
+    pub(crate) fn clustered_beside(
+        queue: &'a Queue,
+        function: &'a Function,
+        blocks: u32,
+    ) -> Self {
+        Self::attributed(queue, function, &[beside(), in_clusters(blocks)], None)
     }
 
     fn attributed(
         queue: &'a Queue,
         function: &'a Function,
-        attribute: sys::CUlaunchAttribute,
+        given: &[sys::CUlaunchAttribute],
         uses: Option<Vec<(&'a CudaEvent, &'a CudaStream)>>,
     ) -> Self {
+        // SAFETY: zeros are attributes.
+        let mut attributes: [sys::CUlaunchAttribute; ATTRIBUTES] = unsafe { mem::zeroed() };
+        attributes[..given.len()].copy_from_slice(given);
         Self::Attributed(Attributed {
             queue,
             function,
             arguments: Vec::with_capacity(ARGUMENTS),
-            attribute,
+            attributes,
+            given: given.len(),
             uses,
         })
     }
@@ -708,7 +737,7 @@ impl<'a> Attributed<'a> {
         values.collect()
     }
 
-    /// Queues the kernel on `config`'s grid as its attribute says: a dependent starts once every block of the kernel
+    /// Queues the kernel on `config`'s grid as its attributes say: a dependent starts once every block of the kernel
     /// queued before it has let its dependents start or ended.
     ///
     /// # Safety
@@ -716,7 +745,7 @@ impl<'a> Attributed<'a> {
     /// As [`Launch::launch`].
     unsafe fn launch(&mut self, config: LaunchConfig) -> Result<(), DriverError> {
         self.queue.bind()?;
-        let mut attribute = self.attribute;
+        let mut attributes = self.attributes;
         let mut values = self.values();
         let (grid, block) = (config.grid_dim, config.block_dim);
         let launch = sys::CUlaunchConfig {
@@ -728,10 +757,10 @@ impl<'a> Attributed<'a> {
             blockDimZ: block.2,
             sharedMemBytes: config.shared_mem_bytes,
             hStream: self.queue.now().cu_stream(),
-            attrs: &raw mut attribute,
-            numAttrs: 1,
+            attrs: attributes.as_mut_ptr(),
+            numAttrs: u32::try_from(self.given).expect("a few attributes"),
         };
-        // SAFETY: the driver reads the launch, its attribute and the values, all live through the
+        // SAFETY: the driver reads the launch, its attributes and the values, all live through the
         // call; the rest as the caller ensures.
         let queued = unsafe {
             sys::cuLaunchKernelEx(

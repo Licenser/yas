@@ -263,7 +263,7 @@ impl<'g> Basics<'g> {
         }
         if let Some(clustered) = &clustered {
             let launch = move || {
-                let mut launch = gpu.clustered_launcher(clustered, blocks);
+                let mut launch = gpu.clustered_behind(clustered, blocks);
                 // SAFETY: as above.
                 unsafe { launch.launch(grid(blocks, READERS)) }
             };
@@ -473,7 +473,7 @@ impl<'g> Basics<'g> {
             for (kernel, by) in &kernels {
                 let mut clocks = self.gpu.zeroed::<u64>((blocks * clusters) as usize)?;
                 let round = || {
-                    let mut launch = self.gpu.clustered_launcher(kernel, blocks);
+                    let mut launch = self.gpu.clustered_behind(kernel, blocks);
                     launch.arg(&ROUNDS).arg(&mut clocks);
                     // SAFETY: each block writes its number of clocks, for which there is room.
                     unsafe { launch.launch(config) }?;

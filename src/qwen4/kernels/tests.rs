@@ -10,7 +10,7 @@ use crate::fixture::{assert_close, halves, norm, sigmoid, values};
 use crate::gpu::{Architecture, GpuError, LaunchConfig};
 use crate::gpu::{
     Buffer, Each, Forms, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, Way, architecture,
-    int8_row_bytes, opened, own_blackwell, spreads_all,
+    int8_row_bytes, opened, own_blackwell, own_with_stand_ins, spreads_all,
 };
 use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
@@ -314,7 +314,7 @@ fn drawn(gpu: &'static Gpu, kind: NumberFormat, rows: usize, cols: usize, seed: 
 
 /// [`drawn`] of a size that gives products with values near 1 values near 1.
 fn drawn_to_size(
-    gpu: &'static Gpu,
+    gpu: &Gpu,
     kind: NumberFormat,
     rows: usize,
     cols: usize,
@@ -325,7 +325,7 @@ fn drawn_to_size(
 }
 
 /// The GPU matrix of the `bytes` of rows and columns `shape`.
-fn matrix_of(gpu: &'static Gpu, kind: NumberFormat, shape: [usize; 2], bytes: &[u8]) -> GpuMatrix {
+fn matrix_of(gpu: &Gpu, kind: NumberFormat, shape: [usize; 2], bytes: &[u8]) -> GpuMatrix {
     let dims = [shape[1], shape[0]].map(|n| u64::try_from(n).unwrap());
     gpu.matrix(&Matrix::new(kind, &dims, bytes).unwrap())
         .unwrap()
@@ -871,6 +871,67 @@ proptest! {
         prop_assert!(gpu.download(&got_rows).unwrap() == want.rows, "int8 rows of {tokens}");
         let injected = got.injected.map_or_else(Vec::new, |injected| bits_of(gpu, &injected));
         prop_assert!(injected == want.injected, "injections of {tokens}");
+    }
+}
+
+/// Reads in clusters that each add what the read before them made to the streams, whose kernels in clusters start beside
+/// those before them where the card lets them, give the bits of reads whose kernels start one after another.
+#[test]
+fn reads_in_clusters_that_start_early_see_what_the_reads_before_them_made() {
+    for gpu in own_with_stand_ins().filter(|gpu| gpu.backend().clustered().is_some()) {
+        let gpu = &*gpu;
+        let kernels = Kernels::new(gpu).unwrap();
+        let (dim, copies, rank, tokens) = (2048, 4, 256, 3);
+        let width = copies * dim;
+        let down = drawn_to_size(gpu, NumberFormat::Q8_0, rank + copies, width, 1);
+        let up = drawn_to_size(gpu, NumberFormat::Q4_K, width, rank, 2);
+        let by = through(&down, &up);
+        let weight = gpu.upload(&values(3, width, 1.5)).unwrap();
+        let start = values(4, tokens * width, 3.0);
+        let (first_out, first_projected) = (
+            gpu.upload(&values(5, tokens * dim, 2.0)).unwrap(),
+            gpu.upload(&values(6, tokens * (rank + copies), 4.0)).unwrap(),
+        );
+        let reads = || {
+            let mut streams = gpu.upload(&start).unwrap();
+            let mut last: Option<(Buffer<f32>, Buffer<f32>)> = None;
+            for _ in 0..6 {
+                let (out, projected) = (last.as_ref())
+                    .map_or((&first_out, &first_projected), |(mixed, projected)| (mixed, projected));
+                let write = Write {
+                    out: BlockOutput::Summed(out),
+                    projected,
+                    rank,
+                };
+                let source = Source::Writing(&mut streams, write);
+                let read = kernels
+                    .hyper_read_persistent(
+                        source,
+                        &weight,
+                        by,
+                        dim,
+                        copies,
+                        1e-6,
+                        None,
+                        Way::InCluster,
+                    )
+                    .unwrap();
+                last = Some((read.mixed, read.projected));
+            }
+            (streams, last.expect("reads"))
+        };
+        let bits = |(streams, (mixed, projected)): (Buffer<f32>, (Buffer<f32>, Buffer<f32>))| {
+            [streams, mixed, projected].map(|made| {
+                let made = gpu.download(&made).unwrap();
+                made.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            })
+        };
+        let want = bits(reads());
+        // SAFETY: the reads' work is on the work's queue alone.
+        let untracked = unsafe { gpu.untracked() };
+        let early = reads();
+        drop(untracked);
+        assert!(bits(early) == want);
     }
 }
 

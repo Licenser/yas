@@ -103,6 +103,13 @@ struct Blackwell : Ampere {
 #endif
     }
 
+    // Begins a kernel in clusters, which the host launches as a dependent: its own dependents start once each of its
+    // blocks is here, and from here on it reads what the kernels before it wrote, and writes.
+    __device__ __forceinline__ static void follow() {
+        start_dependents();
+        wait_for_previous();
+    }
+
     // Asks the L2 for the 128 bytes around `from`.
     __device__ __forceinline__ static void prefetch(const void* from) {
         asm volatile("prefetch.global.L2 [%0];" ::"l"(from));

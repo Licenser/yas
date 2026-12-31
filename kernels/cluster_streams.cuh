@@ -60,9 +60,10 @@ __device__ __forceinline__ void hyper_down_in_cluster(const float* __restrict__ 
     const int count = min(blocks, tokens - first_token);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, r = tid / OWN_PAIRS, pair = tid % OWN_PAIRS;
     const auto* const row = down + static_cast<size_t>(min(first_row + r, down_rows - 1)) * (WIDTH / Down::VALUES);
-    // The first stream's weights load while the streams are normed.
+    // The first stream's weights, which no kernel writes, load while the kernel before ends and the streams are normed.
     typename Down::Words words;
     Down::load(row, first_stream * DIM + 64 * pair, words);
+    Arch::follow();
     const bool norms = warp < NORM_WARPS;
     for (int s = 0; s < own; ++s) {
         const int c = first_stream + s;
@@ -231,6 +232,8 @@ __device__ __forceinline__ void hyper_down_in_cluster_floats(const float* __rest
     for (int s = 0; s < RING; ++s) {
         copy(s);
     }
+    // The weights, which no kernel writes, are on their way while the kernel before ends.
+    Arch::follow();
     // The threads norm AT_ONCE places of `x` a round: place `blocks * s + t` is the block's stream s of token t.
     float values[ROUNDS][EACH], scales[ROUNDS][EACH];
 #pragma unroll

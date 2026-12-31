@@ -5464,9 +5464,22 @@ impl Gpu {
         count * CLUSTER as usize <= self.multiprocessors as usize
     }
 
-    /// As [`Gpu::launcher`], in clusters of `blocks` along x, as many as [`Gpu::cluster`] gives.
-    // TODO: start kernels in clusters as dependents of those before them too, as Aether's do.
+    /// As [`Gpu::launcher`], in clusters of `blocks` along x, as many as [`Gpu::cluster`] gives, of a kernel that waits
+    /// itself for the kernels queued before it, as a dependent of them where [`Gpu::starts_dependents`].
     pub(crate) fn clustered_launcher<'a>(
+        &'a self,
+        function: &'a Function,
+        blocks: u32,
+    ) -> Launch<'a> {
+        if blocks > 1 && self.starts_dependents() {
+            Launch::clustered_beside(&self.stream, function, blocks)
+        } else {
+            self.clustered_behind(function, blocks)
+        }
+    }
+
+    /// As [`Gpu::clustered_launcher`], of any kernel, behind all the work queued before it.
+    pub(crate) fn clustered_behind<'a>(
         &'a self,
         function: &'a Function,
         blocks: u32,

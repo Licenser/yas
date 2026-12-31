@@ -19,6 +19,7 @@ ATTEND_TILES(Blackwell)
         candidate_pick_in_cluster_##AHEAD(const float* scores, int stride, const unsigned* candidates,           \
                                           const int* candidate_counts, int keep, int block, unsigned* picks,     \
                                           int* counts, int k, int key_count, int start, int ratio) {             \
+        Blackwell::follow();                                                                                     \
         const int token = blockIdx.y, visible = seen(start + token, ratio, key_count);                           \
         const unsigned* blocks = candidates + static_cast<size_t>(token) * keep;                                 \
         const int n = rows_in_blocks(blocks, candidate_counts[token], block, visible);                           \
@@ -39,6 +40,7 @@ CANDIDATE_PICK_IN_CLUSTER(16)
         candidate_blocks_in_cluster_##AHEAD(const float* best, int best_stride, unsigned* candidates,            \
                                             int* counts, int keep, int block, int key_count, int start,          \
                                             int ratio) {                                                         \
+        Blackwell::follow();                                                                                     \
         const int token = blockIdx.y, blocks = (seen(start + token, ratio, key_count) + block - 1) / block;      \
         const int thread = blockIdx.x * HIGHEST_THREADS + threadIdx.x;                                           \
         unsigned* out = candidates + static_cast<size_t>(token) * keep;                                          \
@@ -75,6 +77,7 @@ extern "C" __global__ void __launch_bounds__(32 * KEY_WARPS)
     constexpr int AHEAD = 16;
     __shared__ float products[MOST_INDEX_KEY];
     Blackwell::cluster_arrive();
+    Blackwell::follow();
     const int d = threadIdx.x, lane = d % 32, tail = n - rope;
     const size_t group = blockIdx.y;
     const float* x = latents + group * cols;

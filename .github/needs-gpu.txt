@@ -95,6 +95,7 @@ qwen4::kernels::tests::a_tokens_routed_read_picks_as_the_router_and_route
 qwen4::kernels::tests::few_rows_norm_as_in_a_batch
 qwen4::kernels::tests::hyper_reads_round_what_they_write
 qwen4::kernels::tests::moe_parts_write_as_their_sum
+qwen4::kernels::tests::reads_in_clusters_that_start_early_see_what_the_reads_before_them_made
 qwen4::kernels::tests::streams_norm_as_on_the_host
 rows::tests::a_cluster_picks_a_candidate_as_spread_blocks_do
 rows::tests::a_cluster_picks_as_spread_blocks_do
