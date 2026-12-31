@@ -250,6 +250,16 @@ fn available_beside(apart: usize) -> Option<Bytes> {
     Some(Bytes(left.map_or(free, |left| left.min(free))))
 }
 
+/// All the memory there is for the process, where the system tells it: the machine's, within the limits of the
+/// process's control groups.
+pub(crate) fn total() -> Option<Bytes> {
+    let machine = field(&fs::read_to_string("/proc/meminfo").ok()?, "MemTotal")?;
+    let groups = fs::read_to_string("/proc/self/cgroup").ok();
+    let path = groups.as_deref().and_then(group);
+    let most = path.and_then(|path| most_in(Path::new("/sys/fs/cgroup"), path));
+    Some(Bytes(most.map_or(machine.0, |most| most.min(machine.0))))
+}
+
 /// The memory that what yas can do without may take, which takes `taken` now and leaves `free`: no
 /// more than it leaves free, and at most `most`; all of `most` where the system tells nothing.
 pub(crate) fn room(taken: Bytes, free: Option<Bytes>, most: Option<Bytes>) -> Bytes {
@@ -299,6 +309,16 @@ fn left_in(root: &Path, path: &str) -> Option<usize> {
         Some((most + files.iter().sum::<usize>()).saturating_sub(taken))
     });
     left.min()
+}
+
+/// The most bytes that the control group `path` below `root` and those that hold it let it take; `None` where none of
+/// them has a limit.
+fn most_in(root: &Path, path: &str) -> Option<usize> {
+    let limits = holding(root, path).into_iter().filter_map(|group| {
+        let most = fs::read_to_string(group.join("memory.max")).ok()?;
+        most.trim().parse().ok()
+    });
+    limits.min()
 }
 
 /// The control group `path` below `root` and those that hold it.

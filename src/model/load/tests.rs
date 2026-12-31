@@ -25,20 +25,32 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Weights leave the bytes asked for, whatever is free, and else 5% of it, on a machine of any size.
+/// Without a wish weights leave 5% of what is free, on a machine of any size.
 #[test]
-fn weights_leave_what_was_asked_or_a_share() {
-    let mib = Bytes::mib;
-    for (free, share) in [
-        (mib(20 << 10), mib(1 << 10)),
-        (mib(200 << 10), mib(10 << 10)),
+fn weights_leave_a_share_of_what_is_free() {
+    for (free, share) in [(20, 1), (200, 10)] {
+        let [free, share] = [free, share].map(Bytes::gib);
+        let total = Bytes(2 * free.0);
+        assert_eq!(room_for_weights(None, free, total), Bytes(free.0 - share.0));
+    }
+}
+
+/// The bytes asked for are kept of all the memory, so what other programs hold is a part of them; where these hold
+/// more, weights still leave the bytes asked for or 5% of what is free, whichever is less.
+#[test]
+fn weights_leave_what_was_asked_of_the_total() {
+    let total = 200;
+    for (kept, free, room) in [
+        (32, 200, 168),
+        (32, 180, 168),
+        (32, 160, 152),
+        (4, 160, 156),
+        (0, 160, 160),
+        (201, 160, 0),
     ] {
-        assert_eq!(room_for_weights(None, free), Bytes(free.0 - share.0));
-        assert_eq!(
-            room_for_weights(Some(mib(5)), free),
-            Bytes(free.0 - mib(5).0)
-        );
-        assert_eq!(room_for_weights(Some(Bytes(free.0 + 1)), free), Bytes(0));
+        let [kept, free, total, room] = [kept, free, total, room].map(Bytes::gib);
+        let got = room_for_weights(Some(kept), free, total);
+        assert_eq!(got, room, "{kept:?} of {total:?}, {free:?} free");
     }
 }
 

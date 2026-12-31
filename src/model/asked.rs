@@ -125,7 +125,7 @@ pub struct Asked {
     /// The most host memory for experts that are on a card as well, which make way for hotter ones;
     /// as much as a few passes need if none.
     pub expert_ram: Option<Bytes>,
-    /// The host memory to leave free, for which the coldest experts stay on disk; a share of what is
+    /// What to leave of all the host's memory, for which the coldest experts stay on disk; a share of what is
     /// free if none.
     pub free_memory: Option<Bytes>,
     /// What steers an answer's picks toward the experts on the cards.

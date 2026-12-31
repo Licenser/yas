@@ -145,11 +145,14 @@ type Read = fn(&Metadata) -> Result<Architecture, Failure>;
 /// One part in this many of the free memory is left free, unless told how much.
 const PARTS: usize = 20;
 
-/// What weights may take of the memory that is `free` beside the bytes to leave so: `kept`, or a share
-/// of it where none are set.
-fn room_for_weights(kept: Option<Bytes>, free: Bytes) -> Bytes {
-    let kept = kept.unwrap_or(Bytes(free.0 / PARTS));
-    Bytes(free.0.saturating_sub(kept.0))
+/// What weights may take of the memory that is `free` out of the `total`: all but a share of it, and where `kept` is set
+/// all but that of the total, of which other programs may hold a part. As these may hold more, the smaller of `kept`
+/// and the share is left of what is free.
+fn room_for_weights(kept: Option<Bytes>, free: Bytes, total: Bytes) -> Bytes {
+    let share = free.0 / PARTS;
+    let most = kept.map_or(usize::MAX, |kept| total.0.saturating_sub(kept.0));
+    let least = kept.map_or(share, |kept| kept.0.min(share));
+    Bytes(free.0.saturating_sub(least).min(most))
 }
 
 /// The bytes of the weights in `gguf` that run on the cards where they fit: all but the tables that
@@ -1112,7 +1115,8 @@ impl Opened {
         let settings = Settings {
             profile: self.profile.as_ref(),
             ram: self.asked.expert_ram,
-            most: host::lockable().map(|free| room_for_weights(self.asked.free_memory, free)),
+            most: (host::lockable().zip(host::total()))
+                .map(|(free, total)| room_for_weights(self.asked.free_memory, free, total)),
             bonus: self.asked.expert_bonus,
             drafts: named.filter(|_| self.drafter.is_some()),
             ..Settings::default()

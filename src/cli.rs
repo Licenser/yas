@@ -604,9 +604,10 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_EXPERT_RAM", value_name = "SIZE")]
     expert_ram: Option<Bytes>,
 
-    /// The host memory, such as `10GB` or `10GiB`, that a model's weights leave free, out of which the buffers
-    /// of a run and saved conversations come. The coldest experts that would take it stay on disk, best a fast
-    /// one, each read into memory once a token picks it. Unless set, 5% of what is free at the load.
+    /// The host memory, such as `10GB` or `10GiB`, that a model's weights leave of all there is, for other programs, the
+    /// buffers of a run and saved conversations. The coldest experts that would take it stay on disk, best a fast
+    /// one, each read into memory once a token picks it. Unless set, weights leave 5% of what is free at the
+    /// load; where other programs hold more than is set, they leave as much as is set, up to those 5%.
     #[arg(long, env = "YAS_FREE_MEMORY", value_name = "SIZE")]
     free_memory: Option<Bytes>,
 

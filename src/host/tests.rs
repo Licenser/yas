@@ -1,7 +1,7 @@
 use super::{
     KEPT, LARGE_PAGE, Pages, advise, available, block, evictable, group, installed, interleave,
-    left_in, list, make_writable, movable, near, node, page, pages_for, pages_from, read_into,
-    room, room_for, swapless, write_in,
+    left_in, list, make_writable, most_in, movable, near, node, page, pages_for, pages_from,
+    read_into, room, room_for, swapless, total, write_in,
 };
 use crate::gpu::Bytes;
 use memmap2::MmapMut;
@@ -15,6 +15,7 @@ use std::{fs, io};
 fn the_system_tells_its_pages_and_free_memory() {
     assert!(page().is_power_of_two());
     assert!(available().is_some_and(|free| free.0 > 0));
+    assert!(available() <= total());
 }
 
 #[test]
@@ -72,9 +73,13 @@ fn the_tightest_control_group_limits_what_is_left() {
     write("outer", ["1000", "400"], 99);
     write("outer/inner", ["max", "300"], 0);
     let left = |group: &str| left_in(root.path(), group);
+    let most = |group: &str| most_in(root.path(), group);
     assert_eq!(left("outer/inner"), Some(700));
+    assert_eq!(most("outer/inner"), Some(1000));
     write("outer/inner", ["350", "300"], 9);
     assert_eq!(left("outer/inner"), Some(60));
+    assert_eq!(most("outer/inner"), Some(350));
+    assert_eq!(most("other"), None);
     write("outer/inner", ["200", "300"], 9);
     assert_eq!(left("outer/inner"), Some(0));
     assert_eq!(left("other"), None);
