@@ -410,7 +410,7 @@ fn the_form_of_an_answer_is_read() {
     for given in [None, Some(schema.clone())] {
         let sent = json!({"type": "json_object", "schema": given});
         let (unread, object) = format(sent).unwrap();
-        assert!(unread.is_empty());
+        assert_eq!(unread, Vec::<String>::new());
         assert!(matches!(object, ResponseFormat::JsonObject { schema, .. } if schema == given));
     }
     let whole = json!({"name": "a", "description": "b", "schema": schema, "strict": true});
@@ -619,10 +619,13 @@ proptest! {
         prop_assert_eq!(written(&message), expected);
     }
 
-    /// Tools are written for a chat template as they were read, their keys in the same order.
+    /// Tools are written for a chat template as they were read, their keys in the same order, but for whether
+    /// they are strict.
     #[test]
     fn tools_are_written_as_read((json, tool) in tool()) {
-        prop_assert_eq!(serde_json::to_string(&tool).unwrap(), json.to_string());
+        let mut told = json.clone();
+        told["function"].as_object_mut().unwrap().remove("strict");
+        prop_assert_eq!(serde_json::to_string(&tool).unwrap(), told.to_string());
         prop_assert_eq!(serde_json::from_value::<Tool>(json).unwrap(), tool);
     }
 

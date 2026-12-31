@@ -383,7 +383,7 @@ fn tokens_that_must_follow_are_drafts() {
     let must: Vec<u32> = must.iter().map(|token| token.0).collect();
     assert_eq!(must.len(), Read::BACK - 1);
     for (drafts, text) in [
-        (0, vec![8]),
+        (0, vec![8, 8]),
         (3, vec![8, 8, 3]),
         (0, vec![1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4]),
     ] {
@@ -396,7 +396,7 @@ fn tokens_that_must_follow_are_drafts() {
 #[test]
 fn drafts_go_on_after_tokens_that_must_follow() {
     let made = [8, 8, 3];
-    let source = r##""!$" /[#%]/"##;
+    let source = r#""!$" /[#%]/"#;
     let must: Vec<u32> = (grammar(source).forced().iter())
         .map(|token| token.0)
         .collect();

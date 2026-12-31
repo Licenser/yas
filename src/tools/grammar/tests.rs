@@ -228,9 +228,12 @@ fn definitions() -> Value {
     json!({"Short": {"type": "string", "minLength": 1, "maxLength": 3}})
 }
 
+/// Whether a value is one of a schema.
+type Fits = fn(&Value) -> bool;
+
 /// A schema whose values are short, whatever is picked of them, and whether a value is one of it.
-fn parameter() -> impl Strategy<Value = (Value, fn(&Value) -> bool)> {
-    let schemas: Vec<(Value, fn(&Value) -> bool)> = vec![
+fn parameter() -> impl Strategy<Value = (Value, Fits)> {
+    let schemas: Vec<(Value, Fits)> = vec![
         (json!({"type": "string", "maxLength": 4}), |value| {
             value.as_str().is_some_and(|text| text.chars().count() <= 4)
         }),
@@ -246,7 +249,11 @@ fn parameter() -> impl Strategy<Value = (Value, fn(&Value) -> bool)> {
         ),
         (
             json!({"type": "integer", "minimum": 0, "maximum": 99}),
-            |value| value.as_u64().is_some_and(|number| number < 100),
+            |value| {
+                value
+                    .as_f64()
+                    .is_some_and(|number| (0.0..100.0).contains(&number))
+            },
         ),
         (json!({"type": ["boolean", "null"]}), |value| {
             value.is_boolean() || value.is_null()

@@ -31,7 +31,7 @@ pub enum Refused {
 
 /// What an answer is held to past its reasoning.
 #[derive(Debug)]
-pub enum Held {
+pub enum Constraint {
     /// All of it, which ends as the grammar does.
     Whole(Grammar),
     /// Its calls, where the text around them is free.
@@ -45,7 +45,7 @@ pub enum Held {
     },
 }
 
-impl Held {
+impl Constraint {
     /// The tokens that may follow, and `also` that one; nothing where every token may.
     ///
     /// # Errors
@@ -174,7 +174,7 @@ pub fn is_demanded(request: &ChatCompletionRequest) -> bool {
 pub fn demanded(
     request: &ChatCompletionRequest,
     form: &Form,
-) -> Result<(Option<Held>, Vec<Warning>), Refused> {
+) -> Result<(Option<Constraint>, Vec<Warning>), Refused> {
     let mut warnings = Vec::new();
     if !is_demanded(request) {
         return Ok((None, warnings));
@@ -245,9 +245,9 @@ pub fn demanded(
         source,
     })?;
     let held = if whole {
-        Held::Whole(grammar)
+        Constraint::Whole(grammar)
     } else {
-        Held::Calls {
+        Constraint::Calls {
             block: grammar,
             within: None,
             open: false,

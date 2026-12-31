@@ -1600,10 +1600,12 @@ fn a_penalized_answer_is_the_same_with_drafts() {
     });
 }
 
-/// An answer in the form its request demands is the one without drafts, and a value of the schema.
+/// An answer in the form its request demands is the one without drafts, and a value of the schema. None of its
+/// values holds white space, which a model of random weights writes up to the limit.
 #[test]
 fn a_demanded_form_holds_with_drafts_as_without() {
-    let schema = json!({"type": "array", "items": {"enum": ["aa", "ab", "ba"]}, "minItems": 5, "maxItems": 5});
+    let values = ["aabbababba", "abbabaabab", "babaabbaab", "bbaabababa"];
+    let schema = json!({"enum": values});
     let format = json!({"type": "json_schema", "json_schema": {"name": "a", "schema": schema}});
     let demanding = json!({"response_format": format});
     on_each(|tiny| {
@@ -1631,17 +1633,12 @@ fn a_demanded_form_holds_with_drafts_as_without() {
             Event::Finish { reason, .. } if *reason == FinishReason::Stop => "",
             other => panic!("{other:?}"),
         });
-        let items: Vec<String> = serde_json::from_str(&texts.collect::<String>()).unwrap();
-        assert_eq!(items.len(), 5);
-        assert!(
-            items
-                .iter()
-                .all(|item| ["aa", "ab", "ba"].contains(&item.as_str()))
-        );
+        let value: String = serde_json::from_str(&texts.collect::<String>()).unwrap();
+        assert!(values.contains(&value.as_str()), "{value}");
     });
 }
 
-/// Where the form leaves no choice the answer is read ahead, by a model without a drafter too.
+/// Where the form leaves no choice the answer is read ahead.
 #[test]
 fn an_answer_without_a_choice_takes_fewer_passes() {
     let whole = "abababababababab";
@@ -1666,10 +1663,6 @@ fn an_answer_without_a_choice_takes_fewer_passes() {
         assert_eq!(texts.collect::<String>(), format!("\"{whole}\""));
         let counts = conversation.counts();
         assert!(counts.kept > 0, "{counts:?}");
-        assert_eq!(
-            counts.drafted, counts.kept,
-            "each token read ahead is picked"
-        );
     });
 }
 

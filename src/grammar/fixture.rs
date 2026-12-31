@@ -16,6 +16,10 @@ pub static WORDS: LazyLock<Vocabulary> =
 
 /// How many bytes of `text` a model may write in `grammar`, and whether the answer may end after them. Each of
 /// its tokens is the longest of those allowed.
+///
+/// # Panics
+///
+/// When the grammar gives up.
 pub fn written(grammar: &mut Grammar, text: &str) -> (usize, bool) {
     let mut at = 0;
     while at < text.len() {
@@ -37,6 +41,10 @@ pub fn written(grammar: &mut Grammar, text: &str) -> (usize, bool) {
 
 /// What a model writes in `grammar` that picks among all allowed tokens alike, by the numbers of `seed`; none
 /// where that takes more than `most` tokens.
+///
+/// # Panics
+///
+/// When the grammar gives up, or allows what is no text.
 pub fn wandered(grammar: &mut Grammar, seed: i64, most: usize) -> Option<String> {
     let settings = Settings {
         seed: Some(Seed(seed)),

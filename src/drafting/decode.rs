@@ -303,8 +303,8 @@ impl<D: Drafts> Drafting<D> {
     /// Feeds `token` of `phase`, the one the sampler picked, to `sequence` in `model` and gives the
     /// logits after it: from the step's pass when it is the next draft read, else from a pass of it
     /// and the drafts after it, made or copied from the text, whose logits are given as far as `needs` says.
-    /// A `grammar`, which has taken `token`, cuts the drafts where it lets them not follow, and tokens that must
-    /// follow are drafts of their own.
+    /// The drafts are those that `grammar`, which has taken `token`, lets follow, and tokens that must follow are
+    /// read as drafts too.
     ///
     /// # Errors
     ///
@@ -327,19 +327,7 @@ impl<D: Drafts> Drafting<D> {
         if let Some(ahead) = self.cut_back(model, sequence)? {
             #[cfg(feature = "glados-program")]
             program::kept(ahead.taken - 1);
-            let step = Step {
-                plan: ahead.plan.as_ref(),
-                chances: ahead.chances.as_deref(),
-                read: ahead.fed.len() - 1,
-                kept: ahead.taken - 1,
-                copied: ahead.copied,
-                time: ahead.time + began.elapsed(),
-                first: ahead.first,
-                further: ahead.further,
-            };
-            if ahead.tells {
-                self.chooser.push(ahead.phase, step);
-            }
+            self.learn(&ahead, began.elapsed());
         }
         self.counts.steps += 1;
         #[cfg(feature = "glados-program")]
@@ -352,8 +340,8 @@ impl<D: Drafts> Drafting<D> {
         let mut fed = vec![token];
         // TODO: copy further than STEP_TOKENS once longer steps are timed.
         let few = most.min(STEP_TOKENS - 1);
-        let mut must = (grammar.as_deref_mut()).map_or_else(Vec::new, Grammar::forced);
-        must.truncate(few);
+        let mut forced = (grammar.as_deref_mut()).map_or_else(Vec::new, Grammar::forced);
+        forced.truncate(few);
         let mut copied = None;
         let found = self.text.after(&[], few);
         if let Some(found) = found.and_then(|found| found.within(&mut grammar, &[])) {
@@ -366,7 +354,7 @@ impl<D: Drafts> Drafting<D> {
             }
         }
         // Tokens that must follow and fill the step leave nothing to draft.
-        let open = must.len() < few || must.is_empty();
+        let open = forced.len() < few || forced.is_empty();
         let plan = (most > 0 && fed.len() == 1 && open)
             .then(|| self.chooser.plan(phase, most, foreseen.as_ref()))
             .flatten();
@@ -406,12 +394,12 @@ impl<D: Drafts> Drafting<D> {
             }
         }
         let mut tells = true;
-        if !fed[1..].starts_with(&must) {
+        if !fed[1..].starts_with(&forced) {
             // TODO: go on after them with what followed them in the text before.
             tells = chances.is_none();
             copied = None;
             fed.truncate(1);
-            fed.append(&mut must);
+            fed.append(&mut forced);
         }
         let pass = self.drafter.pass(model, sequence, &fed, needs)?;
         self.counts.read += usize::from(fed.len() > 1);
@@ -433,6 +421,24 @@ impl<D: Drafts> Drafting<D> {
             tells,
         });
         Ok(self.taken())
+    }
+
+    /// Has the chooser learn from the step of `ahead`, whose drafts passed over took `cutting` to take back.
+    fn learn(&mut self, ahead: &Ahead<D::Pass>, cutting: Duration) {
+        if !ahead.tells {
+            return;
+        }
+        let step = Step {
+            plan: ahead.plan.as_ref(),
+            chances: ahead.chances.as_deref(),
+            read: ahead.fed.len() - 1,
+            kept: ahead.taken - 1,
+            copied: ahead.copied,
+            time: ahead.time + cutting,
+            first: ahead.first,
+            further: ahead.further,
+        };
+        self.chooser.push(ahead.phase, step);
     }
 
     /// Takes the next fed token as picked and gives the logits after it.

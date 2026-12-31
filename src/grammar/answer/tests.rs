@@ -1,4 +1,4 @@
-use super::{Held, Refused, demanded};
+use super::{Constraint, Refused, demanded};
 use crate::chat::ChatTemplate;
 use crate::grammar::fixture::written;
 use crate::openai::Warning;
@@ -22,7 +22,7 @@ fn form(template: &str) -> Form {
 }
 
 /// What the answer to a request with `fields` is held to by a model of `form`.
-fn asked(form: &Form, fields: &Value) -> Result<(Option<Held>, Vec<Warning>), Refused> {
+fn asked(form: &Form, fields: &Value) -> Result<(Option<Constraint>, Vec<Warning>), Refused> {
     let mut request = json!({"messages": []});
     (request.as_object_mut().unwrap()).extend(fields.as_object().unwrap().clone());
     demanded(&serde_json::from_value(request).unwrap(), form)
@@ -114,7 +114,7 @@ fn strict_tools_that_cannot_be_read_are_told() {
     let format = json!({"type": "json_schema", "json_schema": {"schema": {"const": 5}}});
     let both = json!({"tools": offered, "response_format": format});
     let (held, warnings) = asked(&SILENT, &both).unwrap();
-    let Some(Held::Whole(mut grammar)) = held else {
+    let Some(Constraint::Whole(mut grammar)) = held else {
         panic!("{held:?}");
     };
     assert_eq!(written(&mut grammar, "\n\n5"), (3, true));

@@ -71,7 +71,7 @@ impl Vocabulary {
         }
         Ok(Grammar {
             unenforced: matcher.grammar_warnings(),
-            matcher,
+            matcher: Box::new(matcher),
             allowed: SimpleVob::new(),
             count: self.count,
         })
@@ -91,7 +91,7 @@ fn reason(err: &str) -> &str {
 /// The form of one answer, and how far the answer has come in it.
 #[derive(Clone)]
 pub struct Grammar {
-    matcher: Matcher,
+    matcher: Box<Matcher>,
     /// What it demands and cannot be enforced, as the library tells it.
     unenforced: Vec<String>,
     /// The tokens last allowed.

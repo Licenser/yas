@@ -18,6 +18,16 @@ const QWEN_END: &str = "\n</parameter>\n";
 /// The tag that ends a text in DeepSeek's calls.
 const DEEPSEEK_END: &str = r"/<\/｜DSML｜ ?parameter>/";
 
+/// What of an object's schema declares its fields.
+const DECLARES: [&str; 6] = [
+    "$defs",
+    "additionalProperties",
+    "definitions",
+    "properties",
+    "required",
+    "type",
+];
+
 /// What of a schema says nothing about its values.
 const ANNOTATIONS: [&str; 11] = [
     "$anchor",
@@ -148,7 +158,7 @@ impl Rules {
                 let written = format!(r#""true\">" free_value | {}"#, deepseek_json(&json!({})));
                 self.add("free", &format!(r#"( open {name} ( {written} ) "\n" )*"#));
             }
-            Syntax::Mistral => self.add("free", &value_of(&object(None))),
+            Syntax::Mistral => self.add("free", &value_of(&json!({"type": "object"}))),
         }
     }
 
@@ -214,11 +224,14 @@ fn deepseek_json(schema: &Value) -> String {
     format!(r#""false\">" {} close "parameter>""#, value_of(schema))
 }
 
-/// The schema of a function's arguments where the function gives `parameters`: an object, without fields where it
-/// says none of them.
+/// The schema of a strict function's arguments, where the function gives `parameters`: an object, with no fields but
+/// those it declares where it is declared by them alone.
 fn object(parameters: Option<&Map<String, Value>>) -> Value {
     let mut schema = parameters.cloned().unwrap_or_default();
     schema.insert("type".into(), "object".into());
+    if schema.keys().all(|key| is_plain(key)) {
+        (schema.entry("additionalProperties")).or_insert(Value::Bool(false));
+    }
     Value::Object(schema)
 }
 
@@ -245,18 +258,10 @@ struct Texts {
 
 /// The parameters of `tool` in the order its schema lists them, which is that of a call's arguments.
 fn parameters(tool: &Tool) -> Result<Vec<Parameter<'_>>, GrammarError> {
-    const READ: [&str; 6] = [
-        "$defs",
-        "additionalProperties",
-        "definitions",
-        "properties",
-        "required",
-        "type",
-    ];
     let Some(root) = &tool.function.parameters else {
         return Ok(Vec::new());
     };
-    let unread = (root.keys()).filter(|key| !READ.contains(&key.as_str()) && !is_annotation(key));
+    let unread = root.keys().filter(|key| !is_plain(key));
     let mut unenforced: Vec<String> = unread.map(|key| format!("`{key}`")).collect();
     if (root.get("additionalProperties")).is_some_and(Value::is_object) {
         unenforced.push("`additionalProperties` with a schema".to_owned());
@@ -315,6 +320,11 @@ fn stray(schema: &Value) -> Option<&str> {
         Value::Array(items) => items.iter().find_map(stray),
         _ => None,
     }
+}
+
+/// Whether `key` of an object's schema declares its fields, or says nothing about them.
+fn is_plain(key: &str) -> bool {
+    DECLARES.contains(&key) || is_annotation(key)
 }
 
 fn is_annotation(key: &str) -> bool {

@@ -584,6 +584,10 @@ proptest! {
         let mut among = Sampler::new(settings.clone(), &[]);
         let mut alone = Sampler::new(settings, &[]);
         for (mut row, words) in rows {
+            // Zeros of either sign are equal, and which of equals a cut keeps goes by where its runs end.
+            for logit in &mut row {
+                *logit += 0.0;
+            }
             let held = |at: &usize| words.get(at / 32).is_some_and(|word| word >> (at % 32) & 1 == 1);
             let kept: Vec<usize> = (0..row.len()).filter(held).collect();
             prop_assume!(!kept.is_empty());

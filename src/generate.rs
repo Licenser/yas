@@ -6,7 +6,7 @@ mod tests;
 
 use crate::drafting::DraftTook;
 use crate::engine::{Event, Job, Reply};
-use crate::grammar::answer::Held;
+use crate::grammar::answer::Constraint;
 use crate::grammar::{Grammar, GrammarError};
 use crate::logits::{Logits, Needs};
 use crate::logprobs::Scores;
@@ -264,7 +264,7 @@ struct Generation<'a> {
     form: &'a Form,
     reply: &'a Reply,
     /// What the answer is held to past its reasoning, where the request demands something.
-    held: Option<Held>,
+    held: Option<Constraint>,
     sampler: Sampler,
     decoder: Decoder<'a>,
     stage: Stage,
@@ -307,7 +307,7 @@ impl Generation<'_> {
             }
             let phase = self.stage.phase();
             let held = self.held.as_mut().filter(|_| self.stage == Stage::Text);
-            let mut logits = match next(&fed, phase, needs, held.and_then(Held::grammar)) {
+            let mut logits = match next(&fed, phase, needs, held.and_then(Constraint::grammar)) {
                 Ok(logits) => logits,
                 Err(full) if self.completion == TokenCount(0) => return Err(Cut::Full(full)),
                 Err(_) => return self.end(FinishReason::Length),

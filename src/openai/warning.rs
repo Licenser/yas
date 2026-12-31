@@ -27,7 +27,7 @@ pub struct Warning {
 /// The names of fields yas does not read, where they are set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(from = "BTreeMap<String, Option<IgnoredAny>>")]
-pub(super) struct UnreadFields(Vec<String>);
+pub struct UnreadFields(Vec<String>);
 
 impl From<BTreeMap<String, Option<IgnoredAny>>> for UnreadFields {
     fn from(fields: BTreeMap<String, Option<IgnoredAny>>) -> Self {

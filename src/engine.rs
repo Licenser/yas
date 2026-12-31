@@ -27,7 +27,7 @@ use crate::drafting::{DraftCounts, DraftTook, Pass};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Full, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
-use crate::grammar::answer::{Held, Refused, demanded};
+use crate::grammar::answer::{Constraint, Refused, demanded};
 use crate::grammar::{Grammar, GrammarError};
 use crate::host;
 use crate::logits::{Logits, Needs};
@@ -133,7 +133,7 @@ pub struct Job {
     /// How the model writes its answer.
     pub form: Arc<Form>,
     /// What the answer is held to past its reasoning, where the request demands something.
-    pub held: Option<Held>,
+    pub held: Option<Constraint>,
     pub reply: Reply,
 }
 
@@ -641,6 +641,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
                 Some(drafting) => {
                     drafting.next(model, &mut self.sequence, *token, phase, needs, grammar)
                 }
+                // TODO: read tokens that must follow ahead without a drafter too.
                 None => model.forward_for(tokens, &mut self.sequence, needs),
             };
         }

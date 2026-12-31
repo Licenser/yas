@@ -176,7 +176,8 @@ fn conforms(value: &Value, schema: &Value) -> bool {
         Value::Null => schema["type"].is_array(),
         Value::Bool(_) => schema["type"] == "boolean",
         Value::Number(number) => {
-            schema["type"] == "integer" && number.as_u64().is_some_and(|number| number < 100)
+            let number = number.as_f64().unwrap();
+            schema["type"] == "integer" && number.fract() == 0.0 && (0.0..100.0).contains(&number)
         }
         Value::String(text) => schema["type"].is_array() && text.chars().count() <= 4,
         Value::Array(items) => {
