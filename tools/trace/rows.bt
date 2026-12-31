@@ -1,0 +1,32 @@
+#!/usr/bin/env bpftrace
+// What each thread of the crew does of the matrices' rows, for each answer: its time at them in
+// microseconds, the rows, and the bytes of weights it goes over. The tracer sums them up in the kernel,
+// as a prompt takes millions. It needs a yas built with `--features probes`:
+//   sudo bpftrace -q -p "$(pidof yas)" tools/trace/rows.bt
+
+usdt:*:yas:rows_start {
+    @from[tid] = nsecs;
+    @rows[tid] = sum(arg1);
+    @bytes[tid] = sum(arg2);
+}
+
+usdt:*:yas:rows_done /@from[tid]/ {
+    @us[tid] = sum((nsecs - @from[tid]) / 1000);
+    delete(@from[tid]);
+}
+
+usdt:*:yas:answer_done {
+    print(@us);
+    print(@rows);
+    print(@bytes);
+    clear(@us);
+    clear(@rows);
+    clear(@bytes);
+}
+
+END {
+    clear(@from);
+    clear(@us);
+    clear(@rows);
+    clear(@bytes);
+}

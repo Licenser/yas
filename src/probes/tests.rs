@@ -5,12 +5,13 @@ use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::fs;
 
-/// The scripts that read the probes: the lanes of work, the experts that change places, how the
+/// The scripts that read the probes: the lanes of work, the crew's rows, the experts that change places, how the
 /// experts on no card are split, where the picked experts lay and ran, which were picked, and the time
 /// by region.
 #[cfg(feature = "probes")]
-const SCRIPTS: [&str; 6] = [
+const SCRIPTS: [&str; 7] = [
     include_str!("../../tools/trace/lanes.bt"),
+    include_str!("../../tools/trace/rows.bt"),
     include_str!("../../tools/trace/experts.bt"),
     include_str!("../../tools/trace/split.bt"),
     include_str!("../../tools/trace/places.bt"),
@@ -55,11 +56,12 @@ fn probes() -> BTreeMap<String, usize> {
     found
 }
 
-/// The script's code without its strings and comments.
+/// The script's code without its strings, comments and the line that names its interpreter.
 #[cfg(feature = "probes")]
 fn code(script: &str) -> String {
     let mut code = String::new();
-    for line in script.lines().filter(|l| !l.trim_start().starts_with("//")) {
+    let of_code = |line: &&str| !line.trim_start().starts_with("//") && !line.starts_with("#!");
+    for line in script.lines().filter(of_code) {
         let (mut quoted, mut escaped) = (false, false);
         for c in line.chars() {
             match (quoted, escaped, c) {

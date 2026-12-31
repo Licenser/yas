@@ -2,6 +2,12 @@
 // yas's work as Chrome trace events, a lane per thread and per GPU; open them in ui.perfetto.dev.
 // It needs a yas built with `--features probes`:
 //   sudo bpftrace -q -p "$(pidof yas)" tools/trace/lanes.bt > lanes.json
+// The tracer says at its end how many events it lost, which its lanes then lack. For the crew's threads see rows.bt.
+
+config = {
+    // yas tells of its copies in bursts, three an expert.
+    perf_rb_pages = 8192
+}
 
 BEGIN {
     printf("[\n");
@@ -72,7 +78,7 @@ usdt:*:yas:read_ahead_start {
 usdt:*:yas:mixer_start {
     $t = nsecs;
     printf("{\"ph\":\"B\",\"name\":\"%s\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"tokens\":%lld}},\n",
-        str(arg0), pid, tid, $t / 1000, $t % 1000, arg1, arg2);
+        str(arg0, 64), pid, tid, $t / 1000, $t % 1000, arg1, arg2);
 }
 
 usdt:*:yas:moe_start {
@@ -159,12 +165,6 @@ usdt:*:yas:matrix_start {
         pid, tid, $t / 1000, $t % 1000, arg0, arg1, arg2, arg3);
 }
 
-usdt:*:yas:rows_start {
-    $t = nsecs;
-    printf("{\"ph\":\"B\",\"name\":\"rows\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"first\":%lld,\"rows\":%lld,\"bytes\":%lld}},\n",
-        pid, tid, $t / 1000, $t % 1000, arg0, arg1, arg2);
-}
-
 usdt:*:yas:read_in_start {
     $t = nsecs;
     printf("{\"ph\":\"B\",\"name\":\"read in\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"matrices\":%lld,\"bytes\":%lld}},\n",
@@ -193,7 +193,6 @@ usdt:*:yas:head_done,
 usdt:*:yas:save_done,
 usdt:*:yas:learn_done,
 usdt:*:yas:matrix_done,
-usdt:*:yas:rows_done,
 usdt:*:yas:read_in_done {
     $t = nsecs;
     printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu},\n",
@@ -227,7 +226,7 @@ usdt:*:yas:gpu_span {
         }
     }
     printf("{\"ph\":\"X\",\"name\":\"%s\",\"pid\":%d,\"tid\":%lld,\"ts\":%llu.%03llu,\"dur\":%llu.%03llu,\"args\":{\"bytes\":%lld}},\n",
-        str(arg2), pid, $lane, arg3 / 1000, arg3 % 1000, (arg4 - arg3) / 1000, (arg4 - arg3) % 1000, arg5);
+        str(arg2, 64), pid, $lane, arg3 / 1000, arg3 % 1000, (arg4 - arg3) / 1000, (arg4 - arg3) % 1000, arg5);
 }
 
 END {
