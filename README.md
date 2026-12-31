@@ -69,10 +69,18 @@ nvidia-smi --query-gpu=name,driver_version --format=csv
 curl -fsSL https://raw.githubusercontent.com/Licenser/yas/main/install.sh | sh
 ```
 
-This installs the latest release to `~/.local/bin` without sudo, after checking it against its published SHA-256. If
-that folder is not in your `PATH`, the script prints the line to add. Set `YAS_INSTALL_DIR` to install elsewhere, or
-`YAS_VERSION=0.3.8` to pin a release. To install by hand instead, unpack the `.tar.gz` from the
-[latest release](https://github.com/Licenser/yas/releases/latest) and copy its `yas` into a folder in your `PATH`.
+This installs the latest release to `~/.local/bin` without sudo, after checking it against its published SHA-256. To
+put it somewhere else, pass a folder:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Licenser/yas/main/install.sh | sh -s -- --dir ~/apps/yas
+```
+
+If the folder is not in your `PATH`, the script adds it in your shell's profile (`~/.bashrc`, `~/.zshrc`, fish's
+`conf.d`, or `~/.profile`) and prints the line that adds it to the terminal you are in; new terminals have it already.
+`--no-modify-path` leaves the profile alone, `--version 0.3.8` pins a release, and `--help` lists the options. To
+install by hand instead, unpack the `.tar.gz` from the [latest release](https://github.com/Licenser/yas/releases/latest)
+and copy its `yas` into a folder in your `PATH`.
 
 ```sh
 # yas can use many model formats, you can let it discover what you already have
