@@ -12,8 +12,8 @@ mod tests;
 
 use crate::backend::{AttendHeld, Attention, AttentionShared};
 use crate::gpu::{
-    Arg, Buffer, DeviceRepr, Forms, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View,
-    int8_row_bytes,
+    Arg, Buffer, CLUSTER, Choice, DeviceRepr, Forms, Function, Gpu, GpuError, Launch, LaunchConfig,
+    Slice, View, Way, int8_row_bytes,
 };
 use crate::products::{Written, WrittenAt};
 use crate::rows::{blocks, int};
@@ -43,8 +43,16 @@ const MASK_TOKENS: usize = 8;
 /// The queries a block of `attend_lists` takes, all of one token.
 const LIST_QUERIES: usize = 16;
 
+/// What scales the scores of heads [`GROUP_DIM`] wide: one over the root of that.
+const SCALE: f32 = 1.0 / 16.0;
+
 /// The most parts of a head's rows that `merge_groups` takes.
 const MOST_PARTS: usize = 512;
+
+/// The most parts that a block of `attend_lists_in_cluster` takes, and the shared memory that the outputs of each take:
+/// a maximum, a sum and a head for each of [`LIST_QUERIES`] queries.
+const MOST_KEPT: usize = 4;
+const KEPT_BYTES: u32 = 16 * (2 + 256) * 4;
 
 /// The rows each token attends over, a bit for [`MASK_BLOCK`] of them: a byte a tile of
 /// [`GROUP_KEYS`] rows and token, `stride` tokens a tile.
@@ -282,6 +290,90 @@ impl Split {
     }
 }
 
+/// A pass's attention over rows split in parts, as the kernels take it.
+#[derive(Clone, Copy)]
+struct Pass<'a> {
+    queries: &'a View<'a, f16>,
+    stored: Stored<'a>,
+    grouped: Heads,
+    start: usize,
+    gates: Option<&'a View<'a, f32>>,
+    /// Where the gates lie.
+    layout: HeadsIn,
+    found: Found<'a>,
+    /// The rows of a part, the most parts of a token and the parts of a block, as [`Split::sizes`] gives them.
+    part: usize,
+    splits: usize,
+    run: usize,
+    /// The most rows a token attends over.
+    rows: usize,
+    /// The blocks a key head's queries take.
+    blocks: usize,
+    tokens: usize,
+    reads: Forms,
+}
+
+impl<'a> Pass<'a> {
+    /// The pass of `queries` as [`AttentionKernels::attend`] says, its rows split as `split` does.
+    fn new(
+        (queries, stored): (&'a View<'a, f16>, Stored<'a>),
+        grouped: Heads,
+        start: usize,
+        gates: Option<Gates<'a>>,
+        split: Split,
+        picked: Option<&'a Picks<'a>>,
+        reads: Forms,
+    ) -> Self {
+        let Heads {
+            queries: heads,
+            keys: kv_heads,
+            dim: head_dim,
+        } = grouped;
+        assert!(
+            head_dim == GROUP_DIM && heads.is_multiple_of(kv_heads),
+            "heads of 256, as many to each key head"
+        );
+        let tokens = queries.len() / (heads * head_dim);
+        assert!(
+            stored.heads(head_dim) >= (start + tokens) * kv_heads,
+            "rows up to the last token's"
+        );
+        let rows = AttentionKernels::attended(tokens, start, picked);
+        let found = match (split, picked) {
+            (Split::Alone { .. }, None) => Found::EVERY_ROW,
+            _ => Picks::found(picked, tokens, rows),
+        };
+        let (part, splits, run) = split.sizes(rows);
+        assert!(splits <= MOST_PARTS, "parts that the merge takes");
+        let layout = gates.map_or(HeadsIn::packed(heads, head_dim), |gates| gates.layout);
+        assert_eq!(layout.heads, heads, "a gate a head");
+        Self {
+            queries,
+            stored,
+            grouped,
+            start,
+            gates: gates.map(|gates| gates.rows),
+            layout,
+            found,
+            part,
+            splits,
+            run,
+            rows,
+            blocks: found.blocks(grouped, tokens, picked),
+            tokens,
+            reads,
+        }
+    }
+}
+
+/// `out` with the int8 `rows` of its floats, where there are some.
+fn rounded_beside(out: Written, rows: Option<Buffer<u8>>) -> Written {
+    match (out, rows) {
+        (Written::Floats(floats), Some(rows)) => Written::Rounded(floats, rows),
+        (out, _) => out,
+    }
+}
+
 /// What gates each output of a pass by its sigmoid, and where each head's lies.
 #[derive(Clone, Copy, Debug)]
 pub struct Gates<'a> {
@@ -392,6 +484,8 @@ pub struct AttentionKernels<'g> {
     /// kernels of its own.
     attend_eight: Option<[Function; 2]>,
     attend_held: Option<AttendHeld<Function>>,
+    /// `attend_lists` with the merge of its parts by clusters of blocks, over rows in f16 and in 8 bits.
+    lists_in_cluster: Option<[Function; 2]>,
 }
 
 impl<'g> AttentionKernels<'g> {
@@ -430,12 +524,21 @@ impl<'g> AttentionKernels<'g> {
             }
             None => None,
         };
+        let lists_in_cluster = match gpu.backend().clustered() {
+            Some(clustered) => {
+                let most = shared.lists + u32::try_from(MOST_KEPT).expect("a few") * KEPT_BYTES;
+                let [halves, bytes] = clustered.attend_lists.map(|entry| sharing(entry, most));
+                Some([halves?, bytes?])
+            }
+            None => None,
+        };
         Ok(Self {
             gpu,
             functions,
             shared,
             attend_eight,
             attend_held,
+            lists_in_cluster,
         })
     }
 
@@ -876,8 +979,6 @@ impl<'g> AttentionKernels<'g> {
         );
         // SAFETY: a block writes each head of its tokens.
         let mut out = unsafe { Written::unwritten(self.gpu, tokens * heads * GROUP_DIM, halves) }?;
-        #[allow(clippy::cast_precision_loss)]
-        let scale = 1.0 / (GROUP_DIM as f32).sqrt();
         let layout = gates.map_or(HeadsIn::packed(heads, GROUP_DIM), |gates| gates.layout);
         assert_eq!(layout.heads, heads, "a gate a head");
         let [stride, offset] = [layout.stride, layout.offset].map(int);
@@ -897,7 +998,7 @@ impl<'g> AttentionKernels<'g> {
         for size in &sizes {
             launch.arg(size);
         }
-        launch.arg(&scale).arg(&shared.lists).arg(&shared.counts);
+        launch.arg(&SCALE).arg(&shared.lists).arg(&shared.counts);
         launch.arg(&most).arg(&per);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
@@ -978,7 +1079,7 @@ impl<'g> AttentionKernels<'g> {
     #[allow(clippy::too_many_arguments)]
     fn attend_split(
         &self,
-        (queries, stored): (&View<f16>, Stored),
+        both: (&View<f16>, Stored),
         grouped: Heads,
         start: usize,
         gates: Option<Gates>,
@@ -986,40 +1087,130 @@ impl<'g> AttentionKernels<'g> {
         picked: Option<&Picks>,
         reads: Forms,
     ) -> Result<Written, GpuError> {
-        let Heads {
-            queries: heads,
-            keys: kv_heads,
-            dim: head_dim,
-        } = grouped;
-        assert!(
-            head_dim == GROUP_DIM && heads.is_multiple_of(kv_heads),
-            "heads of 256, as many to each key head"
-        );
-        let tokens = queries.len() / (heads * head_dim);
-        assert!(
-            stored.heads(head_dim) >= (start + tokens) * kv_heads,
-            "rows up to the last token's"
-        );
-        let rows = Self::attended(tokens, start, picked);
-        let found = match (split, picked) {
-            (Split::Alone { .. }, None) => Found::EVERY_ROW,
-            _ => Picks::found(picked, tokens, rows),
+        let pass = Pass::new(both, grouped, start, gates, split, picked, reads);
+        let together = self.together(&pass);
+        let count = |n: usize| u32::try_from(n).expect("rows and heads fit in u32");
+        let choice = Choice::MergedSlices {
+            heads: count(grouped.queries),
+            key_heads: count(grouped.keys),
+            rows: count(pass.rows.next_power_of_two()),
         };
-        let (part, splits, run) = split.sizes(rows);
-        assert!(splits <= MOST_PARTS, "parts that the merge takes");
-        let width = heads * head_dim;
-        let halves = reads == Forms::HALVES;
-        // SAFETY: a block writes each head of its tokens, or the merge does from the parts.
-        let mut out = unsafe { Written::unwritten(self.gpu, tokens * width, halves) }?;
+        // A cluster runs the parts beside each other as blocks apart do where each of its blocks has one.
+        let clusters = pass.blocks * grouped.keys;
+        let one_each = together.is_some_and(|(_, run)| run == 1);
+        let begun = if one_each && self.gpu.runs_clusters(clusters) {
+            Way::InCluster
+        } else {
+            Way::Apart
+        };
+        let runs = |way| way == Way::Apart || (way == Way::InCluster && together.is_some());
+        (self.gpu).choose(choice, pass.tokens, begun, runs, |way| match together {
+            Some(by) if way == Way::InCluster => self.attend_together(&pass, by),
+            _ => self.attend_apart(&pass),
+        })
+    }
+
+    /// The kernel by which clusters of blocks take the parts of `pass` and merge them, with the parts of a block, where
+    /// they can hold them.
+    fn together(&self, pass: &Pass) -> Option<(&Function, usize)> {
+        let [halves, bytes] = self.lists_in_cluster.as_ref()?;
+        let lists = matches!(pass.found, Found::Lists { .. });
+        // A token of fewer rows than the most may have more parts, of whole tiles all the same.
+        let used = pass.splits.min(pass.rows.div_ceil(GROUP_KEYS));
+        let run = used.div_ceil(self.gpu.cluster(CLUSTER) as usize);
+        let function = match pass.stored {
+            Stored::Halves(_) => halves,
+            Stored::Bytes(_) => bytes,
+        };
+        (lists && pass.splits > 1 && run <= MOST_KEPT).then_some((function, run))
+    }
+
+    /// The outputs of `pass` and, where they go beside them, their int8 rows, all unwritten.
+    ///
+    /// # Safety
+    ///
+    /// As [`Gpu::unwritten`].
+    unsafe fn outputs(&self, pass: &Pass) -> Result<(Written, Option<Buffer<u8>>), GpuError> {
+        let width = pass.grouped.queries * GROUP_DIM;
+        let halves = pass.reads == Forms::HALVES;
+        // SAFETY: the caller's.
+        let out = unsafe { Written::unwritten(self.gpu, pass.tokens * width, halves) }?;
+        // The merge writes the int8 rows that a product reads beside the floats.
+        let rounded = pass.splits > 1 && !halves && pass.reads.plain();
+        let bytes = pass.tokens * int8_row_bytes(width);
+        // SAFETY: the caller's.
+        let rows = rounded.then(|| unsafe { self.gpu.unwritten(bytes) });
+        Ok((out, rows.transpose()?))
+    }
+
+    /// `pass` in one launch of clusters of blocks by `function`, a block taking `run` parts.
+    fn attend_together(
+        &self,
+        pass: &Pass,
+        (function, run): (&Function, usize),
+    ) -> Result<Written, GpuError> {
+        // SAFETY: a cluster writes each head of its queries and that part of its token's int8 row.
+        let (mut out, mut rows) = unsafe { self.outputs(pass) }?;
+        let [heads, kv_heads, start, part, splits, run_arg] = [
+            pass.grouped.queries,
+            pass.grouped.keys,
+            pass.start,
+            pass.part,
+            pass.splits,
+            run,
+        ]
+        .map(int);
+        let [stride, offset] = [pass.layout.stride, pass.layout.offset].map(int);
+        let queue = out.queue();
+        let (out_at, written) = out.argument(&queue);
+        let cluster = self.gpu.cluster(CLUSTER);
+        let mut launch = self.gpu.clustered_launcher(function, cluster);
+        launch.arg(pass.queries);
+        pass.stored.add_to(&mut launch);
+        or_null(&mut launch, pass.gates);
+        launch.arg(&stride).arg(&offset).arg(&out_at);
+        or_null(&mut launch, rows.as_mut());
+        launch.arg(&heads).arg(&kv_heads).arg(&start);
+        launch.arg(&SCALE).arg(&part).arg(&splits).arg(&run_arg);
+        pass.found.add_to(&mut launch);
+        let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
+        let config = LaunchConfig {
+            grid_dim: (cluster, dim(pass.grouped.keys), dim(pass.blocks)),
+            block_dim: (dim(32 * GROUP_WARPS), 1, 1),
+            shared_mem_bytes: self.shared.lists + dim(run) * KEPT_BYTES,
+        };
+        self.gpu.timed(c"attend_lists_in_cluster", 0, || {
+            // SAFETY: a cluster reads its queries, their gates and the rows their token sees, and writes their
+            // heads and that part of the token's int8 row.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        drop(written);
+        Ok(rounded_beside(out, rows))
+    }
+
+    /// `pass` with a block to each run of parts, then a launch that merges the parts where there are some.
+    fn attend_apart(&self, pass: &Pass) -> Result<Written, GpuError> {
+        let &Pass {
+            grouped,
+            gates,
+            layout,
+            ref found,
+            part,
+            splits,
+            run,
+            blocks,
+            tokens,
+            ..
+        } = pass;
+        let (heads, kv_heads) = (grouped.queries, grouped.keys);
+        // SAFETY: a block writes each head of its tokens, or the merge does from the parts, and every token's int8 row.
+        let (mut out, mut rows) = unsafe { self.outputs(pass) }?;
         let slots = tokens * heads * splits * (GROUP_DIM + 2);
         // SAFETY: the blocks write every slot the merge reads: those of the parts up to a token's row.
         let mut parts = (splits > 1)
             .then(|| unsafe { self.gpu.unwritten::<f32>(slots) })
             .transpose()?;
-        #[allow(clippy::cast_precision_loss)]
-        let scale = 1.0 / (head_dim as f32).sqrt();
-        let layout = gates.map_or(HeadsIn::packed(heads, head_dim), |gates| gates.layout);
-        assert_eq!(layout.heads, heads, "a gate a head");
         let [
             stride,
             offset,
@@ -1036,7 +1227,7 @@ impl<'g> AttentionKernels<'g> {
             heads,
             kv_heads,
             tokens,
-            start,
+            pass.start,
             part,
             splits,
             run,
@@ -1044,21 +1235,19 @@ impl<'g> AttentionKernels<'g> {
         .map(int);
         let queue = out.queue();
         let (out_at, written) = out.argument(&queue);
-        let blocks = found.blocks(grouped, tokens, picked);
         let (name, function, shared_mem_bytes) =
-            self.attention(stored, grouped, &found, part == 0, [blocks, splits]);
+            self.attention(pass.stored, grouped, found, part == 0, [blocks, splits]);
         let mut launch = self.gpu.launcher(function);
-        launch.arg(queries);
-        stored.add_to(&mut launch);
+        launch.arg(pass.queries);
+        pass.stored.add_to(&mut launch);
         // Null gates leave the outputs as they are, and null parts write them whole.
-        let gates = gates.map(|gates| gates.rows);
         or_null(&mut launch, gates);
         launch.arg(&stride).arg(&offset).arg(&out_at);
         launch.arg(&heads_arg).arg(&kv);
         if let Found::Mask { .. } = found {
             launch.arg(&count);
         }
-        launch.arg(&start).arg(&scale);
+        launch.arg(&start).arg(&SCALE);
         or_null(&mut launch, parts.as_mut());
         launch.arg(if part == 0 { &run_arg } else { &part });
         if part == 0 {
@@ -1076,22 +1265,13 @@ impl<'g> AttentionKernels<'g> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
-        let mut rows = None;
         if let Some(parts) = parts {
-            // The merge writes the int8 rows that a product reads beside the floats.
-            if !halves && reads.plain() {
-                // SAFETY: the merge writes every byte of every token's row.
-                rows = Some(unsafe { self.gpu.unwritten(tokens * int8_row_bytes(width)) }?);
-            }
             let sizes = [stride, offset, heads_arg, splits_arg, part, start];
             let to = (out_at, rows.as_mut());
-            self.merge_groups(&parts, gates, to, sizes, &found, tokens)?;
+            self.merge_groups(&parts, gates, to, sizes, found, tokens)?;
         }
         drop(written);
-        Ok(match (out, rows) {
-            (Written::Floats(floats), Some(rows)) => Written::Rounded(floats, rows),
-            (out, _) => out,
-        })
+        Ok(rounded_beside(out, rows))
     }
 
     /// Merges the `splits` parts of `part` rows the attention left in `parts` to `out` and, where given, its int8

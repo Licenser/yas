@@ -10,7 +10,7 @@ use super::{
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
-use crate::kernels::blackwell::{deepseek, delta, fp8, index, matrix, qwen4, rows};
+use crate::kernels::blackwell::{attention, deepseek, delta, fp8, index, matrix, qwen4, rows};
 use crate::quant::WeightType;
 use crate::quant::stq::Code;
 use crate::tokens::TokenCount;
@@ -155,7 +155,6 @@ impl Backend for Blackwell {
     }
 
     fn attention(&self) -> Attention {
-        // TODO: merge a head's slices of keys in a cluster of blocks, as Aether's `attn.cu` does.
         self.forms().attention()
     }
 
@@ -272,6 +271,10 @@ impl Backend for Blackwell {
             candidate_blocks: [
                 deepseek::CANDIDATE_BLOCKS_IN_CLUSTER_8,
                 deepseek::CANDIDATE_BLOCKS_IN_CLUSTER_16,
+            ],
+            attend_lists: [
+                attention::ATTEND_LISTS_IN_CLUSTER,
+                attention::ATTEND_LISTS_IN_CLUSTER_BYTES,
             ],
             index_keys: deepseek::INDEX_KEYS_IN_CLUSTER,
             delta_scan_128: delta::DELTA_SCAN_IN_CLUSTER_128,

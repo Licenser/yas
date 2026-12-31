@@ -1,11 +1,11 @@
 use super::at::{At, Standing};
 use super::{
-    AttentionKernels, GROUP_KEYS, Gates, Heads, HeadsIn, HeadsOut, MASK_BLOCK, Mask, Pairs, Picks,
-    Prepare, Split, Stored, bytes,
+    AttentionKernels, GROUP_KEYS, Gates, Heads, HeadsIn, HeadsOut, MASK_BLOCK, Mask, Pairs, Pass,
+    Picks, Prepare, Split, Stored, bytes,
 };
 use crate::deepseek41::rope::Rope;
 use crate::fixture::{assert_close, halves, norm, rounded, sigmoid, values};
-use crate::gpu::{Buffer, Each, Forms, Gpu};
+use crate::gpu::{Buffer, Each, Forms, Gpu, own_blackwell};
 use crate::lookup::given::Places;
 use crate::products::Written;
 use crate::quant::Rounding;
@@ -919,6 +919,80 @@ fn gives_each_its_own_bits(
                 assert!(
                     gpu.download(rows).unwrap() == gpu.download(&want).unwrap(),
                     "int8 rows of {what}"
+                );
+            }
+        }
+    }
+}
+
+/// A cluster of blocks gives a few tokens the bits, and the int8 rows, of blocks that leave their parts to a merge:
+/// tokens of one part and of several, over every row and over blocks they pick, gated and not, over rows in f16 and in
+/// 8 bits.
+#[test]
+fn a_cluster_merges_the_parts_that_its_blocks_hold() {
+    let Some(gpu) = own_blackwell() else { return };
+    let kernels = AttentionKernels::new(gpu).unwrap();
+    let alone = |run| Split::Alone { splits: 4, run };
+    // Query heads a key head, rows before the pass, its tokens and the rows of a block they pick.
+    for (group, start, tokens, split, ratio) in [
+        (8, 5, 3, alone(1), None),
+        (12, 30, 5, alone(2), None),
+        (20, 1500, 2, alone(1), Some(4)),
+        (16, 287, 1, Split::Parts(96), None),
+        (3, 1500, 4, Split::Parts(64), Some(4)),
+    ] {
+        let grouped = Heads {
+            queries: 2 * group,
+            keys: 2,
+            dim: 256,
+        };
+        let (width, rows) = (grouped.queries * grouped.dim, start + tokens);
+        let queries = gpu.upload(&halves(&values(8, tokens * width, 3.0)));
+        let queries = queries.unwrap();
+        let queries = queries.slice(..);
+        let kept = [9, 10].map(|seed| values(seed, rows * grouped.keys * grouped.dim, 1.0));
+        let packed = kept.each_ref().map(|x| gpu.upload(&in_bytes(x, 256)).unwrap());
+        let [keys, cache] = kept.map(|x| gpu.upload(&halves(&x)).unwrap());
+        let gates = gpu.upload(&values(11, tokens * width, 3.0)).unwrap();
+        let gates = gates.slice(..);
+        let layout = HeadsIn::packed(grouped.queries, grouped.dim);
+        let gates = Gates {
+            rows: &gates,
+            layout,
+        };
+        let lists = ratio.map(|ratio| (lists_of(gpu, tokens, start, ratio), ratio));
+        let picks = lists.as_ref().map(|((list, counts), ratio)| Picks::Blocks {
+            list: list.slice(..),
+            counts: Some(counts),
+            ratio: *ratio,
+        });
+        for stored in [
+            Stored::Halves([&keys, &cache]),
+            Stored::Bytes([&packed[0], &packed[1]]),
+        ] {
+            for (gates, reads) in [
+                (None, Forms::HALVES),
+                (Some(gates), Forms::FLOATS),
+                (Some(gates), Forms::int8(Rounding::Plain)),
+            ] {
+                let both = (&queries, stored);
+                let pass = Pass::new(both, grouped, start, gates, split, picks.as_ref(), reads);
+                let by = kernels.together(&pass).expect("parts that a cluster holds");
+                let read = |out: Written| match out {
+                    Written::Halves(halves) => {
+                        let halves = gpu.download(&halves).unwrap();
+                        (halves.into_iter().map(f16::to_f32).collect(), Vec::new())
+                    }
+                    Written::Floats(floats) => (gpu.download(&floats).unwrap(), Vec::new()),
+                    Written::Rounded(floats, rows) => {
+                        (gpu.download(&floats).unwrap(), gpu.download(&rows).unwrap())
+                    }
+                };
+                let apart = read(kernels.attend_apart(&pass).unwrap());
+                let together = read(kernels.attend_together(&pass, by).unwrap());
+                assert!(
+                    together == apart,
+                    "{group} heads a key head, {tokens} tokens after {start} rows, {reads:?}"
                 );
             }
         }

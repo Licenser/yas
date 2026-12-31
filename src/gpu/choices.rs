@@ -194,6 +194,13 @@ pub enum Choice {
         columns: u32,
         written: bool,
     },
+    /// A few tokens' attention with `heads` query heads and `key_heads` key heads over up to `rows` rows, a power of two,
+    /// which blocks share out in parts.
+    MergedSlices {
+        heads: u32,
+        key_heads: u32,
+        rows: u32,
+    },
     /// The likeliest token of rows of `logits` logits, a token each, and its chance or not.
     LikeliestToken { logits: u32, chance: bool },
     /// The likeliest token among the candidates that a rough head's `logits` logits name, and its chance.
@@ -571,6 +578,7 @@ impl Choice {
             Self::SummedStreams { .. } => &[Way::StepsAhead, Way::StepByStep],
             Self::StreamMix { .. } => &[Way::StreamsAhead, Way::StreamsInTurn],
             Self::HalfNorms { .. } => &[Way::WeightsFirst, Way::WeightsAfter],
+            Self::MergedSlices { .. } => &[Way::Apart, Way::InCluster],
             Self::LikeliestToken { .. }
             | Self::LikeliestCandidate { .. }
             | Self::PickedKeys { .. }
