@@ -158,6 +158,21 @@ MISTRAL_PICTURES = [
 ]
 
 
+# An answer in JSON of a schema, asked for with and without tools.
+FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "sum",
+        "schema": {
+            "type": "object",
+            "properties": {"sum": {"type": "integer", "description": "größer als \"0\""}, "exact": {"type": "boolean"}},
+            "required": ["sum"],
+        },
+    },
+}
+MISTRAL_FORMATS = [(CONVERSATIONS[3], None), (CONVERSATIONS_WITH_TOOLS[0], TOOLS), (CONVERSATIONS_WITH_TOOLS[1], TOOLS)]
+
+
 def as_templates_read(messages):
     """The messages with their calls' arguments as dicts, which chat templates ask for."""
     messages = json.loads(json.dumps(messages))
@@ -167,9 +182,10 @@ def as_templates_read(messages):
     return messages
 
 
-def encoded(tokenizer, messages, tools):
+def encoded(tokenizer, messages, tools, response_format):
     """The prompt that Mistral's encoder writes for the messages, with one token for each picture as templates have it."""
-    request = ChatCompletionRequest.from_openai(as_templates_read(messages), tools)
+    asked = {"response_format": response_format} if response_format else {}
+    request = ChatCompletionRequest.from_openai(as_templates_read(messages), tools, **asked)
     prompt = tokenizer.encode_chat_completion(request).text.replace("<s>", BOS).replace("</s>", EOS)
     return re.sub(r"((\[IMG\])+\[IMG_BREAK\])*(\[IMG\])+\[IMG_END\]", "[IMG]", prompt)
 
@@ -199,13 +215,15 @@ for template in sorted(here.glob("*.jinja")) + sorted(here.resolve().parent.glob
                 case["error"] = str(error)
             cases.append(case)
 mistral = MistralTokenizer.from_file(sys.argv[2])
-conversations = [(messages, None) for messages in CONVERSATIONS + MISTRAL_CONVERSATIONS[:1] + MISTRAL_PICTURES]
-conversations += [(messages, TOOLS) for messages in CONVERSATIONS_WITH_TOOLS + MISTRAL_CONVERSATIONS]
-for messages, tools in conversations:
+conversations = [(messages, None, None) for messages in CONVERSATIONS + MISTRAL_CONVERSATIONS[:1] + MISTRAL_PICTURES]
+conversations += [(messages, TOOLS, None) for messages in CONVERSATIONS_WITH_TOOLS + MISTRAL_CONVERSATIONS]
+conversations += [(messages, tools, FORMAT) for messages, tools in MISTRAL_FORMATS]
+for messages, tools, response_format in conversations:
     # The encoder takes only what the model is to answer.
     if messages and messages[-1]["role"] != "assistant":
         case = {"template": "mistral5.jinja", "messages": messages, "add_generation_prompt": True}
         case |= {"tools": tools} if tools else {}
-        cases.append(case | {"prompt": encoded(mistral, messages, tools)})
+        case |= {"response_format": response_format} if response_format else {}
+        cases.append(case | {"prompt": encoded(mistral, messages, tools, response_format)})
 (here / "rendered.json").write_text(json.dumps(cases, ensure_ascii=False, indent=1) + "\n")
 print(f"{len(cases)} cases, {sum('error' in c for c in cases)} raising")

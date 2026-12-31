@@ -1,6 +1,6 @@
 use super::{Asked, ChatTemplate, MISTRAL5, QWEN4, tojson};
 use crate::openai::{
-    Author, Content, Function, Message, Reasoning, ReasoningEffort, Thinking, Tool,
+    Author, Content, Function, Message, Reasoning, ReasoningEffort, ResponseFormat, Thinking, Tool,
 };
 use minijinja::value::{Kwargs, Serde, Value};
 use proptest::collection::vec;
@@ -24,6 +24,7 @@ struct Case {
     messages: Vec<Message>,
     #[serde(default)]
     tools: Vec<Tool>,
+    response_format: Option<ResponseFormat>,
     add_generation_prompt: bool,
     prompt: Option<String>,
     error: Option<String>,
@@ -44,12 +45,17 @@ fn conversations_render_as_their_references_render_them() {
     let cases: Vec<Case> = serde_json::from_str(include_str!("testdata/rendered.json")).unwrap();
     for case in cases {
         let template = ChatTemplate::new(source(&case.template).to_owned(), BOS, EOS).unwrap();
+        let schema = (case.response_format.as_ref()).and_then(ResponseFormat::schema);
         // The references rendered the cases with each template's own default.
+        let asked = Asked {
+            reasoning: Reasoning::default(),
+            schema: schema.as_deref(),
+        };
         let rendered = template.render(
             &case.messages,
             &case.tools,
             case.add_generation_prompt,
-            Reasoning::default(),
+            asked,
         );
         let what = format!(
             "{} with {} messages, {} tools, generation prompt {}",

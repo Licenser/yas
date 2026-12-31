@@ -3505,5 +3505,223 @@
    }
   ],
   "prompt": "<｜begin▁of▁sentence｜>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Reads a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}, \"required\": [\"path\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"list\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Read three[/INST][THINK]Hm.[/THINK]I look. [THINK]Three files.[/THINK]Now [TOOL_CALLS]read_file[ARGS]{\"path\": \"ü.txt\"}[TOOL_CALLS]read_file[ARGS]{\"path\": \"1\"}[TOOL_CALLS]list[ARGS]{}<｜end▁of▁sentence｜>[TOOL_RESULTS]of c[/TOOL_RESULTS][TOOL_RESULTS]of a[/TOOL_RESULTS][TOOL_RESULTS]of b[/TOOL_RESULTS]Read.<｜end▁of▁sentence｜>[INST]Thanks[/INST]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "What is 2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "4"
+   },
+   {
+    "role": "user",
+    "content": "And 3+3?"
+   }
+  ],
+  "add_generation_prompt": true,
+  "response_format": {
+   "type": "json_schema",
+   "json_schema": {
+    "name": "sum",
+    "schema": {
+     "type": "object",
+     "properties": {
+      "sum": {
+       "type": "integer",
+       "description": "größer als \"0\""
+      },
+      "exact": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "sum"
+     ]
+    }
+   }
+  },
+  "prompt": "<｜begin▁of▁sentence｜>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"sum\": {\"type\": \"integer\", \"description\": \"größer als \\\"0\\\"\"}, \"exact\": {\"type\": \"boolean\"}}, \"required\": [\"sum\"]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST]4<｜end▁of▁sentence｜>[INST]And 3+3?[/INST]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello there"
+   }
+  ],
+  "add_generation_prompt": true,
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Reads a file.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "limit": {
+        "type": "integer",
+        "default": 10
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "response_format": {
+   "type": "json_schema",
+   "json_schema": {
+    "name": "sum",
+    "schema": {
+     "type": "object",
+     "properties": {
+      "sum": {
+       "type": "integer",
+       "description": "größer als \"0\""
+      },
+      "exact": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "sum"
+     ]
+    }
+   }
+  },
+  "prompt": "<｜begin▁of▁sentence｜>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Reads a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}, \"required\": [\"path\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"list\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"sum\": {\"type\": \"integer\", \"description\": \"größer als \\\"0\\\"\"}, \"exact\": {\"type\": \"boolean\"}}, \"required\": [\"sum\"]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello there[/INST]"
+ },
+ {
+  "template": "mistral5.jinja",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Read both"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "reasoning_content": "Two files.",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": "{\"path\": \"x <b>.txt\", \"limit\": 3}"
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "arguments": "{\"path\": \"5\", \"deep\": {\"z\": [1, null], \"a\": true}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": "second"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "text",
+      "text": "first"
+     }
+    ]
+   }
+  ],
+  "add_generation_prompt": true,
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Reads a file.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "limit": {
+        "type": "integer",
+        "default": 10
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "response_format": {
+   "type": "json_schema",
+   "json_schema": {
+    "name": "sum",
+    "schema": {
+     "type": "object",
+     "properties": {
+      "sum": {
+       "type": "integer",
+       "description": "größer als \"0\""
+      },
+      "exact": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "sum"
+     ]
+    }
+   }
+  },
+  "prompt": "<｜begin▁of▁sentence｜>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Reads a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 10}}, \"required\": [\"path\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"list\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"sum\": {\"type\": \"integer\", \"description\": \"größer als \\\"0\\\"\"}, \"exact\": {\"type\": \"boolean\"}}, \"required\": [\"sum\"]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Read both[/INST][THINK]Two files.[/THINK][TOOL_CALLS]read_file[ARGS]{\"path\": \"x <b>.txt\", \"limit\": 3}[TOOL_CALLS]read_file[ARGS]{\"path\": \"5\", \"deep\": {\"z\": [1, null], \"a\": true}}<｜end▁of▁sentence｜>[TOOL_RESULTS]first[/TOOL_RESULTS][TOOL_RESULTS]second[/TOOL_RESULTS]"
  }
 ]

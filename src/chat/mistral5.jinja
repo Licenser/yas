@@ -50,7 +50,11 @@
                 {%- endfor -%}
                 {{- '[AVAILABLE_TOOLS]' ~ (functions.all | tojson) ~ '[/AVAILABLE_TOOLS]' -}}
             {%- endif -%}
-            {{- '[MODEL_SETTINGS]' ~ ({'reasoning_effort': effort} | tojson) ~ '[/MODEL_SETTINGS]' -}}
+            {%- set settings = {'reasoning_effort': effort} -%}
+            {%- if response_format is defined -%}
+                {%- set settings = {'json_schema': response_format.json_schema.schema, 'reasoning_effort': effort} -%}
+            {%- endif -%}
+            {{- '[MODEL_SETTINGS]' ~ (settings | tojson) ~ '[/MODEL_SETTINGS]' -}}
             {%- set turn.settings = true -%}
         {%- endif -%}
         {%- if begins -%}
