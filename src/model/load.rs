@@ -638,7 +638,7 @@ impl Architecture {
             Self::Hy(config) => {
                 // The drafter loads first, so the model's experts take the room it leaves.
                 let draft = |(file, _)| {
-                    let gpu = places.first();
+                    let gpu = places.layers_on();
                     hy::draft::Drafter::load(file, config, vocabulary(files), gpu)
                         .map(|drafter| Network::Hy(Box::new(drafter)))
                         .map_err(|err| LoadError::weights("drafter", file, err))
@@ -780,9 +780,21 @@ pub struct Opened {
     cap_frees_memory: bool,
 }
 
-/// The GPUs a model loads onto: its own, the first running the blocks, then the drafter's, where it
-/// has one that is not among them.
-pub struct Cards(pub Vec<Gpu>);
+/// The GPUs a model loads onto, a drafter's own among them, and which of them runs its layers.
+pub struct Cards {
+    pub gpus: Vec<Gpu>,
+    /// The one that runs the layers and holds the weights that every token needs, where there is one.
+    layers_on: Option<Ordinal>,
+}
+
+impl Cards {
+    /// The GPU that runs the layers, then the others.
+    fn in_turn(&self) -> impl Iterator<Item = &Gpu> {
+        let runs = |gpu: &&Gpu| Some(gpu.ordinal()) == self.layers_on;
+        let layers = self.gpus.iter().filter(runs);
+        layers.chain(self.gpus.iter().filter(move |gpu| !runs(gpu)))
+    }
+}
 
 /// A loaded model, and what the engine serves it with.
 pub struct Loaded<'a> {
@@ -1067,11 +1079,14 @@ impl Opened {
                 tracing::warn!("{option} does nothing: no GPU of the model is of NVIDIA's {name}");
             }
         }
-        Ok(Cards(cards))
+        Ok(Cards {
+            layers_on: cards.first().map(Gpu::ordinal),
+            gpus: cards,
+        })
     }
 
     /// Rounds the experts of the network that drafts where the weights do not all fit in the `free`
-    /// memory of the cards, the first running the blocks, unless their full precision is asked for.
+    /// memory of the cards, the first running the layers, unless their full precision is asked for.
     fn round_where_short(&mut self, free: &[Bytes]) -> Result<(), LoadError> {
         let rounds = (self.asked.drafts.as_ref()).is_some_and(|drafts| !drafts.full_precision);
         let files = iter::once(&self.files).chain(&self.drafter);
@@ -1090,10 +1105,13 @@ impl Opened {
     ///
     /// [`LoadError::Weights`] when its weights are not what its settings say, or cannot be read or
     /// placed.
-    pub fn load<'a>(&'a mut self, Cards(cards): &'a Cards) -> Result<Loaded<'a>, LoadError> {
+    pub fn load<'a>(&'a mut self, cards: &'a Cards) -> Result<Loaded<'a>, LoadError> {
         // What was timed on the cards before leaves its memory in their pools, which counts as taken.
-        cards.iter().try_for_each(Gpu::hand_back)?;
-        let free = cards.iter().map(Gpu::free).collect::<Result<Vec<_>, _>>()?;
+        cards.gpus.iter().try_for_each(Gpu::hand_back)?;
+        let free = cards
+            .in_turn()
+            .map(Gpu::free)
+            .collect::<Result<Vec<_>, _>>()?;
         self.round_where_short(&free)?;
         #[cfg(feature = "share-weights")]
         shared::lie_in(
@@ -1115,10 +1133,11 @@ impl Opened {
     }
 
     /// Loads the model, its files as they are to be read, onto `cards`.
-    fn place<'a>(&'a self, cards: &'a [Gpu]) -> Result<Loaded<'a>, LoadError> {
+    fn place<'a>(&'a self, cards: &'a Cards) -> Result<Loaded<'a>, LoadError> {
         let named = self.asked.drafts.as_ref().and_then(|drafts| drafts.card);
-        let card = (cards.iter()).find(|card| Some(card.ordinal()) == named);
-        let card = card.unwrap_or(&cards[0]);
+        let layers_on = cards.in_turn().next().ok_or(GpuError::NoDevice)?;
+        let card = (cards.gpus.iter()).find(|card| Some(card.ordinal()) == named);
+        let card = card.unwrap_or(layers_on);
         if self.drafter.is_some() {
             tracing::info!("drafting on GPU {}", card.ordinal());
         }
@@ -1135,11 +1154,11 @@ impl Opened {
             drafts: named.filter(|_| self.drafter.is_some()),
             ..Settings::default()
         };
-        let places = Places::new(cards, settings)?;
+        let places = Places::new(cards.in_turn(), settings)?;
         let (model, drafter) =
             (self.architecture).load(&self.files, self.loras.as_ref(), drafting, places)?;
         self.tell_unused();
-        for card in cards {
+        for card in &cards.gpus {
             let over = card.over(Bytes(0))?.0.div_ceil(1 << 20);
             if over > 0 {
                 let ordinal = card.ordinal();
@@ -1171,7 +1190,7 @@ impl Opened {
         };
         let encoder = self.encoder.as_ref();
         let encoding =
-            encoder.map(|beside| Encoding::new(&beside.files, &beside.config, cards.first()));
+            encoder.map(|beside| Encoding::new(&beside.files, &beside.config, Some(layers_on)));
         Ok(Loaded {
             model,
             drafter,

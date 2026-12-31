@@ -321,7 +321,7 @@ impl<'a> Model<'a> {
         for (row, moe) in layers.iter_mut().filter_map(Layer::experts_mut).enumerate() {
             places.join(files, row, moe, config.runs(row));
         }
-        let gpu = places.first();
+        let gpu = places.layers_on();
         let on = |gpu| OnGpu::new(gpu, &config, &layers, &norm);
         let mut on_gpu = gpu.map(on).transpose()?;
         let engrams = layers.iter().filter_map(|layer| layer.engram.as_ref());

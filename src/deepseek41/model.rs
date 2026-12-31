@@ -519,7 +519,7 @@ impl<'a> Model<'a> {
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
         mixes_for_sublayers(files)?;
-        let gpu = places.first();
+        let gpu = places.layers_on();
         let kernels = gpu.map(|gpu| Kernels::for_model(gpu, &config));
         let kernels = kernels.transpose()?;
         let loader = Loader::new(files, config.clone()).with_loras(loras);

@@ -517,7 +517,7 @@ struct Seated {
 }
 
 impl<'a> Places<'a> {
-    /// The places `cards`, the fastest first, and memory, without experts yet.
+    /// The places `cards`, the one that runs the layers first, and memory, without experts yet.
     ///
     /// # Errors
     ///
@@ -1165,9 +1165,9 @@ impl<'a> Places<'a> {
         self.state().fill_unused(lending)
     }
 
-    /// The GPU that is the first place, when one is.
+    /// The GPU that runs the layers, when one does.
     #[must_use]
-    pub fn first(&self) -> Option<&'a Gpu> {
+    pub fn layers_on(&self) -> Option<&'a Gpu> {
         self.state().cards.first().map(|card| card.gpu)
     }
 

@@ -409,7 +409,7 @@ impl<'a> Model<'a> {
         drafted: Drafted,
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
-        let gpu = places.first().ok_or(LoadError::NoGpu)?;
+        let gpu = places.layers_on().ok_or(LoadError::NoGpu)?;
         let kernels = Kernels::for_model(gpu, &config)?;
         let rules = DeltaRules {
             gate: OutputGate::Last,

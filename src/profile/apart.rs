@@ -183,7 +183,7 @@ impl Speeds {
         if held.is_empty() {
             opening = opening.keeping(kept);
         }
-        let watch = Watch::on(&cards.0);
+        let watch = Watch::on(&cards.gpus);
         let opened = Instant::now();
         let measured = opening.on(&cards, Chooser::default(), |ready| {
             let loaded = Instant::now();

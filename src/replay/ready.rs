@@ -175,7 +175,7 @@ impl Opening {
     ) -> Result<R, LoadError> {
         let cards = self.opened.cards()?;
         if let Some(kept) = &self.kept {
-            engine::know_kernels(&cards.0, kept);
+            engine::know_kernels(&cards.gpus, kept);
         }
         self.on(&cards, chooser, work)
     }
@@ -207,11 +207,11 @@ impl Opening {
         trial::after_load(&model, drafting.is_some(), self.first, &self.progress);
         let known = store
             .as_ref()
-            .is_some_and(|store| store.has_timed(&cards.0));
-        let passes = Passes::new(&cards.0, &self.tokenizer, model.context(), known);
+            .is_some_and(|store| store.has_timed(&cards.gpus));
+        let passes = Passes::new(&cards.gpus, &self.tokenizer, model.context(), known);
         Ok(work(Ready {
             model: &model,
-            gpus: &cards.0,
+            gpus: &cards.gpus,
             prompter: &self.prompter,
             drafting: drafting.as_ref(),
             timing: &RefCell::new((passes, store)),

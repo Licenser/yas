@@ -856,7 +856,7 @@ fn a_loan_ends_after_the_plan() {
 /// Runs the token `x` through the one layer of `laid` in a step beside a conversation that leaves `unused` bytes of
 /// the card's memory.
 fn step_beside(laid: &Laid<'static>, x: &[f32], unused: Bytes) {
-    let gpu = laid.places.first().unwrap();
+    let gpu = laid.places.layers_on().unwrap();
     let kernels = RowKernels::new(gpu).unwrap();
     let lending = Lending {
         room: None,

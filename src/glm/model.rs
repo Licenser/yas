@@ -195,7 +195,7 @@ impl<'a> Model<'a> {
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
         // TODO: draft on the host too.
-        config.next &= drafts && places.first().is_some();
+        config.next &= drafts && places.layers_on().is_some();
         let tensors = &Tensors::new(files).with_loras(loras);
         let reader = Reader {
             tensors,
@@ -219,7 +219,7 @@ impl<'a> Model<'a> {
             let row = config.routed().count();
             places.join(files, row, layer.experts_mut().0, config.runs(row));
         }
-        let gpu = places.first();
+        let gpu = places.layers_on();
         let on = |gpu| OnGpu::new(gpu, &config, &layers, &gates, &norm, next.as_ref());
         let mut on_gpu = gpu.map(on).transpose()?;
         let mut plan = Plan::new(files);

@@ -183,7 +183,7 @@ impl<'a> Model<'a> {
         drafts: bool,
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
-        let gpu = places.first().ok_or(LoadError::NoGpu)?;
+        let gpu = places.layers_on().ok_or(LoadError::NoGpu)?;
         let delta = Delta::new(gpu, config.delta, config.delta_rules)?;
         let tensors = &Tensors::new(files).with_loras(loras);
         let reader = Reader {

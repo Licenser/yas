@@ -314,7 +314,7 @@ pub(super) fn step_ahead<'a>(
     layers: &[Moe<'a>],
     x: &[f32],
 ) -> (Vec<Vec<f32>>, usize) {
-    let gpu = places.first().unwrap();
+    let gpu = places.layers_on().unwrap();
     let kernels = RowKernels::new(gpu).unwrap();
     let tokens = x.len() / layers[0].width();
     let rows = first..first + layers.len();
@@ -378,7 +378,7 @@ impl<'a> Laid<'a> {
         seat: impl Fn(usize) -> Seat,
     ) -> Self {
         let places = Places::new(cards, settings).unwrap();
-        let gpu = places.first();
+        let gpu = places.layers_on();
         places.join(gguf, 0, &mut moe, Runs::ALL);
         read_dense(&mut moe, gpu);
         places.lay(gguf, |(_, ExpertId(id))| seat(id));
@@ -394,7 +394,7 @@ impl<'a> Laid<'a> {
         pass: usize,
     ) -> Self {
         let places = Places::new(cards, settings).unwrap();
-        let gpu = places.first();
+        let gpu = places.layers_on();
         places.join(gguf, 0, &mut moe, Runs::ALL);
         read_dense(&mut moe, gpu);
         let blocks = gpu.map(|gpu| Blocks {

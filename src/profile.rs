@@ -150,7 +150,7 @@ impl Profile {
             model,
             drafter,
         } = Prepared::new(path, asked, |_| Ok(()))?;
-        let watch = Watch::on(&cards.0);
+        let watch = Watch::on(&cards.gpus);
         let (progress, began) = (opening.progress(), Instant::now());
         let measured = opening.on(&cards, Chooser::default(), |ready| {
             let load = Load {
@@ -177,7 +177,7 @@ impl Profile {
             Ok::<_, GpuError>((load, decoding, reading, kernels, glados))
         })?;
         let (load, decoding, reading, kernels, glados) = measured?;
-        let gpus = cards.0.iter().zip(free);
+        let gpus = cards.gpus.iter().zip(free);
         Ok(Self {
             about: ABOUT,
             format: FORMAT,
@@ -232,11 +232,11 @@ impl Prepared {
         let (mut opened, _) = Opened::open(path, asked, &Arc::default())?;
         let (model, drafter) = Weights::apart(opened.files(), opened.next_layer().as_deref())?;
         let cards = opened.cards()?;
-        let free = (cards.0.iter().map(Gpu::free)).collect::<Result<_, _>>()?;
+        let free = (cards.gpus.iter().map(Gpu::free)).collect::<Result<_, _>>()?;
         // Timed before the weights take the room that the largest launches need.
         opened.expect(&cards)?;
-        know(&cards.0)?;
-        for gpu in &cards.0 {
+        know(&cards.gpus)?;
+        for gpu in &cards.gpus {
             while gpu.time_tiles()? {}
         }
         drop(opened);

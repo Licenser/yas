@@ -260,7 +260,7 @@ fn tune_for(
     let cards = opened.cards()?;
     // The tiles before the weights take the room that the largest launches need.
     opened.expect(&cards)?;
-    let mut tuned = engine::tune(&cards.0, store.clone());
+    let mut tuned = engine::tune(&cards.gpus, store.clone());
     drop(opened);
     let opening = Opening::on_threads(&model.path, model.to_tune(), options.chat_template())?;
     let texts = model
@@ -1184,7 +1184,7 @@ impl Loading {
             }
         };
         if let Some(store) = &self.store {
-            engine::know_kernels(&cards.0, &store.kept);
+            engine::know_kernels(&cards.gpus, &store.kept);
         }
         let Loaded {
             mut model,
@@ -1209,7 +1209,7 @@ impl Loading {
         let first = self.tokenizer.bos().unwrap_or(self.tokenizer.eos());
         engine::trial::after_load(&model, drafts.is_some(), first, &self.progress);
         let _ = loaded.send(Ok(holding.context));
-        let teller = Teller::new(self.board, &cards.0);
+        let teller = Teller::new(self.board, &cards.gpus);
         engine::serve(
             queue,
             &mut model,
@@ -1220,7 +1220,7 @@ impl Loading {
             self.log,
             drafts.as_ref(),
             teller,
-            &cards.0,
+            &cards.gpus,
             self.store,
             encoding,
         );

@@ -178,7 +178,7 @@ fn together<'a>(
 
 /// The outputs of `layer`, of row `row` in `places`, for the tokens of `x` in one pass.
 fn run<'a>(places: &Places<'a>, row: usize, layer: &Moe<'a>, x: &[f32]) -> Vec<f32> {
-    let gpu = places.first();
+    let gpu = places.layers_on();
     let mut held = places.pass(gpu, row..row + 1, x.len() / DIM, None).unwrap();
     let mut out = vec![0.0; x.len()];
     held.apply(layer, x, x, &mut out).unwrap();
@@ -704,7 +704,7 @@ fn long_passes_copy_ahead_while_a_layer_waits() {
                 takes(&mut state.host, 1e-18);
             }
             for _ in 0..3 {
-                let mut held = places.pass(places.first(), 0..2, LONG, None).unwrap();
+                let mut held = places.pass(places.layers_on(), 0..2, LONG, None).unwrap();
                 let mut out = vec![0.0; x.len()];
                 held.copy_ahead(&layers[0], LONG).unwrap();
                 held.announce(&layers[1], LONG);
@@ -741,7 +741,7 @@ fn the_longest_pass_finds_its_memory_locked() {
             let ready = locked();
             assert_eq!(ready, [first + count, second + count - 1], "{count} cards");
             takes(&mut places.state().host, 1e-18);
-            let mut held = places.pass(places.first(), 0..1, LONG, None).unwrap();
+            let mut held = places.pass(places.layers_on(), 0..1, LONG, None).unwrap();
             held.apply(&layers[0], &x, &x, &mut vec![0.0; x.len()])
                 .unwrap();
             held.end().unwrap();
@@ -919,7 +919,7 @@ pub(super) fn laid_in<'a>(
     looped: usize,
 ) -> (Arc<Places<'a>>, Vec<Moe<'a>>) {
     let places = Places::new(cards, settings).unwrap();
-    let gpu = places.first();
+    let gpu = places.layers_on();
     let join = |(row, file): (usize, &&'a ModelFiles)| {
         let mut layer = layer_in(file, 2, 0.0);
         if row + looped < files.len() {
@@ -1410,7 +1410,7 @@ fn the_host_tells_how_fast_it_read_and_ran_experts() {
 /// The outputs of `layers` for one pass of the tokens of `x` through each of them, after which the
 /// experts on their way are there.
 fn run_all(places: &Places<'static>, layers: &[Moe<'static>], x: &[f32]) -> Vec<Vec<f32>> {
-    let (gpu, count) = (places.first().unwrap(), x.len() / DIM);
+    let (gpu, count) = (places.layers_on().unwrap(), x.len() / DIM);
     let mut held = places
         .pass(Some(gpu), 0..layers.len(), count, None)
         .unwrap();

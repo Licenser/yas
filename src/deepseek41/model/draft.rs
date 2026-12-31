@@ -550,7 +550,7 @@ impl<'a> Drafter<'a> {
         card: Option<&'a Gpu>,
         places: Arc<Places<'a>>,
     ) -> Result<Self, DraftError> {
-        let card = card.or_else(|| places.first());
+        let card = card.or_else(|| places.layers_on());
         let settings = DraftSettings::from_metadata(files.metadata(), backbone)?;
         mixes_for_sublayers(files)?;
         let loader = Loader::new(files, settings.stages.clone());
@@ -573,7 +573,8 @@ impl<'a> Drafter<'a> {
                 stage.mixers_on(card)?;
             }
         }
-        let beside_head = card.filter(|&card| places.first().is_some_and(|gpu| ptr::eq(gpu, card)));
+        let beside_head =
+            card.filter(|&card| places.layers_on().is_some_and(|gpu| ptr::eq(gpu, card)));
         let rough = match (&around, beside_head, head) {
             (Around::DSpark(weights), Some(card), Some(head)) => {
                 Rough::of(card, head, &weights.markov_head)?
