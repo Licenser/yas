@@ -360,7 +360,7 @@ pub struct ChatCompletionRequest {
     pub chat_template_kwargs: Option<TemplateKwargs>,
     pub response_format: Option<ResponseFormat>,
     tools: Option<Given<Tool>>,
-    tool_choice: Option<ToolChoice>,
+    pub tool_choice: Option<ToolChoice>,
     #[serde(flatten)]
     unread: UnreadFields,
 }
@@ -375,7 +375,8 @@ impl ChatCompletionRequest {
         let kwargs = kwargs.flat_map(|kwargs| kwargs.unread.names());
         let options = self.stream_options.iter();
         let options = options.flat_map(|options| options.unread.names());
-        let tools = self.tools.iter().flat_map(Given::unread);
+        // The template is not given it, as it is meant for the server.
+        let tools = (self.tools.iter().flat_map(Given::unread)).filter(|place| *place != STRICT);
         let format = (self.response_format.iter()).flat_map(ResponseFormat::unread);
         own.map(str::to_owned)
             .chain(kwargs.map(|name| format!("chat_template_kwargs.{name}")))
@@ -420,7 +421,9 @@ impl ChatCompletionRequest {
     pub fn tools(&self) -> &[Tool] {
         match self.tool_choice {
             Some(ToolChoice::None) => &[],
-            Some(ToolChoice::Auto) | None => self.tools.as_deref().unwrap_or_default(),
+            Some(ToolChoice::Auto | ToolChoice::Required | ToolChoice::Function(_)) | None => {
+                self.tools.as_deref().unwrap_or_default()
+            }
         }
     }
 }
@@ -484,6 +487,9 @@ pub struct Tool {
     pub function: Function,
 }
 
+/// Where a tool says whether its calls must follow its schema.
+const STRICT: &str = ".function.strict";
+
 /// A function the client runs when the model calls it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Function {
@@ -493,21 +499,28 @@ pub struct Function {
     /// The JSON schema of its arguments.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Map<String, Value>>,
+    /// Whether the arguments of each call must be those of the schema, which chat templates are not told.
+    #[serde(skip_serializing)]
+    pub strict: Option<bool>,
 }
 
-/// Whether the model may call tools.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+/// Whether the model calls tools.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "Value")]
 pub enum ToolChoice {
     /// The model decides.
     Auto,
     /// The model answers without them.
     None,
+    /// The model answers with calls alone, one or more.
+    Required,
+    /// The model answers with one call, of the function of this name.
+    Function(String),
 }
 
 /// A tool choice yas does not take.
 #[derive(Debug, thiserror::Error)]
-#[error("`tool_choice` must be \"auto\" or \"none\", got {0}")]
+#[error("`tool_choice` must be \"auto\", \"none\", \"required\" or name a function, got {0}")]
 pub struct UnknownToolChoice(Value);
 
 impl TryFrom<Value> for ToolChoice {
@@ -515,9 +528,16 @@ impl TryFrom<Value> for ToolChoice {
 
     fn try_from(choice: Value) -> Result<Self, Self::Error> {
         match choice.as_str() {
-            Some("auto") => Ok(Self::Auto),
-            Some("none") => Ok(Self::None),
-            _ => Err(UnknownToolChoice(choice)),
+            Some("auto") => return Ok(Self::Auto),
+            Some("none") => return Ok(Self::None),
+            Some("required") => return Ok(Self::Required),
+            _ => {}
+        }
+        let named = (choice.get("type")).is_some_and(|kind| kind == "function");
+        let name = choice.pointer("/function/name").and_then(Value::as_str);
+        match name.filter(|_| named) {
+            Some(name) => Ok(Self::Function(name.to_owned())),
+            None => Err(UnknownToolChoice(choice)),
         }
     }
 }

@@ -134,9 +134,7 @@ fn asking_for(prompt: Vec<TokenId>, most: u32, extra: &Value) -> (Job, Unbounded
     let (reply, events) = unbounded_channel();
     let request = serde_json::from_value(request).unwrap();
     let job = Job {
-        grammar: demanded(&request, &FORM)
-            .unwrap()
-            .map(|(grammar, _)| grammar),
+        held: demanded(&request, &FORM).unwrap().0,
         request,
         prompt: Prompt {
             tokens: prompt,

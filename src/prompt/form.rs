@@ -333,6 +333,7 @@ fn tool() -> Tool {
         function: Function {
             name: name.into(),
             description: Some("A probe.".into()),
+            strict: None,
             parameters: parameters.as_object().cloned(),
         },
     }

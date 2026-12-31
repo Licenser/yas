@@ -6,7 +6,8 @@ mod tests;
 
 use crate::drafting::DraftTook;
 use crate::engine::{Event, Job, Reply};
-use crate::grammar::{Grammar, GrammarError};
+use crate::grammar::GrammarError;
+use crate::grammar::answer::Held;
 use crate::logits::{Logits, Needs};
 use crate::logprobs::Scores;
 use crate::openai::{FinishReason, ReasoningBudget, Stop, Timings};
@@ -61,7 +62,7 @@ pub fn answer(
             tokens: mut prompt, ..
         },
         form,
-        grammar,
+        held,
         reply,
         ..
     } = job;
@@ -74,7 +75,7 @@ pub fn answer(
         tokenizer,
         form: &form,
         reply: &reply,
-        grammar,
+        held,
         sampler: Sampler::new(Settings::from(&request), &prompt),
         decoder: tokenizer.decoder(),
         stage: form.start(&prompt),
@@ -260,8 +261,8 @@ struct Generation<'a> {
     tokenizer: &'a Tokenizer,
     form: &'a Form,
     reply: &'a Reply,
-    /// The form of the text past the reasoning, where the request demands one.
-    grammar: Option<Grammar>,
+    /// What the answer is held to past its reasoning, where the request demands something.
+    held: Option<Held>,
     sampler: Sampler,
     decoder: Decoder<'a>,
     stage: Stage,
@@ -292,7 +293,8 @@ impl Generation<'_> {
     ) -> Result<(FinishReason, TokenCount), Cut> {
         let mut fed = unread;
         // Log probabilities are shares of the whole vocabulary's, and a grammar may allow any part of it.
-        let needs = if self.scores.is_some() || self.grammar.is_some() {
+        // TODO: read only what the sampler needs in the free text around strict calls.
+        let needs = if self.scores.is_some() || self.held.is_some() {
             Needs::All
         } else {
             self.sampler.needs()
@@ -336,11 +338,11 @@ impl Generation<'_> {
                     if self.pass(parts)? {
                         return Ok((self.reason(FinishReason::Stop), self.completion));
                     }
-                    if let Some(grammar) = &mut self.grammar {
-                        grammar.take(token).map_err(Cut::Stuck)?;
-                        if grammar.is_over() {
-                            return self.end(FinishReason::Stop);
-                        }
+                    let opened = self.calls.as_ref().and_then(CallReader::opened);
+                    if let Some(held) = &mut self.held
+                        && held.take(token, opened).map_err(Cut::Stuck)?
+                    {
+                        return self.end(FinishReason::Stop);
                     }
                 }
             }
@@ -349,25 +351,27 @@ impl Generation<'_> {
         }
     }
 
-    /// The sampler's pick of the tokens that may follow: past the reasoning those its grammar allows, and in
-    /// front of the answer the one that opens the reasoning too.
+    /// The sampler's pick of the tokens that may follow: past the reasoning those that what it is held to allows,
+    /// and in front of the answer the one that opens the reasoning too.
     fn pick(&mut self, logits: &mut Logits) -> Result<TokenId, Cut> {
         let marks = self.form.reasoning();
-        let Some(grammar) = &mut self.grammar else {
+        let Some(held) = &mut self.held else {
             return Ok(self.sampler.pick(logits));
         };
         let opens = match self.stage {
             Stage::Reasoning => {
                 let picked = self.sampler.pick(logits);
                 // An answer that ended here would lack what the request demands.
-                let close = marks.filter(|_| self.form.ends(picked));
+                let close = marks.filter(|_| held.is_whole() && self.form.ends(picked));
                 return Ok(close.map_or(picked, |marks| marks.close));
             }
             Stage::Begun => marks.map(|marks| marks.open),
             Stage::Text => None,
         };
-        let allowed = grammar.allowed(opens).map_err(Cut::Stuck)?;
-        Ok(self.sampler.pick_among(logits.all_mut(), allowed))
+        Ok(match held.allowed(opens).map_err(Cut::Stuck)? {
+            Some(allowed) => self.sampler.pick_among(logits.all_mut(), allowed),
+            None => self.sampler.pick(logits),
+        })
     }
 
     /// Whether `token` marks where the answer's reasoning begins or ends, the stage moving on.

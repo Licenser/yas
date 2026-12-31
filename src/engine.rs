@@ -27,8 +27,8 @@ use crate::drafting::{DraftCounts, DraftTook, Pass};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Full, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
-use crate::grammar::answer::{Refused, demanded};
-use crate::grammar::{Grammar, GrammarError};
+use crate::grammar::GrammarError;
+use crate::grammar::answer::{Held, Refused, demanded};
 use crate::host;
 use crate::logits::{Logits, Needs};
 use crate::lookup::given::Given;
@@ -132,8 +132,8 @@ pub struct Job {
     pub prompt: Prompt,
     /// How the model writes its answer.
     pub form: Arc<Form>,
-    /// What the answer may say past its reasoning, where the request demands a form.
-    pub grammar: Option<Grammar>,
+    /// What the answer is held to past its reasoning, where the request demands something.
+    pub held: Option<Held>,
     pub reply: Reply,
 }
 
@@ -286,7 +286,7 @@ impl Engine {
     ///
     /// [`SubmitError::UnknownToken`] when the request biases a token the vocabulary does not hold,
     /// [`SubmitError::Prompt`] when the conversation cannot be given to the model,
-    /// [`SubmitError::Form`] when the answer cannot be held to the form the request demands,
+    /// [`SubmitError::Form`] when the answer cannot be held to what the request demands,
     /// [`SubmitError::Full`] when the queue is full, [`SubmitError::Stopped`] when the engine has
     /// stopped taking jobs.
     pub fn submit(&self, mut request: ChatCompletionRequest) -> Result<Taken, SubmitError> {
@@ -301,14 +301,14 @@ impl Engine {
         let form = self.prompter.form();
         let (levels, turns_off) = (self.prompter.levels(), self.prompter.turns_off());
         let mut warnings = request.warnings(levels, turns_off, form.start(&prompt.tokens));
-        let (grammar, unenforced) = demanded(&request, form)?.unzip();
-        warnings.extend(unenforced.into_iter().flatten());
+        let (held, unenforced) = demanded(&request, form)?;
+        warnings.extend(unenforced);
         let (reply, events) = unbounded_channel();
         let job = Job {
             request,
             prompt,
             form: Arc::clone(form),
-            grammar,
+            held,
             reply: Reply(reply),
         };
         match self.jobs.offer(job) {

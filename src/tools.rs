@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 pub mod fixture;
+pub mod grammar;
 #[cfg(test)]
 mod tests;
 
@@ -134,6 +135,13 @@ impl<'a> CallReader<'a> {
         let mut parts = Vec::new();
         self.settle(&mut parts);
         parts
+    }
+
+    /// What the answer holds past the opener of its last block of calls, while that block is open.
+    #[must_use]
+    pub fn opened(&self) -> Option<&str> {
+        let start = self.block?;
+        Some(&self.held[start + self.syntax.opener().len()..])
     }
 
     /// The parts held back when the answer ends.
@@ -289,10 +297,7 @@ fn takes(schema: &Value, kind: &str, root: &Map<String, Value>, steps: &mut usiz
         _ => false,
     };
     if let Some(path) = schema.get("$ref").and_then(Value::as_str) {
-        let mut names = path.trim_start_matches("#/").split('/');
-        let first = names.next().and_then(|name| root.get(name));
-        let target = first.and_then(|first| names.try_fold(first, |at, name| at.get(name)));
-        return target.is_some_and(|target| takes(target, kind, root, steps));
+        return referred(path, root).is_some_and(|target| takes(target, kind, root, steps));
     }
     match schema.get("type") {
         Some(Value::String(name)) => return name == kind,
@@ -310,6 +315,13 @@ fn takes(schema: &Value, kind: &str, root: &Map<String, Value>, steps: &mut usiz
         || list("enum").any(is_kind)
         || (["anyOf", "oneOf", "allOf"].into_iter().flat_map(list))
             .any(|one| takes(one, kind, root, steps))
+}
+
+/// The schema that the reference `path` names within the schema `root`.
+fn referred<'s>(path: &str, root: &'s Map<String, Value>) -> Option<&'s Value> {
+    let mut names = path.trim_start_matches("#/").split('/');
+    let first = names.next().and_then(|name| root.get(name))?;
+    names.try_fold(first, |at, name| at.get(name))
 }
 
 /// The token in each tag of DeepSeek-V4.1's calls.

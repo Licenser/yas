@@ -29,6 +29,7 @@ fn full() -> Value {
                 "name": "ls",
                 "description": "Lists a directory.",
                 "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                "strict": true,
             }},
         ],
         "tool_choice": "auto",

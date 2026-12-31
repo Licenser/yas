@@ -403,6 +403,78 @@ fn a_tool_may_be_called_in_place_of_the_form_demanded() {
     assert!(painted(&run(&fields, &ids("{"), 1000, true)));
 }
 
+/// The tools `ls` and `rm`, whose only argument is the path `/a` or `/b`, `strict` or not, and `extra`.
+fn offering_paths(strict: bool, extra: &Value) -> Value {
+    let tool = |name| {
+        let parameters = json!({
+            "type": "object",
+            "properties": {"path": {"enum": ["/a", "/b"]}},
+            "required": ["path"],
+            "additionalProperties": false,
+        });
+        let function = json!({"name": name, "parameters": parameters, "strict": strict});
+        json!({"type": "function", "function": function})
+    };
+    let mut fields = extra.clone();
+    fields["tools"] = json!([tool("ls"), tool("rm")]);
+    fields
+}
+
+/// Whether `call` is one of a tool of [`offering_paths`] with the argument it takes.
+fn is_of_paths(call: &FunctionCall) -> bool {
+    let arguments = [json!({"path": "/a"}), json!({"path": "/b"})];
+    ["ls", "rm"].contains(&call.name.as_str()) && arguments.contains(&json!(call.arguments))
+}
+
+/// Whatever the model would say, it calls a tool where the request demands a call, the one that the request names
+/// where it names one.
+#[test]
+fn a_demanded_call_is_made() {
+    let named = |name| json!({"type": "function", "function": {"name": name}});
+    for (choice, called) in [
+        (json!("required"), ["ls", "rm"].as_slice()),
+        (named("ls"), &["ls"]),
+        (named("rm"), &["rm"]),
+    ] {
+        let forced = json!({"tool_choice": choice});
+        let thinking =
+            json!({"tool_choice": choice, "chat_template_kwargs": {"enable_thinking": true}});
+        for (extra, script) in [
+            (&forced, ids("I would rather not.")),
+            (
+                &thinking,
+                [ids("Hello world"), vec![reasoning_end()], ids("No.")].concat(),
+            ),
+        ] {
+            let run = run(&offering_paths(true, extra), &script, 1000, true);
+            let calls = run.calls();
+            assert_eq!(run.text(), "");
+            assert_eq!(calls.len(), 1, "{choice}");
+            assert!(is_of_paths(calls[0]) && called.contains(&calls[0].name.as_str()));
+            assert_eq!(run.finish().unwrap().0, FinishReason::ToolCalls);
+        }
+    }
+}
+
+/// A strict tool's calls follow its schema whatever the model would write in them, and the text around them is
+/// free. The same tool takes any arguments where it is not strict.
+#[test]
+fn a_strict_tool_is_called_by_its_schema() {
+    let (other, _) = CALL.split_once("</｜DSML｜ parameter>").unwrap();
+    let script = ids(&format!("I look.\n\n{other}"));
+    let strict = run(&offering_paths(true, &json!({})), &script, 1000, true);
+    assert_eq!(strict.text(), "I look.");
+    assert_eq!(strict.calls().len(), 1);
+    assert!(is_of_paths(strict.calls()[0]));
+    assert_eq!(strict.finish().unwrap().0, FinishReason::ToolCalls);
+    let free = run(&offering_paths(false, &json!({})), &ids(CALL), 1000, true);
+    assert_eq!(json!(free.calls()[0].arguments), json!({"path": "/tmp"}));
+    let script = ids("Hello world");
+    let text = run(&offering_paths(true, &json!({})), &script, 1000, true);
+    assert_eq!(text.text(), "Hello world");
+    assert_eq!(text.finish().unwrap().0, FinishReason::Stop);
+}
+
 /// A request that demands plain text is answered as one that demands nothing.
 #[test]
 fn plain_text_is_no_demand() {

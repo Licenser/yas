@@ -5,7 +5,7 @@ use super::{
     Level, LogitBias, Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty,
     Reasoning, ReasoningBudget, ReasoningEffort, RepetitionPenalty, ResponseFormat, Role, Seed,
     Stop, StreamOptions, Temperature, Thinking, ThinkingMenu, Timings, TokenLogprob, Tool,
-    ToolCall, ToolCallId, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
+    ToolCall, ToolCallId, ToolChoice, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
 };
 use crate::stats::Stretch;
 use crate::tokens::{TokenCount, TokenId};
@@ -151,8 +151,12 @@ fn tool_call() -> impl Strategy<Value = (Value, ToolCall)> {
 
 /// A tool as OpenAI writes it, with the value it must read as.
 fn tool() -> impl Strategy<Value = (Value, Tool)> {
-    let described = (option::of(any::<String>()), option::of(object()));
-    (any::<String>(), described).prop_map(|(name, (description, parameters))| {
+    let described = (
+        option::of(any::<String>()),
+        option::of(object()),
+        option::of(any::<bool>()),
+    );
+    (any::<String>(), described).prop_map(|(name, (description, parameters, strict))| {
         let mut function = Map::new();
         function.insert("name".into(), json!(name));
         if let Some(description) = &description {
@@ -161,10 +165,14 @@ fn tool() -> impl Strategy<Value = (Value, Tool)> {
         if let Some(parameters) = &parameters {
             function.insert("parameters".into(), json!(parameters));
         }
+        if let Some(strict) = strict {
+            function.insert("strict".into(), json!(strict));
+        }
         let function_read = Function {
             name,
             description,
             parameters,
+            strict,
         };
         (
             json!({"type": "function", "function": function}),
@@ -504,15 +512,38 @@ fn arguments_that_are_no_object_are_refused() {
 }
 
 #[test]
-fn a_tool_choice_that_forces_a_call_is_refused_by_name() {
-    for choice in [
-        json!("required"),
-        json!({"type": "function", "function": {"name": "ls"}}),
-    ] {
+fn a_tool_choice_is_read_or_refused_by_name() {
+    let read = |choice: Value| {
         let body = json!({"messages": [], "tool_choice": choice});
-        let refused = serde_json::from_value::<ChatCompletionRequest>(body).unwrap_err();
-        assert!(refused.to_string().contains("tool_choice"), "{refused}");
+        serde_json::from_value::<ChatCompletionRequest>(body)
+            .map(|request| request.tool_choice.unwrap())
+    };
+    let named = json!({"type": "function", "function": {"name": "ls"}});
+    for (choice, is) in [
+        (json!("auto"), ToolChoice::Auto),
+        (json!("none"), ToolChoice::None),
+        (json!("required"), ToolChoice::Required),
+        (named, ToolChoice::Function("ls".into())),
+    ] {
+        assert_eq!(read(choice).unwrap(), is);
     }
+    for choice in [json!("any"), json!({"type": "function"}), json!(1)] {
+        let refused = read(choice).unwrap_err().to_string();
+        assert!(refused.contains("tool_choice"), "{refused}");
+    }
+}
+
+/// Whether a tool is strict is meant for the server: chat templates are given the tool without it.
+#[test]
+fn a_strict_tool_is_written_without_it() {
+    let function = json!({"name": "ls", "strict": true});
+    let tools = json!([{"type": "function", "function": function}]);
+    let body = json!({"messages": [], "tools": tools});
+    let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+    assert_eq!(request.tools()[0].function.strict, Some(true));
+    let without = json!({"type": "function", "function": {"name": "ls"}});
+    assert_eq!(written(&request.tools()[0]), without);
+    assert_eq!(request.unread(), Vec::<String>::new());
 }
 
 /// A page offers no thinking where that can be had, then each level the model tells apart, or

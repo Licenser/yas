@@ -1,93 +1,255 @@
-//! The grammar of an answer, from what its request demands.
+//! What an answer is held to, from what its request demands: the form it asks for, and the tools it has called.
 
-use super::{Grammar, GrammarError, literal, value_of};
-use crate::openai::{ChatCompletionRequest, ResponseFormat, Warning};
+#[cfg(test)]
+mod tests;
+
+use super::{Grammar, GrammarError, value_of};
+use crate::openai::{ChatCompletionRequest, ResponseFormat, ToolChoice, Warning};
 use crate::prompt::form::Form;
+use crate::sampler::Allowed;
+use crate::tokens::TokenId;
+use crate::tools::grammar::{is_strict, rule_of};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
 /// The new lines that models write in front of an answer, as after their reasoning.
 const LEAD: &str = r"( /\n{1,2}/ )?";
-/// Any text.
-const ANY: &str = r"/(.|\n)*/";
 
-/// A field of a request that demands a form its answer cannot be held to.
+/// Why a request that demands a form of its answer is refused.
 #[derive(Debug, thiserror::Error)]
-#[error("`{param}`: {source}")]
-pub struct Refused {
-    /// The field, by its place in the request.
-    pub param: &'static str,
-    pub source: GrammarError,
+pub enum Refused {
+    /// The schema at this place in the request is none, or all of it must hold and cannot be enforced.
+    #[error("`{param}`: {source}")]
+    Schema { param: String, source: GrammarError },
+    #[error("`tool_choice` demands a call, and the request offers no tools")]
+    NoTools,
+    #[error("`tool_choice` names the function {0}, which the request does not offer")]
+    NoSuchTool(String),
+    #[error("`tool_choice` demands a call, and yas does not read how this model writes calls")]
+    NoSyntax,
 }
 
-/// A schema for the answer, where the request gives it, and whether all of it must hold.
-struct Wanted<'r> {
-    schema: Cow<'r, Value>,
-    param: &'static str,
-    strict: bool,
+/// What an answer is held to past its reasoning.
+#[derive(Debug)]
+pub enum Held {
+    /// All of it, which ends as the grammar does.
+    Whole(Grammar),
+    /// Its calls, where the text around them is free.
+    Calls {
+        /// What follows the opener of a block of calls.
+        block: Grammar,
+        /// That of the block the answer is in.
+        within: Option<Grammar>,
+        /// Whether the answer is in a block.
+        open: bool,
+    },
 }
 
-impl<'r> Wanted<'r> {
-    /// What `format` demands, if anything.
-    fn of(format: &'r ResponseFormat) -> Option<Self> {
-        let object = || Cow::Owned(json!({"type": "object"}));
-        Some(match format {
-            ResponseFormat::Text { .. } => return None,
-            ResponseFormat::JsonObject { schema, .. } => Self {
-                schema: schema.as_ref().map_or_else(object, Cow::Borrowed),
-                param: "response_format.schema",
-                strict: false,
-            },
-            ResponseFormat::JsonSchema { json_schema, .. } => Self {
-                schema: (json_schema.schema.as_ref()).map_or_else(object, Cow::Borrowed),
-                param: "response_format.json_schema.schema",
-                strict: json_schema.strict == Some(true),
-            },
-        })
+impl Held {
+    /// The tokens that may follow, and `also` that one; nothing where every token may.
+    ///
+    /// # Errors
+    ///
+    /// As [`Grammar::allowed`].
+    pub fn allowed(&mut self, also: Option<TokenId>) -> Result<Option<Allowed<'_>>, GrammarError> {
+        match self {
+            Self::Whole(grammar)
+            | Self::Calls {
+                within: Some(grammar),
+                ..
+            } => grammar.allowed(also).map(Some),
+            Self::Calls { within: None, .. } => Ok(None),
+        }
+    }
+
+    /// Goes on with `token`, and says whether the answer ends with it. After it the answer holds `opened` past
+    /// the opener of a block of calls, where it is in one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Grammar::take`].
+    pub fn take(&mut self, token: TokenId, opened: Option<&str>) -> Result<bool, GrammarError> {
+        match self {
+            Self::Whole(grammar) => {
+                grammar.take(token)?;
+                Ok(grammar.is_over())
+            }
+            Self::Calls {
+                block,
+                within,
+                open,
+            } => {
+                if let Some(grammar) = within {
+                    grammar.take(token)?;
+                } else if let Some(begun) = opened.filter(|_| !*open) {
+                    // A vocabulary without the opener as a token may join it to what is no call.
+                    let mut grammar = block.clone();
+                    *within = grammar.take_text(begun).then_some(grammar);
+                }
+                *open = opened.is_some();
+                if !*open || within.as_ref().is_some_and(Grammar::is_over) {
+                    *within = None;
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Whether the answer lacks what is demanded where it ends in its reasoning.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        matches!(self, Self::Whole(_))
     }
 }
 
-/// Whether `request` demands a form of its answer.
-#[must_use]
-pub fn is_demanded(request: &ChatCompletionRequest) -> bool {
-    !matches!(
-        request.response_format,
-        None | Some(ResponseFormat::Text { .. })
-    )
+/// A schema that the answer or a call follows.
+struct Schema {
+    /// Where the request gives it.
+    param: String,
+    /// Whether all of it must hold.
+    strict: bool,
+    /// The grammar's expression for a value of it.
+    value: String,
 }
 
-/// The grammar of the answer to `request` by a model that writes in `form`, where it demands one, and what of
-/// the demand is not enforced. The answer may be calls of the tools offered in place of what is demanded.
+impl Schema {
+    /// What `format` demands, if anything.
+    fn of(format: &ResponseFormat) -> Option<Self> {
+        let (schema, param, strict) = match format {
+            ResponseFormat::Text { .. } => return None,
+            ResponseFormat::JsonObject { schema, .. } => (schema, "response_format.schema", false),
+            ResponseFormat::JsonSchema { json_schema, .. } => (
+                &json_schema.schema,
+                "response_format.json_schema.schema",
+                json_schema.strict == Some(true),
+            ),
+        };
+        let object = || Cow::Owned(json!({"type": "object"}));
+        let schema: Cow<'_, Value> = schema.as_ref().map_or_else(object, Cow::Borrowed);
+        Some(Self {
+            param: param.to_owned(),
+            strict,
+            value: value_of(&schema),
+        })
+    }
+
+    /// That of the tool at `index`, whose rule the grammar has.
+    fn of_tool(index: usize) -> Self {
+        Self {
+            param: format!("tools[{index}].function.parameters"),
+            strict: true,
+            value: rule_of(index),
+        }
+    }
+
+    fn refused(&self, source: GrammarError) -> Refused {
+        Refused::Schema {
+            param: self.param.clone(),
+            source,
+        }
+    }
+}
+
+/// Whether `request` demands anything of its answer.
+#[must_use]
+pub fn is_demanded(request: &ChatCompletionRequest) -> bool {
+    let format = request.response_format.as_ref();
+    format.is_some_and(|format| !matches!(format, ResponseFormat::Text { .. }))
+        || matches!(
+            request.tool_choice,
+            Some(ToolChoice::Required | ToolChoice::Function(_))
+        )
+        || request.tools().iter().any(is_strict)
+}
+
+/// What the answer to `request` by a model that writes in `form` is held to, where the request demands
+/// something, and what of the demand is not enforced: calls alone where it forces one, else a value of the
+/// format or calls in its place, else text around calls that follow the schemas of strict tools.
 ///
 /// # Errors
 ///
-/// [`Refused`] when a schema is none, or all of it must hold and cannot be enforced.
+/// [`Refused`] when the request demands what cannot be had.
 pub fn demanded(
     request: &ChatCompletionRequest,
     form: &Form,
-) -> Result<Option<(Grammar, Vec<Warning>)>, Refused> {
-    let Some(wanted) = request.response_format.as_ref().and_then(Wanted::of) else {
-        return Ok(None);
-    };
-    let param = wanted.param;
-    let syntax = form.calls().filter(|_| !request.tools().is_empty());
-    let calls = syntax.map_or_else(String::new, |syntax| {
-        format!(" | {} {ANY}", literal(syntax.opener()))
-    });
-    let source = format!("start: {LEAD} ( {}{calls} )", value_of(&wanted.schema));
-    let grammar = (form.vocabulary()).and_then(|vocabulary| vocabulary.grammar(source));
-    let grammar = grammar.and_then(|grammar| {
-        if wanted.strict {
-            grammar.strict()
-        } else {
-            Ok(grammar)
+) -> Result<(Option<Held>, Vec<Warning>), Refused> {
+    let mut warnings = Vec::new();
+    if !is_demanded(request) {
+        return Ok((None, warnings));
+    }
+    let tools = request.tools();
+    let (called, once, forced): (Vec<usize>, _, _) = match &request.tool_choice {
+        Some(ToolChoice::Function(name)) => {
+            let named = tools.iter().position(|tool| tool.function.name == *name);
+            let named = named.ok_or_else(|| Refused::NoSuchTool(name.clone()))?;
+            (vec![named], true, true)
         }
-    });
-    let grammar = grammar.map_err(|source| Refused { param, source })?;
-    let warnings = grammar.unenforced().iter().map(|what| Warning {
-        param: param.to_owned(),
-        message: format!("yas does not enforce all of it: {what}"),
-    });
-    let warnings = warnings.collect();
-    Ok(Some((grammar, warnings)))
+        Some(ToolChoice::Required) if tools.is_empty() => return Err(Refused::NoTools),
+        Some(ToolChoice::Required) => ((0..tools.len()).collect(), false, true),
+        Some(ToolChoice::Auto | ToolChoice::None) | None => {
+            ((0..tools.len()).collect(), false, false)
+        }
+    };
+    let strict = called.iter().filter(|&&index| is_strict(&tools[index]));
+    let mut schemas: Vec<Schema> = strict.map(|&index| Schema::of_tool(index)).collect();
+    let syntax = form.calls().filter(|_| !called.is_empty());
+    let rules = syntax.map(|syntax| syntax.rules(tools, &called, once));
+    let rules = (rules.transpose())
+        .map_err(|(index, err)| Schema::of_tool(index).refused(err))?
+        .unwrap_or_default();
+    if syntax.is_none() {
+        if forced {
+            return Err(Refused::NoSyntax);
+        }
+        warnings.extend(schemas.drain(..).map(|schema| Warning {
+            param: schema.param,
+            message: "yas does not read how this model writes calls".into(),
+        }));
+    }
+    let format = request.response_format.as_ref().and_then(Schema::of);
+    let format = format.filter(|_| !forced);
+    let start = match &format {
+        _ if forced => format!("{LEAD} calls"),
+        Some(Schema { value, .. }) if rules.is_empty() => format!("{LEAD} {value}"),
+        Some(Schema { value, .. }) => format!("{LEAD} ( {value} | calls )"),
+        None if rules.is_empty() => return Ok((None, warnings)),
+        None => "block".to_owned(),
+    };
+    let whole = forced || format.is_some();
+
+    let vocabulary = form.vocabulary();
+    let read = |start: &str| {
+        let source = format!("start: {start}\n{rules}");
+        (vocabulary.clone()).and_then(|vocabulary| vocabulary.grammar(source))
+    };
+    schemas.extend(format);
+    let grammar = read(&start);
+    if (grammar.as_ref()).map_or(true, |grammar| !grammar.unenforced().is_empty()) {
+        // Each schema alone tells whose fault it is.
+        for schema in &schemas {
+            let alone = read(&schema.value).map_err(|err| schema.refused(err))?;
+            if schema.strict {
+                alone.strict().map_err(|err| schema.refused(err))?;
+            } else {
+                warnings.extend(alone.unenforced().iter().map(|what| Warning {
+                    param: schema.param.clone(),
+                    message: format!("yas does not enforce all of it: {what}"),
+                }));
+            }
+        }
+    }
+    let grammar = grammar.map_err(|source| Refused::Schema {
+        param: "tools".to_owned(),
+        source,
+    })?;
+    let held = if whole {
+        Held::Whole(grammar)
+    } else {
+        Held::Calls {
+            block: grammar,
+            within: None,
+            open: false,
+        }
+    };
+    Ok((Some(held), warnings))
 }

@@ -86,6 +86,7 @@ fn reason(err: &str) -> &str {
 }
 
 /// The form of one answer, and how far the answer has come in it.
+#[derive(Clone)]
 pub struct Grammar {
     matcher: Matcher,
     /// What it demands and cannot be enforced, as the library tells it.
@@ -136,6 +137,12 @@ impl Grammar {
     /// [`GrammarError::Stuck`] when it was not allowed, or the library gives up.
     pub fn take(&mut self, token: TokenId) -> Result<(), GrammarError> {
         (self.matcher.consume_token(token.0)).map_err(|err| GrammarError::Stuck(err.to_string()))
+    }
+
+    /// Goes on with `text`, and says whether it was allowed.
+    pub fn take_text(&mut self, text: &str) -> bool {
+        let tokens = (self.matcher.tok_env()).map(|env| env.tokenize_bytes(text.as_bytes()));
+        tokens.is_ok_and(|tokens| self.matcher.consume_tokens(&tokens).is_ok())
     }
 
     /// Whether the answer is complete and nothing but its end may follow.

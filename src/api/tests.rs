@@ -586,7 +586,13 @@ async fn the_tools_a_request_offers_reach_the_prompt_unless_it_chooses_none() {
     let (engine, requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
     let app = app(loaded(engine));
     let tools = json!([{"type": "function", "function": {"name": "ls"}}]);
-    for (choice, expected) in [("auto", "[ls]Hi"), ("none", "Hi")] {
+    let named = json!({"type": "function", "function": {"name": "ls"}});
+    for (choice, expected) in [
+        (json!("auto"), "[ls]Hi"),
+        (json!("required"), "[ls]Hi"),
+        (named, "[ls]Hi"),
+        (json!("none"), "Hi"),
+    ] {
         let request = chat(&json!({"tools": tools, "tool_choice": choice}));
         let (status, _) = call(app.clone(), request).await;
         assert_eq!(status, StatusCode::OK);
@@ -1291,6 +1297,23 @@ async fn a_schema_is_enforced_or_told() {
     assert_eq!(warnings[0]["param"], param);
     let message = warnings[0]["message"].as_str().unwrap();
     assert!(message.contains("uniqueItems"), "{message}");
+}
+
+/// A call can be forced only of a tool the request offers.
+#[tokio::test]
+async fn a_forced_call_of_no_tool_is_refused() {
+    let (engine, requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
+    let (status, error) = call(
+        app(loaded(engine)),
+        chat(&json!({"tool_choice": "required"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error = json_of(&error);
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("tool_choice"), "{message}");
+    assert!(requests.try_recv().is_err());
 }
 
 /// An answer that cannot go on in its form is an error, plain and streamed, and no finished answer.
