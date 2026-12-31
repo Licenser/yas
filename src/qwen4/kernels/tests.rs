@@ -313,13 +313,7 @@ fn drawn(gpu: &'static Gpu, kind: NumberFormat, rows: usize, cols: usize, seed: 
 }
 
 /// [`drawn`] of a size that gives products with values near 1 values near 1.
-fn drawn_to_size(
-    gpu: &Gpu,
-    kind: NumberFormat,
-    rows: usize,
-    cols: usize,
-    seed: u64,
-) -> GpuMatrix {
+fn drawn_to_size(gpu: &Gpu, kind: NumberFormat, rows: usize, cols: usize, seed: u64) -> GpuMatrix {
     let bytes = quant::fixture::drawn_to_size(kind, rows, cols, &mut StdRng::seed_from_u64(seed));
     matrix_of(gpu, kind, [rows, cols], &bytes)
 }
@@ -890,14 +884,17 @@ fn reads_in_clusters_that_start_early_see_what_the_reads_before_them_made() {
         let start = values(4, tokens * width, 3.0);
         let (first_out, first_projected) = (
             gpu.upload(&values(5, tokens * dim, 2.0)).unwrap(),
-            gpu.upload(&values(6, tokens * (rank + copies), 4.0)).unwrap(),
+            gpu.upload(&values(6, tokens * (rank + copies), 4.0))
+                .unwrap(),
         );
         let reads = || {
             let mut streams = gpu.upload(&start).unwrap();
             let mut last: Option<(Buffer<f32>, Buffer<f32>)> = None;
             for _ in 0..6 {
                 let (out, projected) = (last.as_ref())
-                    .map_or((&first_out, &first_projected), |(mixed, projected)| (mixed, projected));
+                    .map_or((&first_out, &first_projected), |(mixed, projected)| {
+                        (mixed, projected)
+                    });
                 let write = Write {
                     out: BlockOutput::Summed(out),
                     projected,
@@ -931,7 +928,7 @@ fn reads_in_clusters_that_start_early_see_what_the_reads_before_them_made() {
         let untracked = unsafe { gpu.untracked() };
         let early = reads();
         drop(untracked);
-        assert!(bits(early) == want);
+        assert_eq!(bits(early), want);
     }
 }
 

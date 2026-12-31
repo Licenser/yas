@@ -1817,22 +1817,19 @@ impl<'g> RowKernels<'g> {
         let later = (exact.len().checked_sub(keys.len())).expect("a logit for each id named");
         let parts = n.div_ceil(LIKELIEST_PART);
         let [n, later, count] = [n, later, parts].map(int);
-        let blocks = self.gpu.cluster(CLUSTER);
-        let (mut launch, config) = match clustered {
-            Some(function) => {
+        self.gpu.queue_written::<u32>(1 + parts, |pick| {
+            let blocks = self.gpu.cluster(CLUSTER);
+            let (mut launch, config) = if let Some(function) = clustered {
                 let config = LaunchConfig {
                     grid_dim: (blocks, 1, 1),
                     block_dim: (CLUSTER_THREADS, 1, 1),
                     shared_mem_bytes: 0,
                 };
                 (self.gpu.clustered_launcher(function, blocks), config)
-            }
-            None => {
+            } else {
                 let function = &self.functions.likeliest_candidate;
                 (self.gpu.launcher(function), parts_of_rows(parts, 1))
-            }
-        };
-        self.gpu.queue_written::<u32>(1 + parts, |pick| {
+            };
             launch.arg(logits).arg(&n).arg(keys).arg(exact);
             launch.arg(&later).arg(&pick);
             if clustered.is_some() {

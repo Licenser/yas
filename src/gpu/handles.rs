@@ -792,11 +792,7 @@ impl<'a> Launch<'a> {
 
     /// [`Launch::clustered_on`] of a kernel that waits itself for the kernels queued before it and may start while they
     /// run; the queue's uses of memory are in the caller's order.
-    pub(super) fn clustered_beside(
-        queue: &'a Queue,
-        function: &'a Function,
-        blocks: u32,
-    ) -> Self {
+    pub(super) fn clustered_beside(queue: &'a Queue, function: &'a Function, blocks: u32) -> Self {
         on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
             Cuda(queue, function) { cuda::Launch::clustered_beside(queue, function, blocks).into() }
             OpenCl(_queue, _function) { unreachable!("a cluster of {blocks} blocks on OpenCL") }

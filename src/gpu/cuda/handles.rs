@@ -606,11 +606,7 @@ impl<'a> Launch<'a> {
 
     /// A launch of `function` on `queue` in clusters of `blocks` blocks along x, as a dependent of the kernels queued
     /// before it, while the queue's uses of memory are in the caller's order alone.
-    pub(crate) fn clustered_beside(
-        queue: &'a Queue,
-        function: &'a Function,
-        blocks: u32,
-    ) -> Self {
+    pub(crate) fn clustered_beside(queue: &'a Queue, function: &'a Function, blocks: u32) -> Self {
         Self::attributed(queue, function, &[beside(), in_clusters(blocks)], None)
     }
 

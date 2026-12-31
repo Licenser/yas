@@ -114,9 +114,7 @@ const MOST: f32 = 65504.0;
 
 /// Cases of `sizes`, the heads, tokens and keys, whose values f16 rounds or cannot hold, by which their scores tie or
 /// lie close to each other.
-fn close_cases(
-    sizes: impl Strategy<Value = (usize, usize, usize)>,
-) -> impl Strategy<Value = Case> {
+fn close_cases(sizes: impl Strategy<Value = (usize, usize, usize)>) -> impl Strategy<Value = Case> {
     let lie = prop_oneof![
         Just(Keys::Apart),
         (1_usize..400).prop_map(Keys::Repeated),
@@ -275,9 +273,7 @@ impl Case {
             IndexWide::Tiles { near, .. } => {
                 kernels.best_near(near, [&queries, &weights, &rows], self.shape, seen, best)
             }
-            IndexWide::Scores => {
-                kernels.best(&queries, &weights, &rows, self.shape, seen, best)
-            }
+            IndexWide::Scores => kernels.best(&queries, &weights, &rows, self.shape, seen, best),
         }
         .unwrap();
         let picks = gpu.download(&picks).unwrap();
@@ -287,7 +283,12 @@ impl Case {
             let want = highest(&scores[token * self.keys..][..self.visible(token)], k);
             let count = usize::try_from(counts[token]).unwrap();
             prop_assert_eq!(count, want.len(), "token {}", token);
-            prop_assert_eq!(&picks[token * k..][..want.len()], &want[..], "token {}", token);
+            prop_assert_eq!(
+                &picks[token * k..][..want.len()],
+                &want[..],
+                "token {}",
+                token
+            );
         }
         Ok(())
     }

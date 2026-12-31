@@ -124,7 +124,16 @@ fn a_cluster_picks_a_candidate_as_spread_blocks_do() {
     let clustered = kernels.likeliest_candidate_in_cluster.as_ref();
     assert!(clustered.is_some(), "a kernel in clusters");
     let rng = &mut StdRng::seed_from_u64(11);
-    let few = [f32::NEG_INFINITY, -30.0, -1.5, -0.0, 0.0, 0.25, 2.0, f32::NAN];
+    let few = [
+        f32::NEG_INFINITY,
+        -30.0,
+        -1.5,
+        -0.0,
+        0.0,
+        0.25,
+        2.0,
+        f32::NAN,
+    ];
     for (n, later, values) in [
         (1_usize, 0_usize, &few[..]),
         (4099, 3, &[f32::NEG_INFINITY, f32::NAN]),
@@ -141,7 +150,11 @@ fn a_cluster_picks_a_candidate_as_spread_blocks_do() {
             .map(|at| {
                 let id = at / CANDIDATES * THREADS as usize + at % CANDIDATES;
                 let named = id < n && at % 4 != 3;
-                if named { !u64::from(u32::try_from(id).unwrap()) } else { 0 }
+                if named {
+                    !u64::from(u32::try_from(id).unwrap())
+                } else {
+                    0
+                }
             })
             .collect();
         let exact = drawn(later + keys.len());

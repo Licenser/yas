@@ -72,8 +72,7 @@ const STREAM_READS: &[(ReadShape, WeightType, ClusterReads)] = {
     const Q6_DOWN: (WeightType, Entry) = (Q6_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q6_K_4_2048);
     const Q5_DOWN: (WeightType, Entry) = (Q5_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q5_K_4_2048);
     const Q4_DOWN: (WeightType, Entry) = (Q4_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q4_K_4_2048);
-    const FLASH_NEXT_DOWN: (WeightType, Entry) =
-        (Q8_0, qwen4::HYPER_DOWN_IN_CLUSTER_Q8_0_4_2560);
+    const FLASH_NEXT_DOWN: (WeightType, Entry) = (Q8_0, qwen4::HYPER_DOWN_IN_CLUSTER_Q8_0_4_2560);
     const Q8_UP: (WeightType, Entry) = (Q8_0, qwen4::HYPER_MIX_FEW_Q8_0_4_2048_256);
     const Q6_UP: (WeightType, Entry) = (Q6_K, qwen4::HYPER_MIX_FEW_Q6_K_4_2048_256);
     const Q5_UP: (WeightType, Entry) = (Q5_K, qwen4::HYPER_MIX_FEW_Q5_K_4_2048_256);

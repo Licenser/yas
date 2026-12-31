@@ -4,11 +4,11 @@
 mod tests;
 mod ways;
 
-use crate::attention::{AttentionKernels, GROUP_DIM, MOST_HEAD};
+use crate::attention::{AttentionKernels, GROUP_DIM, MOST_HEAD, or_null};
 use crate::backend::{ClusterReads, ManyReads, Qwen4, ReadShape, Reads, WriteReads};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{
-    self, Buffer, Choice, Formed, Forms, Function, Gpu, GpuError, GpuMatrix, INT8_GROUP,
+    self, Buffer, Choice, Formed, Forms, Function, Gpu, GpuError, GpuMatrix, INT8_GROUP, Launch,
     LaunchConfig, Slice, Stacked, View, Way, Written, int8_row_bytes,
 };
 use crate::index::IndexKernels;
@@ -382,6 +382,12 @@ struct WriteArgs<'w> {
 }
 
 impl<'w> WriteArgs<'w> {
+    /// No write.
+    const NONE: Self = Self {
+        rows: [None; 4],
+        sizes: [0; 2],
+    };
+
     /// Those of `write` for the `copies` streams of `dim` values of `tokens` tokens.
     ///
     /// # Panics
@@ -404,6 +410,16 @@ impl<'w> WriteArgs<'w> {
         Self {
             rows: [Some(out), gates, picked, Some(write.projected)],
             sizes: [stride, write.rank].map(int),
+        }
+    }
+
+    /// Adds these arguments to `launch`, in the kernels' order.
+    fn add_to<'a>(&'a self, launch: &mut Launch<'a>) {
+        for rows in self.rows {
+            or_null(launch, rows);
+        }
+        for size in &self.sizes {
+            launch.arg(size);
         }
     }
 }
@@ -1320,8 +1336,9 @@ impl<'g> Kernels<'g> {
             Source::Settled(_) => None,
             Source::Writing(_, write) => Some(*write),
         };
-        let write = write.map(|write| WriteArgs::of(&write, tokens, dim, copies));
-        let (written, write_sizes) = write.map_or(([None; 4], [0; 2]), |w| (w.rows, w.sizes));
+        let write = write.map_or(WriteArgs::NONE, |write| {
+            WriteArgs::of(&write, tokens, dim, copies)
+        });
         // SAFETY: the kernels write each value before they read it.
         let (mut projected, mut factors, mut mixed, mut injections) = unsafe {
             // The injections, and their parts, one of each block of the mix.
@@ -1340,7 +1357,6 @@ impl<'g> Kernels<'g> {
         let weights = [by.down.bytes(), by.up.bytes()];
         let inject = by.inject.map(GpuMatrix::bytes);
         let [rows_in, tokens_in] = [down_rows, tokens].map(int);
-        let null: u64 = 0;
         let count = |n: usize| u32::try_from(n).expect("a launch's sizes fit in u32");
 
         let blocks = self.gpu.cluster(count(copies));
@@ -1352,15 +1368,7 @@ impl<'g> Kernels<'g> {
         launch.arg(norm).arg(&weights[0]);
         launch.arg(&mut projected).arg(&mut factors);
         launch.arg(&rows_in).arg(&eps).arg(&tokens_in);
-        for rows in written {
-            match rows {
-                Some(rows) => launch.arg(rows),
-                None => launch.arg(&null),
-            };
-        }
-        for size in &write_sizes {
-            launch.arg(size);
-        }
+        write.add_to(&mut launch);
         let (rows_each, threads) = if shape.floats() {
             (copies * blocks as usize, 32 * shape.warps())
         } else {
@@ -1386,33 +1394,18 @@ impl<'g> Kernels<'g> {
             Source::Writing(streams, _) => launch.arg(streams),
         };
         launch.arg(norm).arg(&weights[1]);
-        match &inject {
-            Some(inject) => launch.arg(inject),
-            None => launch.arg(&null),
-        };
+        or_null(&mut launch, inject.as_ref());
         launch.arg(&projected).arg(&factors).arg(&mut mixed);
-        match rows {
-            Some(rows) => launch.arg(rows),
-            None => launch.arg(&null),
-        };
-        match &mut injections {
-            Some((injected, parts)) => {
-                launch.arg(injected).arg(parts).arg(&*self.injecting);
-            }
-            None => {
-                launch.arg(&null).arg(&null).arg(&null);
-            }
-        }
+        or_null(&mut launch, rows);
+        let own = injections
+            .as_mut()
+            .map(|(injected, parts)| (injected, parts));
+        let (injected, parts) = own.unzip();
+        or_null(&mut launch, injected);
+        or_null(&mut launch, parts);
+        launch.arg(&*self.injecting);
         launch.arg(&rows_in).arg(&tokens_in);
-        for rows in written {
-            match rows {
-                Some(rows) => launch.arg(rows),
-                None => launch.arg(&null),
-            };
-        }
-        for size in &write_sizes {
-            launch.arg(size);
-        }
+        write.add_to(&mut launch);
         let config = LaunchConfig {
             grid_dim: (count(dim / 32), 1, 1),
             block_dim: (count(32 * shape.warps()), 1, 1),

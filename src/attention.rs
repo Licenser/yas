@@ -217,7 +217,7 @@ impl<'a> Found<'a> {
 }
 
 /// Gives `launch` the argument, or a null pointer where there is none.
-fn or_null<'a>(launch: &mut Launch<'a>, arg: Option<impl Arg<'a>>) {
+pub(crate) fn or_null<'a>(launch: &mut Launch<'a>, arg: Option<impl Arg<'a>>) {
     const NULL: &u64 = &0;
     match arg {
         Some(arg) => launch.arg(arg),

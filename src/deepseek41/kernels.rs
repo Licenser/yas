@@ -4,13 +4,14 @@
 mod tests;
 
 use crate::attention::fours;
-use crate::backend::{AttendWide, DeepSeek, Entry};
+use crate::backend::{AttendWide, DeepSeek};
 use crate::deepseek41::config::Config;
 use crate::gpu::{
     self, Access, Buffer, Choice, DeviceRepr, Function, Gpu, GpuError, GpuMatrix, LaunchConfig,
     Queue, Slice, View, ViewMut, Way, int8_row_bytes,
 };
-use crate::index::{IndexKernels, Seen, pick_keys, picking};
+use crate::index::{IndexKernels, Seen, pick_keys};
+use crate::kernels::Entry;
 use crate::products::Written;
 use crate::quant::WeightType;
 use crate::rows::{Norm, RowKernels, THREADS, int, spread};

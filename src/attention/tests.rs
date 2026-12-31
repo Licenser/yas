@@ -951,7 +951,9 @@ fn a_cluster_merges_the_parts_that_its_blocks_hold() {
         let queries = queries.unwrap();
         let queries = queries.slice(..);
         let kept = [9, 10].map(|seed| values(seed, rows * grouped.keys * grouped.dim, 1.0));
-        let packed = kept.each_ref().map(|x| gpu.upload(&in_bytes(x, 256)).unwrap());
+        let packed = kept
+            .each_ref()
+            .map(|x| gpu.upload(&in_bytes(x, 256)).unwrap());
         let [keys, cache] = kept.map(|x| gpu.upload(&halves(&x)).unwrap());
         let gates = gpu.upload(&values(11, tokens * width, 3.0)).unwrap();
         let gates = gates.slice(..);
