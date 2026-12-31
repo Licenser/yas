@@ -371,6 +371,7 @@ impl Generation<'_> {
             Stage::Begun => marks.map(|marks| marks.open),
             Stage::Text => None,
         };
+        // TODO: ask the grammar about the sampler's own pick first: a mask of text between tags takes 3.6 ms.
         Ok(match held.allowed(opens).map_err(Cut::Stuck)? {
             Some(allowed) => self.sampler.pick_among(logits.all_mut(), allowed),
             None => self.sampler.pick(logits),
