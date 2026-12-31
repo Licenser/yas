@@ -23,6 +23,7 @@ pub use queue::Queue;
 pub use teller::Teller;
 
 use crate::calls::{Call, CallLog};
+use crate::chat::Asked;
 use crate::drafting::{DraftCounts, DraftTook, Pass};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::generate::{self, Answered, Full, Span};
@@ -35,7 +36,8 @@ use crate::lookup::given::Given;
 use crate::lookup::remembered::Remembered;
 use crate::model::{Drafting, Model, Saved, SavedDrafting, Sequence};
 use crate::openai::{
-    ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob, Warning,
+    ChatCompletionRequest, FinishReason, FunctionCall, ModelId, ResponseFormat, Timings,
+    TokenLogprob, Warning,
 };
 use crate::payoff::Phase;
 use crate::probes;
@@ -295,9 +297,12 @@ impl Engine {
         if let Some(token) = biased.find(|&token| !self.prompter.holds(token)) {
             return Err(SubmitError::UnknownToken(token));
         }
-        let prompt =
-            self.prompter
-                .prompt(&request.messages, request.tools(), request.reasoning())?;
+        let schema = (request.response_format.as_ref()).and_then(ResponseFormat::schema);
+        let asked = Asked {
+            reasoning: request.reasoning(),
+            schema: schema.as_deref(),
+        };
+        let prompt = (self.prompter).prompt(&request.messages, request.tools(), asked)?;
         let form = self.prompter.form();
         let (levels, turns_off) = (self.prompter.levels(), self.prompter.turns_off());
         let mut warnings = request.warnings(levels, turns_off, form.start(&prompt.tokens));

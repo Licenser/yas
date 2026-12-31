@@ -7,7 +7,8 @@ use minijinja::value::{Kwargs, Serde, Value};
 use minijinja::{Environment, Error, ErrorKind, context};
 use serde::Serialize;
 use serde_json::ser::{Formatter, PrettyFormatter, Serializer};
-use std::io;
+use serde_json::{Value as Json, json};
+use std::{io, iter};
 
 const NAME: &str = "chat";
 
@@ -26,11 +27,39 @@ pub struct TemplateError(#[from] Error);
 /// What some templates take as the `reasoning_effort` that turns thinking off, in place of `enable_thinking`.
 const NO_THINK: &str = "no_think";
 
+/// What a prompt asks of the answer it leads to.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Asked<'a> {
+    pub reasoning: Reasoning,
+    /// The JSON schema the answer follows.
+    pub schema: Option<&'a Json>,
+}
+
+impl<T: Into<Reasoning>> From<T> for Asked<'_> {
+    fn from(reasoning: T) -> Self {
+        Self {
+            reasoning: reasoning.into(),
+            schema: None,
+        }
+    }
+}
+
+/// Where a chat template reads the schema of the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// In the variable `response_format`, written as in OpenAI's requests.
+    Variable,
+    /// In the field `response_format` of the system message that leads the conversation.
+    Message,
+}
+
 /// A compiled chat template, with the model's sequence tokens.
 pub struct ChatTemplate {
     env: Environment<'static>,
     /// The `reasoning_effort` that turns thinking off, where `enable_thinking` does not.
     off: Option<&'static str>,
+    /// Where it reads the schema of the answer, if it does.
+    place: Option<Place>,
 }
 
 impl ChatTemplate {
@@ -54,32 +83,56 @@ impl ChatTemplate {
         env.add_global("eos_token", eos_token);
         let named = source.contains(NO_THINK);
         env.add_template_owned(NAME, with_generation_as_if(source))?;
-        let mut template = Self { env, off: None };
+        let mut template = Self {
+            env,
+            off: None,
+            place: None,
+        };
         if named && !template.turns_off() {
             template.off = Some(NO_THINK);
         }
+        template.place = template.reads_schema();
         Ok(template)
+    }
+
+    /// Where the template reads the schema of the answer: the first place from which one gets into the prompt.
+    fn reads_schema(&self) -> Option<Place> {
+        const PROBE: &str = "yas-probe-schema";
+        let schema = json!({"const": PROBE});
+        let asked = Asked {
+            schema: Some(&schema),
+            ..Asked::default()
+        };
+        [Place::Variable, Place::Message]
+            .into_iter()
+            .find(|&place| {
+                let prompt = self.render_with(&[greeting()], &[], true, asked, Some(place));
+                prompt.is_ok_and(|prompt| prompt.contains(PROBE))
+            })
     }
 
     /// The prompt for `messages` and the `tools` the model may call, ending with the start of the
     /// assistant's reply when `add_generation_prompt` is set, which opens with its reasoning when
-    /// `reasoning` has thinking on. The template sees only what is asked for and decides the rest,
-    /// and of an effort it refuses the next one it takes, as templates differ in those they know.
+    /// `asked` has thinking on. The template sees only what is asked for and decides the rest, the
+    /// schema only where it reads one, and of an effort it refuses the next one it takes, as
+    /// templates differ in those they know.
     ///
     /// # Errors
     ///
     /// [`TemplateError`] when rendering fails, or the template raises an exception.
-    pub fn render(
+    pub fn render<'a>(
         &self,
         messages: &[Message],
         tools: &[Tool],
         add_generation_prompt: bool,
-        reasoning: impl Into<Reasoning>,
+        asked: impl Into<Asked<'a>>,
     ) -> Result<String, TemplateError> {
-        let Reasoning { thinking, effort } = reasoning.into();
+        let Asked { reasoning, schema } = asked.into();
+        let Reasoning { thinking, effort } = reasoning;
         let render = |effort| {
             let reasoning = Reasoning { thinking, effort };
-            self.render_with(messages, tools, add_generation_prompt, reasoning)
+            let asked = Asked { reasoning, schema };
+            self.render_with(messages, tools, add_generation_prompt, asked, self.place)
         };
         let refused = match render(effort) {
             Ok(prompt) => return Ok(prompt),
@@ -101,7 +154,7 @@ impl ChatTemplate {
         let mut levels: Vec<Level> = Vec::new();
         let mut refused = Vec::new();
         for effort in ReasoningEffort::PLAINEST {
-            let Ok(prompt) = self.render_with(&messages, &[], true, effort.into()) else {
+            let Ok(prompt) = self.render_with(&messages, &[], true, effort.into(), None) else {
                 refused.push(effort);
                 continue;
             };
@@ -152,25 +205,63 @@ impl ChatTemplate {
         self.render(&[greeting()], &[], true, reasoning).ok()
     }
 
-    /// The prompt as [`Self::render`] gives it, or the template's refusal of the effort.
+    /// The prompt as [`Self::render`] gives it with the schema at `place`, or the template's refusal of the effort.
     fn render_with(
         &self,
         messages: &[Message],
         tools: &[Tool],
         add_generation_prompt: bool,
-        Reasoning { thinking, effort }: Reasoning,
+        Asked { reasoning, schema }: Asked<'_>,
+        place: Option<Place>,
     ) -> Result<String, Error> {
+        let Reasoning { thinking, effort } = reasoning;
         let off = self.off.filter(|_| thinking == Some(Thinking::Off));
         let effort = effort.map(|effort| Value::from(Serde(effort)));
+        let schema_at = |at| schema.filter(|_| place == Some(at));
+        let format = schema_at(Place::Variable).map(|schema| {
+            let json_schema = context! { schema => Serde(schema) };
+            context! { type => "json_schema", json_schema }
+        });
+        let messages = match schema_at(Place::Message) {
+            Some(schema) => led_by(schema, messages),
+            None => Value::from(Serde(messages)),
+        };
         self.env.get_template(NAME)?.render(context! {
-            messages => Serde(messages),
+            messages,
             tools => (!tools.is_empty()).then(|| Value::from(Serde(tools))),
             documents => (),
             add_generation_prompt,
             enable_thinking => thinking.map_or(Value::UNDEFINED, |t| (t == Thinking::On).into()),
             reasoning_effort => off.map(Value::from).or(effort).unwrap_or(Value::UNDEFINED),
+            response_format => format.unwrap_or(Value::UNDEFINED),
         })
     }
+}
+
+/// `messages` with `schema` in the system message that leads them, an empty one where none does.
+fn led_by(schema: &Json, messages: &[Message]) -> Value {
+    #[derive(Serialize)]
+    struct Leading<'a> {
+        #[serde(flatten)]
+        message: &'a Message,
+        response_format: &'a Json,
+    }
+    let empty = Message::System {
+        content: Content::Text(String::new()),
+        name: None,
+    };
+    let (message, rest) = match messages {
+        [first @ Message::System { .. }, rest @ ..] => (first, rest),
+        all => (&empty, all),
+    };
+    let leading = Leading {
+        message,
+        response_format: schema,
+    };
+    let rest = rest.iter().map(|message| Value::from(Serde(message)));
+    iter::once(Value::from(Serde(leading)))
+        .chain(rest)
+        .collect()
 }
 
 /// A conversation's first message, to see how a template words a prompt.

@@ -5,11 +5,9 @@ pub mod pictures;
 #[cfg(test)]
 mod tests;
 
-use crate::chat::{ChatTemplate, TemplateError};
+use crate::chat::{Asked, ChatTemplate, TemplateError};
 use crate::model_files::{Metadata, MetadataError, Value};
-use crate::openai::{
-    Content, Level, Message, Reasoning, ReasoningEffort, Thinking, ThinkingMenu, Tool,
-};
+use crate::openai::{Content, Level, Message, ReasoningEffort, Thinking, ThinkingMenu, Tool};
 use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -177,23 +175,24 @@ impl Prompter {
     }
 
     /// The tokens of `messages` and the `tools` the model may call, ending where the assistant's
-    /// answer begins, with its reasoning when `reasoning` has thinking on.
+    /// answer begins, with its reasoning when `asked` has thinking on. The schema of the answer is among them where
+    /// the template reads one.
     ///
     /// # Errors
     ///
     /// [`PromptError`] when the template refuses the conversation, its tokens fill the context, the model cannot be
     /// shown one of its pictures, or there are `tools` and the model writes its calls in no syntax yas reads.
-    pub fn prompt(
+    pub fn prompt<'a>(
         &self,
         messages: &[Message],
         tools: &[Tool],
-        reasoning: impl Into<Reasoning>,
+        asked: impl Into<Asked<'a>>,
     ) -> Result<Prompt, PromptError> {
         if !tools.is_empty() && self.form.calls().is_none() {
             return Err(PromptError::Tools);
         }
         probes::prompt_start(messages.len());
-        let prompt = self.render(messages, tools, reasoning.into());
+        let prompt = self.render(messages, tools, asked.into());
         probes::prompt_done(prompt.as_ref().map_or(0, |prompt| prompt.tokens.len()));
         let prompt = prompt?;
         let count = TokenCount(u32::try_from(prompt.tokens.len()).unwrap_or(u32::MAX));
@@ -259,7 +258,7 @@ impl Prompter {
         &self,
         messages: &[Message],
         tools: &[Tool],
-        reasoning: Reasoning,
+        asked: Asked<'_>,
     ) -> Result<Prompt, PromptError> {
         let look = |image| match &self.sight {
             Some(sight) => sight.look(image),
@@ -267,7 +266,7 @@ impl Prompter {
         };
         let shown = messages.iter().flat_map(Message::pictures).map(look);
         let shown = shown.collect::<Result<Vec<_>, _>>()?;
-        let text = self.template.render(messages, tools, true, reasoning)?;
+        let text = self.template.render(messages, tools, true, asked)?;
         let tokens = self.tokenizer.encode(&text)?;
         let (tokens, pictures) = match &self.sight {
             Some(sight) if !shown.is_empty() => sight.place(&tokens, &shown)?,

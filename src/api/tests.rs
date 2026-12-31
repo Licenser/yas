@@ -46,6 +46,7 @@ const MODEL: &str = "test-model";
 const TEMPLATE: [&str; 3] = [
     "{{ bos_token }}\
     {% if reasoning_effort is defined %}({{ reasoning_effort }}){% endif %}\
+    {% if response_format is defined %}{{ response_format.json_schema.schema | tojson }}{% endif %}\
     {% for t in tools or [] %}[{{ t.function.name }}]{% endfor %}\
     {% for m in messages %}{{ m.content or '' }}",
     CALLS,
@@ -1264,7 +1265,7 @@ async fn a_prompt_the_gpus_have_no_memory_for_is_too_long() {
 }
 
 /// A schema that is none refuses the request, as does a strict one that cannot be enforced whole. What is not
-/// enforced of another is told beside the answer.
+/// enforced of another is told beside the answer. The model reads the schema where its template has a place for it.
 #[tokio::test]
 async fn a_schema_is_enforced_or_told() {
     let (engine, requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
@@ -1297,6 +1298,11 @@ async fn a_schema_is_enforced_or_told() {
     assert_eq!(warnings[0]["param"], param);
     let message = warnings[0]["message"].as_str().unwrap();
     assert!(message.contains("uniqueItems"), "{message}");
+    let (_, text, _) = requests.recv().unwrap();
+    assert!(
+        text.contains(r#"{"type": "array", "uniqueItems": true}"#),
+        "{text}"
+    );
 }
 
 /// A call can be forced only of a tool the request offers.

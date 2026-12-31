@@ -1,10 +1,13 @@
-use super::{ChatTemplate, MISTRAL5, QWEN4, tojson};
-use crate::openai::{Author, Content, Message, Reasoning, ReasoningEffort, Thinking, Tool};
+use super::{Asked, ChatTemplate, MISTRAL5, QWEN4, tojson};
+use crate::openai::{
+    Author, Content, Function, Message, Reasoning, ReasoningEffort, Thinking, Tool,
+};
 use minijinja::value::{Kwargs, Serde, Value};
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
 use serde::Deserialize;
+use serde_json::json;
 use std::sync::LazyLock;
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
@@ -318,6 +321,64 @@ fn each_effort_is_read_as_the_level_that_its_prompt_is_of() {
         let level = reading.next().unwrap();
         assert_eq!(reading.next(), None, "{effort:?}");
         assert_eq!(prompt(effort), prompt(level.effort), "{effort:?}");
+    }
+}
+
+/// A template is given the schema of the answer where it reads one: in a variable, or in the system message that leads
+/// the conversation, which is made where there is none. The prompt of one that reads none stays as it is.
+#[test]
+fn templates_see_the_schema_where_they_read_one() {
+    let schema = json!({"type": "object", "properties": {"b": {}, "a": {}}});
+    let written = r#"{"type": "object", "properties": {"b": {}, "a": {}}}"#;
+    let system = |text: &str| Message::System {
+        content: Content::Text(text.into()),
+        name: None,
+    };
+    let user = || Message::User {
+        name: None,
+        content: Content::Text("hi".into()),
+    };
+    let tools: [Tool; 1] = [Tool {
+        function: Function {
+            name: "ls".into(),
+            description: None,
+            parameters: None,
+            strict: None,
+        },
+    }];
+    let variable = "{% for m in messages %}{{ m.content }}{% endfor %}\
+                    {% if response_format is defined %}<{{ response_format.type }} \
+                    {{ response_format.json_schema.schema | tojson }}>{% endif %}";
+    let variable = ChatTemplate::new(variable.to_owned(), BOS, EOS).unwrap();
+    let qwen = ChatTemplate::new(QWEN4.to_owned(), BOS, EOS).unwrap();
+    let told = format!(
+        "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{written}"
+    );
+    for thinking in [Thinking::Off, Thinking::On] {
+        for tools in [&[][..], &tools] {
+            let render = |template: &ChatTemplate, messages: &[Message], schema| {
+                let reasoning = thinking.into();
+                let asked = Asked { reasoning, schema };
+                template.render(messages, tools, true, asked).unwrap()
+            };
+            let (alone, led) = ([user()], [system("Be brief."), user()]);
+            let format = format!("hi<json_schema {written}>");
+            assert_eq!(render(&variable, &alone, Some(&schema)), format);
+            assert_eq!(render(&variable, &alone, None), "hi");
+            for messages in [&alone[..], &led] {
+                let plain = render(&qwen, messages, None);
+                assert_eq!(render(&qwen, messages, Some(&schema)), plain);
+            }
+            let empty = [system(""), user()];
+            for (messages, as_led) in [(&alone[..], &empty), (&led, &led)] {
+                let plain = render(&DEEPSEEK_TEMPLATE, as_led, None);
+                let (before, after) = plain.split_once("<｜User｜>").unwrap();
+                assert_eq!(
+                    render(&DEEPSEEK_TEMPLATE, messages, Some(&schema)),
+                    format!("{before}{told}<｜User｜>{after}")
+                );
+            }
+        }
     }
 }
 
