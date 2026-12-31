@@ -223,6 +223,7 @@ fn device(name: &str, pool: u16, expert: Seconds) -> Device {
         rates: Rates::flat(Rate(EXPERT.0 as f64 / expert.0)),
         times: 1,
         row: (name != "cpu").then_some(Seconds::ms(0.05)),
+        trip: None,
     }
 }
 

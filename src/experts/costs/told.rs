@@ -1,6 +1,6 @@
 //! What a planner takes of the speeds measured.
 
-use super::{AtOnce, Link, Loose, Prices, Rate, ReadAtOnce, Sized};
+use super::{AtOnce, Link, Loose, Prices, Rate, ReadAtOnce, Sized, Trips};
 use crate::gpu::{Bytes, Lane, Ordinal};
 use crate::stats::{Speed, Took};
 use yas_plan::live;
@@ -60,13 +60,14 @@ impl Prices {
 }
 
 /// GPU `ordinal` as a planner takes it, which has `places` for the experts planned: its copies went over
-/// `link`, `steps` priced its runs, and `updates` timed those of its `tables` tables.
+/// `link`, `steps` priced its runs, `updates` timed those of its `tables` tables, and `trips` its layers' trips.
 pub(in crate::experts) fn card(
     ordinal: Ordinal,
     places: Vec<Alike>,
     link: &Link,
     steps: &Prices,
     (tables, updates): (usize, &Rate),
+    trips: &Trips,
 ) -> live::Card {
     live::Card {
         ordinal: counted(ordinal.0),
@@ -78,6 +79,7 @@ pub(in crate::experts) fn card(
         steps: steps.told(),
         tables: counted(tables),
         table_update: updates.took().map(Into::into),
+        trip: trips.took().map(Into::into),
     }
 }
 

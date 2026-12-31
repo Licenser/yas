@@ -215,6 +215,9 @@ pub struct Card {
     /// The layers whose experts it picks by a table, and what bringing one up to date takes.
     pub tables: u32,
     pub table_update: Option<Took>,
+    /// What a layer's rows took to it and their sums back, where it runs experts beside the pass's card.
+    #[serde(default)]
+    pub trip: Option<Took>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -438,6 +441,7 @@ pub(crate) fn outline(cards: usize) -> Machine {
         rates: Rates::default(),
         times: 1,
         row: None,
+        trip: None,
     };
     let memories = iter::once(HOST).chain((0..cards).map(pool_of));
     let ways = |card| {
@@ -533,6 +537,7 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
         rates: ages.rates("experts run by the host in steps", sized(&told.host.steps))?,
         times: told.host.times_over,
         row: None,
+        trip: None,
     }];
     let layer_mean = |layer: &LayerExperts| {
         let each = layer.sizes.iter().sum::<u64>();
@@ -571,6 +576,10 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
             ages.time(&name, card.table_update)
         };
         let row = (card.tables > 0).then(update).transpose()?;
+        let trip = card.trip.map(|trip| {
+            ages.note(&format!("a layer's trip to GPU {n}"), trip.age_seconds);
+            Seconds::ms(trip.milliseconds)
+        });
         devices.push(Device {
             name: format!("card{n}"),
             pool: its,
@@ -580,6 +589,7 @@ fn machine(told: &Told, sampling: Option<Took>, ages: &mut Ages) -> Result<Machi
             )?,
             times: card.times_over,
             row,
+            trip,
         });
     }
     let of_step = |times: &[PassTime]| {

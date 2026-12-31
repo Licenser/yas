@@ -30,8 +30,8 @@ use crate::model::{Model, ModelError, Sizes};
 use crate::plan::{Action, Entry, Expiry, Gap, Item, Moment, Plan, Target, Transition};
 use crate::roles::{Free, Roles};
 use crate::units::{
-    Bytes, Cycles, DeviceId, ExpertId, ExpertSet, LaneId, Layer, PoolId, Seconds, StepTokens,
-    Tokens,
+    Bytes, Cycles, DeviceId, ExpertId, ExpertSet, Experts, LaneId, Layer, PoolId, Seconds,
+    StepTokens, Tokens,
 };
 use fill::{Held, Move, Place, Places, Waiting};
 use reads::{Change, Goes, Layout, Lies, Reads};
@@ -527,6 +527,57 @@ struct Draft<'a, 'p> {
     keep: HashSet<ExpertId>,
     /// What a prompt's read needs and finds wherever the moves so far end.
     reads: Reads,
+    /// How likely each layer needs each card, where there is more than one.
+    needs: Option<Needs>,
+}
+
+/// The highest chance of a pick that counts: a surer one would have the logarithm of the rest run off.
+const SUREST: f64 = 0.999;
+
+/// The logarithms of the chances that a step picks none of a layer's experts on each card, and none of those on no
+/// card, as they lie before any move.
+struct Needs {
+    unpicked: Vec<f64>,
+    /// How many places each layer has among them: one for each card and one for no card.
+    places: usize,
+    experts: Experts,
+    /// Of which of them each expert is, and its own share.
+    each: Vec<(usize, f64)>,
+}
+
+impl Needs {
+    fn new(of: &Hottest, base: &Holdings, heats: &Heats) -> Self {
+        let (model, places) = (of.model, of.cards.len() + 1);
+        let tokens = of.tokens.map_or(1.0, |tokens| f64::from(tokens.0));
+        let runs = model.layers.each().map(|layer| model.runs(layer));
+        let runs: Vec<f64> = runs.map(|runs| runs.max(1) as f64).collect();
+        let mut unpicked = vec![0.0; model.layers.0 as usize * places];
+        let mut each = vec![(0, 0.0); model.layers.0 as usize * model.experts.0 as usize];
+        for expert in model.every() {
+            let mut cards = of.cards.iter();
+            let card = cards.position(|card| base.holds(card.pool, expert));
+            let layer = expert.layer.0 as usize;
+            let picked = (heats.rate(expert) / runs[layer]).clamp(0.0, SUREST);
+            let own = tokens * (-picked).ln_1p();
+            let at = layer * places + card.unwrap_or(places - 1);
+            unpicked[at] += own;
+            each[expert.flat(model.experts)] = (at, own);
+        }
+        Self {
+            unpicked,
+            places,
+            experts: model.experts,
+            each,
+        }
+    }
+
+    /// The chance that a step that picks `expert` picks no other of its layer on `card`, or on no card.
+    fn alone(&self, expert: ExpertId, card: Option<usize>) -> f64 {
+        let at = expert.layer.0 as usize * self.places + card.unwrap_or(self.places - 1);
+        let (lies, own) = self.each[expert.flat(self.experts)];
+        let own = if lies == at { own } else { 0.0 };
+        (self.unpicked[at] - own).min(0.0).exp()
+    }
 }
 
 impl<'a, 'p> Draft<'a, 'p> {
@@ -546,6 +597,7 @@ impl<'a, 'p> Draft<'a, 'p> {
             read: HashMap::new(),
             keep: HashSet::new(),
             reads,
+            needs: (of.cards.len() > 1).then(|| Needs::new(of, base, heats)),
         }
     }
 
@@ -1000,32 +1052,54 @@ impl<'a, 'p> Draft<'a, 'p> {
         let Some(adds) = of.adds else {
             return true;
         };
-        let bytes = of.model.bytes(expert);
-        let device = |device| of.machine.device(device);
-        let pick = match self.card(expert) {
-            Some(later) => {
-                let takes = |card: usize| device(of.cards[card].device).takes(bytes).0;
-                takes(later) - takes(c)
-            }
-            None => adds.on_cpu.0 * device(of.cpu).over(bytes, Tokens(1)).0 as f64,
+        let from = self.card(expert);
+        let saves = |one: ExpertId| {
+            let pick = match from {
+                Some(later) => self.longer(one, later).0 - self.longer(one, c).0,
+                None => {
+                    let over = of
+                        .machine
+                        .device(of.cpu)
+                        .over(of.model.bytes(one), Tokens(1));
+                    adds.on_cpu.0 * over.0 as f64
+                }
+            };
+            self.heats.rate(one) * pick
         };
         // One that a card before holds too runs there all the same.
         let over = over.filter(|&over| self.card(over) == Some(c));
-        let more = self.heats.rate(expert) - over.map_or(0.0, |over| self.heats.rate(over));
+        let more = saves(expert) - over.map_or(0.0, saves);
         let back = over.filter(|&over| !self.in_memory(over));
         let first = Some(expert).filter(|&expert| !self.in_memory(expert));
         let first = first.into_iter().chain(back);
-        let copied = first.fold(bytes, |all, one| all + of.model.bytes(one));
-        more * self.heats.fades(expert.layer).0 * pick > adds.copied.0 * copied.0 as f64
+        let copied = first.fold(of.model.bytes(expert), |all, one| all + of.model.bytes(one));
+        more * self.heats.fades(expert.layer).0 > adds.copied.0 * copied.0 as f64
+    }
+
+    /// How much longer a layer takes for a pick of `expert` that card `c` runs in place of the first: the trip there as
+    /// far as no other pick makes it, and nothing where the layer waits for the CPU anyway.
+    fn longer(&self, expert: ExpertId, c: usize) -> Seconds {
+        let Some(needs) = self.needs.as_ref().filter(|_| c > 0) else {
+            return Seconds(0.0);
+        };
+        let of = self.of;
+        let device = |card: usize| of.machine.device(of.cards[card].device);
+        let takes = |card: usize| device(card).takes(of.model.bytes(expert)).0;
+        let trip = device(c).trip.unwrap_or(Seconds(0.0));
+        let trip = trip.0 * needs.alone(expert, Some(c));
+        Seconds(needs.alone(expert, None) * (trip + takes(c) - takes(0)))
     }
 
     /// What each token saves where card `c` runs `expert` and no longer `over`.
     fn saves(&self, c: usize, expert: ExpertId, over: Option<ExpertId>) -> Seconds {
         let (of, bytes) = (self.of, self.of.model.bytes(expert));
         let takes = |device| of.machine.device(device).takes(bytes).0;
-        let from = (self.card(expert)).map_or(of.cpu, |later| of.cards[later].device);
         let more = self.heats.rate(expert) - over.map_or(0.0, |over| self.heats.rate(over));
-        Seconds(more * (takes(from) - takes(of.cards[c].device)))
+        let pick = match self.card(expert) {
+            Some(later) => self.longer(expert, later).0 - self.longer(expert, c).0,
+            None => takes(of.cpu) - takes(of.cards[c].device),
+        };
+        Seconds(more * pick)
     }
 
     /// What each token loses where the disk alone holds `expert`.

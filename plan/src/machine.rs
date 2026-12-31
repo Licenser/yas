@@ -160,6 +160,10 @@ pub struct Device {
     /// What bringing a layer's row up to date takes, its list of the experts in the pool, where the
     /// device picks by one.
     pub row: Option<Seconds>,
+    /// What the rows' way to a later card and their sums' way back add to a step for each layer with a pick there,
+    /// once timed. Forecasts have it in what a layer takes besides its experts.
+    #[serde(default)]
+    pub trip: Option<Seconds>,
 }
 
 impl Device {

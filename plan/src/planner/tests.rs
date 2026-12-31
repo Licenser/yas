@@ -52,6 +52,7 @@ fn machine(host: &[(u64, u32)], cards: &[&[(u64, u32)]], up: f64) -> Machine {
         rates: Rates::flat(Rate(1e6 / (ms / 1e3))),
         times: 1,
         row: None,
+        trip: None,
     };
     let mut pools = vec![
         pool("disk".to_owned(), Capacity::Everything),
@@ -332,6 +333,48 @@ fn a_hotter_expert_comes_from_a_later_card_by_way_of_memory() {
         (0, 1, vec![(LATER, None), (CARD, Some(1))]),
     ];
     assert_eq!(next(&base), want);
+}
+
+/// Beside steps an expert on a later card goes to the first just where that saves more, until its heat halved, than its
+/// copies add: the trip where the layer has no other pick there, and nothing where it waits for the CPU anyway.
+#[test]
+fn the_trip_to_a_later_card_counts_as_likely_as_a_layer_needs_it() {
+    let mut rng = StdRng::seed_from_u64(17);
+    let mut machine = machine(&[(1, 6)], &[&[(1, 1)], &[(1, 3)]], 10.0);
+    let model = model([1, 1], [0.0; 6]);
+    let on_cards = [(LATER, 0, 0, 1), (HOST, 0, 0, 1), (LATER, 0, 1, 1)];
+    let base = holdings(
+        &machine,
+        &model,
+        &[&on_cards[..], &[(HOST, 0, 2, 1)]].concat(),
+    );
+    let mut went = [0; 2];
+    for _ in 0..400 {
+        let [own, beside, on_cpu] = [(); 3].map(|()| rng.random_range(0.0..0.6));
+        let (trip, copied) = (rng.random_range(0.0..5.0), rng.random_range(0.0..60.0));
+        let tokens = rng.random_range(1..4);
+        machine.devices[2].trip = Some(Seconds::ms(trip));
+        machine.devices[2].rates = Rates::flat(Rate(1e6 / 3e-4));
+        let machine = adding(machine.clone(), copied);
+        let heats = Heats::at_rates(Experts(3), [own, beside, on_cpu, 0.0, 0.0, 0.0]);
+        let heats = heats.fading(vec![HalvedOver(64.0); 2]);
+        let planner = Hottest::new(&machine, &model).unwrap().beside_steps();
+        let next = planner.for_steps_of(StepTokens(tokens)).next(&base, &heats);
+        let moves = next.map_or_else(Vec::new, |(transition, _)| told(&transition.moves));
+        let goes = moves.contains(&(0, 0, vec![(CARD, Some(1))]));
+        let none = |picked: f64| (1.0 - picked).powi(tokens as i32);
+        let saves = none(on_cpu) * (trip * none(beside) + 0.3 - 0.1);
+        // The hottest gets the only place.
+        let pays = own * saves * 64.0 > copied && own > on_cpu && own > beside;
+        if own > on_cpu && own > beside {
+            assert_eq!(
+                goes, pays,
+                "{own} {beside} {on_cpu} {trip} {copied} {tokens}"
+            );
+            went[usize::from(pays)] += 1;
+        }
+    }
+    assert!(went.iter().all(|&cases| cases > 20), "{went:?}");
 }
 
 /// An expert that lies on the disk alone takes the place in memory of the coldest that no card holds,
@@ -793,11 +836,14 @@ fn the_card_follows_the_text() {
     );
 }
 
-/// The same of the first of two cards beside steps, where memory begins with none of the experts that the cards hold.
+/// The same of the first of two cards beside steps, where the second begins with all others and memory with none.
 #[test]
 fn the_first_of_two_cards_follows_the_text() {
     let mut machine = adding(crate::example::two_cards(), 0.01);
     machine.devices[1].rates = Rates::flat(Rate(1e12));
+    if let Capacity::Places(places) = &mut machine.pools[3].capacity {
+        places[0].count = PlaceCount(10_000);
+    }
     let [told, text] = [3, 4].map(|seed| sized(&[8], seed));
     let late = |told| {
         let planner = |told| Hottest::new(&machine, told).unwrap();

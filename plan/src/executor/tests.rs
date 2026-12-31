@@ -64,6 +64,7 @@ fn machine(host: u64, card: u64, reads: u32) -> Machine {
         rates: Rates::flat(Rate(Bytes::mib(1).0 as f64 / Seconds::ms(ms).0)),
         times: 1,
         row: (pool != HOST).then_some(Seconds::ms(0.1)),
+        trip: None,
     };
     Machine {
         name: "test".to_owned(),

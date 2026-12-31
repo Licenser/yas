@@ -54,6 +54,7 @@ fn machine(reads: u32) -> Machine {
         rates: each_in(Seconds::ms(ms)),
         times: 1,
         row: None,
+        trip: None,
     };
     Machine {
         name: "test".to_owned(),

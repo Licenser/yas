@@ -185,6 +185,7 @@ pub(super) fn machines() -> impl Strategy<Value = Machine> {
             rates: rates.clone(),
             times: 1,
             row: None,
+            trip: None,
         };
         Machine {
             name: "any".to_owned(),

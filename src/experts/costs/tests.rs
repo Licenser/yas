@@ -1,5 +1,6 @@
 use super::{
-    Alike, AtOnce, CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told, Worth,
+    Alike, AtOnce, CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told,
+    Trips, Worth,
 };
 use crate::experts::ExpertId;
 use crate::gpu::{Bytes, Ordinal};
@@ -311,6 +312,10 @@ fn a_card_tells_its_link_and_its_runs() {
     for took in [1e-5, 2e-5, 9e-5] {
         updates.push(took);
     }
+    let trips = Trips::default();
+    for waited in [50, 60, 300] {
+        trips.push(Duration::from_micros(waited), Duration::from_micros(20));
+    }
     let card = CardLanes::of(
         Ordinal(2),
         &link,
@@ -318,6 +323,7 @@ fn a_card_tells_its_link_and_its_runs() {
         [Bytes(70), Bytes(30)],
         Alike::of([40, 30, 30].map(Bytes)),
         (48, &updates),
+        &trips,
     );
     let told = serde_json::to_value(&card).unwrap();
     let near = |value: &Value, want: f64| (value.as_f64().unwrap() / want - 1.0).abs() < 1e-6;
@@ -341,6 +347,7 @@ fn a_card_tells_its_link_and_its_runs() {
     assert!(near(&told["to_host"][0]["bytes_per_second"], 2e9), "{told}");
     assert_eq!(told["tables"], 48);
     assert!(near(&told["table_update"]["milliseconds"], 0.02), "{told}");
+    assert!(near(&told["trip"]["milliseconds"], 0.04), "{told}");
     let none = Prices::default();
     let untimed = CardLanes::of(
         Ordinal(0),
@@ -349,6 +356,7 @@ fn a_card_tells_its_link_and_its_runs() {
         [Bytes(0); 2],
         Vec::new(),
         (0, &Rate::default()),
+        &Trips::default(),
     );
     let expected = json!({
         "ordinal": 0,
@@ -364,6 +372,7 @@ fn a_card_tells_its_link_and_its_runs() {
         "steps": [],
         "tables": 0,
         "table_update": null,
+        "trip": null,
     });
     assert_eq!(serde_json::to_value(&untimed).unwrap(), expected);
 }

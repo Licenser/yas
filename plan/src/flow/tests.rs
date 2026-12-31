@@ -131,6 +131,7 @@ proptest! {
             rates: rates.clone(),
             times: 1,
             row: None,
+            trip: None,
         };
         let mut doublings = Doublings::default();
         runs.iter().for_each(|&over| doublings.add(Bytes(over)));

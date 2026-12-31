@@ -228,6 +228,27 @@ pub(super) struct Runs {
     timing: Mutex<Option<Run>>,
 }
 
+/// The times that a layer's rows took to a card beside the pass's and their sums back, in seconds.
+#[derive(Debug, Default)]
+pub(super) struct Trips(Mutex<Rate>);
+
+impl Trips {
+    /// Learns from a layer that waited `waited` for a run that takes the card `ran`.
+    pub(super) fn push(&self, waited: Duration, ran: Duration) {
+        let trip = waited.saturating_sub(ran).as_secs_f64();
+        self.times().push(trip);
+    }
+
+    /// What one takes, once enough were timed.
+    pub(super) fn took(&self) -> Option<Took> {
+        self.times().took()
+    }
+
+    fn times(&self) -> MutexGuard<'_, Rate> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// What a copy of an expert waits for before it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum After {
@@ -684,12 +705,14 @@ pub struct CardLanes {
     tables: usize,
     /// What bringing one up to date took, once experts of its layer came or went.
     table_update: Option<Took>,
+    /// What a layer's rows took to it and their sums back, where it runs experts beside the pass's card.
+    trip: Option<Took>,
 }
 
 impl CardLanes {
     /// Those of GPU `ordinal`, whose copies from memory went over `link` and whose runs `passes` and
     /// `steps` priced, with `room` for experts and `lent` to them in `places`, and with `tables`, whose
-    /// `updates` were timed.
+    /// `updates` were timed, as were its `trips`.
     pub(super) fn of(
         ordinal: Ordinal,
         link: &Link,
@@ -697,6 +720,7 @@ impl CardLanes {
         [room, lent]: [Bytes; 2],
         places: Vec<Alike>,
         (tables, updates): (usize, &Rate),
+        trips: &Trips,
     ) -> Self {
         Self {
             ordinal,
@@ -712,6 +736,7 @@ impl CardLanes {
             steps: steps.speeds(),
             tables,
             table_update: updates.took(),
+            trip: trips.took(),
         }
     }
 }

@@ -115,6 +115,7 @@ fn of_devices_as_quick_the_first_runs_it() {
         rates: quick,
         times: 1,
         row: None,
+        trip: None,
     });
     let run = machine.fastest(Bytes::mib(8), |pool| pool != DISK);
     assert_eq!(run.map(|run| run.device), Some(DeviceId(0)));

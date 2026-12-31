@@ -270,6 +270,19 @@ fn what_is_not_measured_is_named() {
     ));
 }
 
+/// A card has the trip that was timed, and none where a yas tells of none.
+#[test]
+fn a_card_has_the_trip_that_was_timed() {
+    let trip = |stats: &Value| {
+        let setup = made(stats, &experts()).unwrap().setup;
+        setup.machine.devices[1].trip
+    };
+    let mut stats = stats();
+    assert_eq!(trip(&stats), None);
+    stats["lanes"]["cards"][0]["trip"] = json!({"milliseconds": 0.044, "age_seconds": 1.0});
+    assert_eq!(trip(&stats), Some(Seconds::ms(0.044)));
+}
+
 /// On a card that picks by no tables a layer has no row to wait for.
 #[test]
 fn a_card_without_tables_has_no_rows() {

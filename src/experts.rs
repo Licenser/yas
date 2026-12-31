@@ -342,7 +342,11 @@ impl<'p, 'a> Spread<'p, 'a> {
 }
 
 /// The sums of another card's experts' outputs on their way back, a token's after another's.
-struct Queued<'a> {
+struct Queued<'c, 'a> {
+    card: &'c Card<'a>,
+    /// The bytes it goes over, and when the rows began their way to it.
+    bytes: Bytes,
+    began: Instant,
     tokens: Vec<usize>,
     sums: Download<'a, f32>,
 }
@@ -2525,8 +2529,15 @@ impl<'a> Moe<'a> {
         if whole {
             return Ok((value, took));
         }
-        for Queued { tokens, sums } in queued {
+        // Behind the host's experts or another card's, the wait would not be the trip's.
+        let alone = held.is_empty() && queued.len() == 1;
+        let rows = out.len() / dim;
+        for queued in queued {
+            let Queued { tokens, sums, .. } = queued;
             let sums = sums.read()?;
+            if alone {
+                (queued.card).came_back(rows, queued.bytes, queued.began.elapsed());
+            }
             for (token, sums) in tokens.iter().zip(sums.chunks_exact(dim)) {
                 for (out, sum) in out[at(*token)].iter_mut().zip(sums) {
                     *out += sum;
@@ -2554,7 +2565,7 @@ impl<'a> Moe<'a> {
         groups: &[&[Pick]],
         x: Inputs,
         row: &impl Fn(usize) -> usize,
-    ) -> Result<Vec<Queued<'a>>, GpuError> {
+    ) -> Result<Vec<Queued<'c, 'a>>, GpuError> {
         let dim = self.width();
         let mut queued = Vec::new();
         for card in spread.others() {
@@ -2569,7 +2580,7 @@ impl<'a> Moe<'a> {
             let mut tokens: Vec<usize> = picks.map(|(_, token, _)| *token).collect();
             tokens.sort_unstable();
             tokens.dedup();
-            let x = x.read()?;
+            let (x, began) = (x.read()?, Instant::now());
             let inputs = card
                 .gpu
                 .upload_filled(tokens.len() * dim, |to: &mut [f32]| {
@@ -2579,7 +2590,13 @@ impl<'a> Moe<'a> {
                 })?;
             let at = |token| tokens.binary_search(&token).expect("a row for each token");
             let sums = self.queue_on(card, spread.row, &inputs, &here, at)?;
-            queued.push(Queued { tokens, sums });
+            queued.push(Queued {
+                card,
+                bytes: self.on_card(here.iter().copied()),
+                began,
+                tokens,
+                sums,
+            });
         }
         Ok(queued)
     }

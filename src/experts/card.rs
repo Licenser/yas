@@ -1,6 +1,6 @@
 //! A GPU as a place for experts: copies of them in slots of its memory, which hotter ones take over.
 
-use crate::experts::costs::{Alike, CardLanes, Link, Rate, Runs, told};
+use crate::experts::costs::{Alike, CardLanes, Link, Rate, Runs, Trips, told};
 use crate::experts::heat::Heat;
 use crate::experts::places::contents::{Lying, Slots};
 use crate::experts::table::Table;
@@ -179,6 +179,7 @@ pub(crate) struct Card<'a> {
     gap: Option<Arc<Buffer<u8>>>,
     /// The times that bringing a table up to date took the host, in seconds.
     updates: Rate,
+    trips: Trips,
 }
 
 impl<'a> Card<'a> {
@@ -204,6 +205,7 @@ impl<'a> Card<'a> {
             tables: Vec::new(),
             gap: None,
             updates: Rate::default(),
+            trips: Trips::default(),
         })
     }
 
@@ -235,6 +237,16 @@ impl<'a> Card<'a> {
     /// How long its run of `bytes` of experts takes in a pass of `tokens` tokens, once timed.
     pub(super) fn takes(&self, tokens: usize, bytes: Bytes) -> Option<Duration> {
         self.timings(tokens).prices.takes(bytes)
+    }
+
+    /// Learns what a layer's trip to it takes from a step of `tokens` tokens that waited `waited` for its run of
+    /// `bytes` of experts, once such a run was timed.
+    pub(super) fn came_back(&self, tokens: usize, bytes: Bytes, waited: Duration) {
+        if tokens <= self.most_step.0 as usize
+            && let Some(ran) = self.takes(tokens, bytes)
+        {
+            self.trips.push(waited, ran);
+        }
     }
 
     /// Whether its runs of `bytes` of experts in passes of `tokens` tokens have a price of their own.
@@ -272,6 +284,7 @@ impl<'a> Card<'a> {
             [room, lent],
             places,
             self.tabled(),
+            &self.trips,
         )
     }
 
@@ -284,7 +297,8 @@ impl<'a> Card<'a> {
     /// The card as a planner takes it, which has `places` for the experts planned.
     pub(super) fn told(&self, places: Vec<machine::Alike>) -> live::Card {
         let steps = &self.steps.prices;
-        told::card(self.gpu.ordinal(), places, &self.link, steps, self.tabled())
+        let (gpu, tabled) = (self.gpu.ordinal(), self.tabled());
+        told::card(gpu, places, &self.link, steps, tabled, &self.trips)
     }
 
     /// The copies in use of the layer of row `row`.
