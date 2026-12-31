@@ -66,9 +66,21 @@ nvidia-smi --query-gpu=name,driver_version --format=csv
 ### Installation
 
 ```sh
-curl -L https://github.com/Licenser/yas/releases/download/v0.3.9/yas-0.3.9-x86_64-linux.tar.gz | tar -xz
-sudo install yas-0.3.9-x86_64-linux/yas /usr/local/bin/
+curl -fsSL https://raw.githubusercontent.com/Licenser/yas/main/install.sh | sh
 ```
+
+This installs the latest release to `~/.local/bin` without sudo, after checking it against its published SHA-256. To
+put it somewhere else, pass a folder:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Licenser/yas/main/install.sh | sh -s -- --dir ~/apps/yas
+```
+
+If the folder is not in your `PATH`, the script adds it in your shell's profile (`~/.bashrc`, `~/.zshrc`, fish's
+`conf.d`, or `~/.profile`) and prints the line that adds it to the terminal you are in; new terminals have it already.
+`--no-modify-path` leaves the profile alone, `--version 0.3.8` pins a release, and `--help` lists the options. To
+install by hand instead, unpack the `.tar.gz` from the [latest release](https://github.com/Licenser/yas/releases/latest)
+and copy its `yas` into a folder in your `PATH`.
 
 ```sh
 # yas can use many model formats, you can let it discover what you already have
@@ -85,7 +97,7 @@ yas run qwen4-35b.ud-q4-k-xl # or any other name from the list
 Then open <http://localhost:4242>, or point any OpenAI client at `http://localhost:4242/v1`.
 
 - **More than one card?** yas uses them all. To pick, name them: `--gpu 0` or `--gpu 0,1`.
-- **Update yas?** Install the [latest release](https://github.com/Licenser/yas/releases/latest) the same way.
+- **Update yas?** Run the install line again. Your models and settings stay.
 - **RTX 40 or 50?** yas has kernels made for these cards. They are experimental: if you encounter problems you can back
   out using `--no-ada` (40) or `--no-blackwell` (50), and please [report them](https://github.com/Licenser/yas/issues).
 
