@@ -4749,7 +4749,7 @@ impl Gpu {
 
     /// Hands the memory the passes' pool holds unused back to the GPU, once all its streams' work,
     /// frees included, is done.
-    fn hand_back(&self) -> Result<(), GpuError> {
+    pub(crate) fn hand_back(&self) -> Result<(), GpuError> {
         self.free_spare();
         self.wait_for_streams()?;
         on_api!(Api = &self.api => Cuda(device) { device.trim_passes()? } OpenCl(_) {});

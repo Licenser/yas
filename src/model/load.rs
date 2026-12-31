@@ -1024,6 +1024,8 @@ impl Opened {
     /// [`LoadError::Weights`] when its weights are not what its settings say, or cannot be read or
     /// placed.
     pub fn load<'a>(&'a mut self, Cards(cards): &'a Cards) -> Result<Loaded<'a>, LoadError> {
+        // What was timed on the cards before leaves its memory in their pools, which counts as taken.
+        cards.iter().try_for_each(Gpu::hand_back)?;
         let free = cards.iter().map(Gpu::free).collect::<Result<Vec<_>, _>>()?;
         self.round_where_short(&free)?;
         #[cfg(feature = "share-weights")]
