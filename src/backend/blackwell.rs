@@ -39,21 +39,30 @@ const fn stream_reads(
     (shape, up, kernels)
 }
 
-// TODO: injections by a matrix of their own, bf16 matrices, and Q5_K projections in clusters too.
+// TODO: injections by a matrix of their own and bf16 matrices in clusters too.
 const STREAM_READS: &[(ReadShape, WeightType, ClusterReads)] = {
-    use WeightType::{Q4_K, Q6_K, Q8_0};
+    use WeightType::{Q4_K, Q5_K, Q6_K, Q8_0};
     const Q8_DOWN: (WeightType, Entry) = (Q8_0, qwen4::HYPER_DOWN_IN_CLUSTER_Q8_0_4_2048);
     const Q6_DOWN: (WeightType, Entry) = (Q6_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q6_K_4_2048);
+    const Q5_DOWN: (WeightType, Entry) = (Q5_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q5_K_4_2048);
     const Q4_DOWN: (WeightType, Entry) = (Q4_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q4_K_4_2048);
     const Q8_UP: (WeightType, Entry) = (Q8_0, qwen4::HYPER_MIX_FEW_Q8_0_4_2048_256);
     const Q6_UP: (WeightType, Entry) = (Q6_K, qwen4::HYPER_MIX_FEW_Q6_K_4_2048_256);
+    const Q5_UP: (WeightType, Entry) = (Q5_K, qwen4::HYPER_MIX_FEW_Q5_K_4_2048_256);
     const Q4_UP: (WeightType, Entry) = (Q4_K, qwen4::HYPER_MIX_FEW_Q4_K_4_2048_256);
     &[
         stream_reads(Q8_DOWN, Q8_UP, (2048, 256), 8),
         stream_reads(Q8_DOWN, Q6_UP, (2048, 256), 8),
+        stream_reads(Q8_DOWN, Q5_UP, (2048, 256), 8),
         stream_reads(Q8_DOWN, Q4_UP, (2048, 256), 8),
         stream_reads(Q6_DOWN, Q6_UP, (2048, 256), 8),
+        stream_reads(Q6_DOWN, Q5_UP, (2048, 256), 8),
         stream_reads(Q6_DOWN, Q4_UP, (2048, 256), 8),
+        stream_reads(Q5_DOWN, Q8_UP, (2048, 256), 8),
+        stream_reads(Q5_DOWN, Q6_UP, (2048, 256), 8),
+        stream_reads(Q5_DOWN, Q5_UP, (2048, 256), 8),
+        stream_reads(Q5_DOWN, Q4_UP, (2048, 256), 8),
+        stream_reads(Q4_DOWN, Q5_UP, (2048, 256), 8),
         stream_reads(Q4_DOWN, Q4_UP, (2048, 256), 8),
         stream_reads(
             (Q8_0, qwen4::HYPER_DOWN_IN_CLUSTER_Q8_0_4_2560),

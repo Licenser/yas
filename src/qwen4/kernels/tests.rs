@@ -563,6 +563,13 @@ fn whole_blocks(kind: NumberFormat, cols: usize) -> bool {
     kind == NumberFormat::Q8_0 || cols.is_multiple_of(256)
 }
 
+/// A token's product with `matrix`.
+fn product_of(gpu: &'static Gpu, matrix: &GpuMatrix, token: Tokens) -> Buffer<f32> {
+    let mut out = gpu.zeros(matrix.rows()).unwrap();
+    matrix.apply(gpu, token, &mut out).unwrap();
+    out
+}
+
 /// The products of the rows of `x` with `matrix`.
 fn product(gpu: &'static Gpu, matrix: &GpuMatrix, x: &Slice<f32>) -> Buffer<f32> {
     let mut out = gpu.zeros(x.len() / matrix.cols() * matrix.rows()).unwrap();
@@ -807,9 +814,9 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
     /// A read in clusters leaves the streams, and gives the projections, the mixes and their int8 rows, with the bits
-    /// of the write that waits for it, if any, and then the read in one launch.
+    /// of the write that waits for it, if any, and then the read of each token by itself.
     #[test]
-    fn a_cluster_reads_streams_as_one_launch_does(
+    fn a_cluster_reads_streams_as_each_tokens_own_read_does(
         read in any::<prop::sample::Index>(),
         tokens in 1..=PERSIST_TOKENS,
         (writes, in_parts) in any::<(bool, bool)>(),
@@ -822,27 +829,18 @@ proptest! {
         let (shape, up, reads) = read.get(&kernels.cluster_reads);
         let ReadShape { copies, dim, .. } = *shape;
         let (width, rows) = (copies * dim, shape.rank + if injects { copies } else { 0 });
-        if !runs_at_once(kernels, *shape, rows) {
-            return Ok(());
-        }
         let down = drawn_to_size(gpu, shape.down.format(), rows, width, seed);
         let up = drawn_to_size(gpu, up.format(), width, shape.rank, seed ^ 1);
+        if !kernels.reads_up(&up, dim, copies) && !runs_at_once(kernels, *shape, rows) {
+            return Ok(());
+        }
+        let by = through(&down, &up);
         let sent = |n: u64, len, size| gpu.upload(&values(seed ^ n, len, size)).unwrap();
         let weight = sent(3, width, 1.5);
         let (out, projected) = (sent(4, tokens * dim, 2.0), sent(5, tokens * (rank + copies), 4.0));
         let gates = sent(6, tokens, 1.0);
         let picked = in_parts.then(|| sent(7, tokens * reads.picks * dim, 1.0));
         let parts = picked.as_ref().map(|picked| MoeParts { shared: &out, gates: SharedGates::Made(&gates), picked });
-        let read = |streams: Source, way| {
-            let mut rows = int8_rows(gpu, tokens * dim, dim);
-            let read = kernels
-                .hyper_read_persistent(
-                    streams, &weight, through(&down, &up), dim, copies, 1e-6, Some(&mut *rows), way,
-                )
-                .unwrap();
-            (bits_of(gpu, &read.projected), bits_of(gpu, &read.mixed), gpu.download(&rows).unwrap())
-        };
-
         let mut apart = sent(8, tokens * width, 3.0);
         if writes {
             match &parts {
@@ -851,7 +849,7 @@ proptest! {
             }
             .unwrap();
         }
-        let want = read(Source::Settled(&apart), Way::ByRows);
+        let want = read_by_themselves(kernels, &apart, &weight, by, (dim, copies));
 
         let mut together = sent(8, tokens * width, 3.0);
         let out = parts.map_or(BlockOutput::Summed(&out), BlockOutput::Parts);
@@ -860,12 +858,61 @@ proptest! {
         } else {
             Source::Settled(&together)
         };
-        let got = read(streams, Way::InCluster);
+        let mut got_rows = int8_rows(gpu, tokens * dim, dim);
+        let got = kernels
+            .hyper_read_persistent(
+                streams, &weight, by, dim, copies, 1e-6, Some(&mut *got_rows), Way::InCluster,
+            )
+            .unwrap();
         prop_assert!(bits_of(gpu, &together) == bits_of(gpu, &apart), "streams of {tokens}");
-        prop_assert!(got.0 == want.0, "projections of {tokens}");
-        prop_assert!(got.1 == want.1, "mixes of {tokens}");
-        prop_assert!(got.2 == want.2, "int8 rows of {tokens}");
+        prop_assert!(bits_of(gpu, &got.projected) == want.projected, "projections of {tokens}");
+        prop_assert!(bits_of(gpu, &got.mixed) == want.mixed, "mixes of {tokens}");
+        prop_assert!(gpu.download(&got_rows).unwrap() == want.rows, "int8 rows of {tokens}");
     }
+}
+
+/// The bits that a read of a few tokens' streams gives, and the int8 rows of its mixes.
+#[derive(Default)]
+struct ReadBits {
+    projected: Vec<u32>,
+    mixed: Vec<u32>,
+    rows: Vec<u8>,
+}
+
+/// The read of each token of `streams`, `copies` of `dim` values, by itself: its norms, its product and its mix in a
+/// launch each, or all in one where none does the mix alone.
+fn read_by_themselves(
+    kernels: &'static Kernels<'static>,
+    streams: &Slice<f32>,
+    weight: &Slice<f32>,
+    by: Projections,
+    (dim, copies): (usize, usize),
+) -> ReadBits {
+    let gpu = kernels.gpu;
+    let mut read = ReadBits::default();
+    for stream in floats(gpu, streams).chunks_exact(copies * dim) {
+        let stream = gpu.upload(stream).unwrap();
+        let mut row = int8_rows(gpu, dim, dim);
+        let its_row = Some(&mut *row);
+        let (projected, mixed) = if kernels.reads_up(by.up, dim, copies) {
+            let normed = normed_rows(kernels, &stream, weight, dim, true);
+            let projected = product_of(gpu, by.down, normed.tokens());
+            let mixed = kernels
+                .hyper_read_up(&projected, by.up, normed.floats(), dim, copies, its_row)
+                .unwrap();
+            (projected, mixed)
+        } else {
+            let its = Source::Settled(&stream);
+            let own = kernels
+                .hyper_read_persistent(its, weight, by, dim, copies, 1e-6, its_row, Way::ByRows)
+                .unwrap();
+            (own.projected, own.mixed)
+        };
+        read.projected.extend(bits_of(gpu, &projected));
+        read.mixed.extend(bits_of(gpu, &mixed));
+        read.rows.extend(gpu.download(&row).unwrap());
+    }
+    read
 }
 
 /// The bits of the floats of `v`.

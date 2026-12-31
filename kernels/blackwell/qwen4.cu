@@ -47,10 +47,12 @@ HYPER_WRITE_READ_COLUMNS(Blackwell, q8_0, Q8_0Levels, q8_0, Q8_0Levels, 4, 2560,
 // Reads of up to PERSIST_TOKENS tokens of both models' streams in clusters, also those that add a write first.
 HYPER_DOWN_IN_CLUSTER(Blackwell, q8_0, Q8_0Levels, 4, 2048, 8)
 HYPER_DOWN_IN_CLUSTER(Blackwell, q4_k, Q4KLevels, 4, 2048, 8)
+HYPER_DOWN_IN_CLUSTER(Blackwell, q5_k, Q5KLevels, 4, 2048, 8)
 HYPER_DOWN_IN_CLUSTER(Blackwell, q6_k, Q6KPairedLevels, 4, 2048, 8)
 HYPER_DOWN_IN_CLUSTER(Blackwell, q8_0, Q8_0Levels, 4, 2560, 10)
 HYPER_MIX_FEW(q8_0, Q8_0Levels, 4, 2048, 256, 8)
 HYPER_MIX_FEW(q4_k, Q4KLevels, 4, 2048, 256, 8)
+HYPER_MIX_FEW(q5_k, Q5KLevels, 4, 2048, 256, 8)
 HYPER_MIX_FEW(q6_k, Q6KPairedLevels, 4, 2048, 256, 8)
 HYPER_MIX_FEW(q8_0, Q8_0Levels, 4, 2560, 320, 10)
 
