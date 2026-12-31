@@ -15,12 +15,14 @@ use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Held, Ordinal, OwnKernels};
 use crate::installed::{Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
-use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named, Roundings};
+use crate::losses::{Nats, Steered};
+use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named, Roundings, Steers};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf};
@@ -92,6 +94,18 @@ pub struct Tuning {
 
     #[command(flatten)]
     options: ModelOptions,
+
+    /// The most that --with-scissors may cost where it steers picks to the experts on the GPUs, in nats: how much more
+    /// the tokens that the model would write without that surprise it, on average. At 0.1 their chances are about 10%
+    /// smaller. Bonuses are tried from 0.1 up while each is at least 2% faster than the one before, and the last within
+    /// the limit is kept; with --expert-bonus that one alone is tried.
+    #[arg(
+        long,
+        env = "YAS_LOSS_LIMIT",
+        value_name = "NATS",
+        default_value = "0.1"
+    )]
+    loss_limit: Nats,
 }
 
 /// The models to measure a machine with, and where to write what comes of it.
@@ -188,8 +202,9 @@ pub enum Command {
     Run(Box<Serving>),
     /// Times the ways that a model's work can take on its GPUs, in kernels alone and in passes of the model, and keeps
     /// the soonest in the settings, so that `yas run`, which otherwise times them once between a model's first answers,
-    /// starts with them. Takes the options of `yas run` that change which kernels run. Best with nothing else on the
-    /// GPUs.
+    /// starts with them. Takes the options of `yas run` that change which kernels run. With --with-scissors it also looks
+    /// for faster ways that change the model's answers, and `yas run` then runs the model in those that it keeps, until
+    /// it is tuned with --with-scissors=none. Best with nothing else on the GPUs.
     Tune(Box<Tuning>),
     /// Measures this machine with a model on it and writes what it finds to a file, which helps to make yas faster on
     /// machines like it: hardware, sizes, options, times, the GPUs' clocks, power and temperature, and the answers to
@@ -717,7 +732,7 @@ impl Parts {
             expert_ram: None,
             free_memory: None,
             expert_bonus: None,
-            steers: false,
+            steers: Steers::Named,
             drafts: Some(self.drafts(false, None)),
             slots: Slots(SLOTS),
             max_context: None,
@@ -888,10 +903,16 @@ impl ModelOptions {
         self.with_scissors.iter().any(listed) || self.single.ways().into_iter().any(single)
     }
 
+    /// The ways allowed that change the model's numbers, by whichever option.
+    fn scissors(&self) -> Vec<Scissors> {
+        let single = self.single.ways().into_iter();
+        let single = single.filter_map(|(given, _, way)| given.then_some(way));
+        self.with_scissors.iter().copied().chain(single).collect()
+    }
+
     /// These options with what `tuned` holds of those that are not given.
-    fn as_tuned(mut self, tuned: &Tuned) -> Self {
-        let single = self.single.ways().into_iter().any(|(given, ..)| given);
-        if self.with_scissors.is_empty() && !single {
+    fn with_tuned(mut self, tuned: &Tuned) -> Self {
+        if self.scissors().is_empty() {
             self.with_scissors.clone_from(&tuned.with_scissors);
         }
         if self.may(Scissors::Experts) {
@@ -913,7 +934,11 @@ impl ModelOptions {
             expert_ram: self.expert_ram.map(|ram| ram.0),
             free_memory: self.free_memory.map(|ram| ram.0),
             expert_bonus: self.expert_bonus,
-            steers: self.may(Scissors::Experts),
+            steers: if self.may(Scissors::Experts) {
+                Steers::Known
+            } else {
+                Steers::Named
+            },
             drafts: Some((self.parts).drafts(self.full_drafter_precision, self.draft_card)),
             slots: Slots(self.slots),
             max_context: self.max_context.map(MaxContext),
@@ -996,11 +1021,60 @@ impl Chosen {
         }
     }
 
+    /// Everything asked of the model while it is tuned, with no bonus yet where one is looked for.
+    #[must_use]
+    pub fn to_tune(&self) -> Asked {
+        let asked = self.options.asked();
+        Asked {
+            expert_bonus: (asked.expert_bonus).filter(|_| asked.steers == Steers::Named),
+            steers: Steers::Named,
+            ..asked
+        }
+    }
+
+    /// Where a bonus for the experts is to be looked for while the model is tuned, the only one to try, if one is given.
+    #[must_use]
+    pub fn steers(&self) -> Option<Option<ExpertBonus>> {
+        (self.options.may(Scissors::Experts)).then_some(self.options.expert_bonus)
+    }
+
+    /// Has later runs of the model go by the ways that it was tuned in, with `experts` where a bonus is worth it, or by
+    /// none once it was tuned with none; gives the file that then holds them. Tuning without scissors changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be written.
+    pub fn keep_tuned(&self, experts: Option<Steered>) -> io::Result<Option<PathBuf>> {
+        let folder = data().ok_or(ErrorKind::NotFound)?.join("profiles");
+        self.keep_tuned_in(&folder, experts)
+    }
+
+    /// [`Chosen::keep_tuned`] in a file in `folder`.
+    fn keep_tuned_in(
+        &self,
+        folder: &Path,
+        experts: Option<Steered>,
+    ) -> io::Result<Option<PathBuf>> {
+        let path = tuned::path(folder, &name(&self.path));
+        let with_scissors = self.options.scissors();
+        if with_scissors == [Scissors::None] {
+            return tuned::forget(&path).map(|_| None);
+        }
+        if with_scissors.is_empty() {
+            return Ok(None);
+        }
+        let tuned = Tuned {
+            with_scissors,
+            experts,
+        };
+        tuned.write(&path).map(|()| Some(path))
+    }
+
     /// Everything asked of the model with what it was tuned in, where a file in `folder` holds that.
     fn tuned(&self, folder: &Path) -> Option<Asked> {
         let path = tuned::path(folder, &name(&self.path));
         let tuned = Tuned::read(&path)?;
-        let options = self.options.clone().as_tuned(&tuned);
+        let options = self.options.clone().with_tuned(&tuned);
         let steered = options.expert_bonus != self.options.expert_bonus;
         if steered || options.with_scissors != self.options.with_scissors {
             let experts = tuned.experts.filter(|_| steered);
@@ -1014,7 +1088,7 @@ impl Chosen {
         }
         let asked = options.asked();
         // A model in which no bonus was worth it is not to be tuned again.
-        let steers = asked.steers && asked.expert_bonus.is_some();
+        let steers = asked.expert_bonus.map_or(Steers::Named, |_| asked.steers);
         Some(Asked { steers, ..asked })
     }
 }
@@ -1030,6 +1104,12 @@ impl Tuning {
     #[must_use]
     pub fn holds_settings(&self) -> bool {
         !self.options.held.is_empty()
+    }
+
+    /// The most that steering the picks of the model may cost.
+    #[must_use]
+    pub fn loss_limit(&self) -> Nats {
+        self.loss_limit
     }
 
     /// Whether one model is named.

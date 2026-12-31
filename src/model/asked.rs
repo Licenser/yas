@@ -130,8 +130,8 @@ pub struct Asked {
     pub free_memory: Option<Bytes>,
     /// What steers an answer's picks toward the experts on the cards.
     pub expert_bonus: Option<ExpertBonus>,
-    /// Whether picks were to be steered by whatever bonus is known for the model.
-    pub steers: bool,
+    /// Which bonuses may steer picks.
+    pub steers: Steers,
     /// What drafts for the model and how, none once it is known that nothing can.
     pub drafts: Option<Drafts>,
     /// How many conversations the cards keep at once.
@@ -159,6 +159,16 @@ pub struct Asked {
     /// The memory of a running `share-weights` that keeps the weights.
     #[cfg(feature = "share-weights")]
     pub shared_weights: Option<PathBuf>,
+}
+
+/// Which bonuses may steer an answer's picks, which decides whether the start says that there is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Steers {
+    /// The one named, if any.
+    #[default]
+    Named,
+    /// Whatever is known for the model.
+    Known,
 }
 
 /// How the ways to round that a model may take were named, which decides what the start says of those without effect.
@@ -251,7 +261,8 @@ impl Asked {
         } else {
             "the model has no experts to pick from"
         };
-        (self.steers && self.expert_bonus.is_none() && told).then_some(Note {
+        let lacks = self.steers == Steers::Known && self.expert_bonus.is_none();
+        (lacks && told).then_some(Note {
             option: "--with-scissors=experts",
             why,
         })

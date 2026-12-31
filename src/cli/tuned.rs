@@ -5,8 +5,7 @@ mod tests;
 
 use super::Scissors;
 use crate::engine::learned::file::replace;
-use crate::experts::ExpertBonus;
-use crate::losses::Nats;
+use crate::losses::Steered;
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -17,21 +16,6 @@ const ABOUT: &str = "\
 # Written by `yas tune --with-scissors`: the faster ways that this model runs in, which change its answers.
 # `yas run --with-scissors=none` leaves them out once, `yas tune --with-scissors=none` for good.
 ";
-
-/// A bonus that steers a model's picks, with what it costs.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Steered {
-    pub bonus: ExpertBonus,
-    /// How much more the tokens that the model would write without it surprise the model.
-    pub loss: Nats,
-}
-
-impl fmt::Display for Steered {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { bonus, loss } = self;
-        write!(f, "an expert bonus of {bonus}, at a loss of {loss} a token")
-    }
-}
 
 /// The ways that a model was tuned in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

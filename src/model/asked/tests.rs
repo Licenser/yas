@@ -1,6 +1,6 @@
 use super::{
     Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, Roundings,
-    opened, ordinals,
+    Steers, opened, ordinals,
 };
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
@@ -22,7 +22,7 @@ pub fn nothing() -> Asked {
         expert_ram: None,
         free_memory: None,
         expert_bonus: None,
-        steers: false,
+        steers: Steers::Named,
         drafts: Some(Drafts {
             from: DraftSource::Own,
             full_precision: false,
@@ -205,11 +205,11 @@ fn picks_without_a_bonus_are_told_of() {
         asked.unsteered(experts).is_some()
     };
     for roundings in [Roundings::Any, Roundings::Listed] {
-        assert!(told(true, None, roundings, true));
-        assert!(!told(true, Some("0.1"), roundings, true));
-        assert!(!told(false, None, roundings, true));
+        assert!(told(Steers::Known, None, roundings, true));
+        assert!(!told(Steers::Known, Some("0.1"), roundings, true));
+        assert!(!told(Steers::Named, None, roundings, true));
         assert_eq!(
-            told(true, None, roundings, false),
+            told(Steers::Known, None, roundings, false),
             roundings == Roundings::Listed
         );
     }

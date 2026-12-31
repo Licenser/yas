@@ -28,12 +28,13 @@ use yas::download::{DownloadError, Hub};
 use yas::downloads::{self, Downloads, Unfit};
 use yas::engine::choices::Done;
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Store, Teller, Tuned};
-use yas::gpu::Bytes;
+use yas::gpu::{Bytes, GpuError};
 use yas::gui::{self, Files, NoPage};
 use yas::installed::{
     About, AskedLora, Entry, Family, Installed, InstalledError, LoraEntry, ModelName,
 };
 use yas::lora;
+use yas::losses::{Nats, Search, Steered, Text, TextError};
 use yas::model::Drafting;
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
@@ -155,6 +156,8 @@ enum StartError {
     Output { path: PathBuf, source: io::Error },
     #[error("the settings do not hold what was timed")]
     Unkept,
+    #[error("the ways that the model was tuned in cannot be kept: {source}")]
+    Untuned { source: io::Error },
     #[error("the engine thread stopped while loading the model")]
     Stopped,
     #[error("the engine thread stopped, so the server has stopped too")]
@@ -179,9 +182,9 @@ fn tune(tuning: &Tuning) -> Result<(), StartError> {
             None => model.path.display().to_string(),
         };
         let kept = tuning.kept().ok_or(StartError::NoHome)?;
-        match tune_for(&model, kept) {
-            Ok((Tuned { kept: false, .. }, _)) => return Err(StartError::Unkept),
-            Ok((Tuned { roomless, .. }, done)) => {
+        match tune_for(&model, kept, tuning.loss_limit()) {
+            Ok((Tuned { kept: false, .. }, ..)) => return Err(StartError::Unkept),
+            Ok((Tuned { roomless, .. }, done, steering)) => {
                 let Done { timed, changed, .. } = done;
                 println!(
                     "{name}: tuned, {changed} of {timed} choices go another way than yas begins with"
@@ -197,6 +200,7 @@ fn tune(tuning: &Tuning) -> Result<(), StartError> {
                         done.roomless
                     );
                 }
+                keep_ways(&model, steering.as_ref())?;
             }
             Err(err) if tuning.is_for_one() => return Err(err.into()),
             Err(err) => println!("{name}: left out, as {err}"),
@@ -205,10 +209,50 @@ fn tune(tuning: &Tuning) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Times anew what `model` runs on its GPUs, and has `kept` hold it.
-fn tune_for(model: &Chosen, kept: Kept) -> Result<(Tuned, Done), OpeningError> {
+/// Has later runs of `model` go by the ways that change its answers and that it was tuned in, and tells of what came
+/// of `steering` its picks, where that was looked for.
+fn keep_ways(model: &Chosen, steering: Option<&Steering>) -> Result<(), StartError> {
+    let best = match steering {
+        Some(Steering::Tried(search)) => {
+            println!("{search}");
+            if search.best.is_none() {
+                println!("  no bonus for the experts on the GPUs is worth its loss");
+            }
+            search.best
+        }
+        Some(Steering::Pointless) => {
+            println!("  the GPUs run all experts it has, so there are no picks to steer");
+            None
+        }
+        None => None,
+    };
+    let unwritten = |source| StartError::Untuned { source };
+    let kept = model.keep_tuned(best.map(Steered::from));
+    if let Some(path) = kept.map_err(unwritten)? {
+        println!(
+            "  `yas run` now takes the ways that --with-scissors allowed, by {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// What came of looking for a bonus that steers a model's picks.
+enum Steering {
+    Tried(Search),
+    /// The model has no experts outside of the GPUs.
+    Pointless,
+}
+
+/// Times anew what `model` runs on its GPUs, and has `kept` hold it; looks for what steers its picks at a loss of up to
+/// `most` where it is allowed to.
+fn tune_for(
+    model: &Chosen,
+    kept: Kept,
+    most: Nats,
+) -> Result<(Tuned, Done, Option<Steering>), OpeningError> {
     let options = &model.options;
-    let (mut opened, _) = Opened::open(&model.path, options.asked(), &Arc::default())?;
+    let (mut opened, _) = Opened::open(&model.path, model.to_tune(), &Arc::default())?;
     let store = Store {
         kept,
         model: opened.timed_model(),
@@ -218,13 +262,25 @@ fn tune_for(model: &Chosen, kept: Kept) -> Result<(Tuned, Done), OpeningError> {
     opened.expect(&cards)?;
     let mut tuned = engine::tune(&cards.0, store.clone());
     drop(opened);
-    let opening = Opening::on_threads(&model.path, options.asked(), options.chat_template())?;
-    let passes = opening.on(&cards, Chooser::default(), |ready| {
-        engine::tune_passes(ready, store)
+    let opening = Opening::on_threads(&model.path, model.to_tune(), options.chat_template())?;
+    let texts = model
+        .steers()
+        .map(|only| {
+            let texts = Text::all(opening.prompter(), opening.tokenizer())?;
+            Ok::<_, TextError>((texts, only))
+        })
+        .transpose()?;
+    let tuning = opening.on(&cards, Chooser::default(), |ready| {
+        let passes = engine::tune_passes(ready, store)?;
+        let search = |(texts, only): (Vec<Text>, _)| {
+            let search = Search::of(ready, &texts, most, only)?;
+            Ok::<_, GpuError>(search.map_or(Steering::Pointless, Steering::Tried))
+        };
+        Ok((passes, texts.map(search).transpose()?))
     });
-    let (done, kept) = passes?.map_err(LoadError::Gpu)?;
+    let ((done, kept), steering) = tuning?.map_err(LoadError::Gpu)?;
     tuned.kept &= kept;
-    Ok((tuned, done))
+    Ok((tuned, done, steering))
 }
 
 /// Measures this machine with the model of `profiling`, and writes what it finds to a new file, or into a folder where

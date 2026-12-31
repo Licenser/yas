@@ -4,6 +4,7 @@ use crate::config::{Kept, TimedModel};
 use crate::engine::choices::{Done, Passes};
 use crate::engine::{self, Store, trial};
 use crate::gpu::{Gpu, GpuError};
+use crate::losses::TextError;
 use crate::model::asked::{Asked, Drafts};
 use crate::model::load::{Cards, LoadError, Loaded, Opened};
 use crate::model::{Drafting, Model};
@@ -40,6 +41,8 @@ pub enum OpeningError {
     Tokenizer(#[from] TokenizerError),
     #[error("cannot read the model's chat template: {0}")]
     Prompter(#[from] PrompterError),
+    #[error(transparent)]
+    Text(#[from] TextError),
 }
 
 /// What replays share: the model, its GPUs, what writes its prompts, and how it drafts, if it does.

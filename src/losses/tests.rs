@@ -1,10 +1,12 @@
-use super::{Chances, Mean, Nats, Norm, Reader, Text};
+use super::{Chances, Mean, Nats, Norm, Reader, Reading, Search, Text, WORTH, steps};
 use crate::chat::ChatTemplate;
 use crate::model::fixture::{BEGIN, END, deepseek41, deepseek41_files, drafts_of, ids, thinker};
 use crate::prompt::Prompt;
 use crate::prompt::form::Form;
+use crate::stats::MsPerToken;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 /// The divergence of the chances of `ours` from those of `theirs`, over every token.
@@ -103,5 +105,64 @@ fn a_model_read_twice_foresees_the_same() {
         };
         let other = other.against(&reference).unwrap();
         assert!(other.apart.nats.0 > 0.0 && other.texts.nats != Nats(0.0));
+    }
+}
+
+/// A reading that took `pace` milliseconds a token and lies `apart` nats from the reference.
+fn reading(pace: f64, apart: f64) -> Reading {
+    let mean = Mean {
+        nats: Nats(apart),
+        error: Nats(0.0),
+    };
+    Reading {
+        pace: MsPerToken(pace),
+        apart: mean,
+        texts: mean,
+    }
+}
+
+proptest! {
+    /// Whatever bonuses do to a model, each is tried only after one that costs no more than it may, beyond what a second
+    /// reading without one does, and that was worth it after the one before; the last such is kept.
+    #[test]
+    fn the_fastest_bonus_within_the_limit_is_kept(
+        plain in (50.0_f64..150.0, 0.0_f64..0.02),
+        with in vec((20.0_f64..150.0, 0.0_f64..0.2), 10),
+        most in 0.0_f64..0.2,
+    ) {
+        let mut readings = with.iter().map(|&(pace, apart)| reading(pace, apart));
+        let read = |_| Ok::<_, Infallible>(readings.next().unwrap());
+        let Ok(search) = Search::run(&reading(plain.0, plain.1), Nats(most), steps(), read);
+        let paces = [plain.0].into_iter().chain(search.tried.iter().map(|tried| tried.pace.0));
+        let good = (search.tried.iter().zip(paces))
+            .take_while(|(tried, before)| {
+                tried.loss <= Nats(most) && tried.pace.0 < before * (1.0 - WORTH)
+            })
+            .count();
+        prop_assert_eq!(search.tried.len(), (good + 1).min(with.len()));
+        prop_assert_eq!(search.best, good.checked_sub(1).map(|last| search.tried[last]));
+    }
+}
+
+/// What was tried is told a line each, with the one that is kept.
+#[test]
+fn a_search_is_told_as_a_table() {
+    let mut readings = [reading(80.0, 0.013), reading(50.0, 0.06)].into_iter();
+    let read = |_| Ok::<_, Infallible>(readings.next().unwrap());
+    let Ok(search) = Search::run(&reading(100.0, 0.003), Nats(0.05), steps(), read);
+    let want = "  bonus  tok/s  loss in nats a token
+   none   10.0
+    0.1   12.5  0.010  kept
+    0.2   20.0  0.057";
+    assert_eq!(search.to_string(), want);
+}
+
+/// A limit is a number from 0 up.
+#[test]
+fn a_limit_is_no_less_than_nothing() {
+    assert_eq!("0.05".parse::<Nats>().unwrap(), Nats(0.05));
+    assert_eq!("0".parse::<Nats>().unwrap(), Nats(0.0));
+    for text in ["-0.1", "nan", "inf", "much"] {
+        assert!(text.parse::<Nats>().is_err(), "{text}");
     }
 }

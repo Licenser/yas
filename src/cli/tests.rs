@@ -1,4 +1,4 @@
-use super::tuned::{self, Steered, Tuned};
+use super::tuned::{self, Tuned};
 use super::{
     Chosen, ChosenError, Cli, Command, LoraArg, Manage, ModelOptions, Scissors, Serving,
     data_folder, name,
@@ -7,8 +7,8 @@ use crate::attention::kept::Precision;
 use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::installed::{Entry, Installed};
 use crate::lora::Source;
-use crate::losses::Nats;
-use crate::model::asked::{DraftSource, Drafts, Named, Roundings};
+use crate::losses::{Nats, Steered};
+use crate::model::asked::{DraftSource, Drafts, Named, Roundings, Steers};
 use crate::tokens::TokenCount;
 use clap::Parser;
 use clap::error::ErrorKind;
@@ -71,7 +71,10 @@ fn a_tuned_model_runs_as_it_was_tuned() {
             options: options(Cli::try_parse_from(args).unwrap()),
         };
         let asked = chosen.tuned(dir.path());
-        asked.map(|asked| (asked.f16_products, asked.expert_bonus, asked.steers))
+        asked.map(|asked| {
+            let steers = asked.steers == Steers::Known;
+            (asked.f16_products, asked.expert_bonus, steers)
+        })
     };
     assert_eq!(asked(&[]), None);
     let path = tuned::path(dir.path(), &name("tuned-00001-of-00002.gguf".as_ref()));
@@ -103,6 +106,54 @@ fn a_tuned_model_runs_as_it_was_tuned() {
     found.experts = None;
     found.write(&path).unwrap();
     assert_eq!(asked(&[]), Some((true, None, false)));
+}
+
+/// What a model was tuned in is kept where a way was allowed, and forgotten once none may be; tuning without scissors
+/// leaves it. While a bonus is looked for, the model starts without one.
+#[test]
+fn tuning_keeps_the_ways_that_it_was_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = |args: &[&str]| {
+        let args = ["yas", "tune", "/m/one.gguf"].iter().chain(args);
+        let Command::Tune(tuning) = Cli::try_parse_from(args).unwrap().command else {
+            panic!("a command to tune");
+        };
+        tuning.chosen(None).unwrap().remove(0)
+    };
+    let path = tuned::path(dir.path(), "one");
+    let found = Steered {
+        bonus: "0.2".parse().unwrap(),
+        loss: Nats(0.03),
+    };
+    let kept = |args: &[&str], experts| {
+        let at = model(args).keep_tuned_in(dir.path(), experts).unwrap();
+        let tuned = Tuned::read(&path);
+        assert!(
+            at.is_none_or(|at| at == path && tuned.is_some()),
+            "{args:?}"
+        );
+        tuned.map(|tuned| (tuned.with_scissors, tuned.experts))
+    };
+    assert_eq!(kept(&[], None), None);
+    let all = Some((vec![Scissors::All], Some(found)));
+    assert_eq!(kept(&["--with-scissors"], Some(found)), all);
+    assert_eq!(kept(&[], None), all);
+    let rounding = Some((vec![Scissors::F16], None));
+    assert_eq!(kept(&["--f16-products"], None), rounding);
+    assert_eq!(kept(&["--with-scissors=none"], None), None);
+    for (args, starts, only) in [
+        (&["--expert-bonus=0.2"][..], Some(found.bonus), None),
+        (&["--with-scissors"], None, Some(None)),
+        (
+            &["--with-scissors", "--expert-bonus=0.2"],
+            None,
+            Some(Some(found.bonus)),
+        ),
+    ] {
+        let model = model(args);
+        assert_eq!(model.to_tune().expert_bonus, starts, "{args:?}");
+        assert_eq!(model.steers(), only, "{args:?}");
+    }
 }
 
 /// `yas tune` takes one model with the options of `yas run`, or else every installed one, each with its own drafter: an

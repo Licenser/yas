@@ -1011,6 +1011,14 @@ impl<'a> Places<'a> {
         self.state().sampling.took()
     }
 
+    /// Whether there are experts that no card runs, whose picks a bonus can steer to others.
+    #[must_use]
+    pub fn steerable(&self) -> bool {
+        let state = self.state();
+        let mut rows = state.layers.iter().enumerate();
+        rows.any(|(row, layer)| layer.is_some() && !state.on_cards(row))
+    }
+
     /// Whether the first card runs every expert there is, or none is there, so that no expert ever moves.
     #[must_use]
     pub fn are_settled(&self) -> bool {

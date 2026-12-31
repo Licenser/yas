@@ -1,6 +1,6 @@
-use super::{Steered, Tuned, forget, path};
+use super::{Tuned, forget, path};
 use crate::cli::Scissors;
-use crate::losses::Nats;
+use crate::losses::{Nats, Steered};
 use std::fs;
 
 /// What a model was tuned in, with a bonus of `share` where there is one.

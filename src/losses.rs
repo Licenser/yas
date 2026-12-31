@@ -4,12 +4,14 @@
 #[cfg(test)]
 mod tests;
 
+use crate::experts::ExpertBonus;
 use crate::gpu::GpuError;
 use crate::logits::{Logits, Needs};
 use crate::model::{Drafting, Model};
 use crate::openai::{Content, Message, Thinking};
 use crate::prompt::form::Form;
 use crate::prompt::{Prompt, PromptError, Prompter};
+use crate::replay::ready::Ready;
 use crate::replay::{self, replay_with};
 use crate::sampler;
 use crate::stats::MsPerToken;
@@ -17,6 +19,7 @@ use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
 
 /// Texts of the kinds that answers are made of: a program, a story and an explanation.
@@ -46,11 +49,32 @@ impl fmt::Display for Nats {
     }
 }
 
+/// Why a text is no limit to a loss.
+#[derive(Debug, thiserror::Error)]
+#[error("a loss is a number of nats from 0 up, not {0:?}")]
+pub struct NatsError(String);
+
+impl FromStr for Nats {
+    type Err = NatsError;
+
+    fn from_str(text: &str) -> Result<Self, NatsError> {
+        let nats = text.parse().ok();
+        let nats = nats.filter(|nats: &f64| nats.is_finite() && *nats >= 0.0);
+        nats.map(Self).ok_or_else(|| NatsError(text.to_owned()))
+    }
+}
+
 /// A mean over tokens, with its standard error.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mean {
     pub nats: Nats,
     pub error: Nats,
+}
+
+impl fmt::Display for Mean {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.4} ± {:.4} nats", self.nats.0, self.error.0)
+    }
 }
 
 impl Mean {
@@ -229,6 +253,10 @@ impl Reader<'_, '_, '_> {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when a GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `reference` is of fewer tokens than the texts have.
     pub fn against(&self, reference: &Reference) -> Result<Reading, GpuError> {
         let mut places = reference.0.iter();
         let (mut apart, mut texts) = (Vec::new(), Vec::new());
@@ -257,4 +285,153 @@ pub struct Reading {
     pub apart: Mean,
     /// How much more the tokens of the texts surprise it.
     pub texts: Mean,
+}
+
+impl fmt::Display for Reading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { pace, apart, texts } = self;
+        let pace = pace.0;
+        write!(
+            f,
+            "{pace:.1} ms a token, {apart} from the model as it is, the texts {texts} harder"
+        )
+    }
+}
+
+/// The share of its time that a token must take less for a bonus to be worth what it costs.
+const WORTH: f64 = 0.02;
+
+/// The bonuses to try, from the least up.
+fn steps() -> impl Iterator<Item = ExpertBonus> {
+    // TODO: try smaller steps where the first one costs more than it may.
+    (1..=10_u8).filter_map(|tenth| ExpertBonus::try_from(f32::from(tenth) / 10.0).ok())
+}
+
+/// A bonus that steers a model's picks, with what it costs.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Steered {
+    pub bonus: ExpertBonus,
+    /// How much more the tokens that the model would write without it surprise the model.
+    pub loss: Nats,
+}
+
+impl fmt::Display for Steered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { bonus, loss } = self;
+        write!(f, "an expert bonus of {bonus}, at a loss of {loss} a token")
+    }
+}
+
+/// A bonus tried on a model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tried {
+    pub bonus: ExpertBonus,
+    pub pace: MsPerToken,
+    /// How much more the tokens that the model would write without it surprise it, beyond what they do when the same
+    /// is read again.
+    pub loss: Nats,
+}
+
+impl From<Tried> for Steered {
+    /// The loss is told to a thousandth of a nat, as readings tell no more.
+    fn from(Tried { bonus, loss, .. }: Tried) -> Self {
+        let loss = Nats((loss.0 * 1e3).round() / 1e3);
+        Self { bonus, loss }
+    }
+}
+
+/// What trying bonuses on a model came to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Search {
+    /// The time that a token takes without a bonus.
+    pub plain: MsPerToken,
+    pub tried: Vec<Tried>,
+    /// The last whose loss is within the limit and that was worth it, if any was.
+    pub best: Option<Tried>,
+}
+
+impl Search {
+    /// Has `read` read all texts with each of `bonuses` until one costs more than `most` or is not worth it after the one
+    /// before, beside a `plain` reading without any.
+    fn run<E>(
+        plain: &Reading,
+        most: Nats,
+        bonuses: impl IntoIterator<Item = ExpertBonus>,
+        mut read: impl FnMut(ExpertBonus) -> Result<Reading, E>,
+    ) -> Result<Self, E> {
+        let (mut tried, mut best) = (Vec::new(), None);
+        let mut before = plain.pace.0;
+        for bonus in bonuses {
+            let Reading { pace, apart, .. } = read(bonus)?;
+            let loss = Nats((apart.nats.0 - plain.apart.nats.0).max(0.0));
+            let this = Tried { bonus, pace, loss };
+            tried.push(this);
+            if loss > most || pace.0 >= before * (1.0 - WORTH) {
+                break;
+            }
+            (before, best) = (pace.0, Some(this));
+        }
+        Ok(Self {
+            plain: plain.pace,
+            tried,
+            best,
+        })
+    }
+
+    /// Tries bonuses on the model that is `ready`, or `only` one, with a loss of up to `most`; none where the GPUs run
+    /// every expert, or the model has none.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub fn of(
+        ready: Ready,
+        texts: &[Text],
+        most: Nats,
+        only: Option<ExpertBonus>,
+    ) -> Result<Option<Self>, GpuError> {
+        let places = ready.model.places();
+        if !places.steerable() {
+            return Ok(None);
+        }
+        let reader = Reader {
+            model: ready.model,
+            drafting: ready.drafting,
+            form: ready.prompter.form(),
+            texts,
+        };
+        let reference = reader.reference()?;
+        // Timed in the second reading, which finds the texts' experts where the first one had them moved.
+        let plain = reader.against(&reference)?;
+        tracing::info!("the texts read again without a bonus: {plain}");
+        let bonuses = only.into_iter().chain(steps().filter(|_| only.is_none()));
+        let search = Self::run(&plain, most, bonuses, |bonus| {
+            places.steer(Some(bonus));
+            let reading = reader.against(&reference)?;
+            tracing::info!("the texts read with a bonus of {bonus}: {reading}");
+            Ok(reading)
+        });
+        places.steer(None);
+        search.map(Some)
+    }
+}
+
+impl fmt::Display for Search {
+    /// A table of what was tried, a line each.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let speed = |pace: MsPerToken| 1e3 / pace.0;
+        writeln!(f, "  bonus  tok/s  loss in nats a token")?;
+        write!(f, "   none {:6.1}", speed(self.plain))?;
+        for Tried { bonus, pace, loss } in &self.tried {
+            let kept = self.best.is_some_and(|best| best.bonus == *bonus);
+            let kept = if kept { "  kept" } else { "" };
+            write!(
+                f,
+                "\n  {bonus:>5} {:6.1}  {:.3}{kept}",
+                speed(*pace),
+                loss.0
+            )?;
+        }
+        Ok(())
+    }
 }

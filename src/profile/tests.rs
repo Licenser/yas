@@ -10,7 +10,7 @@ use crate::experts::Lanes;
 use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::lora::Source;
 use crate::model::asked::tests::nothing;
-use crate::model::asked::{Asked, DraftSource, Drafts, Roundings};
+use crate::model::asked::{Asked, DraftSource, Drafts, Roundings, Steers};
 use crate::model::load::Opened;
 use crate::model::load::tests::split;
 use crate::model_files;
@@ -115,7 +115,7 @@ fn options_tell_no_paths() {
         expert_ram: Some(Bytes(1 << 30)),
         free_memory: None,
         expert_bonus: None,
-        steers: false,
+        steers: Steers::Named,
         drafts: Some(Drafts {
             from: DraftSource::File(secret.into()),
             full_precision: false,
