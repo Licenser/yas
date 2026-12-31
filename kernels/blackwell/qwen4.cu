@@ -50,12 +50,22 @@ HYPER_DOWN_IN_CLUSTER(Blackwell, q4_k, Q4KLevels, 4, 2048, 8)
 HYPER_DOWN_IN_CLUSTER(Blackwell, q5_k, Q5KLevels, 4, 2048, 8)
 HYPER_DOWN_IN_CLUSTER(Blackwell, q6_k, Q6KPairedLevels, 4, 2048, 8)
 HYPER_DOWN_IN_CLUSTER(Blackwell, q8_0, Q8_0Levels, 4, 2560, 10)
+HYPER_DOWN_IN_CLUSTER_FLOATS(Blackwell, bf16, Bf16Rows, 4, 2048, 8)
+HYPER_DOWN_IN_CLUSTER_FLOATS(Blackwell, bf16, Bf16Rows, 4, 2560, 10)
+HYPER_DOWN_IN_CLUSTER_FLOATS(Blackwell, hc8, Hc8Rows, 4, 2048, 8)
+HYPER_DOWN_IN_CLUSTER_FLOATS(Blackwell, hc8, Hc8Rows, 4, 2560, 10)
 HYPER_MIX_FEW(q8_0, Q8_0Levels, 4, 2048, 256, false, 8, )
 HYPER_MIX_FEW(q4_k, Q4KLevels, 4, 2048, 256, false, 8, )
 HYPER_MIX_FEW(q5_k, Q5KLevels, 4, 2048, 256, false, 8, )
 HYPER_MIX_FEW(q6_k, Q6KPairedLevels, 4, 2048, 256, false, 8, )
 HYPER_MIX_FEW(q8_0, Q8_0Levels, 4, 2560, 320, false, 10, )
 HYPER_MIX_FEW(q8_0, Q8_0Levels, 4, 2560, 320, true, 10, _apart)
+using Bf16Ups = InFloats<Blackwell, Bf16Rows>;
+using Hc8Ups = InFloats<Blackwell, Hc8Rows>;
+HYPER_MIX_FEW(bf16, Bf16Ups, 4, 2048, 256, false, 8, )
+HYPER_MIX_FEW(bf16, Bf16Ups, 4, 2560, 320, false, 10, )
+HYPER_MIX_FEW(hc8, Hc8Ups, 4, 2048, 256, false, 8, )
+HYPER_MIX_FEW(hc8, Hc8Ups, 4, 2560, 320, false, 10, )
 
 // Reads of both models' streams through bf16 and HC8 matrices, of a single token and of a few.
 HYPER_READ_FLOATS(Blackwell, bf16, Bf16Rows, 4, 2048, 256)

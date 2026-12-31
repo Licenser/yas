@@ -476,7 +476,10 @@ impl<'g> Kernels<'g> {
             .collect::<Result<_, GpuError>>()?;
         let clustered = gpu.backend().clustered();
         let cluster_reads = (clustered.iter().flat_map(|kernels| kernels.stream_reads))
-            .map(|(shape, up, reads)| Ok((*shape, *up, reads.load(|entry| gpu.function(entry))?)))
+            .map(|(shape, up, reads)| {
+                let load = |entry, shared| gpu.function_sharing(entry, shared);
+                Ok((*shape, *up, reads.load(load)?))
+            })
             .collect::<Result<_, GpuError>>()?;
         let many = (gpu.backend().many_reads().iter()).map(|many| {
             Ok(ManyReads {
@@ -1287,7 +1290,8 @@ impl<'g> Kernels<'g> {
     }
 
     /// [`Kernels::hyper_read_persistent`] by the kernels `read` in two launches, the first with a cluster of blocks to
-    /// every [`CLUSTER_ROWS`] rows of the down projection and as many tokens as the cluster has blocks.
+    /// every [`CLUSTER_ROWS`] rows of the down projection, or in floats to `copies` rows a block, and to as many tokens
+    /// as the cluster has blocks.
     #[expect(
         clippy::too_many_arguments,
         reason = "the streams' shape, weights and outputs"
@@ -1303,9 +1307,7 @@ impl<'g> Kernels<'g> {
         mut rows: Option<&mut Slice<u8>>,
     ) -> Result<HyperRead, GpuError> {
         assert!(self.multiplies(by, shape), "matrices of the read's shape");
-        let ReadShape {
-            copies, dim, rank, ..
-        } = shape;
+        let ReadShape { copies, dim, .. } = shape;
         let (width, down_rows) = (copies * dim, by.down.rows());
         assert_eq!(norm.len(), width, "a weight a value");
         assert!(streams.len().is_multiple_of(width), "whole tokens");
@@ -1359,11 +1361,16 @@ impl<'g> Kernels<'g> {
         for size in &write_sizes {
             launch.arg(size);
         }
-        let row_groups = count(down_rows.div_ceil(CLUSTER_ROWS));
+        let (rows_each, threads) = if shape.floats() {
+            (copies * blocks as usize, 32 * shape.warps())
+        } else {
+            (CLUSTER_ROWS, CLUSTER_ROWS * dim / 64)
+        };
+        let row_groups = count(down_rows.div_ceil(rows_each));
         let config = LaunchConfig {
             grid_dim: (blocks, row_groups, count(tokens).div_ceil(blocks)),
-            block_dim: (count(CLUSTER_ROWS * dim / 64), 1, 1),
-            shared_mem_bytes: 0,
+            block_dim: (count(threads), 1, 1),
+            shared_mem_bytes: read.shared,
         };
         let bytes = weights[0].len();
         self.gpu.timed(c"hyper_down_in_cluster", bytes, || {
@@ -1408,7 +1415,7 @@ impl<'g> Kernels<'g> {
         }
         let config = LaunchConfig {
             grid_dim: (count(dim / 32), 1, 1),
-            block_dim: (count(32 * copies * (rank / 64)), 1, 1),
+            block_dim: (count(32 * shape.warps()), 1, 1),
             shared_mem_bytes: 0,
         };
         let bytes = weights[1].len() + inject.as_ref().map_or(0, View::len);

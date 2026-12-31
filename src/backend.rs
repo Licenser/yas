@@ -932,18 +932,21 @@ pub(crate) struct ClusterReads<K = Entry> {
     pub(crate) mix: K,
     /// The picked experts a token of an output that comes in parts.
     pub(crate) picks: usize,
+    /// The bytes of shared memory that a launch gives each block of `down`.
+    pub(crate) shared: u32,
 }
 
 impl ClusterReads {
-    /// The kernels with what `load` makes of each.
+    /// The kernels with what `load` makes of each and the shared memory that a launch gives its blocks.
     pub(crate) fn load<L, E>(
         self,
-        load: impl Fn(Entry) -> Result<L, E>,
+        load: impl Fn(Entry, u32) -> Result<L, E>,
     ) -> Result<ClusterReads<L>, E> {
         Ok(ClusterReads {
-            down: load(self.down)?,
-            mix: load(self.mix)?,
+            down: load(self.down, self.shared)?,
+            mix: load(self.mix, 0)?,
             picks: self.picks,
+            shared: self.shared,
         })
     }
 }

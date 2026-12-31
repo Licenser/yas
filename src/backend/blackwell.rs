@@ -35,6 +35,7 @@ const fn stream_reads(
         down: down_by,
         mix,
         picks,
+        shared: 0,
     };
     (shape, up, kernels)
 }
@@ -53,9 +54,20 @@ const fn apart(
     )
 }
 
-// TODO: bf16 matrices in clusters too.
+/// The row of [`stream_reads`] whose projections multiply in floats, with the shared memory of the kernels'
+/// `FLOATS_IN_CLUSTER`.
+const fn in_floats(
+    (shape, up, kernels): (ReadShape, WeightType, ClusterReads),
+) -> (ReadShape, WeightType, ClusterReads) {
+    let kernels = ClusterReads {
+        shared: 65_664,
+        ..kernels
+    };
+    (shape, up, kernels)
+}
+
 const STREAM_READS: &[(ReadShape, WeightType, ClusterReads)] = {
-    use WeightType::{Q4_K, Q5_K, Q6_K, Q8_0};
+    use WeightType::{BF16, HC8, Q4_K, Q5_K, Q6_K, Q8_0};
     const Q8_DOWN: (WeightType, Entry) = (Q8_0, qwen4::HYPER_DOWN_IN_CLUSTER_Q8_0_4_2048);
     const Q6_DOWN: (WeightType, Entry) = (Q6_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q6_K_4_2048);
     const Q5_DOWN: (WeightType, Entry) = (Q5_K, qwen4::HYPER_DOWN_IN_CLUSTER_Q5_K_4_2048);
@@ -89,6 +101,30 @@ const STREAM_READS: &[(ReadShape, WeightType, ClusterReads)] = {
         apart(stream_reads(
             FLASH_NEXT_DOWN,
             (Q8_0, qwen4::HYPER_MIX_FEW_Q8_0_4_2560_320_APART),
+            (2560, 320),
+            10,
+        )),
+        in_floats(stream_reads(
+            (BF16, qwen4::HYPER_DOWN_IN_CLUSTER_BF16_4_2048),
+            (BF16, qwen4::HYPER_MIX_FEW_BF16_4_2048_256),
+            (2048, 256),
+            8,
+        )),
+        in_floats(stream_reads(
+            (BF16, qwen4::HYPER_DOWN_IN_CLUSTER_BF16_4_2560),
+            (BF16, qwen4::HYPER_MIX_FEW_BF16_4_2560_320),
+            (2560, 320),
+            10,
+        )),
+        in_floats(stream_reads(
+            (HC8, qwen4::HYPER_DOWN_IN_CLUSTER_HC8_4_2048),
+            (HC8, qwen4::HYPER_MIX_FEW_HC8_4_2048_256),
+            (2048, 256),
+            8,
+        )),
+        in_floats(stream_reads(
+            (HC8, qwen4::HYPER_DOWN_IN_CLUSTER_HC8_4_2560),
+            (HC8, qwen4::HYPER_MIX_FEW_HC8_4_2560_320),
             (2560, 320),
             10,
         )),
