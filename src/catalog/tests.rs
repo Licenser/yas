@@ -2,6 +2,7 @@ use super::{
     Catalog, CatalogError, Catalogs, Fault, File, Hex, Item, Key, Repo, RepoPath, Sha256, size,
 };
 use crate::installed::About;
+use crate::losses::Steered;
 use crate::model_files::fixture::model;
 use crate::model_files::{ModelFiles, Value};
 use proptest::prelude::*;
@@ -39,6 +40,11 @@ fn fault(text: &str) -> Fault {
     }
 }
 
+/// What `catalog` tells, as it would be written.
+fn told(catalog: &Catalog) -> Table {
+    toml::to_string(catalog).unwrap().parse().unwrap()
+}
+
 /// Every field of the catalog that yas is built with is one that yas reads, but for that by which yas 0.3.7, which gets
 /// this catalog too, drafts with a model's own layer. Each file is the same wherever it is named, and no model or LoRA
 /// claims a yas later than this one.
@@ -56,7 +62,7 @@ fn the_built_in_catalog_is_sound() {
     let mistral =
         ["maya-l", "maya-m", "maya-s"].map(|key| (key.to_owned(), toml::Value::from(true)));
     assert_eq!(own, mistral);
-    assert_eq!(Table::try_from(&catalog).unwrap(), written);
+    assert_eq!(told(&catalog), written);
     let yas = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     let mut known = HashMap::<String, &File>::new();
     for family in catalog.families.values() {
@@ -95,6 +101,26 @@ fn a_model_comes_with_what_it_names() {
         let offer = catalogs.named(&"m.small".parse().unwrap()).unwrap();
         assert_eq!(size(offer.parts()).0, bytes, "{more}");
     }
+}
+
+/// A catalog tells the bonus of a model that has one, as it is written, and none for any other.
+#[test]
+fn a_model_comes_with_its_bonus() {
+    let of = |more: &str, name: &str| {
+        let text = one_of_each(more);
+        let catalog: Catalog = text.parse().unwrap();
+        assert_eq!(told(&catalog), text.parse().unwrap());
+        let catalogs = catalogs(&[(None, &text)]);
+        catalogs.named(&name.parse().unwrap()).unwrap().steered()
+    };
+    let steered = "steered = { bonus = 0.1, loss = 0.03 }";
+    let expected = Steered {
+        bonus: "0.1".parse().unwrap(),
+        loss: "0.03".parse().unwrap(),
+    };
+    assert_eq!(of(steered, "m.small"), Some(expected));
+    assert_eq!(of("", "m.small"), None);
+    assert_eq!(of(steered, "m.l"), None);
 }
 
 /// A file is known by the name and the size of a model's first file, wherever it lies, in every catalog that has it, and

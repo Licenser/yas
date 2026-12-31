@@ -8,6 +8,7 @@ pub use sources::{Lack, Place, Source, SourceError, Sources};
 
 use crate::gpu::Bytes;
 use crate::installed::{self, About, ModelName};
+use crate::losses::Steered;
 use crate::model_files::Metadata;
 use crate::tokens::TokenCount;
 use semver::Version;
@@ -201,6 +202,11 @@ pub struct Model {
     /// The image encoder of the family that it was tested with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mmproj: Option<Key>,
+    /// The bonus that steers its picks where `--with-scissors` allows that, with the loss that it was measured at. How
+    /// much a machine gains and loses by it depends on how many of the experts its GPUs hold.
+    // TODO: measure it for the catalog's other models whose experts can lie in memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steered: Option<Steered>,
 }
 
 /// A LoRA for every version of a family's model.
@@ -379,6 +385,15 @@ impl<'a> Offer<'a> {
         about.trained_by = Some(self.family.trained_by.clone());
         about.made_by = Some(own.made_by.clone());
         about.license = Some(self.family.license.clone());
+    }
+
+    /// The bonus that steers the picks of a model whose files are these, if one is known.
+    #[must_use]
+    pub fn steered(&self) -> Option<Steered> {
+        match self.item {
+            Item::Model(model) => model.steered,
+            Item::Lora(_) => None,
+        }
     }
 
     /// The first yas that it runs with.

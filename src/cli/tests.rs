@@ -1,7 +1,7 @@
 use super::tuned::{self, Tuned};
 use super::{
     Chosen, ChosenError, Cli, Command, LoraArg, Manage, ModelOptions, Scissors, Serving,
-    data_folder, name,
+    data_folder,
 };
 use crate::attention::kept::Precision;
 use crate::gpu::{Bytes, Ordinal, OwnKernels};
@@ -61,23 +61,22 @@ fn an_expert_bonus_is_a_share() {
 /// goes before the one that tuning found.
 #[test]
 fn a_tuned_model_runs_as_it_was_tuned() {
-    let dir = tempfile::tempdir().unwrap();
     let bonus = |share: &str| Some(share.parse().unwrap());
-    let asked = |args: &[&str]| {
+    let asked = |args: &[&str], tuned: Option<&Tuned>, known: Option<Steered>| {
         let args = ["yas", "run"].iter().chain(args);
         let chosen = Chosen {
             name: None,
             path: "/models/tuned-00001-of-00002.gguf".into(),
             options: options(Cli::try_parse_from(args).unwrap()),
         };
-        let asked = chosen.tuned(dir.path());
-        asked.map(|asked| {
-            let steers = asked.steers == Steers::Known;
-            (asked.f16_products, asked.expert_bonus, steers)
-        })
+        let asked = chosen.asked_as(tuned, || known);
+        let steers = asked.steers == Steers::Known;
+        (asked.f16_products, asked.expert_bonus, steers)
     };
-    assert_eq!(asked(&[]), None);
-    let path = tuned::path(dir.path(), &name("tuned-00001-of-00002.gguf".as_ref()));
+    let known = Some(Steered {
+        bonus: "0.2".parse().unwrap(),
+        loss: Nats(0.03),
+    });
     let mut found = Tuned {
         with_scissors: vec![Scissors::All],
         experts: Some(Steered {
@@ -85,7 +84,6 @@ fn a_tuned_model_runs_as_it_was_tuned() {
             loss: Nats(0.02),
         }),
     };
-    found.write(&path).unwrap();
     for (args, f16, share) in [
         (&[][..], true, bonus("0.1")),
         (&["--with-scissors"], true, bonus("0.1")),
@@ -100,12 +98,53 @@ fn a_tuned_model_runs_as_it_was_tuned() {
             bonus("0.3"),
         ),
     ] {
-        let (got, by, _) = asked(args).unwrap();
+        let (got, by, _) = asked(args, Some(&found), known);
         assert_eq!((got, by), (f16, share), "{args:?}");
     }
     found.experts = None;
-    found.write(&path).unwrap();
-    assert_eq!(asked(&[]), Some((true, None, false)));
+    assert_eq!(asked(&[], Some(&found), known), (true, None, false));
+}
+
+/// A model that was not tuned for it takes the bonus known for it where that way is allowed, and only there; without
+/// one, picks are left to be told of.
+#[test]
+fn a_known_bonus_steers_where_it_is_allowed() {
+    let known = Steered {
+        bonus: "0.2".parse().unwrap(),
+        loss: Nats(0.03),
+    };
+    let rounded = Tuned {
+        with_scissors: vec![Scissors::F16],
+        experts: None,
+    };
+    let asked = |args: &[&str], known| {
+        let args = ["yas", "run"].iter().chain(args);
+        let chosen = Chosen {
+            name: None,
+            path: "/models/known.gguf".into(),
+            options: options(Cli::try_parse_from(args).unwrap()),
+        };
+        let of = |tuned| {
+            let asked = chosen.asked_as(tuned, || known);
+            (asked.expert_bonus, asked.steers == Steers::Known)
+        };
+        assert_eq!(
+            of(None),
+            of(Some(&rounded)),
+            "{args:?}",
+            args = chosen.options
+        );
+        of(None)
+    };
+    let steers = (Some(known.bonus), true);
+    assert_eq!(asked(&["--with-scissors"], Some(known)), steers);
+    assert_eq!(asked(&["--with-scissors=experts"], Some(known)), steers);
+    assert_eq!(asked(&["--with-scissors"], None), (None, true));
+    for args in [&[][..], &["--with-scissors=f16"], &["--with-scissors=none"]] {
+        assert_eq!(asked(args, Some(known)), (None, false), "{args:?}");
+    }
+    let given = &["--with-scissors", "--expert-bonus=0.5"];
+    assert_eq!(asked(given, Some(known)), ("0.5".parse().ok(), true));
 }
 
 /// What a model was tuned in is kept where a way was allowed, and forgotten once none may be; tuning without scissors

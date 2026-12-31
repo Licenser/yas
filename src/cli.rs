@@ -6,7 +6,7 @@ mod tuned;
 
 use crate::api::ApiKey;
 use crate::attention::kept::Precision;
-use crate::catalog::{Source, SourceError, Sources};
+use crate::catalog::{Catalogs, Source, SourceError, Sources};
 use crate::cli::tuned::Tuned;
 use crate::config::{self, Kept};
 use crate::download::Hub;
@@ -426,9 +426,9 @@ pub(crate) enum Scissors {
     /// tokens rounded to 8 bits too. Without it Aether's run in BF16, and Basalt's in those copies with tokens in f32,
     /// as in Basalt.
     Connections,
-    /// Steers the picks of an answer's tokens to the experts on the GPUs, as --expert-bonus does, by the bonus that `yas
-    /// tune --with-scissors` found for the model. The model then computes with other experts than it would pick, which
-    /// is faster where memory holds the others.
+    /// Steers the picks of an answer's tokens to the experts on the GPUs, as --expert-bonus does, by the bonus that
+    /// `yas tune --with-scissors` found for the model, or else by the one that the catalog has for it. The model then
+    /// computes with other experts than it would pick, which is faster where memory holds the others.
     Experts,
 }
 
@@ -1014,10 +1014,13 @@ impl Chosen {
             tracing::warn!("there is no home folder to keep what yas learns of the model in");
         }
         let profiles = data.map(|data| data.join("profiles"));
-        let tuned = profiles.as_ref().and_then(|folder| self.tuned(folder));
+        let path = |folder: &PathBuf| tuned::path(folder, &name(&self.path));
+        let tuned = profiles
+            .as_ref()
+            .and_then(|folder| Tuned::read(&path(folder)));
         Asked {
             profiles,
-            ..tuned.unwrap_or_else(|| self.options.asked())
+            ..self.asked_as(tuned.as_ref(), || self.known())
         }
     }
 
@@ -1070,26 +1073,47 @@ impl Chosen {
         tuned.write(&path).map(|()| Some(path))
     }
 
-    /// Everything asked of the model with what it was tuned in, where a file in `folder` holds that.
-    fn tuned(&self, folder: &Path) -> Option<Asked> {
-        let path = tuned::path(folder, &name(&self.path));
-        let tuned = Tuned::read(&path)?;
-        let options = self.options.clone().with_tuned(&tuned);
-        let steered = options.expert_bonus != self.options.expert_bonus;
-        if steered || options.with_scissors != self.options.with_scissors {
-            let experts = tuned.experts.filter(|_| steered);
-            let with = experts.map(|experts| format!(", with {experts}"));
-            tracing::info!(
-                "the model was tuned with scissors{}, so its answers can differ from its own; --with-scissors=none \
-                 turns that off, and {} holds it",
-                with.unwrap_or_default(),
-                path.display()
-            );
+    /// The bonus that yas's own catalog has for the model, if it has the model.
+    fn known(&self) -> Option<Steered> {
+        let catalogs = Catalogs::built_in().ok()?;
+        catalogs.of(&self.path).find_map(|offer| offer.steered())
+    }
+
+    /// Everything asked of the model with what it was `tuned` in, if it was, and with the bonus `known` for it where one
+    /// is allowed that tuning did not look for.
+    fn asked_as(&self, tuned: Option<&Tuned>, known: impl FnOnce() -> Option<Steered>) -> Asked {
+        let given = &self.options;
+        let mut options = given.clone();
+        if let Some(tuned) = tuned {
+            options = options.with_tuned(tuned);
+            let steered = options.expert_bonus != given.expert_bonus;
+            if steered || options.with_scissors != given.with_scissors {
+                let experts = tuned.experts.filter(|_| steered);
+                let with = experts.map(|experts| format!(", with {experts}"));
+                tracing::info!(
+                    "the model was tuned with scissors{}, so its answers can differ from its own; \
+                     --with-scissors=none turns that off",
+                    with.unwrap_or_default()
+                );
+            }
+        }
+        let tried = tuned.is_some_and(Tuned::tried_experts);
+        if options.may(Scissors::Experts) && options.expert_bonus.is_none() && !tried {
+            let known = known().inspect(|known| {
+                tracing::info!(
+                    "the catalog has {known} for the model; `yas tune` finds this machine's"
+                );
+            });
+            options.expert_bonus = known.map(|known| known.bonus);
         }
         let asked = options.asked();
         // A model in which no bonus was worth it is not to be tuned again.
-        let steers = asked.expert_bonus.map_or(Steers::Named, |_| asked.steers);
-        Some(Asked { steers, ..asked })
+        let steers = if tried && asked.expert_bonus.is_none() {
+            Steers::Named
+        } else {
+            asked.steers
+        };
+        Asked { steers, ..asked }
     }
 }
 

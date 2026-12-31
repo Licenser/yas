@@ -3,7 +3,9 @@
 # last its image encoder. A LoRA goes with every model of its family, and `does` tells what for. The `shape` of a family
 # is what the files of its models tell alike, by which yas knows those that are not listed: the width is that of a
 # token's embedding, and `named` is in the files' names where another release has the same shape. `own-drafts` has yas
-# 0.3.7 and older draft with the layer in the model's own file.
+# 0.3.7 and older draft with the layer in the model's own file. `steered` is the `--expert-bonus` that `yas run
+# --with-scissors` takes for a model that was not tuned on the machine, with the loss in nats a token that `yas tune
+# --with-scissors` measured at it.
 
 [deepseek-v41-flash-1214]
 name = "DeepSeek V4.1 Flash 1214"
@@ -19,6 +21,7 @@ yas = { min = "0.3.0", tested = "0.3.0" }
 drafter = "dspark"
 tables = "maya-xs"
 mmproj = "bf16"
+steered = { bonus = 0.1, loss = 0.013 }
 repo = "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
 commit = "9186e7a54f02a25b8853b21ce8af438806eaf36f"
 files = [

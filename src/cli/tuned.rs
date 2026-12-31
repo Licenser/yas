@@ -50,6 +50,12 @@ impl Tuned {
         }
     }
 
+    /// Whether a bonus was looked for.
+    pub fn tried_experts(&self) -> bool {
+        let tries = |way: &Scissors| [Scissors::All, Scissors::Experts].contains(way);
+        self.with_scissors.iter().any(tries)
+    }
+
     /// Writes it to the file at `path`.
     pub fn write(&self, path: &Path) -> io::Result<()> {
         let text = toml::to_string(self).map_err(io::Error::other)?;
