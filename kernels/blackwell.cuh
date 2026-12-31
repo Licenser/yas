@@ -1,10 +1,10 @@
 // The primitives in the instructions of compute capability 12: Ampere's, the conversions of 8-bit floats, products of
-// them that scale, a kernel's start while the kernels queued before it still run, requests to the L2, clusters, and
-// bulk copies.
+// them that scale, a kernel's start while the kernels queued before it still run, requests to the L2, clusters, what
+// their blocks send each other, and bulk copies.
 //
-// The last five derive from Aether's `moe_mxfp8.cu`, `pdl.hpp`, `exl3_kernels.cu`, `sampler_greedy.cuh` and
-// `dec_moe_share.cuh`, which are Basalt's files, under the MIT licences in `third_party/aether/LICENSE` and
-// `third_party/basalt/LICENSE`.
+// The last six derive from Aether's `moe_mxfp8.cu`, `pdl.hpp`, `exl3_kernels.cu`, `sampler_greedy.cuh`,
+// `qsa_select_cluster.cuh` and `dec_moe_share.cuh`, which are Basalt's files, under the MIT licences in
+// `third_party/aether/LICENSE` and `third_party/basalt/LICENSE`.
 
 #pragma once
 
@@ -139,7 +139,7 @@ struct Blackwell : Ampere {
     }
 
     // Makes the `count` barriers at `arrived` in shared memory ready to count the bytes of copy_in_bulk, one copy each
-    // at a time. All threads call it.
+    // at a time, or those that expect_sent tells of. All threads call it.
     __device__ __forceinline__ static void ready_copies(uint64_t* arrived, int count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         if (threadIdx.x == 0) {
@@ -177,7 +177,33 @@ struct Blackwell : Ampere {
 #endif
     }
 
-    // Waits for the bytes of the `nth` copy counted at `arrived`, from 0 on. All threads call it for each copy in turn.
+    // Has the barrier at `arrived` wait for `bytes` bytes that blocks of the cluster `send` here. One thread calls it
+    // once, before the block's first cluster_arrive.
+    __device__ __forceinline__ static void expect_sent(uint64_t* arrived, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        const uint32_t barrier = shared_address(arrived);
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(barrier), "r"(bytes) : "memory");
+#endif
+    }
+
+    // Stores `values` where the cluster's block `block` has `to` in shared memory while the thread goes on, and counts
+    // their bytes at that block's `arrived`. The block has come to its first cluster_arrive.
+    __device__ __forceinline__ static void send(int4* to, int block, int4 values, uint64_t* arrived) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        uint32_t there, barrier;
+        asm("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(there) : "r"(shared_address(to)), "r"(block));
+        asm("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(barrier) : "r"(shared_address(arrived)), "r"(block));
+        asm volatile("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];" ::
+                         "r"(there),
+                     "r"(values.x), "r"(values.y), "r"(values.z), "r"(values.w), "r"(barrier)
+                     : "memory");
+#else
+        *to = values;
+#endif
+    }
+
+    // Waits for the bytes of the `nth` copy counted at `arrived`, from 0 on, or as the 0th for all that expect_sent told
+    // of. All threads call it for each copy in turn.
     __device__ __forceinline__ static void await_copy(const uint64_t* arrived, int nth) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         uint32_t done;

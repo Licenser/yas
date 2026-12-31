@@ -19,7 +19,6 @@ ATTEND_TILES(Blackwell)
         candidate_pick_in_cluster_##AHEAD(const float* scores, int stride, const unsigned* candidates,           \
                                           const int* candidate_counts, int keep, int block, unsigned* picks,     \
                                           int* counts, int k, int key_count, int start, int ratio) {             \
-        Blackwell::cluster_arrive();                                                                             \
         const int token = blockIdx.y, visible = seen(start + token, ratio, key_count);                           \
         const unsigned* blocks = candidates + static_cast<size_t>(token) * keep;                                 \
         const int n = rows_in_blocks(blocks, candidate_counts[token], block, visible);                           \
