@@ -258,6 +258,7 @@ impl Backend for Blackwell {
     fn clustered(&self) -> Option<Clustered> {
         self.own.then_some(Clustered {
             likeliest: rows::LIKELIEST_IN_CLUSTER,
+            likeliest_candidate: rows::LIKELIEST_CANDIDATE_IN_CLUSTER,
             write_and_read_streams: rows::WRITE_AND_READ_IN_CLUSTER,
             index_pick: [
                 index::INDEX_PICK_IN_CLUSTER_8,

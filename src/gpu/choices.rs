@@ -196,6 +196,8 @@ pub enum Choice {
     },
     /// The likeliest token of rows of `logits` logits, a token each, and its chance or not.
     LikeliestToken { logits: u32, chance: bool },
+    /// The likeliest token among the candidates that a rough head's `logits` logits name, and its chance.
+    LikeliestCandidate { logits: u32 },
     /// Tokens' best index keys among up to `keys`, a power of two, a launch a pass, or among those of the blocks that an
     /// earlier indexer kept.
     PickedKeys { keys: u32, of_blocks: bool },
@@ -568,6 +570,7 @@ impl Choice {
             Self::StreamMix { .. } => &[Way::StreamsAhead, Way::StreamsInTurn],
             Self::HalfNorms { .. } => &[Way::WeightsFirst, Way::WeightsAfter],
             Self::LikeliestToken { .. }
+            | Self::LikeliestCandidate { .. }
             | Self::PickedKeys { .. }
             | Self::KeptBlocks { .. }
             | Self::IndexKeys { .. }

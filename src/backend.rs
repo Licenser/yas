@@ -2023,6 +2023,8 @@ impl Scaled {
 pub(crate) struct Clustered {
     /// [`Rows::likeliest`] and [`Rows::likeliest_shares`] in one launch.
     pub(crate) likeliest: Entry,
+    /// [`Rows::likeliest_candidate`].
+    pub(crate) likeliest_candidate: Entry,
     /// [`Rows::write_and_read_streams`] with a cluster to each token.
     pub(crate) write_and_read_streams: Entry,
     /// [`Index::index_pick_8`] and [`Index::index_pick_16`] with a cluster to each token.

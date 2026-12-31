@@ -255,7 +255,7 @@ const fn summed_in_cluster(reads: u32, steps: u32) -> u32 {
     reads * steps * THREADS * 16
 }
 
-/// The threads of a block of `likeliest_in_cluster`.
+/// The threads of a block of `likeliest_in_cluster` and of `likeliest_candidate_in_cluster`.
 const CLUSTER_THREADS: u32 = 1024;
 
 /// Logits a part of a row's softmax sums at least, and the most parts of a row: the same on every
@@ -338,6 +338,7 @@ pub struct RowKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Rows<Function>,
     likeliest_in_cluster: Option<Function>,
+    likeliest_candidate_in_cluster: Option<Function>,
     write_and_read_in_cluster: Option<Function>,
     many_routes: ManyRoutes<Function>,
     /// A one for each token of the longest pass so far.
@@ -379,6 +380,9 @@ impl<'g> RowKernels<'g> {
         let likeliest_in_cluster = clustered
             .map(|kernels| gpu.function(kernels.likeliest))
             .transpose()?;
+        let likeliest_candidate_in_cluster = clustered
+            .map(|kernels| gpu.function(kernels.likeliest_candidate))
+            .transpose()?;
         let write_and_read_in_cluster = clustered
             .map(|kernels| {
                 let most = summed_in_cluster(2, CLUSTER);
@@ -390,6 +394,7 @@ impl<'g> RowKernels<'g> {
             gpu,
             functions,
             likeliest_in_cluster,
+            likeliest_candidate_in_cluster,
             write_and_read_in_cluster,
             many_routes,
             ones,
@@ -1773,21 +1778,14 @@ impl<'g> RowKernels<'g> {
         keys: &Slice<u64>,
         exact: &Slice<f32>,
     ) -> Result<Likeliest, GpuError> {
-        let n = logits.len();
-        assert_eq!(keys.len(), candidates(n), "the keys of the row");
-        let later = (exact.len().checked_sub(keys.len())).expect("a logit for each id named");
-        let parts = n.div_ceil(LIKELIEST_PART);
-        let picked = self.gpu.queue_written::<u32>(1 + parts, |pick| {
-            let [n, later] = [n, later].map(int);
-            let mut launch = self.gpu.launcher(&self.functions.likeliest_candidate);
-            launch.arg(logits).arg(&n).arg(keys).arg(exact);
-            launch.arg(&later).arg(&pick);
-            self.gpu.timed(c"likeliest_candidate", 0, || {
-                // SAFETY: the blocks read the logits, the keys and `exact`, and write the id and a share each
-                // at `pick`, for which `queue_written` holds room.
-                unsafe { launch.launch(parts_of_rows(parts, 1)) }?;
-                Ok(())
-            })
+        let choice = Choice::LikeliestCandidate {
+            logits: int(logits.len()).cast_unsigned(),
+        };
+        let clustered = self.likeliest_candidate_in_cluster.as_ref();
+        let runs = |way| way == Way::Spread || (way == Way::InCluster && clustered.is_some());
+        let picked = (self.gpu).choose(choice, 1, Way::Spread, runs, |way| {
+            let clustered = clustered.filter(|_| way == Way::InCluster);
+            self.queue_candidate(clustered, logits, keys, exact)
         })?;
         let picked = picked.read()?;
         let (&id, shares) = picked.split_first().expect("the id");
@@ -1802,6 +1800,50 @@ impl<'g> RowKernels<'g> {
                 token: TokenId(id),
                 chance: 1.0 / sum,
             }
+        })
+    }
+
+    /// Queues to the host the id of [`RowKernels::likeliest_candidate`], all ones for none, and each part's share of the
+    /// sum its chance is over, by `clustered` in a cluster of blocks where given.
+    fn queue_candidate(
+        &self,
+        clustered: Option<&Function>,
+        logits: &Slice<f32>,
+        keys: &Slice<u64>,
+        exact: &Slice<f32>,
+    ) -> Result<Download<'g, u32>, GpuError> {
+        let n = logits.len();
+        assert_eq!(keys.len(), candidates(n), "the keys of the row");
+        let later = (exact.len().checked_sub(keys.len())).expect("a logit for each id named");
+        let parts = n.div_ceil(LIKELIEST_PART);
+        let [n, later, count] = [n, later, parts].map(int);
+        let blocks = self.gpu.cluster(CLUSTER);
+        let (mut launch, config) = match clustered {
+            Some(function) => {
+                let config = LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (CLUSTER_THREADS, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                (self.gpu.clustered_launcher(function, blocks), config)
+            }
+            None => {
+                let function = &self.functions.likeliest_candidate;
+                (self.gpu.launcher(function), parts_of_rows(parts, 1))
+            }
+        };
+        self.gpu.queue_written::<u32>(1 + parts, |pick| {
+            launch.arg(logits).arg(&n).arg(keys).arg(exact);
+            launch.arg(&later).arg(&pick);
+            if clustered.is_some() {
+                launch.arg(&count);
+            }
+            self.gpu.timed(c"likeliest_candidate", 0, || {
+                // SAFETY: the blocks read the logits, the keys and `exact`, and write the id and each part's
+                // share at `pick`, for which `queue_written` holds room.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })
         })
     }
 

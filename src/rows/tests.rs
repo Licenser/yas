@@ -115,6 +115,46 @@ fn a_cluster_picks_as_spread_blocks_do() {
     }
 }
 
+/// A cluster of blocks picks among a rough head's candidates and the later ids what spread blocks pick, with each part's
+/// share, bit for bit: rows with ties, without a finite logit, and shorter than a block.
+#[test]
+fn a_cluster_picks_a_candidate_as_spread_blocks_do() {
+    let Some(kernels) = &*IN_CLUSTERS else { return };
+    let gpu = kernels.gpu;
+    let clustered = kernels.likeliest_candidate_in_cluster.as_ref();
+    assert!(clustered.is_some(), "a kernel in clusters");
+    let rng = &mut StdRng::seed_from_u64(11);
+    let few = [f32::NEG_INFINITY, -30.0, -1.5, -0.0, 0.0, 0.25, 2.0, f32::NAN];
+    for (n, later, values) in [
+        (1_usize, 0_usize, &few[..]),
+        (4099, 3, &[f32::NEG_INFINITY, f32::NAN]),
+        (20_000, 0, &few),
+        (150_000, 1500, &few),
+    ] {
+        let mut drawn = |len: usize| -> Vec<f32> {
+            let drawn = |_| values[rng.random_range(0..values.len())] + rng.random_range(0.0..1.0);
+            (0..len).map(drawn).collect()
+        };
+        let rough = drawn(n);
+        // The first ids of each part, a zero key for each fourth.
+        let keys: Vec<u64> = (0..candidates(n))
+            .map(|at| {
+                let id = at / CANDIDATES * THREADS as usize + at % CANDIDATES;
+                let named = id < n && at % 4 != 3;
+                if named { !u64::from(u32::try_from(id).unwrap()) } else { 0 }
+            })
+            .collect();
+        let exact = drawn(later + keys.len());
+        let [rough, exact] = [&rough, &exact].map(|floats| gpu.upload(floats).unwrap());
+        let keys = gpu.upload(&keys).unwrap();
+        let picked = |clustered| {
+            let picked = kernels.queue_candidate(clustered, &rough, &keys, &exact);
+            picked.unwrap().read().unwrap().to_vec()
+        };
+        assert_eq!(picked(clustered), picked(None), "{later} ids after {n}");
+    }
+}
+
 /// A token's `streams` of `n` floats, each times its float of `by`, added to `from` fused as the kernels do.
 fn summed(streams: &[f32], by: &[f32], n: usize, from: impl Fn(usize) -> f32) -> Vec<f32> {
     let sum = |j| {
