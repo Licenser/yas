@@ -199,6 +199,8 @@ pub enum Choice {
     /// Tokens' best index keys among up to `keys`, a power of two, a launch a pass, or among those of the blocks that an
     /// earlier indexer kept.
     PickedKeys { keys: u32, of_blocks: bool },
+    /// The blocks of index keys that tokens' later indexers may pick from, among up to `blocks`, a power of two.
+    KeptBlocks { blocks: u32 },
     /// The index keys of compressed groups, a token each, by a matrix.
     IndexKeys { rows: u32, columns: u32 },
     /// The steps of a few tokens through a delta net's `heads` matrices.
@@ -567,6 +569,7 @@ impl Choice {
             Self::HalfNorms { .. } => &[Way::WeightsFirst, Way::WeightsAfter],
             Self::LikeliestToken { .. }
             | Self::PickedKeys { .. }
+            | Self::KeptBlocks { .. }
             | Self::IndexKeys { .. }
             | Self::DeltaSteps { .. } => &[Way::Spread, Way::InCluster],
             Self::ForkedWork { .. } => &[Way::OneAside, Way::AllAside],

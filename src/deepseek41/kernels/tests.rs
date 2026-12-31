@@ -861,6 +861,31 @@ proptest! {
         prop_assert!(picked(clustered) == picked(&KERNELS[0]));
     }
 
+    /// A cluster keeps for each token the candidate blocks that a block keeps, all of them or the best.
+    #[test]
+    fn a_cluster_keeps_the_blocks_that_a_block_keeps(
+        (blocks, block, unseen) in (2100_usize..6000, 1_usize..4, 0_usize..3),
+        tokens in 1_usize..4,
+        keep in prop_oneof![1_usize..600, 6000_usize..7000],
+        seed in any::<u64>(),
+    ) {
+        let Some(clustered) = &*IN_CLUSTERS else { return Ok(()) };
+        let keys = blocks * block;
+        let scores = crate::fixture::values(seed, tokens * keys, 100.0);
+        let start = Position(u32::try_from(keys - unseen - 1).unwrap());
+        let seen = Seen { start, tokens, ratio: 1, keys };
+        let kept = |kernels: &Kernels| {
+            let gpu = kernels.gpu;
+            let mut list = gpu.zeroed::<u32>(tokens * keep).unwrap();
+            let mut counts = gpu.zeroed::<i32>(tokens).unwrap();
+            let on_gpu = gpu.upload(&scores).unwrap();
+            let (to, of) = (&mut list.slice_mut(..), &mut counts.slice_mut(..));
+            kernels.candidate_blocks(&on_gpu, seen, block, keep, to, of).unwrap();
+            (gpu.download(&list).unwrap(), gpu.download(&counts).unwrap())
+        };
+        prop_assert!(kept(clustered) == kept(&KERNELS[0]));
+    }
+
     /// The ring keeps each slot's latest key: the chunk's last `slots` keys land in the slots of
     /// their positions, and the other slots keep theirs.
     #[test]

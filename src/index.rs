@@ -527,7 +527,11 @@ impl<'g> IndexKernels<'g> {
         ];
         let functions = (forms, self.pick_in_cluster.as_ref());
         let sizes = (seen.tokens, seen.most());
-        pick_keys(self.gpu, functions, sizes, false, |mut launch, config| {
+        let choice = |keys| Choice::PickedKeys {
+            keys,
+            of_blocks: false,
+        };
+        pick_keys(self.gpu, functions, sizes, choice, |mut launch, config| {
             launch.arg(scores).arg(&stride);
             launch
                 .arg(picks)
@@ -548,14 +552,14 @@ impl<'g> IndexKernels<'g> {
 /// Values from which a pick begins in a cluster: more than 8 for each thread of a block.
 const CLUSTER_FROM: usize = 2048;
 
-/// Picks the best of up to `keys` keys for each of `tokens` tokens, those `of_blocks` or not, by `launch_by`: given a
-/// launch of the one of `forms` that [`picking`] gives, a block a token, or of one that takes a cluster, whichever is
-/// sooner.
+/// Picks the best of up to `keys` keys for each of `tokens` tokens by `launch_by`: given a launch of the one of `forms`
+/// that [`picking`] gives, a block a token, or of one that takes a cluster, whichever is sooner by the times of the
+/// `choice` for that many keys, a power of two.
 pub(crate) fn pick_keys<'a>(
     gpu: &'a Gpu,
     (forms, clustered): ([&'a Function; 4], Option<&'a [Function; 2]>),
     (tokens, keys): (usize, usize),
-    of_blocks: bool,
+    choice: impl FnOnce(u32) -> Choice,
     launch_by: impl FnOnce(Launch<'a>, LaunchConfig) -> Result<(), GpuError>,
 ) -> Result<(), GpuError> {
     let count = |n: usize| u32::try_from(n).expect("counts fit in u32");
@@ -565,10 +569,7 @@ pub(crate) fn pick_keys<'a>(
         block_dim,
         shared_mem_bytes: 0,
     };
-    let choice = Choice::PickedKeys {
-        keys: count(keys.next_power_of_two()),
-        of_blocks,
-    };
+    let choice = choice(count(keys.next_power_of_two()));
     let begun = if clustered.is_some() && keys > CLUSTER_FROM && gpu.runs_clusters(tokens) {
         Way::InCluster
     } else {

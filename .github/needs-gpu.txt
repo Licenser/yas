@@ -5,6 +5,7 @@ deepseek41::attention::tests::chunks_attend_on_the_gpu_as_single_tokens
 deepseek41::hyper::tests::expansions_and_collapses_on_the_gpu_match_the_host
 deepseek41::hyper::tests::many_tokens_project_as_they_collapse
 deepseek41::indexer::tests::candidates_and_the_picks_among_them_are_the_hosts
+deepseek41::kernels::tests::a_cluster_keeps_the_blocks_that_a_block_keeps
 deepseek41::kernels::tests::a_cluster_makes_the_index_keys_of_a_launch_a_step
 deepseek41::kernels::tests::a_cluster_picks_among_blocks_as_a_block_does
 deepseek41::kernels::tests::blocks_round_to_fp8_as_on_the_host

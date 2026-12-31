@@ -32,6 +32,35 @@ ATTEND_TILES(Blackwell)
 CANDIDATE_PICK_IN_CLUSTER(8)
 CANDIDATE_PICK_IN_CLUSTER(16)
 
+// Cluster (token) of `gridDim.x` blocks: the token's row of `candidates` and its count as `candidate_blocks_8` gives
+// them; a thread loads AHEAD best scores at once.
+#define CANDIDATE_BLOCKS_IN_CLUSTER(AHEAD)                                                                       \
+    extern "C" __global__ void __launch_bounds__(HIGHEST_THREADS)                                                \
+        candidate_blocks_in_cluster_##AHEAD(const float* best, int best_stride, unsigned* candidates,            \
+                                            int* counts, int keep, int block, int key_count, int start,          \
+                                            int ratio) {                                                         \
+        const int token = blockIdx.y, blocks = (seen(start + token, ratio, key_count) + block - 1) / block;      \
+        const int thread = blockIdx.x * HIGHEST_THREADS + threadIdx.x;                                           \
+        unsigned* out = candidates + static_cast<size_t>(token) * keep;                                          \
+        if (thread == 0) {                                                                                       \
+            counts[token] = min(blocks, keep);                                                                   \
+        }                                                                                                        \
+        if (blocks <= keep) {                                                                                    \
+            for (int i = thread; i < blocks; i += gridDim.x * HIGHEST_THREADS) {                                 \
+                out[i] = static_cast<unsigned>(i);                                                               \
+            }                                                                                                    \
+            return;                                                                                              \
+        }                                                                                                        \
+        if (thread == 0) {                                                                                       \
+            out[keep - 1] = static_cast<unsigned>(blocks - 1);                                                   \
+        }                                                                                                        \
+        highest_in_cluster<Blackwell, AHEAD>(best + static_cast<size_t>(token) * best_stride, blocks - 1,        \
+                                             Plain{}, out, keep - 1);                                            \
+    }
+
+CANDIDATE_BLOCKS_IN_CLUSTER(8)
+CANDIDATE_BLOCKS_IN_CLUSTER(16)
+
 // The warps of a block of index_keys_in_cluster, and the widest key whose squares it sums in the order of norm_rows.
 constexpr int KEY_WARPS = 16, MOST_INDEX_KEY = 256;
 

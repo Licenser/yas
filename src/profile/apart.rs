@@ -93,7 +93,10 @@ fn may_change(setting: Setting, choice: &Choice) -> bool {
             | Choice::TileGroups { .. }
             | Choice::PartsOrder { .. }
     );
-    let of_index_keys = matches!(choice, Choice::PickedKeys { .. } | Choice::IndexKeys { .. });
+    let of_index_keys = matches!(
+        choice,
+        Choice::PickedKeys { .. } | Choice::KeptBlocks { .. } | Choice::IndexKeys { .. }
+    );
     let of_a_delta_net = matches!(choice, Choice::DeltaSteps { .. });
     let of_many_tokens = matches!(
         choice,

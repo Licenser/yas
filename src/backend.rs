@@ -2029,6 +2029,8 @@ pub(crate) struct Clustered {
     pub(crate) index_pick: [Entry; 2],
     /// [`DeepSeek::candidate_pick_8`] and [`DeepSeek::candidate_pick_16`] with a cluster to each token.
     pub(crate) candidate_pick: [Entry; 2],
+    /// [`DeepSeek::candidate_blocks_8`] and [`DeepSeek::candidate_blocks_16`] with a cluster to each token.
+    pub(crate) candidate_blocks: [Entry; 2],
     /// DeepSeek-V4.1's index keys from their latents, with a cluster to each group.
     pub(crate) index_keys: Entry,
     /// [`Delta::delta_scan_128`] and [`Delta::delta_scan_128_64_3`] with a cluster to each value head.

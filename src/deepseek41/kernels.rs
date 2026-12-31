@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::attention::fours;
-use crate::backend::{AttendWide, DeepSeek};
+use crate::backend::{AttendWide, DeepSeek, Entry};
 use crate::deepseek41::config::Config;
 use crate::gpu::{
     self, Access, Buffer, Choice, DeviceRepr, Function, Gpu, GpuError, GpuMatrix, LaunchConfig,
@@ -225,6 +225,7 @@ pub struct Kernels<'g> {
     attend_wide: AttendWide<Function>,
     /// By how many scores a thread loads at once: 8 or 16.
     candidate_pick_in_cluster: Option<[Function; 2]>,
+    candidate_blocks_in_cluster: Option<[Function; 2]>,
     index_keys_in_cluster: Option<Function>,
 }
 
@@ -428,11 +429,14 @@ impl<'g> Kernels<'g> {
             AttendWide::Parts => AttendWide::Parts,
         };
         let clustered = backend.clustered();
+        let by_loads = |[eight, sixteen]: [Entry; 2]| {
+            Ok::<_, GpuError>([gpu.function(eight)?, gpu.function(sixteen)?])
+        };
         let candidate_pick_in_cluster = clustered
-            .map(|kernels| {
-                let [eight, sixteen] = kernels.candidate_pick;
-                Ok::<_, GpuError>([gpu.function(eight)?, gpu.function(sixteen)?])
-            })
+            .map(|kernels| by_loads(kernels.candidate_pick))
+            .transpose()?;
+        let candidate_blocks_in_cluster = clustered
+            .map(|kernels| by_loads(kernels.candidate_blocks))
             .transpose()?;
         let index_keys_in_cluster = clustered
             .map(|kernels| gpu.function(kernels.index_keys))
@@ -440,6 +444,7 @@ impl<'g> Kernels<'g> {
         Ok(Self {
             gpu,
             candidate_pick_in_cluster,
+            candidate_blocks_in_cluster,
             index_keys_in_cluster,
             functions: backend.deepseek().load(|entry| gpu.function(entry))?,
             rows: RowKernels::new(gpu)?,
@@ -772,12 +777,15 @@ impl<'g> Kernels<'g> {
         ];
         let functions = (forms, self.candidate_pick_in_cluster.as_ref());
         let scores_each = seen.most().min(blocks.keep * blocks.block);
-        // TODO: keep a token's candidate blocks by a cluster too, where it sees many.
+        let choice = |keys| Choice::PickedKeys {
+            keys,
+            of_blocks: true,
+        };
         pick_keys(
             self.gpu,
             functions,
             (seen.tokens, scores_each),
-            true,
+            choice,
             |mut launch, config| {
                 launch.arg(scores).arg(&stride);
                 launch
@@ -846,21 +854,29 @@ impl<'g> Kernels<'g> {
             &f.candidate_blocks_32,
             &f.candidate_blocks_64,
         ];
-        let many = seen.tokens > self.gpu.multiprocessors() as usize;
-        let mut launch = self.gpu.launcher(picking(forms, blocks_each, many));
-        launch
-            .arg(&best)
-            .arg(&best_width)
-            .arg(list)
-            .arg(counts)
-            .arg(&keep)
-            .arg(&block);
-        launch.arg(&key_count).arg(&start).arg(&ratio);
-        self.gpu.timed(c"candidate_blocks", 0, || {
-            // SAFETY: a block reads its token's best scores and writes its blocks and count.
-            unsafe { launch.launch(per_token(seen.tokens)) }?;
-            Ok(())
-        })
+        let functions = (forms, self.candidate_blocks_in_cluster.as_ref());
+        pick_keys(
+            self.gpu,
+            functions,
+            (seen.tokens, blocks_each),
+            |blocks| Choice::KeptBlocks { blocks },
+            |mut launch, config| {
+                launch
+                    .arg(&best)
+                    .arg(&best_width)
+                    .arg(list)
+                    .arg(counts)
+                    .arg(&keep)
+                    .arg(&block);
+                launch.arg(&key_count).arg(&start).arg(&ratio);
+                self.gpu.timed(c"candidate_blocks", 0, || {
+                    // SAFETY: a block, or a cluster of them, reads its token's best scores and writes its
+                    // blocks and count.
+                    unsafe { launch.launch(config) }?;
+                    Ok(())
+                })
+            },
+        )
     }
 
     /// Each of `tokens` tokens' key rows as [`Kernels::attend`] numbers them across the slots of
