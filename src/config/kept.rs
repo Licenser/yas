@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::alone::prices::{Price, Product};
 use crate::engine::learned::file::replace;
 use crate::gpu::{Choice, Identity, Ranked, Soonest, TileShape};
 use crate::tokens::TokenCount;
@@ -45,6 +46,16 @@ struct Timed {
     /// The models in whose passes all choices were timed.
     #[serde(default)]
     models: BTreeSet<TimedModel>,
+    #[serde(default)]
+    prices: Vec<Priced>,
+}
+
+/// What a product takes, by its name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Priced {
+    product: String,
+    #[serde(flatten)]
+    price: Price,
 }
 
 /// A model in whose passes choices were timed, with what sets how long these are, and the options that add ways to them.
@@ -71,6 +82,8 @@ pub struct New {
     pub choices: BTreeMap<Choice, Vec<Ranked>>,
     /// The model in whose passes it timed all choices.
     pub model: Option<TimedModel>,
+    /// What products by themselves take.
+    pub prices: Vec<(Product, Price)>,
 }
 
 impl Timed {
@@ -128,6 +141,14 @@ impl Kept {
         choices.map(|of| (of.choice, of.timed.clone()))
     }
 
+    /// What `product` takes on `card`, where it was timed there.
+    #[must_use]
+    pub fn price_of(&self, card: &Identity, product: &Product) -> Option<Price> {
+        let named = product.to_string();
+        let mut prices = self.of(card)?.prices.iter();
+        prices.find(|of| of.product == named).map(|of| of.price)
+    }
+
     /// Whether all choices of the passes of `model` were timed on `card`.
     #[must_use]
     pub fn has_timed(&self, card: &Identity, model: &TimedModel) -> bool {
@@ -161,6 +182,15 @@ impl Kept {
             choices.insert(choice, by_tokens.into_values().collect());
         }
         let models = self.of(card).map(|timed| timed.models.clone());
+        let new_prices = new.prices.into_iter().map(|(product, price)| Priced {
+            product: product.to_string(),
+            price,
+        });
+        let new_prices: Vec<_> = new_prices.collect();
+        let is_new = |of: &Priced| new_prices.iter().any(|new| new.product == of.product);
+        let mut prices = (self.of(card)).map_or_else(Vec::new, |timed| timed.prices.clone());
+        prices.retain(|of| !is_new(of));
+        prices.extend(new_prices);
         let timed = Timed {
             driver: card.driver.clone(),
             build: card.build.clone(),
@@ -171,6 +201,7 @@ impl Kept {
                 .map(|(choice, timed)| ChoiceWays { choice, timed })
                 .collect(),
             models: models.into_iter().flatten().chain(new.model).collect(),
+            prices,
         };
         let entry = section(&timed)?;
         self.cards.insert(card.name.clone(), timed);

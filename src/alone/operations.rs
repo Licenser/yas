@@ -5,8 +5,8 @@ use crate::delta::{
     Delta, DeltaRules, DeltaSizes, DeltaState, DeltaWeights, OutputGate, Projected,
 };
 use crate::gpu::{
-    Buffer, FEW_TOKENS, Forms, Gpu, GpuError, GpuMatrix, Launched, Roundings, Slice, TokenPicks,
-    int8_row_bytes,
+    Buffer, Bytes, FEW_TOKENS, Forms, Gpu, GpuError, GpuMatrix, Launched, Roundings, Slice,
+    TokenPicks, int8_row_bytes,
 };
 use crate::index::{Exact, IndexHeads, IndexKernels, Seen};
 use crate::matrix::Matrix;
@@ -25,6 +25,7 @@ use rand::{RngExt, SeedableRng};
 use serde::Serialize;
 use std::iter::repeat_with;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// Something that a layer has a card do.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -395,6 +396,40 @@ impl Operation {
             })
     }
 
+    /// The bytes of weights that its tokens go over, once for each token.
+    pub(super) fn weights(self) -> Bytes {
+        let (kind, [rows, columns], matrices) = match self {
+            Self::Product {
+                kind,
+                rows,
+                columns,
+                tokens,
+            } => (kind, [rows, columns], tokens),
+            Self::Experts {
+                kind,
+                rows,
+                columns,
+                picks,
+                tokens,
+                ..
+            } => (kind, [rows, columns], picks * tokens),
+            Self::Picks {
+                kind,
+                rows,
+                columns,
+                picks,
+                first,
+                tokens,
+            } => {
+                let runs = if first { 2 } else { 1 };
+                (kind, [rows, columns], runs * picks * tokens)
+            }
+            _ => return Bytes(0),
+        };
+        let layout = kind.layout();
+        Bytes(rows * columns / layout.block * layout.bytes * matrices)
+    }
+
     /// What it reads, drawn at random: the same each time.
     pub(super) fn drawn(self) -> Drawn {
         let rng = &mut StdRng::seed_from_u64(0);
@@ -510,6 +545,9 @@ fn within(len: usize, bound: f32, rng: &mut StdRng) -> Vec<f32> {
     drawn.take(len).collect()
 }
 
+/// The most rows of a matrix that are drawn; those after them repeat them, as a product takes as long for any values.
+const DRAWN_ROWS: usize = 1024;
+
 /// A matrix as a file holds it.
 struct DrawnMatrix {
     kind: NumberFormat,
@@ -520,21 +558,33 @@ struct DrawnMatrix {
 
 impl DrawnMatrix {
     fn new(kind: NumberFormat, shape @ [rows, columns]: [usize; 2], rng: &mut StdRng) -> Self {
-        let bytes = match kind.code() {
-            Some(code) => drawn_stq(1.0, code, [columns, rows], rng),
-            None => [drawn(kind, rows, columns, rng), Vec::new()],
-        };
+        if let Some(code) = kind.code() {
+            let bytes = drawn_stq(1.0, code, [columns, rows], rng);
+            return Self { kind, shape, bytes };
+        }
+        let first = drawn(kind, rows.min(DRAWN_ROWS), columns, rng);
+        let len = first.len() / rows.min(DRAWN_ROWS) * rows;
+        let mut all = Vec::with_capacity(len);
+        while all.len() < len {
+            all.extend_from_slice(&first[..first.len().min(len - all.len())]);
+        }
+        let bytes = [all, Vec::new()];
         Self { kind, shape, bytes }
     }
 
-    /// `count` of it on `gpu`, each in memory of its own.
-    fn on(&self, gpu: &Gpu, count: usize) -> Result<Vec<GpuMatrix>, GpuError> {
+    /// It in host memory.
+    fn matrix(&self) -> Matrix<'_> {
         let ([rows, columns], [bytes, scales]) = (self.shape, &self.bytes);
         let matrix = match self.kind.code() {
             Some(code) => Matrix::stq(code, [columns, rows], bytes, scales),
             None => Matrix::new(self.kind, &[columns as u64, rows as u64], bytes),
         };
-        let matrix = matrix.expect("a matrix of whole blocks");
+        matrix.expect("a matrix of whole blocks")
+    }
+
+    /// `count` of it on `gpu`, each in memory of its own.
+    fn on(&self, gpu: &Gpu, count: usize) -> Result<Vec<GpuMatrix>, GpuError> {
+        let matrix = self.matrix();
         repeat_with(|| gpu.matrix(&matrix)).take(count).collect()
     }
 }
@@ -604,6 +654,19 @@ fn small(n: usize) -> u32 {
 }
 
 impl Drawn {
+    /// What the products of its matrix with its tokens take on the CPU, each of `times` times.
+    pub fn on_host(&self, times: usize) -> Vec<Duration> {
+        let drawn = self.matrix.as_ref().expect("an operation with a matrix");
+        let (matrix, x) = (drawn.matrix(), &self.floats[0]);
+        let mut out = vec![0.0; x.len() / matrix.cols() * matrix.rows()];
+        let run = || {
+            let began = Instant::now();
+            matrix.apply(x, &mut out);
+            began.elapsed()
+        };
+        repeat_with(run).take(times).collect()
+    }
+
     /// It on `gpu`, ready to run.
     ///
     /// # Errors

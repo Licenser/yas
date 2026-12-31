@@ -134,6 +134,7 @@ impl Store {
             tiles: gpu.known_tiles(),
             choices: gpu.known_choices(),
             model: done.all_ran().then(|| self.model.clone()),
+            ..New::default()
         };
         let new: Vec<_> = cards.iter().map(new).collect();
         let kept = cards.iter().zip(new).map(|(gpu, new)| self.keep(gpu, new));

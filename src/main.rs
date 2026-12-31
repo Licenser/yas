@@ -1186,6 +1186,8 @@ impl Loading {
         if let Some(store) = &self.store {
             engine::know_kernels(&cards.gpus, &store.kept);
         }
+        let kept = self.store.as_mut().map(|store| &mut store.kept);
+        self.opened.measure(&cards, kept);
         let Loaded {
             mut model,
             drafter,

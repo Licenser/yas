@@ -1,6 +1,8 @@
 use super::{Kept, New, TimedModel};
+use crate::alone::prices::{Price, Product};
 use crate::backend::ReadShape;
 use crate::gpu::{Choice, Identity, Kind, Launched, Ranked, Soonest, TileShape, Way, Written};
+use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use crate::quant::exl3::Bits;
 use crate::quant::stq::Rate;
@@ -260,4 +262,36 @@ fn choices_go_beside_those_there() {
             .all(|&fp8| there.has_timed(&a40, &model(fp8)))
     );
     assert!(!there.has_timed(&card("NVIDIA A40", "2", "0a"), &model(true)));
+}
+
+/// The prices of products are there at the next start beside what else was timed, a new one in place of the last.
+#[test]
+fn prices_go_beside_those_there() {
+    let (_dir, path) = settings("");
+    let card = card("NVIDIA A40", "CUDA 13.4", "build A");
+    let [dense, other] = [NumberFormat::Q4_K, NumberFormat::Q8_K].map(Product::Dense);
+    let price = |start| Price {
+        start,
+        each_gib: 1500.5,
+    };
+    let mut kept = Kept::open(path.clone());
+    kept.keep(&card, tiles(&[512])).unwrap();
+    for prices in [
+        vec![(dense, price(3.0))],
+        vec![(other, price(4.0)), (dense, price(5.0))],
+    ] {
+        let new = New {
+            prices,
+            ..New::default()
+        };
+        kept.keep(&card, new).unwrap();
+    }
+    let kept = Kept::open(path);
+    assert_eq!(kept.price_of(&card, &dense), Some(price(5.0)));
+    assert_eq!(kept.price_of(&card, &other), Some(price(4.0)));
+    assert_eq!(
+        kept.price_of(&card, &Product::DenseRead(NumberFormat::Q4_K)),
+        None
+    );
+    assert_eq!(kept.tiles_of(&card).count(), 3);
 }

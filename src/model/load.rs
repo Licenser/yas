@@ -11,9 +11,10 @@ pub use lack::{Kind, Lack};
 use super::asked::{
     self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, Note, Roundings,
 };
+use super::cards::{TokenWork, measured};
 use super::{Model, Network};
 use crate::attention::kept::Precision;
-use crate::config::TimedModel;
+use crate::config::{Kept, TimedModel};
 use crate::deepseek41;
 use crate::deepseek41::model::PASS;
 use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
@@ -44,6 +45,7 @@ use crate::tokens::{PictureTokens, TokenCount};
 use crate::vision;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use std::{error, fs, io, iter};
 
 /// Why a model cannot be loaded as asked.
@@ -700,7 +702,7 @@ fn fp8_products<'a>(mut files: impl Iterator<Item = &'a ModelFiles>) -> Answer {
 }
 
 /// Whether the tensor `name` is a matrix that multiplies the tokens of a pass and no router.
-fn multiplies_passes(name: &str, tensor: TensorRef) -> bool {
+pub(super) fn multiplies_passes(name: &str, tensor: TensorRef) -> bool {
     tensor.shape.dims().len() > 1
         && !name.ends_with("embd.weight")
         && !name.contains("ffn_gate_inp")
@@ -1083,6 +1085,25 @@ impl Opened {
             layers_on: cards.first().map(Gpu::ordinal),
             gpus: cards,
         })
+    }
+
+    /// Measures what each of `cards` takes for the model's work, where there are several, and tells it. What `kept` has of
+    /// the times is taken from there, and what is new is kept there.
+    pub fn measure(&self, cards: &Cards, kept: Option<&mut Kept>) {
+        if cards.gpus.len() < 2 {
+            return;
+        }
+        let began = Instant::now();
+        let next = self.next_layer();
+        let drafts = |name: &str| next.as_ref().is_some_and(|next| name.starts_with(next));
+        // TODO: count each run of a looped layer, as `Config::runs` tells them.
+        let work = TokenWork::of(&self.files, drafts);
+        match measured(&cards.gpus, &work, kept) {
+            Ok(measured) => measured.tell(),
+            Err(err) => tracing::warn!("cannot measure the GPUs for the model's work: {err}"),
+        }
+        let took = began.elapsed().as_millis();
+        tracing::info!("measured the GPUs in {took} ms");
     }
 
     /// Rounds the experts of the network that drafts where the weights do not all fit in the `free`

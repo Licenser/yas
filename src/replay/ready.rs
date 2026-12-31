@@ -169,7 +169,7 @@ impl Opening {
     ///
     /// [`LoadError`] when a GPU cannot be opened, or the weights cannot be read or placed.
     pub fn with<R>(
-        self,
+        mut self,
         chooser: Chooser,
         work: impl FnOnce(Ready<'_, '_>) -> R,
     ) -> Result<R, LoadError> {
@@ -177,6 +177,7 @@ impl Opening {
         if let Some(kept) = &self.kept {
             engine::know_kernels(&cards.gpus, kept);
         }
+        self.opened.measure(&cards, self.kept.as_mut());
         self.on(&cards, chooser, work)
     }
 
