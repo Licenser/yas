@@ -39,14 +39,21 @@ pub struct Streams {
 pub(super) struct Timings {
     /// Whether the work queued from now on is timed though no tracer asks.
     wanted: AtomicBool,
+    /// Whether the work queued now goes into a graph, which cannot hold the events that time work.
+    captured: AtomicBool,
     pub(super) timing: Mutex<Timing>,
     pub(super) sums: Mutex<Sums>,
 }
 
 impl Timings {
-    /// Whether work queued now is to be timed.
+    /// Whether work queued now is to be timed: a tracer may attach at any time, also amid a capture.
     pub(super) fn on(&self) -> bool {
-        probes::gpu_timing() || self.wanted()
+        (probes::gpu_timing() || self.wanted()) && !self.captured.load(Ordering::Relaxed)
+    }
+
+    /// Notes whether the work queued from now on goes into a graph.
+    pub(super) fn capture(&self, captured: bool) {
+        self.captured.store(captured, Ordering::Relaxed);
     }
 
     /// Whether what is timed is summed, for who asked for it.

@@ -1,4 +1,4 @@
-use super::{Sums, Worked};
+use super::{Sums, Timings, Worked};
 use crate::gpu::Bytes;
 use crate::stats::Milliseconds;
 use std::time::Duration;
@@ -21,4 +21,15 @@ fn work_is_summed_by_name_and_given_once() {
         [worked("route", 1, 0, 2.0), worked("add", 2, 32, 1.5)]
     );
     assert_eq!(sums.take(), []);
+}
+
+/// Work asked to be timed amid a capture is timed from the capture's end on.
+#[test]
+fn nothing_is_timed_within_a_capture() {
+    let timings = Timings::default();
+    timings.capture(true);
+    timings.want(true);
+    assert!(!timings.on());
+    timings.capture(false);
+    assert!(timings.on());
 }

@@ -332,7 +332,9 @@ impl Gpu {
         held.restart();
         *self.capturing() = Some(held);
         self.spare().kept.hold();
+        self.timing.capture(true);
         let captured = self.stream.captured(work);
+        self.timing.capture(false);
         graph.freed = Some((Arc::clone(&self.spare), self.spare().kept.held()));
         graph.held = self.capturing().take().expect("held while capturing");
         let (value, captured) = captured?;
