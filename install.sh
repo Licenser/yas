@@ -10,8 +10,10 @@
 # publishes.
 #
 # When the folder is not in PATH, one line that adds it is appended to the profile of the shell in $SHELL (bash:
-# ~/.bashrc, zsh: ~/.zshrc, fish: a file in conf.d, any other: ~/.profile), unless --no-modify-path is given. A line
-# that is already there is not added again. The shell that ran this script cannot be changed from here, so the script
+# ~/.bashrc, zsh: ~/.zshrc, fish: a file in conf.d, any other or none: ~/.profile), unless --no-modify-path is given.
+# For bash the line also goes to ~/.bash_profile or ~/.bash_login when that file exists and does not load ~/.bashrc,
+# because a login shell, such as one over SSH, then reads only that file. A line that is already there is not added
+# again. The shell that ran this script cannot be changed from here, so the script
 # ends with the line that puts yas in its PATH now.
 #
 # Exit codes: 0 installed, 1 a download, check or copy failed, 2 no release is built for this OS or processor,
@@ -22,6 +24,7 @@ repo=https://github.com/Licenser/yas
 dir=${YAS_INSTALL_DIR:-$HOME/.local/bin}
 version=${YAS_VERSION:-}
 modify_path=yes
+from_latest=no
 share=${XDG_DATA_HOME:-$HOME/.local/share}/yas
 
 say() { printf 'yas: %s\n' "$*"; }
@@ -66,16 +69,25 @@ if [ -z "$version" ]; then
     # The latest release's page redirects to its tag; reading that needs neither the API, its rate limit nor jq.
     latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$repo/releases/latest") || stop "the latest release could not be found"
     version=${latest##*/}
+    from_latest=yes
 fi
 version=${version#v}
-case $version in '' | *[!0-9.]*) stop "'$version' is not a release version" ;; esac
+# Digits first, then what a tag can hold: 0.3.9, and a pre-release such as 0.4.0-rc.1.
+case $version in [0-9]*) ;; *) stop "'$version' is not a release version" ;; esac
+case $version in *[!0-9A-Za-z.-]*) stop "'$version' is not a release version" ;; esac
 
 name="yas-$version-x86_64-linux"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# dash runs the EXIT trap only on a normal exit, so a signal is turned into one; the copy being tried goes too.
+trap 'rm -rf "$tmp"; rm -f "$dir/.yas.new"' EXIT
+trap 'exit 130' INT TERM HUP
 
 say "downloading $version"
-curl -fsSL -o "$tmp/$name.tar.gz" "$repo/releases/download/v$version/$name.tar.gz" || stop "$name.tar.gz could not be downloaded"
+if ! curl -fsSL -o "$tmp/$name.tar.gz" "$repo/releases/download/v$version/$name.tar.gz"; then
+    # A release can be published before its binary is built and attached.
+    [ "$from_latest" = no ] || stop "$name.tar.gz could not be downloaded; if $version was just released its binary may still be building: try again in a few minutes, or install an older release with --version"
+    stop "$name.tar.gz could not be downloaded"
+fi
 curl -fsSL -o "$tmp/$name.tar.gz.sha256" "$repo/releases/download/v$version/$name.tar.gz.sha256" || stop "its checksum could not be downloaded"
 (cd "$tmp" && sha256sum -c --status "$name.tar.gz.sha256") || stop "the download does not match its checksum"
 tar -xzf "$tmp/$name.tar.gz" -C "$tmp" || stop "the download could not be unpacked"
@@ -114,19 +126,31 @@ case $dir in
 "*) say "$dir is not in PATH, and it has characters that cannot go in a profile: add it to PATH yourself"; exit 0 ;;
 esac
 
-case ${SHELL##*/} in
-    bash) profile=$HOME/.bashrc; line="export PATH=\"$dir:\$PATH\"" ;;
-    zsh) profile=${ZDOTDIR:-$HOME}/.zshrc; line="export PATH=\"$dir:\$PATH\"" ;;
-    fish)
+# $SHELL is not set in a container, under cron or in many CI runners.
+case ${SHELL:-} in
+    */bash | bash) profile=$HOME/.bashrc; line="export PATH=\"$dir:\$PATH\"" ;;
+    */zsh | zsh) profile=${ZDOTDIR:-$HOME}/.zshrc; line="export PATH=\"$dir:\$PATH\"" ;;
+    */fish | fish)
         profile=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/yas.fish
         line="fish_add_path --path \"$dir\"" ;;
     *) profile=$HOME/.profile; line="export PATH=\"$dir:\$PATH\"" ;;
 esac
-if [ -f "$profile" ] && grep -qxF "$line" "$profile"; then
-    say "$profile already adds $dir to PATH"
-else
-    mkdir -p "$(dirname "$profile")"
-    printf '\n# Added by the yas installer.\n%s\n' "$line" >>"$profile" || stop "$profile could not be changed; add this line to it: $line"
-    say "added $dir to PATH in $profile"
+add_line() {
+    if [ -f "$1" ] && grep -qxF "$line" "$1"; then
+        say "$1 already adds $dir to PATH"
+    else
+        mkdir -p "$(dirname "$1")"
+        printf '\n# Added by the yas installer.\n%s\n' "$line" >>"$1" || stop "$1 could not be changed; add this line to it: $line"
+        say "added $dir to PATH in $1"
+    fi
+}
+add_line "$profile"
+# A bash login shell reads the first of these that exists and nothing else, so ~/.bashrc alone would not reach it.
+if [ "$profile" = "$HOME/.bashrc" ]; then
+    for login in "$HOME/.bash_profile" "$HOME/.bash_login"; do
+        [ -f "$login" ] || continue
+        grep -q 'bashrc' "$login" || add_line "$login"
+        break
+    done
 fi
 say "open a new terminal, or run this to use yas in this one: $line"
