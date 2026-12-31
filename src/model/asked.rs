@@ -6,7 +6,7 @@ pub(crate) mod tests;
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
-use crate::gpu::{Bytes, Held, Ordinal, OwnKernels};
+use crate::gpu::{Bytes, BytesError, Held, Ordinal, OwnKernels};
 use crate::lora;
 use crate::tokens::TokenCount;
 use std::fmt;
@@ -36,6 +36,43 @@ impl FromStr for Named {
             _ => name.parse().map(Self::One).map_err(|_| NoGpuName),
         }
     }
+}
+
+/// The memory of a GPU, or of each that is not named beside it, that yas does not use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeVram {
+    pub on: Named,
+    pub unused: Bytes,
+}
+
+/// Why a text is no memory of GPUs to leave unused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FreeVramError {
+    #[error(transparent)]
+    Gpu(#[from] NoGpuName),
+    #[error(transparent)]
+    Size(#[from] BytesError),
+}
+
+impl FromStr for FreeVram {
+    type Err = FreeVramError;
+
+    /// Reads `<GPU>=<amount>`, or an amount alone for every GPU.
+    fn from_str(text: &str) -> Result<Self, FreeVramError> {
+        let (on, unused) = match text.split_once('=') {
+            Some((gpu, unused)) => (gpu.parse()?, unused),
+            None => (Named::All, text),
+        };
+        let unused = unused.parse()?;
+        Ok(Self { on, unused })
+    }
+}
+
+/// What `free` says to leave unused on the GPU `ordinal`: what names it, else what goes for all, the last of several.
+pub(super) fn unused_on(free: &[FreeVram], ordinal: Ordinal) -> Option<Bytes> {
+    let last = |on| free.iter().rfind(|free| free.on == on);
+    let free = last(Named::One(ordinal)).or_else(|| last(Named::All));
+    free.map(|free| free.unused)
 }
 
 /// The GPUs that `names` stand for, in their order, those that yas has kernels for being `usable`.
@@ -128,6 +165,8 @@ pub struct Asked {
     /// What to leave of all the host's memory, for which the coldest experts stay on disk; a share of what is
     /// free if none.
     pub free_memory: Option<Bytes>,
+    /// What to leave unused of the cards' memory.
+    pub free_vram: Vec<FreeVram>,
     /// What steers an answer's picks toward the experts on the cards.
     pub expert_bonus: Option<ExpertBonus>,
     /// Which bonuses may steer picks.

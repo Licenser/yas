@@ -1024,6 +1024,10 @@ impl Opened {
                     "--with-scissors=f16 does nothing on GPU {ordinal}: yas multiplies f16 and BF16 matrices in f32 there"
                 );
             }
+            let card = match asked::unused_on(&self.asked.free_vram, ordinal) {
+                Some(unused) => card.using_all_but(unused),
+                None => card,
+            };
             Ok::<_, GpuError>((card.free()?, card))
         };
         let drafts_on = self.asked.drafts.as_ref().and_then(|drafts| drafts.card);
@@ -1032,6 +1036,16 @@ impl Opened {
         let cards = asked::opened(self.ordinals(), named, open, SPARE)?;
         if any && cards.is_empty() {
             tracing::warn!("--with-scissors changes no products without a GPU");
+        }
+        if !self.asked.free_vram.is_empty() && cards.is_empty() {
+            tracing::warn!("--free-vram does nothing without a GPU");
+        }
+        for free in self.asked.free_vram.iter().filter(|_| !cards.is_empty()) {
+            if let Named::One(ordinal) = free.on
+                && !cards.iter().any(|card| card.ordinal() == ordinal)
+            {
+                tracing::warn!("--free-vram does nothing on GPU {ordinal}: yas does not use it");
+            }
         }
         if allowed && !any && cards.is_empty() {
             tracing::warn!(
@@ -1125,6 +1139,15 @@ impl Opened {
         let (model, drafter) =
             (self.architecture).load(&self.files, self.loras.as_ref(), drafting, places)?;
         self.tell_unused();
+        for card in cards {
+            let over = card.over(Bytes(0))?.0.div_ceil(1 << 20);
+            if over > 0 {
+                let ordinal = card.ordinal();
+                tracing::warn!(
+                    "the model takes {over} MiB more of GPU {ordinal} than --free-vram lets it"
+                );
+            }
+        }
         let remembered = (self.asked.profiles.as_ref())
             .zip(self.files.paths().next())
             .and_then(|(folder, path)| {

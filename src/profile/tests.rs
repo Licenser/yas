@@ -114,6 +114,7 @@ fn options_tell_no_paths() {
         profiles: Some(secret.into()),
         expert_ram: Some(Bytes(1 << 30)),
         free_memory: None,
+        free_vram: vec!["1=1GiB".parse().unwrap(), "300MB".parse().unwrap()],
         expert_bonus: None,
         steers: Steers::Named,
         drafts: Some(Drafts {
@@ -145,6 +146,8 @@ fn options_tell_no_paths() {
     assert_eq!(told["expert_profile"], true);
     assert_eq!(told["mmproj"], true);
     assert_eq!(told["expert_ram_bytes"], 1 << 30);
+    let left = json!([{"gpu": 1, "bytes": 1 << 30}, {"gpu": null, "bytes": 300_000_000}]);
+    assert_eq!(told["free_vram"], left);
     assert_eq!(told["ada"], true);
     assert_eq!(told["blackwell"], false);
     let held = json!([{"setting": "split_a_matrix_by_columns", "at": "off"}]);

@@ -1,10 +1,10 @@
 use super::{
-    Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, NoGpuName, Note, Roundings,
-    Steers, opened, ordinals,
+    Answer, Answers, Asked, DraftSource, Drafts, FreeVram, FreeVramError, MaxContext, Named,
+    NoGpuName, Note, Roundings, Steers, opened, ordinals, unused_on,
 };
 use crate::attention::kept::Precision;
 use crate::engine::Slots;
-use crate::gpu::{Bytes, Ordinal, OwnKernels};
+use crate::gpu::{Bytes, BytesError, Ordinal, OwnKernels};
 use crate::tokens::TokenCount;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -21,6 +21,7 @@ pub fn nothing() -> Asked {
         profiles: None,
         expert_ram: None,
         free_memory: None,
+        free_vram: Vec::new(),
         expert_bonus: None,
         steers: Steers::Named,
         drafts: Some(Drafts {
@@ -54,6 +55,33 @@ fn gpus_are_named_by_number_or_all() {
     assert_eq!("all".parse(), Ok(Named::All));
     for wrong in ["", "-1", "one", "All"] {
         assert_eq!(wrong.parse::<Named>(), Err(NoGpuName), "{wrong}");
+    }
+}
+
+/// Memory is left unused on the GPU that is named, or without a name on each that is not named beside it.
+#[test]
+fn memory_is_left_on_one_gpu_or_on_all() {
+    let left = |texts: &[&str]| {
+        let free = texts.iter().map(|text| text.parse::<FreeVram>().unwrap());
+        let free: Vec<_> = free.collect();
+        [0, 1].map(|gpu| unused_on(&free, Ordinal(gpu)))
+    };
+    let [mb, gb] = [300_000_000, 1_000_000_000].map(|bytes| Some(Bytes(bytes)));
+    assert_eq!(left(&[]), [None, None]);
+    assert_eq!(left(&["1=300MB", "0=1GB"]), [gb, mb]);
+    assert_eq!(left(&["1=300MB"]), [None, mb]);
+    assert_eq!(left(&["300MB"]), [mb, mb]);
+    assert_eq!(left(&["1=1GB", "300MB"]), [mb, gb]);
+    assert_eq!(left(&["all=300MB", "1=1GB"]), [mb, gb]);
+    assert_eq!(left(&["1=300MB", "1=1GB"]), [None, gb]);
+    for (wrong, error) in [
+        ("1=300", FreeVramError::Size(BytesError::Unit)),
+        ("300", FreeVramError::Size(BytesError::Unit)),
+        ("1=", FreeVramError::Size(BytesError::Amount)),
+        ("=300MB", FreeVramError::Gpu(NoGpuName)),
+        ("one=300MB", FreeVramError::Gpu(NoGpuName)),
+    ] {
+        assert_eq!(wrong.parse::<FreeVram>(), Err(error), "{wrong}");
     }
 }
 

@@ -162,7 +162,12 @@ impl Card {
     /// taken of it is free.
     pub(in crate::gpu) fn memory(&self) -> (usize, usize) {
         let total = usize::try_from(self.context.device().memory).unwrap_or(usize::MAX);
-        (total.saturating_sub(self.context.allocated()), total)
+        (total.saturating_sub(self.held()), total)
+    }
+
+    /// The bytes of its memory that yas takes, with what its heap holds unused.
+    pub(in crate::gpu) fn held(&self) -> usize {
+        self.context.allocated()
     }
 
     /// The most bytes one allocation of its memory may hold.

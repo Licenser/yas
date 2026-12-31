@@ -16,7 +16,9 @@ use crate::gpu::{Bytes, Held, Ordinal, OwnKernels};
 use crate::installed::{Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
 use crate::losses::{Nats, Steered};
-use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named, Roundings, Steers};
+use crate::model::asked::{
+    Asked, DraftSource, Drafts, FreeVram, MaxContext, Named, Roundings, Steers,
+};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -611,6 +613,17 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_FREE_MEMORY", value_name = "SIZE")]
     free_memory: Option<Bytes>,
 
+    /// The memory of the GPUs that yas does not use: with `1GB` it uses up to 10 of a GPU's 11 GB, whatever other programs
+    /// use. For some GPUs by their ordinals, such as `1=300MB,0=1GB`, or for every other, such as `500MB`. Experts for
+    /// which that leaves no room stay in host memory.
+    #[arg(
+        long,
+        env = "YAS_FREE_VRAM",
+        value_delimiter = ',',
+        value_name = "[GPU=]SIZE"
+    )]
+    free_vram: Vec<FreeVram>,
+
     /// Memory that a running `share-weights` holds, as it prints it, for runs one after another: the
     /// weights stay there, so that only the first run reads them from disk. It takes all of the
     /// model's weights, those on the GPUs too.
@@ -693,6 +706,7 @@ impl Parts {
             profiles: None,
             expert_ram: None,
             free_memory: None,
+            free_vram: Vec::new(),
             expert_bonus: None,
             steers: Steers::Named,
             drafts: Some(self.drafts(false, None)),
@@ -895,6 +909,7 @@ impl ModelOptions {
             profiles: None,
             expert_ram: self.expert_ram,
             free_memory: self.free_memory,
+            free_vram: self.free_vram.clone(),
             expert_bonus: self.expert_bonus,
             steers: if self.may(Scissors::Experts) {
                 Steers::Known

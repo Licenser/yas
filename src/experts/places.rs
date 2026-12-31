@@ -848,6 +848,8 @@ impl<'a> Places<'a> {
         state.watched.begin();
         let step = state.is_step(tokens);
         let here = gpu.map_or(0, |gpu| state.card_of(gpu));
+        // What CUDA takes for yas beside the buffers grows between passes.
+        (state.cards.iter()).try_for_each(|card| card.gpu.stay_within(Bytes(0)))?;
         state.besides.learn()?;
         state.long.learn()?;
         let looped_alone = state.looped_alone(&rows);

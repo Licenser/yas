@@ -10,7 +10,7 @@ use crate::attention::kept::Precision;
 use crate::catalog::{Key, Place, Source};
 use crate::cli::{Cli, Parts, Scissors};
 use crate::gpu::{Bytes, Held};
-use crate::model::asked::Named;
+use crate::model::asked::{FreeVram, Named};
 use clap::{Arg, ArgAction, Args, Command, CommandFactory, FromArgMatches};
 pub use kept::{KeepError, Kept, New, TimedModel};
 use std::any::TypeId;
@@ -203,6 +203,7 @@ fn is_text(option: &Arg) -> bool {
         || taken == TypeId::of::<Precision>()
         || taken == TypeId::of::<Held>()
         || taken == TypeId::of::<Scissors>()
+        || taken == TypeId::of::<FreeVram>()
 }
 
 /// `texts` once `option` is found to take them.

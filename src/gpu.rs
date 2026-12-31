@@ -5,6 +5,7 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
+mod allowance;
 #[cfg(feature = "cuda")]
 pub(crate) mod basics;
 mod bulk;
@@ -35,6 +36,7 @@ mod tiles;
 mod values;
 mod worked;
 
+use allowance::Allowance;
 pub(crate) use choices::Begun;
 use choices::Choices;
 pub use choices::{Changed, Choice, ChoiceFor, Ranked, TimedChoice, Way, Written};
@@ -548,6 +550,8 @@ pub struct Gpu {
     fp8_products: bool,
     /// [`Backend::fp8`], loaded with the first such product.
     fp8: OnceLock<Option<Fp8<Kernel>>>,
+    /// The cap on what yas uses of its memory, where one is set.
+    allowance: Option<Allowance>,
     capture: graph::Capture,
 }
 
@@ -2062,8 +2066,33 @@ impl Gpu {
             f16_products: false,
             fp8_products: false,
             fp8: OnceLock::new(),
+            allowance: None,
             capture: graph::Capture::new(allocating),
         })
+    }
+
+    /// The GPU, of whose memory yas uses all but `unused`, whatever other programs use.
+    // TODO: measure what CUDA takes for yas beside its buffers where NVIDIA's management library does not tell.
+    #[must_use]
+    pub fn using_all_but(mut self, unused: Bytes) -> Self {
+        if self.own().is_none() {
+            tracing::warn!(
+                "--free-vram counts yas's buffers alone on GPU {}: NVIDIA's management library does not tell what CUDA \
+                 takes for yas beside them",
+                self.ordinal
+            );
+        }
+        self.allowance = Some(Allowance::all_but(unused));
+        self
+    }
+
+    /// The memory of the GPU that yas uses in all, where something tells.
+    #[must_use]
+    pub fn own(&self) -> Option<Bytes> {
+        on_api!(Api = &self.api =>
+            Cuda(device) { device.managed()?.taken() }
+            OpenCl(card) { Some(Bytes(card.held())) }
+        )
     }
 
     /// The GPU, whose passes may, if `allowed`, multiply f16 and BF16 matrices in f16 from the count of tokens at
@@ -4148,13 +4177,59 @@ impl Gpu {
         Ok(())
     }
 
-    /// The memory still free on the GPU.
+    /// The memory of the GPU that yas can still take: what is free, up to its [cap](Self::using_all_but).
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn free(&self) -> Result<Bytes, GpuError> {
-        Ok(self.memory()?.free)
+        let memory = self.memory()?;
+        Ok(match &self.allowance {
+            Some(allowance) => allowance.free(memory, self.held()?, || self.own()),
+            None => memory.free,
+        })
+    }
+
+    /// The memory that yas would use beyond its [cap](Self::using_all_but) with `more` in new buffers.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot tell.
+    pub fn over(&self, more: Bytes) -> Result<Bytes, GpuError> {
+        Ok(match &self.allowance {
+            Some(allowance) => allowance.over(self.memory()?, self.held()?, more, || self.own()),
+            None => Bytes(0),
+        })
+    }
+
+    /// Hands back the memory that the pools hold unused where yas would else use more than its [cap](Self::using_all_but)
+    /// with `more` in new buffers, as a full GPU has it do. A capture goes on as it is: its stream cannot be waited for.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot tell, or work queued on the GPU before failed.
+    pub fn stay_within(&self, more: Bytes) -> Result<(), GpuError> {
+        if self.allowance.is_none() || self.is_capturing() {
+            return Ok(());
+        }
+        let over = self.over(more)?;
+        let unused = on_api!(Api = &self.api => Cuda(device) { device.unused()? } OpenCl(_) { 0 });
+        if over > Bytes(0) && over.0 <= unused {
+            self.hand_back()?;
+        }
+        Ok(())
+    }
+
+    /// The memory that yas's buffers hold, with what is kept unused for later ones.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot tell.
+    pub fn held(&self) -> Result<Bytes, GpuError> {
+        Ok(Bytes(on_api!(Api = &self.api =>
+            Cuda(device) { device.held()? }
+            OpenCl(card) { card.held() }
+        )))
     }
 
     /// The most bytes one allocation may hold, which CUDA bounds by the free memory alone.
@@ -4642,6 +4717,7 @@ impl Gpu {
         len: usize,
     ) -> Result<Buffer<T>, GpuError> {
         let bytes = len.max(1) * size_of::<T>();
+        self.stay_within(Bytes(bytes))?;
         let at = retrying(
             || self.lasting_memory(bytes),
             || self.stream.synchronize(),
@@ -4698,6 +4774,10 @@ impl Gpu {
         if let Some(pages) = &mut buffer.pages
             && len * size_of::<T>() <= pages.aside()
         {
+            let more = (len * size_of::<T>()).saturating_sub(pages.held());
+            if more > 0 {
+                self.stay_within(Bytes(more))?;
+            }
             retrying(
                 || Ok(pages.grow(len * size_of::<T>())?),
                 || self.stream.synchronize(),

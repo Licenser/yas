@@ -23,7 +23,7 @@ use crate::gpu::{
     Bytes, Fixed, Gpu, GpuError, Held, Limits, Ordinal, OwnKernels, Tiled, TimedChoice, Watch,
 };
 use crate::matrix::{self, HostProduct, Threads};
-use crate::model::asked::{Asked, DraftSource, Drafts};
+use crate::model::asked::{Asked, DraftSource, Drafts, FreeVram, Named};
 use crate::model::load::{Cards, LoadError, Opened};
 use crate::model_files::{MetadataError, ModelFiles, NumberFormat};
 use crate::payoff::Chooser;
@@ -257,6 +257,8 @@ struct Options {
     beside: Beside,
     expert_ram_bytes: Option<Bytes>,
     free_memory_bytes: Option<Bytes>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    free_vram: Vec<LeftOn>,
     expert_bonus: Option<ExpertBonus>,
     drafts: Option<DraftsTold>,
     slots: usize,
@@ -271,6 +273,23 @@ struct Options {
     held_settings: Vec<Held>,
     fp8_products: bool,
     rounded_connections: bool,
+}
+
+/// The memory left unused on a GPU, or on every one that no other names.
+#[derive(Debug, PartialEq, Serialize)]
+struct LeftOn {
+    gpu: Option<Ordinal>,
+    bytes: Bytes,
+}
+
+impl From<&FreeVram> for LeftOn {
+    fn from(&FreeVram { on, unused }: &FreeVram) -> Self {
+        let gpu = match on {
+            Named::One(ordinal) => Some(ordinal),
+            Named::All => None,
+        };
+        Self { gpu, bytes: unused }
+    }
 }
 
 /// The files that go with those of the model.
@@ -310,6 +329,7 @@ impl Options {
             profiles: _,
             expert_ram,
             free_memory,
+            free_vram,
             expert_bonus,
             steers: _,
             drafts: _,
@@ -352,6 +372,7 @@ impl Options {
             },
             expert_ram_bytes: *expert_ram,
             free_memory_bytes: *free_memory,
+            free_vram: free_vram.iter().map(LeftOn::from).collect(),
             expert_bonus: *expert_bonus,
             drafts,
             slots: slots.0.get(),

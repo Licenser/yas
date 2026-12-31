@@ -21,6 +21,7 @@ use cudarc::driver::sys::{self, CUdevice_attribute};
 use cudarc::driver::{CudaContext, CudaStream, result};
 use std::ffi::CStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fmt, fs, mem, ptr};
 
 /// A GPU's compute capability: the version of its instruction set.
@@ -213,6 +214,7 @@ fn open(
             streams,
             ordinal,
             page: page_on(ordinal)?,
+            paged: Arc::default(),
             context,
         }),
     })
@@ -224,6 +226,8 @@ pub(super) struct Device {
     ordinal: Ordinal,
     /// The bytes of the pages that memory which grows in place comes in.
     page: usize,
+    /// The bytes that memory which grows in place holds.
+    paged: Arc<AtomicUsize>,
     /// The memory of buffers that outlast passes.
     pub(super) lasting: Pool,
     /// The streams of the GPU's queues, on which its buffers are freed.
@@ -273,6 +277,12 @@ impl Device {
         told
     }
 
+    /// The bytes of the GPU's memory that buffers hold, with what their pools keep unused.
+    pub(super) fn held(&self) -> Result<usize, DriverError> {
+        let pools = pooled(passes_pool(&self.context)?)?[0] + pooled(self.lasting.0)?[0];
+        Ok(pools + self.paged.load(Ordering::Relaxed))
+    }
+
     /// The bytes that the pools of the passes and of lasting buffers hold unused.
     pub(super) fn unused(&self) -> Result<usize, DriverError> {
         Ok(pooled(passes_pool(&self.context)?)?[1] + pooled(self.lasting.0)?[1])
@@ -298,6 +308,7 @@ impl Device {
             aside,
             held: 0,
             page: self.page,
+            paged: Arc::clone(&self.paged),
         })
     }
 
@@ -441,6 +452,8 @@ pub(super) struct Pages {
     held: usize,
     /// The bytes of a page.
     page: usize,
+    /// The bytes that have pages in all such memory of the GPU.
+    paged: Arc<AtomicUsize>,
 }
 
 impl Pages {
@@ -488,6 +501,7 @@ impl Pages {
             return Err(error);
         }
         self.held = to;
+        self.paged.fetch_add(len, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -502,6 +516,9 @@ impl Drop for Pages {
             0 => Ok(()),
             held => unsafe { sys::cuMemUnmap(self.at, held) }.result(),
         });
+        if unmapped.is_ok() {
+            self.paged.fetch_sub(self.held, Ordering::Relaxed);
+        }
         // SAFETY: the addresses were set aside at once, and none has a page.
         let freed =
             unmapped.and_then(|()| unsafe { sys::cuMemAddressFree(self.at, self.aside) }.result());

@@ -7,15 +7,16 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::Connected;
 use crate::gpu::clocks::{Celsius, Held, Limits, Megahertz, Reason, Values, Watts};
+use crate::gpu::{Bytes, Connected};
 use nvml_wrapper::bitmasks::device::ThrottleReasons;
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
-use nvml_wrapper::enums::device::SampleValue;
+use nvml_wrapper::enums::device::{SampleValue, UsedGpuMemory};
 use nvml_wrapper::error::{Bits, NvmlError};
 use nvml_wrapper::structs::device::FieldId;
 use nvml_wrapper::sys_exports::field_id;
 use nvml_wrapper::{Device as Handle, Nvml};
+use std::process;
 use std::sync::OnceLock;
 
 /// A GPU as the library knows it.
@@ -109,6 +110,18 @@ impl Device {
             most_pcie_lanes: self.handle.max_pcie_link_width().ok(),
             programs: (compute.ok().zip(graphics.ok()))
                 .map(|(compute, graphics)| compute.len() + graphics.len()),
+        }
+    }
+
+    /// The GPU's memory that this process takes.
+    pub(in crate::gpu) fn taken(&self) -> Option<Bytes> {
+        let programs = self.handle.running_compute_processes().ok()?;
+        let own = programs
+            .iter()
+            .find(|program| program.pid == process::id())?;
+        match own.used_gpu_memory {
+            UsedGpuMemory::Used(bytes) => usize::try_from(bytes).ok().map(Bytes),
+            UsedGpuMemory::Unavailable => None,
         }
     }
 
