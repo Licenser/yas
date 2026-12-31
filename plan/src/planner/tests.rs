@@ -150,17 +150,19 @@ fn a_hotter_expert_takes_the_coldest_place_on_the_card() {
     assert_eq!(next(&machine, &model, &base), None);
 }
 
-/// What the hotter expert of [`a_hotter_expert_takes_the_coldest_place_on_the_card`] and a colder one on the card do
-/// beside steps, whose heats halve over 64 tokens, where a megabyte copied adds `copied` and one run by the CPU 1 ms.
-fn beside_steps(machine: &Machine, copied: f64, memory: bool, rates: [f64; 2]) -> Vec<Told> {
+/// `machine`, where a megabyte copied adds `copied` milliseconds to a step and one run by the CPU 1 ms.
+fn adding(machine: Machine, copied: f64) -> Machine {
     let adds = Some(Adds {
         copied: Seconds(copied * 1e-9),
         on_cpu: Seconds(1e-9),
     });
-    let machine = Machine {
-        adds,
-        ..machine.clone()
-    };
+    Machine { adds, ..machine }
+}
+
+/// What the hotter expert of [`a_hotter_expert_takes_the_coldest_place_on_the_card`] and a colder one on the card do
+/// beside steps, whose heats halve over 64 tokens, where a megabyte copied adds `copied` and one run by the CPU 1 ms.
+fn beside_steps(machine: &Machine, copied: f64, memory: bool, rates: [f64; 2]) -> Vec<Told> {
+    let machine = adding(machine.clone(), copied);
     let model = model([1, 1], [0.0; 4]);
     let mut held = vec![(HOST, 1, 0, 1), (HOST, 1, 1, 1), (CARD, 0, 0, 1)];
     held.extend(memory.then_some((HOST, 0, 0, 1)));
@@ -299,6 +301,37 @@ fn an_expert_that_leaves_a_card_goes_on_to_the_next() {
         (0, 1, vec![(LATER, None), (CARD, Some(1))]),
     ];
     assert_eq!(told(&transition.moves), want);
+}
+
+/// Beside steps a hot expert that only a later card holds goes to memory first, as does the colder one whose place on
+/// the first card it gets, and both change cards from there.
+#[test]
+fn a_hotter_expert_comes_from_a_later_card_by_way_of_memory() {
+    let mut machine = machine(&[(1, 6)], &[&[(1, 1)], &[(1, 2)]], 10.0);
+    machine.devices[2].rates = Rates::flat(Rate(1e9));
+    let machine = adding(machine, 0.01);
+    let model = model([1, 1], [0.0; 6]);
+    let in_memory = [(HOST, 1, 0, 1), (HOST, 1, 1, 1), (HOST, 1, 2, 1)];
+    let on_cards = [(CARD, 0, 0, 1), (LATER, 0, 1, 1), (LATER, 0, 2, 1)];
+    let mut base = holdings(&machine, &model, &[in_memory, on_cards].concat());
+    let heats = Heats::at_rates(Experts(3), [0.3, 0.5, 0.1, 0.0, 0.0, 0.0]);
+    let planner = Hottest::new(&machine, &model).unwrap().beside_steps();
+    let next = |base: &Holdings| {
+        let (transition, _) = planner.next(base, &heats).unwrap();
+        let mut moves = told(&transition.moves);
+        moves.sort_unstable();
+        moves
+    };
+    let back = |index| (0, index, vec![(HOST, Some(1))]);
+    assert_eq!(next(&base), [back(0), back(1)]);
+    for index in [0, 1] {
+        base.put(HOST, ExpertId::new(0, index), mb(1));
+    }
+    let want = [
+        (0, 0, vec![(CARD, None), (LATER, Some(1))]),
+        (0, 1, vec![(LATER, None), (CARD, Some(1))]),
+    ];
+    assert_eq!(next(&base), want);
 }
 
 /// An expert that lies on the disk alone takes the place in memory of the coldest that no card holds,
@@ -621,7 +654,19 @@ fn sized(sizes: &[u64], seed: u64) -> Model {
 /// they pick as `told` says.
 fn planned(machine: &Machine, [told, text]: [&Model; 2], tokens: u32) -> Trace {
     let planner = Hottest::new(machine, told).unwrap();
-    let first = Start::cold(machine, text, planner.first(&Heats::steady(told)));
+    let first = planner.first(&Heats::steady(told));
+    planned_by(machine, first, &planner, text, tokens)
+}
+
+/// `tokens` tokens on `machine` that pick as `text` says, from `first` on by the plans of `planner`.
+fn planned_by(
+    machine: &Machine,
+    first: (Transition, Plan),
+    planner: &Hottest,
+    text: &Model,
+    tokens: u32,
+) -> Trace {
+    let first = Start::cold(machine, text, first);
     let mut next = |_, base: &Holdings, heats: &Heats| planner.next(base, heats);
     let workload = Workload {
         tokens: Tokens(tokens),
@@ -746,6 +791,24 @@ fn the_card_follows_the_text() {
         early < 0.6 * known && late > 0.9 * known,
         "{early} {late} {known}"
     );
+}
+
+/// The same of the first of two cards beside steps, where memory begins with none of the experts that the cards hold.
+#[test]
+fn the_first_of_two_cards_follows_the_text() {
+    let mut machine = adding(crate::example::two_cards(), 0.01);
+    machine.devices[1].rates = Rates::flat(Rate(1e12));
+    let [told, text] = [3, 4].map(|seed| sized(&[8], seed));
+    let late = |told| {
+        let planner = |told| Hottest::new(&machine, told).unwrap();
+        let first = planner(told).first(&Heats::steady(told));
+        on_card(
+            &planned_by(&machine, first, &planner(told).beside_steps(), &text, 160),
+            120..160,
+        )
+    };
+    let (late, known) = (late(&told), late(&text));
+    assert!(late > 0.95 * known, "{late} {known}");
 }
 
 /// A step of more tokens takes longer, so a transition for it has the lanes copy more.

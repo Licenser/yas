@@ -3,10 +3,11 @@
 //!
 //! It goes by the rule of yas's own places. An expert hotter than the coldest on a card takes its place,
 //! as far as memory holds that one too, since nothing has to be copied back then; what leaves a card goes
-//! on to the next. So that the next hot ones find such a place, the coldest on each card are brought back
-//! to memory, for the places of experts that the cards hold too and that are hotter. Where there are
-//! none, the coldest that only memory holds makes way, if reading it again costs less than the hotter
-//! expert saves on the card. What only the disk holds takes the place in memory of something colder.
+//! on to the next, and what only a later card holds comes by way of memory. So that the next hot ones find
+//! such a place, the coldest on each card are brought back to memory, for the places of experts that the cards
+//! hold too and that are hotter. Where there are none, the coldest that only memory holds makes way, if reading
+//! it again costs less than the hotter expert saves on the card. What only the disk holds takes the place in
+//! memory of something colder.
 //! Beside steps, an expert moves to a card only where it saves them more than its copies add, until its heat halved.
 //! A place in memory changes hands only where a prompt's read still finds each layer places for its experts
 //! that only the disk holds: free ones, or those of experts of layers that are not near it; and that wherever the
@@ -458,11 +459,12 @@ fn first<T: Ord>(mut all: Vec<T>, most: usize) -> Vec<T> {
 /// Experts by the size of their places in a pool, each size's next to take last.
 type BySize<T> = BTreeMap<Bytes, Vec<T>>;
 
-/// An expert hotter than one on a card, which memory has to hold before it can leave.
+/// An expert on a card that has to be in memory too before a hotter one gets a place: that one itself, or the one there.
 struct Blocked {
     card: usize,
     expert: ExpertId,
-    over: ExpertId,
+    /// What each token saves once the hotter one has the place.
+    saves: Seconds,
 }
 
 /// An expert that memory holds.
@@ -682,15 +684,15 @@ impl<'a, 'p> Draft<'a, 'p> {
     }
 
     /// Gives the hottest experts that only memory or a later card holds the free places of card `c`, and
-    /// those of colder ones there that memory holds too. Adds the pairs to `blocked` whose colder one it
-    /// lacks.
+    /// those of colder ones there, as far as memory holds both. Adds to `blocked` those it lacks.
     fn fill(&mut self, c: usize, blocked: &mut Vec<Blocked>) {
         let of = self.of;
         let Card { pool, up, .. } = of.cards[c];
         let before = |draft: &Self, expert| draft.card(expert).is_some_and(|card| card < c);
         // TODO: choose the places of all that go at once together, as small ones take large places: at most 0.3% of a DeepSeek step, under 0.01 ms elsewhere.
         let wanted = (of.model.every()).filter(|&expert| {
-            self.in_memory(expert) && !self.after.holds(pool, expert) && !before(self, expert)
+            let at_hand = self.in_memory(expert) || self.card(expert).is_some();
+            at_hand && !self.after.holds(pool, expert) && !before(self, expert)
         });
         let wanted: Vec<ExpertId> = wanted.collect();
         if wanted.is_empty() {
@@ -721,18 +723,30 @@ impl<'a, 'p> Draft<'a, 'p> {
         self.keep.extend(later);
         for Move { waiting, place } in moves {
             let came = wanted[waiting];
+            let over = match place {
+                Place::Free { .. } => None,
+                Place::Swap { size, at } => Some(places.twice[size][at].expert),
+                Place::Wait { size, at } => Some(places.alone[size][at].expert),
+            };
+            let over = over.map(expert);
+            let saves = self.saves(c, came, over);
+            let lacks = |card, expert| Blocked {
+                card,
+                expert,
+                saves,
+            };
+            // One that only a later card holds comes to memory first, and its place here waits for it.
+            let later = self.card(came).filter(|_| !self.in_memory(came));
+            blocked.extend(later.map(|card| lacks(card, came)));
             match place {
-                Place::Free { size } => self.up(up, came, Bytes(places.bytes[size])),
-                Place::Swap { size, at } => {
-                    let over = expert(places.twice[size][at].expert);
-                    self.leave(pool, over, Leaves::AtOnce);
+                Place::Wait { .. } => blocked.extend(over.map(|over| lacks(c, over))),
+                Place::Free { size } | Place::Swap { size, .. } if later.is_none() => {
+                    if let Some(over) = over {
+                        self.leave(pool, over, Leaves::AtOnce);
+                    }
                     self.up(up, came, Bytes(places.bytes[size]));
                 }
-                Place::Wait { size, at } => blocked.push(Blocked {
-                    card: c,
-                    expert: came,
-                    over: expert(places.alone[size][at].expert),
-                }),
+                _ => {}
             }
         }
     }
@@ -786,7 +800,7 @@ impl<'a, 'p> Draft<'a, 'p> {
         }
     }
 
-    /// Brings back to memory those that `blocked` ones wait for and, unless moves have to pay, the coldest of each
+    /// Brings back to memory those `blocked` and, unless moves have to pay, the coldest of each
     /// size on each card, and then the hottest that only the disk holds, as far as others there make way.
     fn bring_back(&mut self, blocked: &[Blocked]) {
         let of = self.of;
@@ -803,14 +817,18 @@ impl<'a, 'p> Draft<'a, 'p> {
             return;
         }
         let mut room = self.room();
-        for &Blocked { card, expert, over } in blocked {
-            let colder = self.heats.of(over);
-            let saves = self.saves(card, expert, over);
-            let needs = of.model.bytes(over);
+        for &Blocked {
+            card,
+            expert,
+            saves,
+        } in blocked
+        {
+            let heat = self.heats.of(expert);
+            let needs = of.model.bytes(expert);
             let pays = |draft: &Self, one: InMemory| {
-                one.heat < colder && draft.again(one.expert).0 < saves.0 && draft.fits_twice(needs)
+                one.heat < heat && draft.again(one.expert).0 < saves.0 && draft.fits_twice(needs)
             };
-            self.back(&mut room, card, over, |_, _| true, pays);
+            self.back(&mut room, card, expert, |_, _| true, pays);
         }
         for (card, expert) in alone {
             let heat = self.heats.of(expert);
@@ -995,16 +1013,19 @@ impl<'a, 'p> Draft<'a, 'p> {
         let over = over.filter(|&over| self.card(over) == Some(c));
         let more = self.heats.rate(expert) - over.map_or(0.0, |over| self.heats.rate(over));
         let back = over.filter(|&over| !self.in_memory(over));
-        let copied = bytes + back.map_or(Bytes(0), |over| of.model.bytes(over));
+        let first = Some(expert).filter(|&expert| !self.in_memory(expert));
+        let first = first.into_iter().chain(back);
+        let copied = first.fold(bytes, |all, one| all + of.model.bytes(one));
         more * self.heats.fades(expert.layer).0 * pick > adds.copied.0 * copied.0 as f64
     }
 
     /// What each token saves where card `c` runs `expert` and no longer `over`.
-    fn saves(&self, c: usize, expert: ExpertId, over: ExpertId) -> Seconds {
+    fn saves(&self, c: usize, expert: ExpertId, over: Option<ExpertId>) -> Seconds {
         let (of, bytes) = (self.of, self.of.model.bytes(expert));
         let takes = |device| of.machine.device(device).takes(bytes).0;
-        let more = self.heats.rate(expert) - self.heats.rate(over);
-        Seconds(more * (takes(of.cpu) - takes(of.cards[c].device)))
+        let from = (self.card(expert)).map_or(of.cpu, |later| of.cards[later].device);
+        let more = self.heats.rate(expert) - over.map_or(0.0, |over| self.heats.rate(over));
+        Seconds(more * (takes(from) - takes(of.cards[c].device)))
     }
 
     /// What each token loses where the disk alone holds `expert`.
