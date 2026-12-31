@@ -813,8 +813,8 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// A read in clusters leaves the streams, and gives the projections, the mixes and their int8 rows, with the bits
-    /// of the write that waits for it, if any, and then the read of each token by itself.
+    /// A read in clusters leaves the streams, and gives the projections, the mixes, their int8 rows and the injections,
+    /// with the bits of the write that waits for it, if any, and then the read of each token by itself.
     #[test]
     fn a_cluster_reads_streams_as_each_tokens_own_read_does(
         read in any::<prop::sample::Index>(),
@@ -827,14 +827,15 @@ proptest! {
         let Some(kernels) = &*IN_CLUSTERS else { return Ok(()) };
         let gpu = kernels.gpu;
         let (shape, up, reads) = read.get(&kernels.cluster_reads);
-        let ReadShape { copies, dim, .. } = *shape;
-        let (width, rows) = (copies * dim, shape.rank + if injects { copies } else { 0 });
+        let ReadShape { copies, dim, apart, .. } = *shape;
+        let (width, rows) = (copies * dim, shape.rank + if injects && !apart { copies } else { 0 });
         let down = drawn_to_size(gpu, shape.down.format(), rows, width, seed);
         let up = drawn_to_size(gpu, up.format(), width, shape.rank, seed ^ 1);
         if !kernels.reads_up(&up, dim, copies) && !runs_at_once(kernels, *shape, rows) {
             return Ok(());
         }
-        let by = through(&down, &up);
+        let inject = apart.then(|| drawn_to_size(gpu, NumberFormat::BF16, copies, width, seed ^ 2));
+        let by = Projections { inject: inject.as_ref(), ..through(&down, &up) };
         let sent = |n: u64, len, size| gpu.upload(&values(seed ^ n, len, size)).unwrap();
         let weight = sent(3, width, 1.5);
         let (out, projected) = (sent(4, tokens * dim, 2.0), sent(5, tokens * (rank + copies), 4.0));
@@ -868,6 +869,8 @@ proptest! {
         prop_assert!(bits_of(gpu, &got.projected) == want.projected, "projections of {tokens}");
         prop_assert!(bits_of(gpu, &got.mixed) == want.mixed, "mixes of {tokens}");
         prop_assert!(gpu.download(&got_rows).unwrap() == want.rows, "int8 rows of {tokens}");
+        let injected = got.injected.map_or_else(Vec::new, |injected| bits_of(gpu, &injected));
+        prop_assert!(injected == want.injected, "injections of {tokens}");
     }
 }
 
@@ -877,6 +880,8 @@ struct ReadBits {
     projected: Vec<u32>,
     mixed: Vec<u32>,
     rows: Vec<u8>,
+    /// Those by a matrix of their own.
+    injected: Vec<u32>,
 }
 
 /// The read of each token of `streams`, `copies` of `dim` values, by itself: its norms, its product and its mix in a
@@ -906,6 +911,8 @@ fn read_by_themselves(
             let own = kernels
                 .hyper_read_persistent(its, weight, by, dim, copies, 1e-6, its_row, Way::ByRows)
                 .unwrap();
+            let injected = own.injected.iter();
+            (read.injected).extend(injected.flat_map(|injected| bits_of(gpu, injected)));
             (own.projected, own.mixed)
         };
         read.projected.extend(bits_of(gpu, &projected));

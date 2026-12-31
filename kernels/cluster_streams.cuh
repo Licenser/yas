@@ -192,18 +192,74 @@ struct MixShared {
     Low low[PERSIST_ROUND];
 };
 
+// Adds up the injections of `tokens` tokens to `injected`, to the bits of `hyper_read_persistent`: a warp multiplies
+// the weights `into` of an injection's row at the block's 32 columns with some tokens' `normed` streams, and the last
+// block of the launch to put its sums in `parts` joins them. `arrived` counts the blocks, zero between launches.
+template <int COPIES, int DIM, int WARPS>
+__device__ __forceinline__ void inject_few(const float (&into)[COPIES],
+                                           const float (&normed)[PERSIST_TOKENS][COPIES][32], float* parts,
+                                           float* __restrict__ injected, unsigned* arrived, int tokens) {
+    constexpr int PARTS = DIM / 32, TURNS = WARPS / COPIES;
+    static_assert(WARPS % COPIES == 0, "a warp an injection of each of its tokens");
+    __shared__ bool last;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, copy = warp % COPIES;
+    for (int t = warp / COPIES; t < tokens; t += TURNS) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < COPIES; ++c) {
+            sum = fmaf(into[c], normed[t][c][lane], sum);
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) {
+            parts[(t * COPIES + copy) * PARTS + blockIdx.x] = sum;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        // The block's sums are in place before it counts, and those of all blocks before the last one reads them.
+        __threadfence();
+        last = atomicAdd(arrived, 1u) == PARTS - 1;
+        __threadfence();
+        if (last) {
+            *arrived = 0;
+        }
+    }
+    __syncthreads();
+    for (int at = warp; last && at < tokens * COPIES; at += WARPS) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int part = lane; part < PARTS; part += 32) {
+            sum += __ldcg(parts + at * PARTS + part);
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) {
+            injected[at] = sum;
+        }
+    }
+}
+
 // Block (32 columns): adds `write` to the streams, where one waits, and mixes `tokens` tokens' as `persist_mix_few`
-// does, from the `projected` rows and norm `factors` of `hyper_down_in_cluster`.
-template <typename Up, int COPIES, int DIM, int RANK, int PICKS>
+// does, from the `projected` rows and norm `factors` of `hyper_down_in_cluster`; with APART it also takes its part of
+// their products with `inject`, as `inject_few` does.
+template <typename Up, int COPIES, int DIM, int RANK, bool APART, int PICKS>
 __device__ __forceinline__ void hyper_mix_few(const float* __restrict__ weight,
                                               const typename Up::Block* __restrict__ up,
+                                              const uint16_t* __restrict__ inject,
                                               const float* __restrict__ projected, const float* __restrict__ factors,
-                                              float* __restrict__ mixed, uint8_t* __restrict__ rows, int down_rows,
-                                              int tokens, const WaitingWrite<PICKS>& write) {
+                                              float* __restrict__ mixed, uint8_t* __restrict__ rows,
+                                              float* __restrict__ injected, float* parts, unsigned* arrived,
+                                              int down_rows, int tokens, const WaitingWrite<PICKS>& write) {
     // The streams of all tokens that a warp takes one of at a time.
     constexpr int WARPS = persist_warps(COPIES, RANK), TURNS = (PERSIST_TOKENS * COPIES + WARPS - 1) / WARPS;
     __shared__ MixShared<COPIES, RANK> shared;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, col = 32 * blockIdx.x + lane;
+    float into[COPIES];
+#pragma unroll
+    for (int c = 0; c < COPIES; ++c) {
+        if constexpr (APART) {
+            into[c] = from_bf16(inject[warp % COPIES * (COPIES * DIM) + c * DIM + col]);
+        }
+    }
     const auto held = [&](float (&normed)[PERSIST_TOKENS][COPIES][32]) {
         float values[TURNS], by[TURNS], scales[TURNS];
         // All of the warp's loads are on their way before it stores the first stream.
@@ -229,6 +285,9 @@ __device__ __forceinline__ void hyper_mix_few(const float* __restrict__ weight,
     typename Up::Words unused;
     persist_mix_few<PERSIST_ROUND, false, Up, COPIES, DIM, RANK>(projected, up, unused, held, mixed, rows, down_rows,
                                                                  tokens, shared);
+    if constexpr (APART) {
+        inject_few<COPIES, DIM, WARPS>(into, shared.mixing, parts, injected, arrived, tokens);
+    }
 }
 
 // The down projection through `Down` of a read in clusters, after a write of up to `picks` picked experts a token.
@@ -244,16 +303,17 @@ __device__ __forceinline__ void hyper_mix_few(const float* __restrict__ weight,
             WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});                               \
     }
 
-// The mix of that read through `Up`.
-#define HYPER_MIX_FEW(up_name, Up, copies, dim, rank, picks)                                                           \
+// The mix of that read through `Up`, where `apart` with the injections by a matrix of their own.
+#define HYPER_MIX_FEW(up_name, Up, copies, dim, rank, apart, picks, suffix)                                            \
     extern "C" __global__ void __launch_bounds__(32 * persist_warps(copies, rank))                                     \
-        hyper_mix_few_##up_name##_##copies##_##dim##_##rank(                                                           \
+        hyper_mix_few_##up_name##_##copies##_##dim##_##rank##suffix(                                                   \
             float* streams, const float* __restrict__ weight, const Up::Block* __restrict__ up,                        \
-            const float* __restrict__ projected, const float* __restrict__ factors, float* __restrict__ mixed,         \
-            uint8_t* __restrict__ rows, int down_rows, int tokens, const float* __restrict__ out,                      \
-            const float* __restrict__ gates, const float* __restrict__ picked, const float* __restrict__ injections,   \
-            int stride, int from) {                                                                                    \
-        hyper_mix_few<Up, copies, dim, rank>(                                                                          \
-            weight, up, projected, factors, mixed, rows, down_rows, tokens,                                            \
+            const uint16_t* __restrict__ inject, const float* __restrict__ projected,                                  \
+            const float* __restrict__ factors, float* __restrict__ mixed, uint8_t* __restrict__ rows,                  \
+            float* __restrict__ injected, float* parts, unsigned* arrived, int down_rows, int tokens,                  \
+            const float* __restrict__ out, const float* __restrict__ gates, const float* __restrict__ picked,          \
+            const float* __restrict__ injections, int stride, int from) {                                              \
+        hyper_mix_few<Up, copies, dim, rank, apart>(                                                                   \
+            weight, up, inject, projected, factors, mixed, rows, injected, parts, arrived, down_rows, tokens,          \
             WaitingWrite<picks>{streams, out, gates, picked, injections, stride, from});                               \
     }

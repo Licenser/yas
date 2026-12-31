@@ -928,7 +928,7 @@ impl WriteReads {
 pub(crate) struct ClusterReads<K = Entry> {
     /// The norms and the down projection, with a cluster to every 8 rows.
     pub(crate) down: K,
-    /// The write, and the mix through the up projection.
+    /// The write, the mix through the up projection, and the injections where a matrix of their own gives them.
     pub(crate) mix: K,
     /// The picked experts a token of an output that comes in parts.
     pub(crate) picks: usize,

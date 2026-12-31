@@ -47,6 +47,8 @@ pub struct Kernels<'g> {
     /// blocks may write, the routed read's count of blocks done, which its last block resets, and
     /// at [`GAVE_UP`] whether a block gave up waiting at the barrier.
     arrived: Buffer<u32>,
+    /// The blocks of a read's mix in clusters that have put their parts of its injections, zero between launches.
+    injecting: Buffer<u32>,
     /// Whether a read ran since the last [`Kernels::check_reads`] whose blocks may have given up.
     unchecked: AtomicBool,
     /// Whether blocks gave up, so that no read is persistent any more.
@@ -500,6 +502,7 @@ impl<'g> Kernels<'g> {
             cluster_reads,
             functions,
             arrived: gpu.lasting_zeros(GAVE_UP + 1)?,
+            injecting: gpu.lasting_zeros(1)?,
             unchecked: AtomicBool::new(false),
             gave_up: AtomicBool::new(false),
         })
@@ -1318,14 +1321,22 @@ impl<'g> Kernels<'g> {
         let write = write.map(|write| WriteArgs::of(&write, tokens, dim, copies));
         let (written, write_sizes) = write.map_or(([None; 4], [0; 2]), |w| (w.rows, w.sizes));
         // SAFETY: the kernels write each value before they read it.
-        let (mut projected, mut factors, mut mixed) = unsafe {
+        let (mut projected, mut factors, mut mixed, mut injections) = unsafe {
+            // The injections, and their parts, one of each block of the mix.
+            let injections = by.inject.map(|_| {
+                let injected = self.gpu.unwritten::<f32>(tokens * copies)?;
+                let parts = self.gpu.unwritten::<f32>(tokens * copies * (dim / 32))?;
+                Ok::<_, GpuError>((injected, parts))
+            });
             (
                 self.gpu.unwritten::<f32>(tokens * down_rows)?,
                 self.gpu.unwritten::<f32>(tokens * copies)?,
                 self.gpu.unwritten::<f32>(tokens * dim)?,
+                injections.transpose()?,
             )
         };
         let weights = [by.down.bytes(), by.up.bytes()];
+        let inject = by.inject.map(GpuMatrix::bytes);
         let [rows_in, tokens_in] = [down_rows, tokens].map(int);
         let null: u64 = 0;
         let count = |n: usize| u32::try_from(n).expect("a launch's sizes fit in u32");
@@ -1368,11 +1379,23 @@ impl<'g> Kernels<'g> {
             Source::Writing(streams, _) => launch.arg(streams),
         };
         launch.arg(norm).arg(&weights[1]);
+        match &inject {
+            Some(inject) => launch.arg(inject),
+            None => launch.arg(&null),
+        };
         launch.arg(&projected).arg(&factors).arg(&mut mixed);
         match rows {
             Some(rows) => launch.arg(rows),
             None => launch.arg(&null),
         };
+        match &mut injections {
+            Some((injected, parts)) => {
+                launch.arg(injected).arg(parts).arg(&*self.injecting);
+            }
+            None => {
+                launch.arg(&null).arg(&null).arg(&null);
+            }
+        }
         launch.arg(&rows_in).arg(&tokens_in);
         for rows in written {
             match rows {
@@ -1388,17 +1411,18 @@ impl<'g> Kernels<'g> {
             block_dim: (count(32 * copies * (rank / 64)), 1, 1),
             shared_mem_bytes: 0,
         };
-        let bytes = weights[1].len();
+        let bytes = weights[1].len() + inject.as_ref().map_or(0, View::len);
         self.gpu.timed(c"hyper_mix_few", bytes, || {
             // SAFETY: a block reads its columns' rows of the matrix and the tokens' projections and factors, and adds
-            // the write to its columns of the streams, which it alone reads then, and writes those of the mixes.
+            // the write to its columns of the streams, which it alone reads then, and writes those of the mixes and
+            // its parts of the injections, which the last block reads once all have counted themselves.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
         Ok(HyperRead {
             mixed,
             projected,
-            injected: None,
+            injected: injections.map(|(injected, _)| injected),
         })
     }
 
