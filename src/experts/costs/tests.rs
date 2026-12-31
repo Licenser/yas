@@ -1,6 +1,6 @@
 use super::{
-    Alike, AtOnce, CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Spare,
-    Told, Trips, Worth,
+    Alike, AtOnce, Beside, CardLanes, Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows,
+    Spare, Told, Trips, Worth,
 };
 use crate::experts::ExpertId;
 use crate::gpu::{Bytes, Ordinal};
@@ -83,7 +83,7 @@ proptest! {
         link.queued(Bytes(behind), now);
         let host = prices(a_run);
         let costs = Costs::of(&link, &host);
-        let over = costs.share(&experts, rows, Bytes(room), now).over;
+        let over = costs.share(&experts, rows, Bytes(room), &[], now).over;
         let bytes = |there: &dyn Fn(&Loose) -> bool| -> usize {
             experts.iter().filter(|expert| there(expert)).map(|expert| expert.bytes.0).sum()
         };
@@ -154,6 +154,80 @@ proptest! {
 }
 
 proptest! {
+    /// Another card never has the layer end later than without it, whatever its link, its runs and the experts it
+    /// holds take; each expert goes to one card at most, and the copies fit the room of each.
+    #[test]
+    fn another_card_never_holds_the_layer_up(
+        drawn in vec((1_usize..200, 1_usize..1 << 24), 0..60),
+        [a_copy, a_run, its_copy, its_run] in [1e-11_f64..1e-8, 1e-11..1e-8, 1e-11..1e-8, 1e-12..1e-9],
+        (tokens, row) in (1_usize..4096, 1_usize..1 << 16),
+        held in 0_usize..1 << 28,
+        [room, its_room] in [0_usize..1 << 30, 0..1 << 30],
+    ) {
+        let experts = loose(&drawn);
+        let rows = Rows { tokens, row: Bytes(row), anyway: true };
+        let (link, its_link, now) = (link(a_copy), link(its_copy), Instant::now());
+        let (host, runs) = (prices(a_run), prices(its_run));
+        let costs = Costs::of(&link, &host);
+        let card = Beside { card: 1, link: &its_link, runs: &runs, held: Bytes(held), room: Bytes(its_room) };
+        let share = |beside: &[Beside]| costs.share(&experts, rows, Bytes(room), beside, now);
+        let (alone, both) = (share(&[]), share(&[card]));
+        let there = |ids: &[ExpertId]| -> Vec<&Loose> {
+            experts.iter().filter(|expert| ids.contains(&expert.id)).collect()
+        };
+        let bytes = |ids: &[ExpertId]| there(ids).iter().map(|expert| expert.bytes.0).sum::<usize>();
+        prop_assert!(both.beside.iter().all(|(card, ids)| *card == 1 && !ids.is_empty()));
+        let its = both.beside.first().map_or(&[][..], |(_, ids)| ids);
+        prop_assert!(its.iter().all(|id| !both.over.contains(id)));
+        prop_assert!(bytes(&both.over) <= room && bytes(its) <= its_room);
+        let way = count(tokens * row);
+        let takes = |over: &[ExpertId], its: &[ExpertId]| {
+            let gone = |expert: &Loose| over.contains(&expert.id) || its.contains(&expert.id);
+            let host: usize = (experts.iter().filter(|expert| !gone(expert)))
+                .map(|expert| expert.on_host().0)
+                .sum();
+            let on_card: usize = there(its).iter().map(|expert| expert.on_card().0).sum();
+            let trip = way * (a_copy + 2.0 * its_copy);
+            let ran = count(bytes(its)) * its_copy + count(held + on_card) * its_run;
+            let its = if held > 0 || !its.is_empty() { trip + ran } else { 0.0 };
+            let host = way * a_copy + count(host) * a_run;
+            (count(bytes(over)) * a_copy).max(its).max(host)
+        };
+        let (alone, both) = (takes(&alone.over, &[]), takes(&both.over, its));
+        prop_assert!(both <= alone * (1.0 + 1e-9), "{both} s, {alone} s without it");
+    }
+}
+
+/// Of experts alike, two cards with links alike get as many each where the host is slow, and a card that was not
+/// timed yet gets none.
+#[test]
+fn two_cards_alike_share_the_experts() {
+    let (link, runs, host) = (link(1e-10), prices(1e-13), prices(1e-6));
+    let rows = Rows {
+        tokens: 64,
+        row: Bytes(1 << 10),
+        anyway: false,
+    };
+    let experts = loose(&[(16, 1 << 23); 6]);
+    let room = Bytes(usize::MAX);
+    let untimed = Prices::default();
+    let given = |runs| {
+        let card = Beside {
+            card: 2,
+            link: &link,
+            runs,
+            held: Bytes(0),
+            room,
+        };
+        let sharing = Costs::of(&link, &host).share(&experts, rows, room, &[card], Instant::now());
+        let its = sharing.beside.first().map_or(0, |(_, ids)| ids.len());
+        (sharing.over.len(), its)
+    };
+    assert_eq!(given(&runs), (3, 3));
+    assert_eq!(given(&untimed), (6, 0));
+}
+
+proptest! {
     /// However slow small copies were of late, large ones are split between the link and the host as if
     /// those had never been.
     #[test]
@@ -175,7 +249,7 @@ proptest! {
             }
             link.queued(Bytes(1 << 26), now);
             let at = now + Duration::from_micros(since);
-            Costs::of(&link, &host).share(&experts, rows, Bytes(usize::MAX), at)
+            Costs::of(&link, &host).share(&experts, rows, Bytes(usize::MAX), &[], at)
         };
         prop_assert_eq!(split(Some(slower)).over, split(None).over);
     }
@@ -194,7 +268,7 @@ fn an_expert_of_many_tokens_is_copied_before_anything_was_timed() {
         anyway: false,
     };
     let experts = loose(&[(1, 1 << 23), (40, 1 << 23), (1, 1 << 23)]);
-    let sharing = costs.share(&experts, rows, Bytes(usize::MAX), Instant::now());
+    let sharing = costs.share(&experts, rows, Bytes(usize::MAX), &[], Instant::now());
     assert_eq!((sharing.over, sharing.told), (vec![ExpertId(1)], None));
 }
 

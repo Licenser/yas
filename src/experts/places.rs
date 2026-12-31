@@ -24,7 +24,7 @@ use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, LayerTime, Part, Ran, Turn};
 use crate::experts::card::{Backed, Card, Copied, Place};
 use crate::experts::costs::{
-    Alike, AtOnce, Costs, HostLanes, Lanes, PerToken, Prices, Rate, Spare, Told, Worth,
+    Alike, AtOnce, Copying, Costs, HostLanes, Lanes, PerToken, Prices, Rate, Spare, Told, Worth,
 };
 use crate::experts::heat::{self, Heat, Heats, ReadHeats, Steps, Weight};
 use crate::experts::limits::{AT_ONCE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS};
@@ -261,6 +261,8 @@ impl Streaming {
 struct Loan {
     card: usize,
     long: Option<Streaming>,
+    /// On another card than the one that runs the layers, for the experts it gets for a prompt's layer alone.
+    beside: Option<CopyMemory>,
     /// Those that go back one by one.
     pieces: Vec<CopyMemory>,
     /// What these memories hold.
@@ -268,15 +270,27 @@ struct Loan {
 }
 
 impl Loan {
-    /// The memory of long passes on card `c`, if any, among `loans`.
-    fn streaming(loans: &mut [Self], c: usize) -> Option<&mut Streaming> {
-        let here = loans.iter_mut().find(|loan| loan.card == c)?;
-        here.long.as_mut()
+    /// The memory among `loans` that prompts copy experts into on card `c`, if any, and on each other card by its
+    /// place.
+    fn of_prompts(
+        loans: &mut [Self],
+        c: usize,
+    ) -> (Option<&mut Streaming>, Vec<(usize, &mut CopyMemory)>) {
+        let (mut here, mut beside) = (None, Vec::new());
+        for loan in loans {
+            if loan.card == c {
+                here = loan.long.as_mut();
+            } else if let Some(memory) = &mut loan.beside {
+                beside.push((loan.card, memory));
+            }
+        }
+        (here, beside)
     }
 
-    /// The memories of long passes, in the order copies fill them.
+    /// The memories of prompts, in the order copies fill them.
     fn long(&self) -> Vec<&CopyMemory> {
-        (self.long.iter().flat_map(Streaming::memories)).collect()
+        let long = self.long.iter().flat_map(Streaming::memories);
+        long.chain(&self.beside).collect()
     }
 
     fn memory(&self, memory: Memory) -> &CopyMemory {
@@ -290,14 +304,28 @@ impl Loan {
         match memory {
             Memory::Piece(at) => &mut self.pieces[at],
             Memory::Long(at) => {
-                let long = self.long.as_mut().expect("memory of long passes");
-                let Streaming { long, short } = long;
-                (long.memories.iter_mut().chain(&mut short.memories))
-                    .nth(at)
-                    .expect("one of its memories")
+                let long = self.long.iter_mut().flat_map(|Streaming { long, short }| {
+                    long.memories.iter_mut().chain(&mut short.memories)
+                });
+                let mut memories = long.chain(&mut self.beside);
+                memories.nth(at).expect("one of its memories")
             }
         }
     }
+}
+
+/// Learns what the copies timed on the links of `cards` took, that of `here` and those of the `copies` now on their
+/// way, which are timed next.
+fn learn_links(
+    cards: &mut [Card],
+    here: usize,
+    copies: Vec<(usize, Copying)>,
+) -> Result<(), GpuError> {
+    cards[here].link.learn(None)?;
+    for (c, copies) in copies {
+        cards[c].link.learn(Some(copies))?;
+    }
+    Ok(())
 }
 
 /// Adds `bytes` of memory on `gpu` to `pieces`, for experts; gives how many it holds, or none where the GPU
@@ -732,15 +760,17 @@ impl<'a> Places<'a> {
         let frees = (state.cards.iter())
             .map(|card| card.gpu.free())
             .collect::<Result<Vec<_>, GpuError>>()?;
-        // What the cards have for experts, with long passes' `copied` bytes on the one they run on.
-        let rooms = |copied: usize| -> Vec<Room> {
+        // What the cards have for experts, beside the memory that prompts copy them into.
+        let rooms = |copied: Buffers| -> Vec<Room> {
             let room = |(c, free): (usize, &Bytes)| {
+                let beside = copied.beside(Bytes(free.0.saturating_sub(SPARE.0))).0;
+                let copied = copied.size().0;
                 let (spare, lent) = match runs {
                     Some((runs, blocks)) if runs == c => {
                         (blocks.room.0 + copied, blocks.unused.0 + copied)
                     }
                     _ if self.drafts_on(state.cards[c].gpu) => (SPARE.0, 0),
-                    _ => (SPARE.0, state.lends_of(c, SPARE).0),
+                    _ => (SPARE.0 + beside, state.lends_of(c, SPARE).0 + beside),
                 };
                 Room {
                     bytes: Bytes(free.0.saturating_sub(spare).min(self.card.0)),
@@ -750,18 +780,18 @@ impl<'a> Places<'a> {
             frees.iter().enumerate().map(room).collect()
         };
         let sizes = |(row, id): Owner| state.layer(row).routed.sizes(id);
-        let seat = |copied: Bytes| {
+        let seat = |copied: Buffers| {
             let free = host::lockable();
             let left = |of: Bytes| Bytes(of.0.saturating_sub(plan.in_memory().0));
             let (free, most) = (free.map(left), self.most.map(left));
-            let rooms = rooms(copied.0);
+            let rooms = rooms(copied);
             let bytes = order
                 .iter()
                 .map(|&expert| Bytes(sizes(expert).each().map(|b| b.0).sum()));
             let ram = making_way(bytes, &rooms, (free, most), self.ram);
             seats_within(&order, sizes, &rooms, plan.in_memory(), ram, self.most)
         };
-        let (mut seated, mut ram) = seat(Bytes(0));
+        let (mut seated, mut ram) = seat(Buffers::default());
         // Long passes copy experts over that no GPU holds, into memory of their own.
         let mut buffers = Buffers::default();
         if let Some((runs, blocks)) = runs {
@@ -776,33 +806,14 @@ impl<'a> Places<'a> {
                 let whole = Buffers::of(order.iter().map(apart));
                 ((seated, ram), buffers) = beside_copies(whole, seat, off);
             } else {
-                (seated, ram) = seat(Bytes(0));
+                (seated, ram) = seat(Buffers::default());
             }
         }
         tell_less(&seated, ram, self.ram);
         let here = |seat: &Seat| runs.is_some_and(|(runs, _)| seat.card == Some(runs));
         if let Some((card, Blocks { gpu, .. })) = runs.filter(|_| !seated.iter().all(here)) {
-            let long = Streaming {
-                long: Turns::new(gpu, buffers.ahead)?,
-                short: Turns::new(gpu, buffers.routed)?,
-            };
-            let sizes = long.memories().map(CopyMemory::size);
-            state.loans.push(Loan {
-                card,
-                long: Some(long),
-                pieces: Vec::new(),
-                lent: Lent::new(sizes.to_vec(), AT_ONCE),
-            });
-            let others = (0..state.cards.len()).filter(|&c| c != card);
-            let lend = others.filter(|&c| !self.drafts_on(state.cards[c].gpu));
-            let empty = lend.map(|card| Loan {
-                card,
-                long: None,
-                pieces: Vec::new(),
-                lent: Lent::new(Vec::new(), AT_ONCE),
-            });
-            let empty: Vec<Loan> = empty.collect();
-            state.loans.extend(empty);
+            let loans = self.loans(&state.cards, (card, gpu), buffers, &frees)?;
+            state.loans.extend(loans);
         }
         let mut placing = state.plan(&order, &seated, files, plan)?;
         for (plan, _) in &mut placing.before {
@@ -817,6 +828,44 @@ impl<'a> Places<'a> {
             }
         }
         Ok(placing)
+    }
+
+    /// The memories of `cards` that lend them, each with as much `free` for experts, where the layers run on `card`:
+    /// there those of `buffers` that prompts copy experts into, and one on each other.
+    fn loans(
+        &self,
+        cards: &[Card<'a>],
+        (card, gpu): (usize, &Gpu),
+        buffers: Buffers,
+        free: &[Bytes],
+    ) -> Result<Vec<Loan>, GpuError> {
+        let long = Streaming {
+            long: Turns::new(gpu, buffers.ahead)?,
+            short: Turns::new(gpu, buffers.routed)?,
+        };
+        let sizes = long.memories().map(CopyMemory::size);
+        let here = Loan {
+            card,
+            long: Some(long),
+            beside: None,
+            pieces: Vec::new(),
+            lent: Lent::new(sizes.to_vec(), AT_ONCE),
+        };
+        let others = (cards.iter().zip(free).enumerate())
+            .filter(|&(c, (of, _))| c != card && !self.drafts_on(of.gpu));
+        let others = others.map(|(card, (of, free))| {
+            let free = Bytes(free.0.saturating_sub(SPARE.0));
+            let beside = CopyMemory::new(of.gpu, buffers.beside(free).0)?;
+            let sizes = vec![beside.size()];
+            Ok(Loan {
+                card,
+                long: None,
+                beside: Some(beside),
+                pieces: Vec::new(),
+                lent: Lent::new(sizes, AT_ONCE),
+            })
+        });
+        iter::once(Ok(here)).chain(others).collect()
     }
 
     /// Whether a drafter runs on `gpu` beside its experts.
@@ -1592,11 +1641,13 @@ impl<'a> State<'a> {
         }
     }
 
-    /// Lets go of the copies in the memories of long passes from the one at `from` on, for a pass to copy experts
-    /// there; the layers of a shorter one tell anew how many, as its tokens may be fewer or more.
+    /// Lets go of the copies in the memories of long passes from the one at `from` on, and in those of the other
+    /// cards, for a pass to copy experts there; the layers of a shorter one tell anew how many, as its tokens may be
+    /// fewer or more.
     fn clear(&mut self, from: usize) {
         for at in 0..self.loans.len() {
             let loan = &mut self.loans[at];
+            let from = if loan.long.is_some() { from } else { 0 };
             if loan.lent.clear(from) {
                 let c = loan.card;
                 let left = self.cards[c].leave(loan.long().get(from..).unwrap_or_default());
@@ -2664,9 +2715,10 @@ impl<'a> Held<'_, 'a> {
             watched,
             ..
         } = &mut *self.state;
-        let Some(streaming) = Loan::streaming(loans, self.here) else {
+        let (Some(streaming), _) = Loan::of_prompts(loans, self.here) else {
             return Ok(());
         };
+        // TODO: copy ahead to the other cards too, whose links are as idle before the routes are known.
         let gpu = cards[self.here].gpu;
         let (Turns { memories, spare }, _) = streaming.of(self.tokens);
         let memory = &mut memories[run.row % 2];
@@ -2784,7 +2836,8 @@ impl<'a> Held<'_, 'a> {
         } = &mut *self.state;
         let heats = &*heats;
         let (read_heats, weight) = (&*read_heats, read_heats.weight());
-        let streaming = Loan::streaming(loans, self.here).filter(|_| ahead_of_it);
+        let lent = if ahead_of_it { loans } else { &mut [][..] };
+        let (streaming, beside) = Loan::of_prompts(lent, self.here);
         let (turns, routed) = streaming.map(|long| long.of(self.tokens)).unzip();
         let card = &cards[self.here];
         let copies = tokens > 1 && !self.settled && card.gpu.tracks();
@@ -2795,6 +2848,7 @@ impl<'a> Held<'_, 'a> {
             row: run.owner,
             ahead: ahead.as_ref().map(|(_, copies, _)| copies),
             routed: routed.flatten(),
+            beside,
             costs: copies.then(|| Costs::of(&card.link, host)),
             running,
             watched: watched.counting().then_some(&mut over),
@@ -2836,8 +2890,8 @@ impl<'a> Held<'_, 'a> {
         let Finished {
             out, picked, timed, ..
         } = finished;
+        learn_links(cards, self.here, timed.copies)?;
         let card = &mut cards[self.here];
-        card.link.learn(timed.copies)?;
         self.begun = finished.ahead;
         if let Some(begun) = &mut self.begun {
             begun.tell(&mut card.link)?;
@@ -2851,7 +2905,9 @@ impl<'a> Held<'_, 'a> {
         self.summed()?;
         #[cfg(feature = "glados-program")]
         self.tell_picked(run, &picked);
-        (self.state.watched).count_copies(self.here, run.owner, &moe.routed, over);
+        for (c, ids) in over {
+            (self.state.watched).count_copies(c, run.owner, &moe.routed, ids);
+        }
         self.picked = Some((run, tokens, picked));
         Ok(out)
     }

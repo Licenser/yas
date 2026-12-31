@@ -347,7 +347,7 @@ impl<'a> Moe<'a> {
         let picks = self.counted(each_pick(&routes), TokenCount::of(routes.len()));
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         spread.bring(&groups)?;
-        self.tell_placed(&groups, routes.len(), &spread, &[]);
+        self.tell_placed(&groups, routes.len(), &spread, &[], &[]);
         let lacks = |id: ExpertId| spread.here(id).is_none();
         let elsewhere: Vec<&[Pick]> = groups
             .iter()

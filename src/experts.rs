@@ -25,14 +25,14 @@ mod tests;
 use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Next};
 use crate::experts::card::Card;
-use crate::experts::costs::{Copying, Costs, Loose, Rows, Sharing, Timed, Told};
+use crate::experts::costs::{Beside, Copying, Costs, Loose, Rows, Sharing, Timed, Told};
 use crate::experts::limits::{EARLY_TOKENS, SPARE};
 use crate::experts::lists::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::matrices::Matrices;
 use crate::experts::pictured::Pictured;
 use crate::experts::placement::room_in_both;
 use crate::experts::places::disk::Fetch;
-use crate::experts::routed::Routed;
+use crate::experts::routed::{Routed, copy_layers};
 use crate::experts::squared::Squared;
 use crate::gpu::per_gpu::PerGpu;
 use crate::gpu::{
@@ -68,7 +68,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use std::{cmp, fmt, mem, ptr, thread};
+use std::{cmp, fmt, iter, mem, ptr, thread};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -289,21 +289,26 @@ pub(crate) struct Spread<'p, 'a> {
     ahead: Option<&'p Copies<'a>>,
     /// Two memories for copies of the picked experts that no card holds.
     routed: Option<&'p mut [CopyMemory; 2]>,
+    /// The other cards that a prompt's pass may copy some of them to, by their places among the cards, and their
+    /// memory for those.
+    beside: Vec<(usize, &'p mut CopyMemory)>,
     /// What decides which of them the host runs, where the pass may copy them.
     costs: Option<Costs<'p>>,
     /// What brings those on disk into memory, where some lie there.
     disk: Option<Fetch<'p, 'a>>,
-    /// Takes the experts copied for the layer alone, where a page watches.
-    watched: Option<&'p mut Vec<ExpertId>>,
+    /// Takes the experts copied for the layer alone and the place of their card, where a page watches.
+    watched: Option<&'p mut Vec<(usize, Vec<ExpertId>)>>,
     /// The graph of the layer's work up to its routes, beside whose end the experts on the pass's card may run.
     running: Option<Running<'a>>,
 }
 
 impl<'p, 'a> Spread<'p, 'a> {
-    /// Shows a page that watches the experts `over`, copied for the layer alone.
-    fn show(&mut self, over: &[ExpertId]) {
+    /// Shows a page that watches the experts copied for the layer alone, `over` to the pass's card and those
+    /// `beside` to others.
+    fn show(&mut self, over: &[ExpertId], beside: &[(usize, Vec<ExpertId>)]) {
         if let Some(watched) = &mut self.watched {
-            watched.extend_from_slice(over);
+            watched.push((self.here, over.to_vec()));
+            watched.extend_from_slice(beside);
         }
     }
 
@@ -330,9 +335,20 @@ impl<'p, 'a> Spread<'p, 'a> {
 
     /// The other cards, in their order.
     fn others(&self) -> impl Iterator<Item = &'p Card<'a>> + use<'p, 'a> {
+        self.others_placed().map(|(_, card)| card)
+    }
+
+    /// The other cards and their places among all, in their order.
+    fn others_placed(&self) -> impl Iterator<Item = (usize, &'p Card<'a>)> + use<'p, 'a> {
         let here = self.here;
         let cards = self.cards.iter().enumerate();
-        cards.filter(move |(c, _)| *c != here).map(|(_, card)| card)
+        cards.filter(move |(c, _)| *c != here)
+    }
+
+    /// The place among the cards of the one that runs expert `id`: the pass's, or else the first other.
+    fn runs_on(&self, id: ExpertId) -> Option<usize> {
+        let runs = |&c: &usize| c != self.here && self.cards[c].copies(self.row).get(id).is_some();
+        (self.here(id).map(|_| self.here)).or_else(|| (0..self.cards.len()).find(runs))
     }
 
     /// The first other card that runs expert `id`.
@@ -355,9 +371,14 @@ struct Queued<'c, 'a> {
 
 /// The experts of a chunk's picks that another card runs, and their tokens' rows on the way to it.
 struct Apart<'c, 'g, 'a, 'p> {
+    /// Its place among the cards.
+    c: usize,
     card: &'c Card<'a>,
     groups: Vec<&'p [Pick]>,
     rows: OnHost<'g>,
+    /// Those of the experts that go over for the layer alone, and their memory; once queued, their copies.
+    over: Option<(Vec<ExpertId>, &'c mut CopyMemory)>,
+    coming: Option<Copies<'a>>,
 }
 
 impl<'a> Router<'a> {
@@ -1895,8 +1916,9 @@ impl<'a> Moe<'a> {
         // The experts that are copied over for this layer alone.
         let room = (memories.as_ref()).map(|both| self.room_in(both, &groups));
         // TODO: find what takes 2 ms a layer from the routes to here where copies went ahead, 0.03 where none did.
-        let Sharing { over, told } = self.sharing(&groups, tokens, &spread, room);
-        self.tell_placed(&groups, tokens, &spread, &over);
+        let Sharing { over, beside, told } = self.sharing(&groups, tokens, &spread, room);
+        self.tell_placed(&groups, tokens, &spread, &over, &beside);
+        spread.show(&over, &beside);
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) = (groups.iter()).partition(|group| {
             let id = group[0].0;
             spread.here(id).is_some() || over.binary_search(&id).is_ok()
@@ -1904,10 +1926,10 @@ impl<'a> Moe<'a> {
         // The other places' experts read their tokens' rows: a few tokens' as queued above, a
         // chunk's each place its own, on their way before the work here.
         let early = row.is_some();
-        let (apart, elsewhere) = if early {
+        let (mut apart, elsewhere) = if early {
             (Vec::new(), elsewhere)
         } else {
-            self.apart(kernels, x, elsewhere, &spread)?
+            self.apart(kernels, x, elsewhere, &mut spread, beside)?
         };
         let on_host = match row {
             _ if elsewhere.is_empty() => None,
@@ -1918,7 +1940,6 @@ impl<'a> Moe<'a> {
             None => Some(OnHost::queued(kernels, x, self.width(), &elsewhere)?),
         };
         let bytes = over.iter().map(|&id| self.routed.apart(id).0).sum();
-        spread.show(&over);
         let running = spread.running.take();
         let queue = || {
             let coming = memories.map(|memories| self.routed.copy_into(gpu, over, memories));
@@ -1933,15 +1954,16 @@ impl<'a> Moe<'a> {
         };
         let work = || {
             if bytes == 0 {
-                return Ok((queue()?, None));
+                return Ok((queue()?, Vec::new()));
             }
             let (bytes, at) = (Bytes(bytes), Instant::now());
             let (out, timed) = gpu.time(Lane::Copies, queue)?;
-            Ok::<_, GpuError>((out, Some(Copying { bytes, at, timed })))
+            Ok::<_, GpuError>((out, vec![(spread.here, Copying { bytes, at, timed })]))
         };
         let mut ahead = None;
         let beside = || {
-            let here = work()?;
+            let mut here = work()?;
+            self.copy_apart(&mut apart, &mut here.1)?;
             ahead = next(told);
             if let Some(OnHost { rows, .. }) = &on_host {
                 hand_over(ahead.as_mut(), rows)?;
@@ -1991,25 +2013,64 @@ impl<'a> Moe<'a> {
     }
 
     /// Those of `groups`, a chunk's picks of experts elsewhere, that each other card of `spread`
-    /// runs, the rows of `x` they read queued on their way there; and those left to the host.
+    /// runs, as it holds them or gets them `over`, the rows of `x` they read queued on their way there; and
+    /// those left to the host.
     fn apart<'c, 'g, 'p>(
         &self,
         kernels: &RowKernels<'g>,
         x: GpuTokens,
         groups: Vec<&'p [Pick]>,
-        spread: &Spread<'c, 'a>,
+        spread: &mut Spread<'c, 'a>,
+        mut over: Vec<(usize, Vec<ExpertId>)>,
     ) -> Result<(Vec<Apart<'c, 'g, 'a, 'p>>, Vec<&'p [Pick]>), GpuError> {
         let (mut apart, mut left) = (Vec::new(), groups);
-        for card in spread.others() {
+        let mut memories = mem::take(&mut spread.beside);
+        for (c, card) in spread.others_placed() {
+            let gets = over.iter().position(|(to, _)| *to == c);
+            let gets = gets.map(|at| over.swap_remove(at).1);
+            let goes = |id| (gets.as_ref()).is_some_and(|ids| ids.binary_search(&id).is_ok());
             let groups: Vec<&[Pick]>;
-            (groups, left) = (left.into_iter())
-                .partition(|group| card.copies(spread.row).get(group[0].0).is_some());
+            (groups, left) = (left.into_iter()).partition(|group| {
+                let id = group[0].0;
+                card.copies(spread.row).get(id).is_some() || goes(id)
+            });
             if !groups.is_empty() {
                 let rows = OnHost::queued(kernels, x, self.width(), &groups)?;
-                apart.push(Apart { card, groups, rows });
+                let memory = memories.iter().position(|(of, _)| *of == c);
+                let memory = memory.map(|at| memories.swap_remove(at).1);
+                apart.push(Apart {
+                    c,
+                    card,
+                    groups,
+                    rows,
+                    over: gets.zip(memory),
+                    coming: None,
+                });
             }
         }
         Ok((apart, left))
+    }
+
+    /// Queues the copies of the experts of `apart` that go over for the layer alone, each on its card's link, and
+    /// adds them to those `queued`.
+    fn copy_apart(
+        &self,
+        apart: &mut [Apart<'_, '_, 'a, '_>],
+        queued: &mut Vec<(usize, Copying)>,
+    ) -> Result<(), GpuError> {
+        for of in apart {
+            let Some((ids, memory)) = of.over.take() else {
+                continue;
+            };
+            let bytes = Bytes(ids.iter().map(|&id| self.routed.apart(id).0).sum());
+            let (gpu, at) = (of.card.gpu, Instant::now());
+            let layers = [(&*self.routed, ids)];
+            let copy = || copy_layers(gpu, &layers, memory);
+            let (mut copies, timed) = gpu.time(Lane::Copies, copy)?;
+            of.coming = copies.pop();
+            queued.push((of.c, Copying { bytes, at, timed }));
+        }
+        Ok(())
     }
 
     /// Queues the experts of `apart`, of the layer of row `row`, on their cards, which take their
@@ -2021,11 +2082,12 @@ impl<'a> Moe<'a> {
         row: usize,
         mut ahead: Option<&mut Handing>,
     ) -> Result<Vec<(Listed, Download<'a, f32>)>, GpuError> {
-        let queued = apart.into_iter().map(|Apart { card, groups, rows }| {
-            let OnHost { rows, listed } = rows;
+        let queued = apart.into_iter().map(|of| {
+            let OnHost { rows, listed } = of.rows;
             hand_over(ahead.as_deref_mut(), &rows)?;
-            let inputs = card.gpu.take_in(rows)?;
-            let sums = self.queue_on(card, row, &inputs, &groups, |token| listed.row(token))?;
+            let inputs = of.card.gpu.take_in(rows)?;
+            let (coming, at) = (of.coming.as_ref(), |token| listed.row(token));
+            let sums = self.queue_on(of.card, row, &inputs, &of.groups, coming, at)?;
             Ok((listed, sums))
         });
         queued.collect()
@@ -2057,18 +2119,28 @@ impl<'a> Moe<'a> {
 
     /// Tells a tracer where the picked experts of `groups`, of `tokens` tokens, lay as the layer ran
     /// them, and which place ran each: the pass's card those it holds and those copied `over`, else
-    /// the first other card of `spread` that holds one, else the host.
-    fn tell_placed(&self, groups: &[&[Pick]], tokens: usize, spread: &Spread, over: &[ExpertId]) {
+    /// the first other card of `spread` that holds one or gets it, one of those `beside`, else the host.
+    fn tell_placed(
+        &self,
+        groups: &[&[Pick]],
+        tokens: usize,
+        spread: &Spread,
+        over: &[ExpertId],
+        beside: &[(usize, Vec<ExpertId>)],
+    ) {
         probes::experts_placed(tokens, || {
             Placed::of(groups.iter().map(|group| {
                 let id = group[0].0;
                 let here = spread.here(id).is_some();
                 let holds = |card: &&Card| card.copies(spread.row).get(id).is_some();
                 let others = spread.others().filter(holds).count();
-                let ran = match (here || over.binary_search(&id).is_ok(), others) {
-                    (true, _) => Ran::Here,
-                    (false, 0) => Ran::Host,
-                    (false, _) => Ran::Other,
+                let gets = || beside.iter().any(|(_, ids)| ids.binary_search(&id).is_ok());
+                let ran = if here || over.binary_search(&id).is_ok() {
+                    Ran::Here
+                } else if others > 0 || gets() {
+                    Ran::Other
+                } else {
+                    Ran::Host
                 };
                 let memory = self.routed.space(id).is_some();
                 Lay {
@@ -2118,7 +2190,7 @@ impl<'a> Moe<'a> {
         &self,
         groups: &[&[Pick]],
         tokens: usize,
-        spread: &Spread,
+        spread: &Spread<'_, 'a>,
         room: Option<Bytes>,
     ) -> Sharing {
         let Some(costs) = spread.costs else {
@@ -2139,20 +2211,47 @@ impl<'a> Moe<'a> {
             },
             room.unwrap_or(Bytes(usize::MAX)),
         );
-        let sharing = costs.share(&loose, rows, room, Instant::now());
+        let beside: Vec<Beside> = (spread.beside.iter())
+            .map(|(card, memory)| self.beside(*card, memory.size(), groups, tokens, spread))
+            .collect();
+        let sharing = costs.share(&loose, rows, room, &beside, Instant::now());
         let held = || {
             let held = groups.iter().copied();
             self.on_card(held.filter(|group| spread.here(group[0].0).is_some()))
         };
         let copied = sharing.over.len();
         let host = || {
-            let kept = loose
-                .iter()
-                .filter(|e| sharing.over.binary_search(&e.id).is_err());
+            let beside = sharing.beside.iter().map(|(_, ids)| ids);
+            let copied: Vec<&Vec<ExpertId>> = iter::once(&sharing.over).chain(beside).collect();
+            let kept = (loose.iter())
+                .filter(|e| copied.iter().all(|ids| ids.binary_search(&e.id).is_err()));
             Bytes(kept.map(|expert| expert.on_host().0).sum())
         };
         probes::experts_split(tokens, loose.len(), copied, held, || costs.timed(), host);
         sharing
+    }
+
+    /// The card at place `card` of `spread`, with `room` for copies, as one that may run some of the experts of
+    /// `groups`, the picks of `tokens` tokens, beside those it holds.
+    fn beside<'p>(
+        &self,
+        card: usize,
+        room: Bytes,
+        groups: &[&[Pick]],
+        tokens: usize,
+        spread: &Spread<'p, 'a>,
+    ) -> Beside<'p> {
+        let held = groups.iter().copied();
+        let held = held.filter(|group| spread.runs_on(group[0].0) == Some(card));
+        let held = self.on_card(held);
+        let of = &spread.cards[card];
+        Beside {
+            card,
+            link: &of.link,
+            runs: &of.timings(tokens).prices,
+            held,
+            room,
+        }
     }
 
     /// The outputs `shared` or else of the shared expert for the tokens of `x` on the GPU of
@@ -2623,7 +2722,7 @@ impl<'a> Moe<'a> {
                     }
                 })?;
             let at = |token| tokens.binary_search(&token).expect("a row for each token");
-            let sums = self.queue_on(card, spread.row, &inputs, &here, at)?;
+            let sums = self.queue_on(card, spread.row, &inputs, &here, None, at)?;
             queued.push(Queued {
                 card,
                 bytes: self.on_card(here.iter().copied()),
@@ -2635,8 +2734,8 @@ impl<'a> Moe<'a> {
         Ok(queued)
     }
 
-    /// Queues on `card`, which holds the experts of `groups` of the layer of row `row`, their
-    /// weighted outputs for the rows `inputs`, a token's the one `at` gives, and their sums' way
+    /// Queues on `card`, which holds the experts of `groups` of the layer of row `row` or gets them as `coming`,
+    /// their weighted outputs for the rows `inputs`, a token's the one `at` gives, and their sums' way
     /// back.
     fn queue_on(
         &self,
@@ -2644,6 +2743,7 @@ impl<'a> Moe<'a> {
         row: usize,
         inputs: &Buffer<f32>,
         groups: &[&[Pick]],
+        coming: Option<&Copies>,
         at: impl Fn(usize) -> usize,
     ) -> Result<Download<'a, f32>, GpuError> {
         let mut picks = List::of_picks();
@@ -2661,7 +2761,8 @@ impl<'a> Moe<'a> {
         let dim = self.width();
         let hidden = self.routed.file(groups[0][0].0).down.cols();
         let in_stq = |group: &&[Pick]| {
-            let expert = here.here(group[0].0);
+            let coming = coming.and_then(|coming| coming.get(group[0].0));
+            let expert = coming.or_else(|| here.here(group[0].0));
             expert.is_some_and(|expert| expert.is_in_stq(card.gpu))
         };
         let in_stq = groups.iter().any(in_stq);
@@ -2675,7 +2776,7 @@ impl<'a> Moe<'a> {
                 groups,
                 capacity,
                 &here,
-                None,
+                coming,
                 true,
                 None,
             )?;

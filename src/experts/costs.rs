@@ -16,6 +16,7 @@ use crate::timings::{self, Timings, count};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
+use std::iter;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use yas_plan::model::LayerType;
@@ -498,11 +499,11 @@ pub(super) struct Rows {
     pub(super) anyway: bool,
 }
 
-/// What a layer told of its work: the copies to its card, and the bytes the host went over for the
+/// What a layer told of its work: the copies to each card, by its place, and the bytes the host went over for the
 /// experts it ran.
 #[derive(Debug, Default)]
 pub(super) struct Timed {
-    pub(super) copies: Option<Copying>,
+    pub(super) copies: Vec<(usize, Copying)>,
     pub(super) host: Option<(Bytes, Duration)>,
 }
 
@@ -511,6 +512,8 @@ pub(super) struct Timed {
 pub(super) struct Sharing {
     /// Those copied over, in their order.
     pub(super) over: Vec<ExpertId>,
+    /// Those copied to each other card that gets some, by its place among the cards.
+    pub(super) beside: Vec<(usize, Vec<ExpertId>)>,
     /// What that says of the copies ahead of the next layer, once the link's times are known.
     pub(super) told: Option<Told>,
 }
@@ -580,6 +583,94 @@ impl Spare {
     }
 }
 
+/// Another card than the pass's that may run a layer's loose experts from copies.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Beside<'c> {
+    /// Its place among the cards.
+    pub(super) card: usize,
+    pub(super) link: &'c Link,
+    /// What it takes to run experts in a pass of as many tokens.
+    pub(super) runs: &'c Prices,
+    /// The bytes it goes over for the picked experts that it holds.
+    pub(super) held: Bytes,
+    /// The bytes of copies it has room for.
+    pub(super) room: Bytes,
+}
+
+/// What a card is given of a layer's loose experts.
+#[derive(Clone, Copy, Debug)]
+struct Share<'c> {
+    /// The card, unless it is the pass's.
+    beside: Option<Beside<'c>>,
+    room: Bytes,
+    copied: Bytes,
+    /// The bytes it goes over for those copied.
+    run: Bytes,
+    /// The seconds before it begins with copies, and those until it is done.
+    from: f64,
+    ends: f64,
+}
+
+impl<'c> Share<'c> {
+    /// The pass's card, whose link is free in `from` seconds, given none yet. Its copies are what the layer waits for.
+    fn here(from: f64, room: Bytes) -> Self {
+        Self {
+            beside: None,
+            room,
+            copied: Bytes(0),
+            run: Bytes(0),
+            from,
+            ends: from,
+        }
+    }
+
+    /// The `card` beside it, given none yet, to which `rows` go and from which their sums come back, a row in `row`
+    /// seconds from the pass's card; none before its link and its runs have prices.
+    fn beside(card: &Beside<'c>, rows: Rows, row: f64, now: Instant) -> Option<Self> {
+        let way = card
+            .link
+            .up
+            .prices
+            .seconds(Bytes(rows.tokens * rows.row.0))?;
+        let from = count(rows.tokens) * row + 2.0 * way + card.link.idle(now).map_or(0.0, behind);
+        let held = card.runs.seconds(card.held)?;
+        Some(Self {
+            beside: Some(*card),
+            room: card.room,
+            copied: Bytes(0),
+            run: Bytes(0),
+            from,
+            ends: if card.held > Bytes(0) {
+                from + held
+            } else {
+                0.0
+            },
+        })
+    }
+
+    /// It with `expert` given to it too, whose copies to the pass's card `costs` prices.
+    fn with(mut self, expert: &Loose, costs: Costs) -> Self {
+        self.copied.0 += expert.bytes.0;
+        self.run.0 += expert.on_card().0;
+        let takes = match self.beside {
+            None => costs.copies(self.copied),
+            Some(card) => {
+                let run = Bytes(card.held.0 + self.run.0);
+                let takes = [(&card.link.up.prices, self.copied), (card.runs, run)];
+                let takes = takes.map(|(prices, bytes)| prices.seconds(bytes));
+                takes.into_iter().flatten().sum()
+            }
+        };
+        self.ends = self.from + takes;
+        self
+    }
+}
+
+/// The seconds that a link which is `idle` for so many, or below zero not yet, still takes for its copies.
+fn behind(idle: f64) -> f64 {
+    (-idle).max(0.0)
+}
+
 /// What copies and the host's work cost.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Costs<'c> {
@@ -593,53 +684,109 @@ impl<'c> Costs<'c> {
         Self { link, host }
     }
 
-    /// Those of `loose` to copy from `now` on, into `room`, for the layer to end the soonest: copies
-    /// and the host run side by side, so the experts of the most tokens are copied until both take as
-    /// long.
-    pub(super) fn share(self, loose: &[Loose], rows: Rows, room: Bytes, now: Instant) -> Sharing {
+    /// Those of `loose` to copy from `now` on, into `room` on the pass's card and to the cards `beside` it, for the
+    /// layer to end the soonest: copies and the host run side by side, so the experts of the most tokens are copied,
+    /// each to the card that is done with it first, until all take as long.
+    pub(super) fn share(
+        self,
+        loose: &[Loose],
+        rows: Rows,
+        room: Bytes,
+        beside: &[Beside],
+        now: Instant,
+    ) -> Sharing {
         let mut order: Vec<&Loose> = loose.iter().collect();
         order.sort_by_key(|expert| Reverse(expert.tokens));
-        let idle = self.link.idle(now);
-        let behind = idle.filter(|_| self.timed());
-        let behind = behind.map_or(0.0, |idle| (-idle).max(0.0));
-        let mut on_host = Bytes(loose.iter().map(|expert| expert.on_host().0).sum());
         let all = Bytes(loose.iter().map(|expert| expert.bytes.0).sum());
-        let mut split = Split {
-            copies: behind,
-            host: self.host(on_host),
-            picks: loose.iter().map(|expert| expert.tokens).sum(),
-        };
+        let host = self.host(Bytes(loose.iter().map(|expert| expert.on_host().0).sum()));
         // The link and the host share a picked expert's bytes, so one less saves both a part of its time.
-        let saves = (all > Bytes(0)).then(|| split.host / (split.host + self.copies(all)));
+        let saves = (all > Bytes(0)).then(|| host / (host + self.copies(all)));
+        let idle = self.link.idle(now);
         let row = self.copies(Bytes(rows.tokens * rows.row.0)) / count(rows.tokens.max(1));
-        // The quickest split that the room holds, and that of a room without end.
-        let (mut best, mut wanted) = ([split.time(rows, row); 2], [(0, 0); 2]);
-        let mut copies = 0;
-        for (i, expert) in order.iter().enumerate() {
-            copies += expert.bytes.0;
-            split.copies = behind + self.copies(Bytes(copies));
+        let from = idle.filter(|_| self.timed()).map_or(0.0, behind);
+        let lanes = |room| -> Vec<Share> {
+            let beside = beside.iter().filter(|_| self.timed());
+            let beside = beside.filter_map(|card| Share::beside(card, rows, row, now));
+            iter::once(Share::here(from, room)).chain(beside).collect()
+        };
+        let (cards, given, full) = self.quickest(&order, lanes(room), rows, row);
+        // What the pass's card would copy with room without end.
+        let wanted = if full {
+            self.quickest(&order, lanes(Bytes(usize::MAX)), rows, row).1
+        } else {
+            given.clone()
+        };
+        let to = |given: &[usize], lane: usize| -> Vec<&Loose> {
+            let given = order.iter().zip(given).filter(|(_, to)| **to == lane);
+            given.map(|(expert, _)| *expert).collect()
+        };
+        let bytes = |experts: &[&Loose]| Bytes(experts.iter().map(|expert| expert.bytes.0).sum());
+        let ids = |experts: &[&Loose]| -> Vec<ExpertId> {
+            let mut ids: Vec<ExpertId> = experts.iter().map(|expert| expert.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let over = to(&given, 0);
+        let idle = idle.and_then(|idle| self.link.copied_in(idle));
+        probes::link_at_routes(idle, bytes(&over));
+        let beyond = count(bytes(&to(&wanted, 0)).0) - count(room.0);
+        let beside = cards.iter().enumerate();
+        let beside = beside.filter_map(|(lane, card)| Some(((*card)?, ids(&to(&given, lane)))));
+        Sharing {
+            over: ids(&over),
+            beside: beside.filter(|(_, ids)| !ids.is_empty()).collect(),
+            told: idle.map(|idle| Told {
+                idle,
+                beyond,
+                saves,
+            }),
+        }
+    }
+
+    /// Gives the experts of `order` one after another to that of `lanes` which is done with it first, up to where the
+    /// layer ends the soonest: the lanes' cards, the place among them of each expert's, and whether room was lacking.
+    fn quickest(
+        self,
+        order: &[&Loose],
+        mut lanes: Vec<Share>,
+        rows: Rows,
+        row: f64,
+    ) -> (Vec<Option<usize>>, Vec<usize>, bool) {
+        let cards = lanes.iter().map(|lane| lane.beside.map(|card| card.card));
+        let cards: Vec<Option<usize>> = cards.collect();
+        let mut on_host = Bytes(order.iter().map(|expert| expert.on_host().0).sum());
+        let mut picks = order.iter().map(|expert| expert.tokens).sum();
+        let time = |lanes: &[Share], on_host, picks| {
+            let copies = lanes.iter().map(|lane| lane.ends).fold(0.0, f64::max);
+            let host = self.host(on_host);
+            let split = Split {
+                copies,
+                host,
+                picks,
+            };
+            split.time(rows, row)
+        };
+        let mut best = (time(&lanes, on_host, picks), 0);
+        let mut given = Vec::with_capacity(order.len());
+        for expert in order {
+            let open = lanes.iter().enumerate();
+            let open = open.filter(|(_, lane)| lane.copied.0 + expert.bytes.0 <= lane.room.0);
+            let first = open.map(|(at, lane)| (at, lane.with(expert, self)));
+            let Some((at, lane)) = first.min_by(|(_, a), (_, b)| a.ends.total_cmp(&b.ends)) else {
+                break;
+            };
+            lanes[at] = lane;
+            given.push(at);
             on_host.0 -= expert.on_host().0;
-            split.host = self.host(on_host);
-            split.picks -= expert.tokens;
-            let time = split.time(rows, row);
-            for (which, holds) in [copies <= room.0, true].into_iter().enumerate() {
-                if holds && time < best[which] {
-                    (best[which], wanted[which]) = (time, (i + 1, copies));
-                }
+            picks -= expert.tokens;
+            let time = time(&lanes, on_host, picks);
+            if time < best.0 {
+                best = (time, given.len());
             }
         }
-        let [(most, over_bytes), (_, wanted)] = wanted;
-        let idle = idle.and_then(|idle| self.link.copied_in(idle));
-        probes::link_at_routes(idle, Bytes(over_bytes));
-        let mut over: Vec<ExpertId> = order[..most].iter().map(|expert| expert.id).collect();
-        over.sort_unstable();
-        let beyond = count(wanted) - count(room.0);
-        let told = idle.map(|idle| Told {
-            idle,
-            beyond,
-            saves,
-        });
-        Sharing { over, told }
+        let full = given.len() < order.len();
+        given.truncate(best.1);
+        (cards, given, full)
     }
 
     /// Whether the link and the host were timed, which the split goes by.
@@ -665,7 +812,7 @@ impl<'c> Costs<'c> {
 /// A layer's loose experts split between copies and the host, in seconds once both were timed.
 #[derive(Clone, Copy, Debug)]
 struct Split {
-    /// Those still on their way before, and those of the experts.
+    /// Those until all cards are done, with the copies still on their way before.
     copies: f64,
     host: f64,
     /// The picks of the host's experts.

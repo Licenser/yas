@@ -285,8 +285,8 @@ proptest! {
     ) {
         let expert = |(row, _): Owner| mib(sizes[row]);
         let bytes = |&expert: &Owner| (expert.0, Bytes(3 * Bytes::mib(sizes[expert.0]).0));
-        let seat = |copies: Bytes| {
-            let bytes = Bytes(Bytes::mib(room).0.saturating_sub(copies.0));
+        let seat = |copies: Buffers| {
+            let bytes = Bytes(Bytes::mib(room).0.saturating_sub(copies.size().0));
             let rooms = [Room { bytes, lent: Bytes(0) }];
             seats(&order, expert, &rooms, Bytes(0), Bytes(0))
         };
@@ -296,7 +296,7 @@ proptest! {
         };
         let whole = Buffers::of(order.iter().map(bytes));
         let (seated, buffers) = beside_copies(whole, seat, off);
-        prop_assert_eq!(&seated, &seat(buffers.size()));
+        prop_assert_eq!(&seated, &seat(buffers));
         prop_assert!(buffers.size() <= whole.size());
         for row in 0..sizes.len() {
             let here = order.iter().zip(&seated).filter(|(of, _)| of.0 == row);

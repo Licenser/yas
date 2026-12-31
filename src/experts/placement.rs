@@ -199,7 +199,7 @@ pub(super) fn making_way(
 pub(super) struct Buffers {
     /// For those copied ahead of their layer, for each of two layers in turn.
     pub(super) ahead: Bytes,
-    /// For those that a layer's routes pick of the rest, in each of two memories.
+    /// For those that a layer's routes pick of the rest, in each of two memories, and in one of each other card.
     pub(super) routed: Bytes,
 }
 
@@ -220,7 +220,15 @@ impl Buffers {
         }
     }
 
-    /// The bytes they take in all.
+    /// The bytes they take on another card with `free` bytes beside what it keeps free anyway: none where they do not
+    /// fit.
+    pub(super) fn beside(self, free: Bytes) -> Bytes {
+        Some(self.routed)
+            .filter(|size| *size <= free)
+            .unwrap_or(Bytes(0))
+    }
+
+    /// The bytes they take on the card that runs the layers.
     pub(super) fn size(self) -> Bytes {
         Bytes(2 * (self.ahead.0 + self.routed.0))
     }
@@ -250,16 +258,16 @@ pub(super) fn into_first(sizes: impl IntoIterator<Item = Bytes>, first: Bytes) -
 /// memory: `whole` layers' at first, then less for as long as it has room for those.
 pub(super) fn beside_copies<S>(
     whole: Buffers,
-    seat: impl Fn(Bytes) -> S,
+    seat: impl Fn(Buffers) -> S,
     off: impl Fn(&S) -> Buffers,
 ) -> (S, Buffers) {
-    let mut last = (seat(whole.size()), whole);
+    let mut last = (seat(whole), whole);
     loop {
         let less = off(&last.0);
         if less == last.1 {
             return last;
         }
-        let next = seat(less.size());
+        let next = seat(less);
         if !less.hold(off(&next)) {
             return last;
         }

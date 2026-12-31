@@ -169,6 +169,7 @@ impl State<'_> {
         if self.long.layers.is_empty() {
             return None;
         }
+        // TODO: count what goes to the other cards for a layer alone too.
         let copied = |loan: &Loan| Some((loan.card, loan.long.as_ref()?.each_layer()));
         let (c, room) = self.loans.iter().find_map(copied)?;
         let card = &self.cards[c];
