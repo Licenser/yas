@@ -130,6 +130,8 @@ pub struct Asked {
     pub free_memory: Option<Bytes>,
     /// What steers an answer's picks toward the experts on the cards.
     pub expert_bonus: Option<ExpertBonus>,
+    /// Whether picks were to be steered by whatever bonus is known for the model.
+    pub steers: bool,
     /// What drafts for the model and how, none once it is known that nothing can.
     pub drafts: Option<Drafts>,
     /// How many conversations the cards keep at once.
@@ -240,6 +242,21 @@ impl Answer {
 }
 
 impl Asked {
+    /// What the start says where picks were to be steered and no bonus is known to do so, in a model with `experts` or
+    /// without.
+    pub(super) fn unsteered(&self, experts: bool) -> Option<Note> {
+        let told = experts || self.roundings == Roundings::Listed;
+        let why = if experts {
+            "no bonus is known for the model; `yas tune --with-scissors` looks for one"
+        } else {
+            "the model has no experts to pick from"
+        };
+        (self.steers && self.expert_bonus.is_none() && told).then_some(Note {
+            option: "--with-scissors=experts",
+            why,
+        })
+    }
+
     /// What a model that gives `answers` and reads up to `context` tokens acts on, and what the start says of the rest.
     pub(super) fn within(self, answers: Answers, context: TokenCount) -> (Self, Vec<Note>) {
         let mut notes = Vec::new();
@@ -266,11 +283,13 @@ impl Asked {
         let products = (answers.f16_products).keep("--with-scissors=f16", f16, told);
         let fp8 = self.fp8_products.then_some(());
         let fp8_products = (answers.fp8_products).keep("--with-scissors=fp8", fp8, told);
-        let rounds = products.or(fp8_products).is_some() || self.rounded_connections;
+        let rounds = products.or(fp8_products).is_some()
+            || self.rounded_connections
+            || self.expert_bonus.is_some();
         if any && !rounds {
             notes.push(Note {
                 option: "--with-scissors",
-                why: "yas has no faster way that rounds for the model's matrices",
+                why: "yas has no faster way for the model that changes its numbers",
             });
         }
         let turned_off = fp8_products.map_or(answers.no_ada, |()| Answer::Acts);

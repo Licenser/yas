@@ -2,19 +2,22 @@
 
 #[cfg(test)]
 mod tests;
+mod tuned;
 
 use crate::api::ApiKey;
 use crate::attention::kept::Precision;
 use crate::catalog::{Source, SourceError, Sources};
+use crate::cli::tuned::Tuned;
 use crate::config::{self, Kept};
 use crate::download::Hub;
-use crate::engine::Slots;
+use crate::engine::{Slots, name};
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Held, Ordinal, OwnKernels};
 use crate::installed::{Entry, Family, Installed, InstalledError, LoraEntry, ModelName};
 use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts, MaxContext, Named, Roundings};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
@@ -386,8 +389,9 @@ impl NewerCardsOptions {
     }
 }
 
-/// A way to answer faster by rounding, which can change the answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+/// A way to answer faster that can change the answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum Scissors {
     /// Every way below.
     All,
@@ -407,6 +411,10 @@ pub(crate) enum Scissors {
     /// tokens rounded to 8 bits too. Without it Aether's run in BF16, and Basalt's in those copies with tokens in f32,
     /// as in Basalt.
     Connections,
+    /// Steers the picks of an answer's tokens to the experts on the GPUs, as --expert-bonus does, by the bonus that `yas
+    /// tune --with-scissors` found for the model. The model then computes with other experts than it would pick, which
+    /// is faster where memory holds the others.
+    Experts,
 }
 
 /// Options that each allow one way of `--with-scissors`.
@@ -541,9 +549,10 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_CACHE_PRECISION", value_enum)]
     cache_precision: Option<Precision>,
 
-    /// Lets yas round weights and products further than the model's file does where that is faster. The answers can then
-    /// differ from those without it. Alone it allows every way below that the model and the GPU have, and with a list,
-    /// such as `--with-scissors=f16,connections`, those that it names.
+    /// Lets yas answer faster in ways that change the model's numbers, so that answers can differ from those without it.
+    /// Alone it allows every way below that the model and the GPU have, and with a list, such as
+    /// `--with-scissors=f16,connections`, those that it names. A model that `yas tune` was given this for runs in the
+    /// ways it was tuned in where this is not given.
     #[arg(
         long,
         env = "YAS_WITH_SCISSORS",
@@ -708,6 +717,7 @@ impl Parts {
             expert_ram: None,
             free_memory: None,
             expert_bonus: None,
+            steers: false,
             drafts: Some(self.drafts(false, None)),
             slots: Slots(SLOTS),
             max_context: None,
@@ -878,6 +888,19 @@ impl ModelOptions {
         self.with_scissors.iter().any(listed) || self.single.ways().into_iter().any(single)
     }
 
+    /// These options with what `tuned` holds of those that are not given.
+    fn as_tuned(mut self, tuned: &Tuned) -> Self {
+        let single = self.single.ways().into_iter().any(|(given, ..)| given);
+        if self.with_scissors.is_empty() && !single {
+            self.with_scissors.clone_from(&tuned.with_scissors);
+        }
+        if self.may(Scissors::Experts) {
+            let found = tuned.experts.map(|experts| experts.bonus);
+            self.expert_bonus = self.expert_bonus.or(found);
+        }
+        self
+    }
+
     /// Everything asked of the model.
     #[must_use]
     pub fn asked(&self) -> Asked {
@@ -890,6 +913,7 @@ impl ModelOptions {
             expert_ram: self.expert_ram.map(|ram| ram.0),
             free_memory: self.free_memory.map(|ram| ram.0),
             expert_bonus: self.expert_bonus,
+            steers: self.may(Scissors::Experts),
             drafts: Some((self.parts).drafts(self.full_drafter_precision, self.draft_card)),
             slots: Slots(self.slots),
             max_context: self.max_context.map(MaxContext),
@@ -964,10 +988,34 @@ impl Chosen {
         if data.is_none() {
             tracing::warn!("there is no home folder to keep what yas learns of the model in");
         }
+        let profiles = data.map(|data| data.join("profiles"));
+        let tuned = profiles.as_ref().and_then(|folder| self.tuned(folder));
         Asked {
-            profiles: data.map(|data| data.join("profiles")),
-            ..self.options.asked()
+            profiles,
+            ..tuned.unwrap_or_else(|| self.options.asked())
         }
+    }
+
+    /// Everything asked of the model with what it was tuned in, where a file in `folder` holds that.
+    fn tuned(&self, folder: &Path) -> Option<Asked> {
+        let path = tuned::path(folder, &name(&self.path));
+        let tuned = Tuned::read(&path)?;
+        let options = self.options.clone().as_tuned(&tuned);
+        let steered = options.expert_bonus != self.options.expert_bonus;
+        if steered || options.with_scissors != self.options.with_scissors {
+            let experts = tuned.experts.filter(|_| steered);
+            let with = experts.map(|experts| format!(", with {experts}"));
+            tracing::info!(
+                "the model was tuned with scissors{}, so its answers can differ from its own; --with-scissors=none \
+                 turns that off, and {} holds it",
+                with.unwrap_or_default(),
+                path.display()
+            );
+        }
+        let asked = options.asked();
+        // A model in which no bonus was worth it is not to be tuned again.
+        let steers = asked.steers && asked.expert_bonus.is_some();
+        Some(Asked { steers, ..asked })
     }
 }
 

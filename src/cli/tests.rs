@@ -1,10 +1,13 @@
+use super::tuned::{self, Steered, Tuned};
 use super::{
-    Chosen, ChosenError, Cli, Command, LoraArg, Manage, ModelOptions, Serving, data_folder,
+    Chosen, ChosenError, Cli, Command, LoraArg, Manage, ModelOptions, Scissors, Serving,
+    data_folder, name,
 };
 use crate::attention::kept::Precision;
 use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::installed::{Entry, Installed};
 use crate::lora::Source;
+use crate::losses::Nats;
 use crate::model::asked::{DraftSource, Drafts, Named, Roundings};
 use crate::tokens::TokenCount;
 use clap::Parser;
@@ -52,6 +55,54 @@ fn an_expert_bonus_is_a_share() {
     let high = ["yas", "run", "--expert-bonus", "1.5"];
     let kind = Cli::try_parse_from(high).unwrap_err().kind();
     assert_eq!(kind, ErrorKind::ValueValidation);
+}
+
+/// A model runs in the ways it was tuned in, unless the command line says which ways it may take; a bonus given there
+/// goes before the one that tuning found.
+#[test]
+fn a_tuned_model_runs_as_it_was_tuned() {
+    let dir = tempfile::tempdir().unwrap();
+    let bonus = |share: &str| Some(share.parse().unwrap());
+    let asked = |args: &[&str]| {
+        let args = ["yas", "run"].iter().chain(args);
+        let chosen = Chosen {
+            name: None,
+            path: "/models/tuned-00001-of-00002.gguf".into(),
+            options: options(Cli::try_parse_from(args).unwrap()),
+        };
+        let asked = chosen.tuned(dir.path());
+        asked.map(|asked| (asked.f16_products, asked.expert_bonus, asked.steers))
+    };
+    assert_eq!(asked(&[]), None);
+    let path = tuned::path(dir.path(), &name("tuned-00001-of-00002.gguf".as_ref()));
+    let mut found = Tuned {
+        with_scissors: vec![Scissors::All],
+        experts: Some(Steered {
+            bonus: "0.1".parse().unwrap(),
+            loss: Nats(0.02),
+        }),
+    };
+    found.write(&path).unwrap();
+    for (args, f16, share) in [
+        (&[][..], true, bonus("0.1")),
+        (&["--with-scissors"], true, bonus("0.1")),
+        (&["--with-scissors=experts"], false, bonus("0.1")),
+        (&["--with-scissors=f16"], true, None),
+        (&["--f16-products"], true, None),
+        (&["--with-scissors=none"], false, None),
+        (&["--expert-bonus", "0.3"], true, bonus("0.3")),
+        (
+            &["--with-scissors=none", "--expert-bonus", "0.3"],
+            false,
+            bonus("0.3"),
+        ),
+    ] {
+        let (got, by, _) = asked(args).unwrap();
+        assert_eq!((got, by), (f16, share), "{args:?}");
+    }
+    found.experts = None;
+    found.write(&path).unwrap();
+    assert_eq!(asked(&[]), Some((true, None, false)));
 }
 
 /// `yas tune` takes one model with the options of `yas run`, or else every installed one, each with its own drafter: an

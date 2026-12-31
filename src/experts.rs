@@ -57,7 +57,7 @@ pub use costs::Lanes;
 use half::f16;
 pub(crate) use limits::{DECODED, STEP_TOKENS};
 pub use places::{Contents, Planning};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::hint::spin_loop;
@@ -66,7 +66,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use std::{cmp, mem, ptr, thread};
+use std::{cmp, fmt, mem, ptr, thread};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -138,9 +138,21 @@ impl FirstTokens {
 const KEPT_PICKS: usize = 2;
 
 /// The share, from 0 to 1, of the range of a token's scores that the experts on the GPU gain.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f32", into = "f32")]
 pub struct ExpertBonus(f32);
+
+impl From<ExpertBonus> for f32 {
+    fn from(ExpertBonus(share): ExpertBonus) -> Self {
+        share
+    }
+}
+
+impl fmt::Display for ExpertBonus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// Why a value is not an expert bonus.
 #[derive(Debug, thiserror::Error)]

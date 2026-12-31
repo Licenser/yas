@@ -827,7 +827,11 @@ impl Opened {
         if let Some(loras) = &loras {
             loras.fit(&files)?;
         }
-        let (learned, profile) = profiles(path, &asked, &architecture.routed(drafter.as_ref())?)?;
+        let routed = architecture.routed(drafter.as_ref())?;
+        if let Some(note) = asked.unsteered(routed.layers > 0) {
+            tracing::warn!("{note}");
+        }
+        let (learned, profile) = profiles(path, &asked, &routed)?;
         let cards = asked::ordinals(&asked.cards, Gpu::usable)?;
         let opened = Self {
             files,

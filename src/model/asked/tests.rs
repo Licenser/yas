@@ -22,6 +22,7 @@ pub fn nothing() -> Asked {
         expert_ram: None,
         free_memory: None,
         expert_bonus: None,
+        steers: false,
         drafts: Some(Drafts {
             from: DraftSource::Own,
             full_precision: false,
@@ -187,6 +188,30 @@ fn a_cap_that_the_model_never_reaches_is_told() {
         assert_eq!(kept.max_context, max_context.filter(|_| acts), "{most}");
         let told = notes.iter().any(|note| note.option == "--max-context");
         assert_eq!(told, !acts, "{most}");
+    }
+}
+
+/// Picks that were to be steered without a known bonus are told of, but not in a model without experts where every way
+/// was allowed at once.
+#[test]
+fn picks_without_a_bonus_are_told_of() {
+    let told = |steers, bonus: Option<&str>, roundings, experts| {
+        let asked = Asked {
+            steers,
+            expert_bonus: bonus.map(|bonus| bonus.parse().unwrap()),
+            roundings,
+            ..nothing()
+        };
+        asked.unsteered(experts).is_some()
+    };
+    for roundings in [Roundings::Any, Roundings::Listed] {
+        assert!(told(true, None, roundings, true));
+        assert!(!told(true, Some("0.1"), roundings, true));
+        assert!(!told(false, None, roundings, true));
+        assert_eq!(
+            told(true, None, roundings, false),
+            roundings == Roundings::Listed
+        );
     }
 }
 

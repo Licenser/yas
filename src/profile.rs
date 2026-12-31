@@ -311,6 +311,7 @@ impl Options {
             expert_ram,
             free_memory,
             expert_bonus,
+            steers: _,
             drafts: _,
             slots,
             max_context,
