@@ -30,7 +30,7 @@ const OPTIONS: [(&str, &str, &str, &str); 31] = [
     ("run", "draft-card", "1", "1"),
     ("run", "slots", "7", "7"),
     ("run", "max-context", "8192", "8192"),
-    ("run", "cache-ram", "8192", "8192"),
+    ("run", "cache-ram", "\"8GB\"", "8GB"),
     ("run", "cache-precision", "\"q8\"", "q8"),
     (
         "run",
@@ -49,9 +49,9 @@ const OPTIONS: [(&str, &str, &str, &str); 31] = [
         "split_a_matrix_by_columns=off,delta_net_in_chunks=48",
     ),
     ("run", "rounded-connections", "true", "true"),
-    ("run", "expert-ram", "4", "4"),
+    ("run", "expert-ram", "\"4GiB\"", "4GiB"),
     ("run", "expert-bonus", "0.25", "0.25"),
-    ("run", "free-memory", "10", "10"),
+    ("run", "free-memory", "\"10GiB\"", "10GiB"),
     ("run", "full-drafter-precision", "true", "true"),
     ("run", "gui", "\"/gui\"", "/gui"),
     ("run", "log", "\"/log\"", "/log"),
@@ -124,6 +124,10 @@ fn wrong_settings_are_refused() {
             "`cache-precision`: invalid value 'q9'",
         ),
         ("slots = 0", "`slots`: invalid value '0'"),
+        (
+            "free-memory = 10",
+            "`free-memory`: invalid value '10' for '--free-memory <SIZE>': the unit is missing",
+        ),
         ("catalog = \"c.toml\"", "no setting `catalog`"),
         ("catalogs = \"c.toml\"", "`catalogs`: takes no string"),
         (

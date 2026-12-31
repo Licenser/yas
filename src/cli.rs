@@ -24,7 +24,7 @@ use std::env;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroUsize, ParseIntError};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -553,11 +553,11 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_MAX_CONTEXT", value_name = "TOKENS")]
     max_context: Option<NonZeroU32>,
 
-    /// The most host memory, in MiB, for conversations that left the GPU, to go on in later; 0 for
+    /// The most host memory, such as `8GiB`, for conversations that left the GPU, to go on in later; 0 for
     /// none. They take no more than they leave free, and unless this is set, no more than 8 GiB where
     /// the files that the model reads from would not fit in memory beside them.
-    #[arg(long, env = "YAS_CACHE_RAM")]
-    cache_ram: Option<Mebibytes>,
+    #[arg(long, env = "YAS_CACHE_RAM", value_name = "SIZE")]
+    cache_ram: Option<Bytes>,
 
     /// How a conversation's keys and values are kept (Qwen4), f16 unless set: q8 takes about half the
     /// memory, for longer or more conversations, and changes the answers slightly.
@@ -597,18 +597,18 @@ pub struct ModelOptions {
     )]
     held: Vec<Held>,
 
-    /// The most host memory, in GiB, for experts that are on a GPU as well, the coldest first. With
+    /// The most host memory, such as `8GiB`, for experts that are on a GPU as well, the coldest first. With
     /// any, the GPUs' experts follow the text of the answers, trading places with hotter ones in host
     /// memory; 0 keeps them in place. As much as a few passes' trades need, unless set, or less where
     /// that keeps every expert off the disk.
-    #[arg(long, env = "YAS_EXPERT_RAM")]
-    expert_ram: Option<Gibibytes>,
+    #[arg(long, env = "YAS_EXPERT_RAM", value_name = "SIZE")]
+    expert_ram: Option<Bytes>,
 
-    /// The host memory, in GiB, that a model's weights leave free, out of which the buffers of a run
-    /// and saved conversations come. The coldest experts that would take it stay on disk, best a fast
+    /// The host memory, such as `10GB` or `10GiB`, that a model's weights leave free, out of which the buffers
+    /// of a run and saved conversations come. The coldest experts that would take it stay on disk, best a fast
     /// one, each read into memory once a token picks it. Unless set, 5% of what is free at the load.
-    #[arg(long, env = "YAS_FREE_MEMORY")]
-    free_memory: Option<Gibibytes>,
+    #[arg(long, env = "YAS_FREE_MEMORY", value_name = "SIZE")]
+    free_memory: Option<Bytes>,
 
     /// Memory that a running `share-weights` holds, as it prints it, for runs one after another: the
     /// weights stay there, so that only the first run reads them from disk. It takes all of the
@@ -620,45 +620,6 @@ pub struct ModelOptions {
 
 /// Conversations the GPU keeps at once unless told otherwise.
 const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("more than none");
-
-/// An amount of memory given as a whole number of mebibytes.
-#[derive(Clone, Copy, Debug)]
-struct Mebibytes(Bytes);
-
-/// An amount of memory given as a whole number of gibibytes.
-#[derive(Clone, Copy, Debug)]
-struct Gibibytes(Bytes);
-
-/// Why a text is no amount of memory.
-#[derive(Debug, thiserror::Error)]
-enum AmountError {
-    #[error(transparent)]
-    Number(#[from] ParseIntError),
-    #[error("more memory than can be addressed")]
-    Large,
-}
-
-/// The memory of `count` units of `unit` each.
-fn amount(count: &str, unit: Bytes) -> Result<Bytes, AmountError> {
-    let bytes = count.parse::<usize>()?.checked_mul(unit.0);
-    bytes.map(Bytes).ok_or(AmountError::Large)
-}
-
-impl FromStr for Mebibytes {
-    type Err = AmountError;
-
-    fn from_str(count: &str) -> Result<Self, AmountError> {
-        amount(count, Bytes::mib(1)).map(Self)
-    }
-}
-
-impl FromStr for Gibibytes {
-    type Err = AmountError;
-
-    fn from_str(count: &str) -> Result<Self, AmountError> {
-        amount(count, Bytes::gib(1)).map(Self)
-    }
-}
 
 /// The folder yas keeps its data in: that of the user's applications in `named`, where it is a whole path, or
 /// else in `home`.
@@ -931,8 +892,8 @@ impl ModelOptions {
             cards: self.gpus.clone(),
             expert_profile: self.expert_profile.clone(),
             profiles: None,
-            expert_ram: self.expert_ram.map(|ram| ram.0),
-            free_memory: self.free_memory.map(|ram| ram.0),
+            expert_ram: self.expert_ram,
+            free_memory: self.free_memory,
             expert_bonus: self.expert_bonus,
             steers: if self.may(Scissors::Experts) {
                 Steers::Known
@@ -942,7 +903,7 @@ impl ModelOptions {
             drafts: Some((self.parts).drafts(self.full_drafter_precision, self.draft_card)),
             slots: Slots(self.slots),
             max_context: self.max_context.map(MaxContext),
-            cache_ram: self.cache_ram.map(|ram| ram.0),
+            cache_ram: self.cache_ram,
             cache_precision: self.cache_precision,
             f16_products: self.may(Scissors::F16),
             own_kernels: self.newer_cards.own_kernels(),

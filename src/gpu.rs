@@ -99,7 +99,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
-use std::num::{NonZeroU32, ParseIntError};
+use std::num::{IntErrorKind, NonZeroU32, ParseIntError};
 use std::ops::{Deref, DerefMut, Range};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -5763,6 +5763,59 @@ impl Bytes {
     #[must_use]
     pub const fn gib(count: usize) -> Self {
         Self(count << 30)
+    }
+}
+
+/// The units of memory by their names, those of powers of ten and of two.
+const UNITS: [(&str, u64); 9] = [
+    ("B", 1),
+    ("KB", 1_000),
+    ("MB", 1_000_000),
+    ("GB", 1_000_000_000),
+    ("TB", 1_000_000_000_000),
+    ("KiB", 1 << 10),
+    ("MiB", 1 << 20),
+    ("GiB", 1 << 30),
+    ("TiB", 1 << 40),
+];
+
+/// Why a text is no amount of memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BytesError {
+    #[error("no amount of memory, such as 500MB, 10GB or 10GiB")]
+    Amount,
+    #[error("the unit is missing, as in 500MB, 10GB or 10GiB")]
+    Unit,
+    #[error("more memory than can be addressed")]
+    Large,
+}
+
+impl FromStr for Bytes {
+    type Err = BytesError;
+
+    /// Reads a number and its unit, in upper or lower case, such as `10GB` or `1.5GiB`; 0 needs none.
+    fn from_str(text: &str) -> Result<Self, BytesError> {
+        let ends = |c: char| !c.is_ascii_digit() && c != '.';
+        let (count, unit) = text.split_at(text.find(ends).unwrap_or(text.len()));
+        let (whole, part) = count.split_once('.').unwrap_or((count, "0"));
+        let number = |digits: &str| match digits.parse::<u64>() {
+            Ok(number) => Ok(u128::from(number)),
+            Err(err) if *err.kind() == IntErrorKind::PosOverflow => Err(BytesError::Large),
+            Err(_) => Err(BytesError::Amount),
+        };
+        let (whole, tail) = (number(whole)?, number(part)?);
+        let unit = match unit.trim() {
+            "" if whole == 0 && tail == 0 => return Ok(Self(0)),
+            "" => return Err(BytesError::Unit),
+            named => (UNITS.iter()).find(|(name, _)| name.eq_ignore_ascii_case(named)),
+        };
+        let unit = u128::from(unit.ok_or(BytesError::Amount)?.1);
+        let parts = u32::try_from(part.len()).ok();
+        let parts = parts.and_then(|digits| 10_u128.checked_pow(digits));
+        let bytes = whole * unit + tail * unit / parts.ok_or(BytesError::Amount)?;
+        usize::try_from(bytes)
+            .map(Self)
+            .map_err(|_| BytesError::Large)
     }
 }
 

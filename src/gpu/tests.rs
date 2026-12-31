@@ -2,15 +2,15 @@
 use super::Architecture;
 use super::picked::Picked;
 use super::{
-    BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, CopyMemory, Download, EachRounding, FEW_TOKENS, Form,
-    Formed, Forms, Gpu, GpuError, GpuMatrix, GroupedKernels, IN_TURN_PARTS, INLINE_FILLED,
-    INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile, LANDING, LaunchConfig,
-    MATRIX_ALIGN, MOST_MATRICES, Moved, OfKind, Ordinal, Parts, ProductsTo, ROWS_PER_BLOCK,
-    Roundings, SPAN_ALIGN, STAGE, Slice, SquaredRows, TILE_COLS, TILE_ROWS, TILE_THREADS,
-    TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture,
-    form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn, int8_row_bytes,
-    monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once, roomiest_first,
-    row_form_for, tile_for, tiles_of, token_blocks,
+    BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, BytesError, CopyMemory, Download, EachRounding,
+    FEW_TOKENS, Form, Formed, Forms, Gpu, GpuError, GpuMatrix, GroupedKernels, IN_TURN_PARTS,
+    INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile, LANDING,
+    LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, Moved, OfKind, Ordinal, Parts, ProductsTo,
+    ROWS_PER_BLOCK, Roundings, SPAN_ALIGN, STAGE, Slice, SquaredRows, TILE_COLS, TILE_ROWS,
+    TILE_THREADS, TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture,
+    each_architecture, form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn,
+    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
+    roomiest_first, row_form_for, tile_for, tiles_of, token_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -32,6 +32,7 @@ use rand::seq::index::sample;
 use rand::{RngExt, SeedableRng};
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
+use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use std::{ptr, thread};
@@ -3361,4 +3362,47 @@ fn downloads_land_in_the_memory_locked_for_them() {
 fn binary_units_count_bytes() {
     assert_eq!(Bytes::mib(3), Bytes(3 * 1024 * 1024));
     assert_eq!(Bytes::gib(2), Bytes::mib(2048));
+}
+
+/// Memory comes with its unit, in powers of ten or of two as that says; nothing but 0 goes without one.
+#[test]
+fn an_amount_of_memory_names_its_unit() {
+    for (text, bytes) in [
+        ("0", 0),
+        ("0GB", 0),
+        ("7B", 7),
+        ("3KB", 3_000),
+        ("3KiB", 3 << 10),
+        ("300MB", 300_000_000),
+        ("300MiB", 300 << 20),
+        ("10GB", 10_000_000_000),
+        ("10GiB", 10 << 30),
+        ("2TB", 2_000_000_000_000),
+        ("2TiB", 2 << 40),
+        ("1.5GB", 1_500_000_000),
+        ("1.5GiB", 3 << 29),
+        ("0.05 gb", 50_000_000),
+        ("16777215TiB", 16_777_215 << 40),
+    ] {
+        assert_eq!(Bytes::from_str(text), Ok(Bytes(bytes)), "{text}");
+    }
+    let refused = |error, texts: &[&str]| {
+        for text in texts {
+            assert_eq!(Bytes::from_str(text), Err(error), "{text}");
+        }
+    };
+    refused(BytesError::Unit, &["10", "0.5"]);
+    refused(BytesError::Large, &["16777216TiB", "18446744073709551616B"]);
+    let others = [
+        "",
+        "GB",
+        "10G",
+        "10 apples",
+        "-1GB",
+        "1e3GB",
+        "1.GB",
+        ".5GB",
+        "1.2.3GB",
+    ];
+    refused(BytesError::Amount, &others);
 }

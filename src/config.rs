@@ -9,7 +9,7 @@ use crate::api::ApiKey;
 use crate::attention::kept::Precision;
 use crate::catalog::{Key, Place, Source};
 use crate::cli::{Cli, Parts, Scissors};
-use crate::gpu::Held;
+use crate::gpu::{Bytes, Held};
 use crate::model::asked::Named;
 use clap::{Arg, ArgAction, Args, Command, CommandFactory, FromArgMatches};
 pub use kept::{KeepError, Kept, New, TimedModel};
@@ -149,6 +149,7 @@ impl Config {
         let text = match (value, is_text(option)) {
             (Value::String(text), true) => text.clone(),
             (Value::String(text), false) if is_all_gpus(option, text) => text.clone(),
+            (Value::String(text), false) if is_memory(option) => text.clone(),
             (Value::Integer(number), false) => number.to_string(),
             (Value::Float(number), false) => number.to_string(),
             (Value::Boolean(on), false) => on.to_string(),
@@ -178,6 +179,11 @@ fn is_catalog(option: &Arg) -> bool {
 fn is_all_gpus(option: &Arg, text: &str) -> bool {
     let takes_gpus = option.get_value_parser().type_id() == TypeId::of::<Named>();
     takes_gpus && text.parse() == Ok(Named::All)
+}
+
+/// Whether `option` takes an amount of memory, a text with its unit or the number 0.
+fn is_memory(option: &Arg) -> bool {
+    option.get_value_parser().type_id() == TypeId::of::<Bytes>()
 }
 
 /// What `option` is called in the settings.

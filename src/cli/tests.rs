@@ -8,7 +8,7 @@ use crate::gpu::{Bytes, Ordinal, OwnKernels};
 use crate::installed::{Entry, Installed};
 use crate::lora::Source;
 use crate::losses::{Nats, Steered};
-use crate::model::asked::{DraftSource, Drafts, Named, Roundings, Steers};
+use crate::model::asked::{Asked, DraftSource, Drafts, Named, Roundings, Steers};
 use crate::tokens::TokenCount;
 use clap::Parser;
 use clap::error::ErrorKind;
@@ -576,34 +576,24 @@ fn a_thorough_profile_takes_several_models() {
     ));
 }
 
-/// Memory is given in the option's unit; more than can be addressed is turned down.
+/// Each option for memory takes an amount with its unit, and turns down a number that has none.
 #[test]
-fn memory_is_given_in_units() {
-    let asked = |args: &[&str]| Cli::try_parse_from(args).map(|cli| options(cli).asked());
-    let saved = |args: &[&str]| asked(args).map(|asked| asked.cache_ram);
-    assert_eq!(saved(&["yas", "run"]).unwrap(), None);
-    let three = saved(&["yas", "run", "--cache-ram", "3"]).unwrap();
-    assert_eq!(three, Some(Bytes::mib(3)));
-    let ram = |args: &[&str]| asked(args).unwrap().expert_ram;
-    assert_eq!(ram(&["yas", "run"]), None);
-    assert_eq!(
-        ram(&["yas", "run", "--expert-ram", "32"]),
-        Some(Bytes::gib(32))
-    );
-    let free = |args: &[&str]| asked(args).unwrap().free_memory;
-    assert_eq!(free(&["yas", "run"]), None);
-    assert_eq!(
-        free(&["yas", "run", "--free-memory", "5"]),
-        Some(Bytes::gib(5))
-    );
-    for (option, most) in [
-        ("--cache-ram", usize::MAX >> 20),
-        ("--expert-ram", usize::MAX >> 30),
-        ("--free-memory", usize::MAX >> 30),
-    ] {
-        assert!(saved(&["yas", "run", option, &most.to_string()]).is_ok());
-        let error = saved(&["yas", "run", option, &(most + 1).to_string()]).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+fn memory_is_given_with_its_unit() {
+    let asked = |args: &[&str]| {
+        let args = ["yas", "run"].iter().chain(args);
+        Cli::try_parse_from(args).map(|cli| options(cli).asked())
+    };
+    let memory = |asked: Asked| [asked.cache_ram, asked.expert_ram, asked.free_memory];
+    assert_eq!(memory(asked(&[]).unwrap()), [None; 3]);
+    for (at, option) in ["--cache-ram", "--expert-ram", "--free-memory"]
+        .iter()
+        .enumerate()
+    {
+        let mut given = [None; 3];
+        given[at] = Some(Bytes::gib(5));
+        assert_eq!(memory(asked(&[option, "5GiB"]).unwrap()), given, "{option}");
+        let error = asked(&[option, "5"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{option}");
     }
 }
 
