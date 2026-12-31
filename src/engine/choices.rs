@@ -10,7 +10,7 @@ use super::between::Work;
 use super::tiles::Store;
 use crate::experts::limits::STEP_TOKENS;
 use crate::gpu::{Changed, Gpu, GpuError};
-use crate::model::{Model, Sequence, Zeros};
+use crate::model::{Model, Saved, Sequence, Zeros};
 use crate::quickest::turns::{MOST_TURNS, TURNS, Turns};
 use crate::stats::Milliseconds;
 use crate::tokenizer::Tokenizer;
@@ -29,7 +29,8 @@ const SHORTEST: usize = 16;
 /// The tokens that a conversation has read before its steps are timed.
 const BEFORE: usize = 256;
 
-/// The longest that a pass may take, by the one before: a prompt that comes meanwhile waits for it.
+/// The longest that a pass of more than a step's tokens may take, by the one before: a prompt that comes meanwhile waits
+/// for it.
 const LONGEST: Duration = Duration::from_millis(300);
 
 /// The most passes of one count of tokens: what they leave untimed, as launches that few passes have, stays as it is.
@@ -56,6 +57,7 @@ pub struct Passes<'g> {
     left: Vec<usize>,
     long: Vec<usize>,
     trial: Option<Trial>,
+    before: Before,
     /// What came of the passes since they were last told of.
     done: Done,
 }
@@ -86,6 +88,51 @@ struct Trial {
     /// The conversation of a few tokens' passes, and the tokens it has read.
     sequence: Option<(Sequence, usize)>,
     stage: Stage,
+}
+
+/// The text that a conversation reads before its steps are timed, in pieces that a prompt waits for no longer than
+/// [`LONGEST`]. It lies in host memory: a prompt finds the GPUs' free, and the steps of every trial go on from it.
+struct Before {
+    saved: Option<Saved>,
+    /// The tokens read, and those that the next piece has at most.
+    read: usize,
+    next: usize,
+}
+
+impl Before {
+    /// None of it read yet.
+    const fn new() -> Self {
+        Self {
+            saved: None,
+            read: 0,
+            next: STEP_TOKENS,
+        }
+    }
+
+    /// The tokens of the next piece of `all` that are to be read; none once they are.
+    fn piece(&self, all: usize) -> usize {
+        self.next.min(all.saturating_sub(self.read))
+    }
+
+    /// Counts a piece of `tokens` tokens that `took` so long as read, and has the next take as many as fit the time.
+    fn learn(&mut self, tokens: usize, took: Duration) {
+        self.read += tokens;
+        if took > LONGEST {
+            self.next = (tokens / 2).max(1);
+        } else if took * 2 <= LONGEST {
+            self.next = tokens * 2;
+        }
+    }
+
+    /// A conversation in `model` that has read it.
+    fn restored(&mut self, model: &Model) -> Result<Sequence, GpuError> {
+        let Some(saved) = self.saved.take() else {
+            return Ok(model.sequence());
+        };
+        let mut sequence = model.restore(saved)?;
+        self.saved = Some(model.saved(&mut sequence)?);
+        Ok(sequence)
+    }
 }
 
 /// What came of a pass of a trial.
@@ -327,6 +374,7 @@ impl<'g> Passes<'g> {
             left,
             long: Vec::new(),
             trial: None,
+            before: Before::new(),
             done: Done::default(),
         }
     }
@@ -351,6 +399,9 @@ impl<'g> Passes<'g> {
         if self.follow(trial, &came) {
             // The driver keeps the memory of dropped graphs for new ones alone, which the next count's then take.
             model.drop_captures();
+            if self.left.iter().all(|&left| left > STEP_TOKENS) {
+                self.before = Before::new();
+            }
             if self.left.is_empty()
                 && self.long.is_empty()
                 && let Err(err) = model.fill_unused()
@@ -466,27 +517,25 @@ impl<'g> Passes<'g> {
         {
             start = back.0 as usize;
         }
-        let ahead = if step && start == 0 {
+        let before = if step && start == 0 {
             BEFORE.min(context / 2)
         } else {
             0
         };
-        let reads = Position::after(start)..Position::after(start + ahead + tokens);
+        let reads = Position::after(start)..Position::after(start + before + tokens);
         if model.lacks(&mut sequence, &reads)?.0 > 0 {
             tracing::debug!("no room to time passes of {tokens} tokens");
             return Ok(Came::NoRoom);
         }
-        let text = self
-            .text
-            .iter()
-            .copied()
-            .cycle()
-            .skip(start % self.text.len());
-        let text: Vec<TokenId> = text.take(ahead + tokens).collect();
-        let (ahead, text) = text.split_at(ahead);
-        if !ahead.is_empty() {
-            model.forward(ahead, &mut sequence)?;
+        if before > 0 {
+            let piece = self.before.piece(before);
+            if piece > 0 {
+                self.read_before(model, piece)?;
+                return Ok(Came::GoesOn);
+            }
+            (sequence, start) = (self.before.restored(model)?, before);
         }
+        let text = self.text(start, tokens);
         if whole.is_some_and(|whole| !whole.reads_again()) {
             model.mark(&mut sequence)?;
         }
@@ -502,7 +551,7 @@ impl<'g> Passes<'g> {
         }
         let started = Instant::now();
         // TODO: draft after steps too, so that a drafter's launches of shapes of its own are timed.
-        let ran = model.forward(text, &mut sequence);
+        let ran = model.forward(&text, &mut sequence);
         for gpu in self.cards {
             gpu.hold_back(BTreeSet::new());
         }
@@ -511,13 +560,41 @@ impl<'g> Passes<'g> {
         let took = started.elapsed();
         trial.passes += 1;
         if step {
-            trial.sequence = Some((sequence, start + ahead.len() + tokens));
-        } else if took * 2 > LONGEST {
+            trial.sequence = Some((sequence, start + tokens));
+        }
+        // The first pass of a step has its launches' memory and work to set up, which takes longer than it tells.
+        let tells = !step || tokens == STEP_TOKENS && !matches!(trial.stage, Stage::First);
+        if tells && took * 2 > LONGEST {
             let long = self.left.iter().copied().filter(|&left| left > tokens);
             self.long.extend(long);
             self.left.retain(|&left| left < tokens);
         }
         self.learn(trial, took)
+    }
+
+    /// Reads the next `piece` tokens of the text before timed steps on `model`.
+    fn read_before(&mut self, model: &Model, piece: usize) -> Result<(), GpuError> {
+        let started = Instant::now();
+        let text = self.text(self.before.read, piece);
+        let mut sequence = match self.before.saved.take() {
+            Some(saved) => model.restore(saved)?,
+            None => model.sequence(),
+        };
+        model.forward(&text, &mut sequence)?;
+        self.before.saved = Some(model.saved(&mut sequence)?);
+        let took = started.elapsed();
+        self.before.learn(piece, took);
+        tracing::debug!(
+            "read {piece} tokens in {took:?} before timed steps, {} in all",
+            self.before.read
+        );
+        Ok(())
+    }
+
+    /// The `tokens` tokens of the text from `start` on, which begins anew at its end.
+    fn text(&self, start: usize, tokens: usize) -> Vec<TokenId> {
+        let from = self.text.iter().copied().cycle();
+        from.skip(start % self.text.len()).take(tokens).collect()
     }
 
     /// Takes what the pass of `trial` that `took` so long told, and gives whether more follow.

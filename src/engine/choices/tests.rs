@@ -1,8 +1,10 @@
 use super::{
-    BEGUN, Came, Done, Judged, MOST, Passes, STEP_TOKENS, TIMED, WHOLE, Whole, came_alone, counts,
+    BEGUN, Before, Came, Done, Judged, LONGEST, MOST, Passes, STEP_TOKENS, TIMED, WHOLE, Whole,
+    came_alone, counts,
 };
 use crate::gpu::{Changed, Choice, ChoiceFor, GpuError, Kind, Launched};
 use crate::model::Zeros;
+use crate::model::fixture::{CONTEXT, deepseek41, deepseek41_files, ids};
 use crate::quant::WeightType;
 use crate::quickest::turns::{MOST_TURNS, TURNS};
 use crate::tokenizer::fixture::TOKENIZER;
@@ -188,6 +190,26 @@ proptest! {
         prop_assert!(!failed || done == Done::default());
     }
 
+    /// The text before timed steps is read once and whole, and where every token takes as long, a piece longer than a
+    /// step takes no longer than a prompt may wait.
+    #[test]
+    fn text_before_steps_is_read_in_pieces_that_a_prompt_can_wait_for(
+        all in 1..3_000_usize,
+        fixed in 0..400_000_u64,
+        each in 1..60_000_u64,
+    ) {
+        let mut before = Before::new();
+        let mut read = 0;
+        while before.piece(all) > 0 {
+            let piece = before.piece(all);
+            let took = Duration::from_micros(fixed + each * piece as u64);
+            prop_assert!(took <= LONGEST || piece <= STEP_TOKENS, "{piece} tokens in {took:?}");
+            before.learn(piece, took);
+            read += piece;
+        }
+        prop_assert_eq!((read, before.read), (all, all));
+    }
+
     /// Where passes stray by more than the choices would save, all go as before after one round of passes.
     #[test]
     fn a_gain_that_would_not_show_is_not_looked_for(count in 2..12_u32, strays in vec(2_000..4_000_u64, 64)) {
@@ -201,6 +223,31 @@ proptest! {
         prop_assert!(matches!(whole.judge(), Judged::TakenBack(of) if of.len() == count as usize));
         prop_assert!(!whole.goes_on());
     }
+}
+
+/// A prompt after every pass costs none of the text that was read before timed steps: every trial ends in as many passes
+/// as if none came, and then nothing of the text is held.
+#[test]
+fn what_was_read_before_steps_outlasts_prompts() {
+    let files = deepseek41_files();
+    let model = deepseek41(&files, &[]).model;
+    let mut passes = Passes::new(&[], &TOKENIZER, CONTEXT, false);
+    passes.text = ids(&[1, 2, 3, 4, 5]);
+    let (mut read, mut ran) = (0, 0);
+    while passes.step(&model).unwrap() {
+        passes.give_way();
+        let steps_left =
+            passes.trial.is_some() || passes.left.iter().any(|&left| left <= STEP_TOKENS);
+        if passes.before.read > read {
+            read = passes.before.read;
+        } else {
+            ran += 1;
+        }
+        assert_eq!(passes.before.read, if steps_left { read } else { 0 });
+        assert_eq!(passes.before.saved.is_some(), steps_left);
+    }
+    assert_eq!(read, CONTEXT.0 as usize / 2);
+    assert_eq!(ran, counts(CONTEXT.0 as usize).len());
 }
 
 /// Launches by themselves that had no room are told from ones that no pass so long has: the latter leave nothing to time.
