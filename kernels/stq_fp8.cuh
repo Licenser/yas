@@ -109,11 +109,12 @@ __device__ __forceinline__ void stq_fp8_sums(const StqPiece& piece, const uint8_
     if constexpr (SIZED<0, 0, 1> == 0) {
         Arch::start_dependents();
     }
+    next.fetch_tiles(tiles, quads, across, lane);
     if (ahead && SIZED<1, 0> != 0) {
         Tiles::template prefetch<Arch>(tiles, quads, across, parts, cols - part * STQ_CHUNK, stride_cols, lane);
     }
     Arch::wait_for_previous();
-    next.fetch(tiles, quads, across, tokens, part * STQ_CHUNK, lane);
+    next.fetch_tokens(tokens, part * STQ_CHUNK);
     scales.begin(piece, cols);
     scales.fetch(part * STQ_CHUNK);
 #pragma unroll 1

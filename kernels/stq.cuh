@@ -385,11 +385,33 @@ struct StqTiles {
 
 // What a lane fetches of a chunk: its part of the `Tiles`, and of the tokens' fragments, of each 32 columns the eight
 // values that fill an `Eight`.
-// TODO: time the tiles copied straight into shared memory (`Arch::copy_16`) on each architecture.
+// TODO: time the tiles copied straight into shared memory (`Arch::copy_16`) on Ada and Blackwell: up to 10% later on an
+// A40, 27% on a 2080 Ti.
 template <typename Tiles, int EIGHTS, typename Eight = uint4>
 struct StqFetched {
     uint4 tiles[Tiles::FETCHED];
     Eight tokens[EIGHTS][2];
+    // The lane's part of the chunk's tiles alone.
+    __device__ __forceinline__ void fetch_tiles(const uint4* from, int quads, int across, int lane) {
+#pragma unroll
+        for (int k = 0; k < Tiles::FETCHED; ++k) {
+            if (lane + 32 * k < quads) {
+                tiles[k] = from[Tiles::place(lane + 32 * k, quads, across)];
+            }
+        }
+    }
+    // Its part of the tokens alone.
+    template <typename Value>
+    __device__ __forceinline__ void fetch_tokens(const Value* const (&rows)[EIGHTS], int col) {
+        static_assert(sizeof(Eight) == 8 * sizeof(Value), "eight values");
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+#pragma unroll
+            for (int e = 0; e < EIGHTS; ++e) {
+                tokens[e][k] = *reinterpret_cast<const Eight*>(rows[e] + col + 32 * k);
+            }
+        }
+    }
     // The `quads` 16 bytes of the chunk from `from` on, and columns `col` on of the lane's `rows` of tokens.
     template <typename Value>
     __device__ __forceinline__ void fetch(const uint4* from, int quads, int across, const Value* const (&rows)[EIGHTS],
@@ -473,13 +495,15 @@ __device__ __forceinline__ bool stq_sums(const StqPiece& piece, const __half* x,
     if constexpr (SIZED<0, 0, 1> == 0) {
         Arch::start_dependents();
     }
-    // A warp launched ahead asks for its chunks while the kernels queued before it run: no kernel writes the weights.
+    // A warp launched ahead loads its first chunk and asks for the others while the kernel queued before it runs: no kernel
+    // writes the weights, and `stq_prepare`, a plain launch that comes first, has waited for their copies.
+    next.fetch_tiles(tiles, quads, across, lane);
     // TODO: time the sums without the L2 asked for the chunks on a Blackwell card.
     if (ahead && SIZED<1, 0> != 0) {
         Tiles::template prefetch<Arch>(tiles, quads, across, parts, cols - part * STQ_CHUNK, stride_cols, lane);
     }
     Arch::wait_for_previous();
-    next.fetch(tiles, quads, across, tokens, part * STQ_CHUNK, lane);
+    next.fetch_tokens(tokens, part * STQ_CHUNK);
 #pragma unroll 1
     for (int col = part * STQ_CHUNK; col < cols; col += stride_cols) {
         // The warp has read the chunk before.

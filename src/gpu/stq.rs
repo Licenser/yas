@@ -820,6 +820,7 @@ impl<'g> StqKernels<'g> {
             [rows, cols, parts, picks.per_row, picks.ids.len()].map(signed);
         let (table, functions) = (&listed.on_gpu, self.functions);
         let input_bytes = tokens.len() * size_of::<f32>();
+        // A plain launch, which waits for the copies of weights that its dependents read before they wait.
         let mut launch = self.gpu.launcher(&functions.stq_prepare_picked);
         launch.arg(&mut tokens).arg(x).arg(table).arg(ids);
         launch
@@ -919,6 +920,7 @@ impl<'g> StqKernels<'g> {
         let [rows, cols] = shape.map(signed);
         for pieces in &split.launches {
             let config = by_token((pieces.list.len(), pieces.most), width);
+            // A plain launch, which waits for the copies of weights that its dependents read before they wait.
             let mut launch = self.gpu.launcher(&self.functions.stq_prepare);
             launch.arg(&mut tokens).arg(x).arg(&pieces.list);
             let null: u64 = 0;
