@@ -38,26 +38,60 @@ __device__ __forceinline__ float mxfp8_scale(uint32_t scale, bool none) {
     return __uint_as_float(none ? 0x7FC00000 : max(scale << 23, 0x00400000u));
 }
 
-// Four values of a row of MXFP8 from column `col`, a multiple of 4: their codes are one load, as in Aether's
-// `native_mmvq_mx.cu`, Basalt's file, under the MIT licences in `third_party/`.
-__device__ __forceinline__ void mxfp8(const BlockMxfp8* row, int col, float (&run)[4]) {
-    const BlockMxfp8& block = row[col / 128];
-    const uint32_t codes = *reinterpret_cast<const uint32_t*>(block.codes + col % 128);
-    const float scale = mxfp8_scale(block.scales[col % 128 / 32], e4m3_none(codes));
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        run[k] = e4m3(codes, k) * scale;
-    }
-}
+// What a lane loads for four values of a row of MXFP8 from column `col`, a multiple of 4, and the values: their codes
+// are one load, as in Aether's `native_mmvq_mx.cu`, Basalt's file, under the MIT licences in `third_party/`.
+struct Mxfp8Run {
+    using Block = BlockMxfp8;
+    static constexpr int PER = 128;
+    uint32_t codes, scale;
 
-// Four values of a row of HC8 from column `col`, a multiple of 4.
-__device__ __forceinline__ void hc8(const BlockHc8* row, int col, float (&run)[4]) {
-    const uint32_t levels = hc8_levels(row, col);
-    const float scale = hc8_scale(row, col);
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        run[k] = hc8_value(levels, k, scale);
+    __device__ __forceinline__ void load(const BlockMxfp8* row, int col) {
+        const BlockMxfp8& block = row[col / 128];
+        codes = *reinterpret_cast<const uint32_t*>(block.codes + col % 128);
+        scale = block.scales[col % 128 / 32];
     }
+
+    __device__ __forceinline__ void values(float (&run)[4]) const {
+        const float all = mxfp8_scale(scale, e4m3_none(codes));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            run[k] = e4m3(codes, k) * all;
+        }
+    }
+};
+
+// The same of a row of HC8.
+struct Hc8Run {
+    using Block = BlockHc8;
+    static constexpr int PER = 64;
+    uint32_t levels;
+    float scale;
+
+    __device__ __forceinline__ void load(const BlockHc8* row, int col) {
+        levels = hc8_levels(row, col);
+        scale = hc8_scale(row, col);
+    }
+
+    __device__ __forceinline__ void values(float (&run)[4]) const {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            run[k] = hc8_value(levels, k, scale);
+        }
+    }
+};
+
+// Four values of a row of MXFP8 or HC8 from column `col`, a multiple of 4.
+template <typename Run>
+__device__ __forceinline__ void run_of(const typename Run::Block* row, int col, float (&run)[4]) {
+    Run its;
+    its.load(row, col);
+    its.values(run);
+}
+__device__ __forceinline__ void mxfp8(const BlockMxfp8* row, int col, float (&run)[4]) {
+    run_of<Mxfp8Run>(row, col, run);
+}
+__device__ __forceinline__ void hc8(const BlockHc8* row, int col, float (&run)[4]) {
+    run_of<Hc8Run>(row, col, run);
 }
 
 // Tokens a warp multiplies its row with at once, each value decoded once for all of them.
@@ -2905,21 +2939,22 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     }
 }
 
-// Blocks of a row of MXFP8 a lane loads from at once in a warp of `N` tokens, so that a row waits for its loads once a step.
+// Stretches of 128 columns of a row a lane loads from at once in a warp of `N` tokens, so that a row waits for its loads
+// once a step.
 // TODO: time the steps on Ada and Blackwell cards: timed on an A40 and a 2080 Ti.
 template <int N>
-constexpr int BLOCKS_A_STEP = N == 1 ? 4 : 2;
+constexpr int STRETCHES_A_STEP = N == 1 ? 4 : 2;
 
-// Adds the products of `STEP` blocks of MXFP8 from `w` with the inputs at `x` of each token, `stride` apart, to its sum.
-template <int N, int STEP>
-__device__ __forceinline__ void add_blocks(float (&sums)[N], const BlockMxfp8* w, const float* x, int stride) {
+// Adds the products of `STEP` stretches of a row from `w` with the inputs at `x` of each token, `stride` apart, to its sum.
+template <typename Run, int N, int STEP>
+__device__ __forceinline__ void add_stretches(float (&sums)[N], const typename Run::Block* w, const float* x,
+                                              int stride) {
     const int lane = threadIdx.x % 32;
-    uint32_t codes[STEP], scales[STEP];
+    Run its[STEP];
     float4 in[STEP][N];
 #pragma unroll
     for (int s = 0; s < STEP; ++s) {
-        codes[s] = reinterpret_cast<const uint32_t*>(w[s].codes)[lane];
-        scales[s] = w[s].scales[lane / 8];
+        its[s].load(w + s * (128 / Run::PER), 4 * lane);
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             in[s][t] = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * stride + 128 * s)[lane];
@@ -2927,12 +2962,8 @@ __device__ __forceinline__ void add_blocks(float (&sums)[N], const BlockMxfp8* w
     }
 #pragma unroll
     for (int s = 0; s < STEP; ++s) {
-        const float scale = mxfp8_scale(scales[s], e4m3_none(codes[s]));
         float run[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            run[k] = e4m3(codes[s], k) * scale;
-        }
+        its[s].values(run);
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             accumulate<4>(sums[t], run, reinterpret_cast<const float*>(&in[s][t]));
@@ -2940,26 +2971,26 @@ __device__ __forceinline__ void add_blocks(float (&sums)[N], const BlockMxfp8* w
     }
 }
 
-// Writes the products of `count` tokens, from 1 to `N`, with the row of MXFP8 at `w`: their inputs lie `stride` apart
-// from `x` on, their outputs `out_stride` apart from `out` on.
-template <int N>
-__device__ __forceinline__ void block_products(int count, const BlockMxfp8* w, const float* x, float* out, int cols,
-                                               int stride, int out_stride) {
+// Writes the products of `count` tokens, from 1 to `N`, with the row at `w`: their inputs lie `stride` apart from `x` on,
+// their outputs `out_stride` apart from `out` on.
+template <typename Run, int N>
+__device__ __forceinline__ void row_ahead(int count, const typename Run::Block* w, const float* x, float* out, int cols,
+                                          int stride, int out_stride) {
     if constexpr (N > 1) {
         if (count < N) {
-            block_products<N - 1>(count, w, x, out, cols, stride, out_stride);
+            row_ahead<Run, N - 1>(count, w, x, out, cols, stride, out_stride);
             return;
         }
     }
-    constexpr int STEP = BLOCKS_A_STEP<N>;
-    const int blocks = cols / 128;
+    constexpr int STEP = STRETCHES_A_STEP<N>, BLOCKS = 128 / Run::PER;
+    const int stretches = cols / 128;
     float sums[N] = {};
-    int block = 0;
-    for (; block + STEP <= blocks; block += STEP) {
-        add_blocks<N, STEP>(sums, w + block, x + 128 * block, stride);
+    int at = 0;
+    for (; at + STEP <= stretches; at += STEP) {
+        add_stretches<Run, N, STEP>(sums, w + at * BLOCKS, x + 128 * at, stride);
     }
-    for (; block < blocks; ++block) {
-        add_blocks<N, 1>(sums, w + block, x + 128 * block, stride);
+    for (; at < stretches; ++at) {
+        add_stretches<Run, N, 1>(sums, w + at * BLOCKS, x + 128 * at, stride);
     }
 #pragma unroll
     for (int t = 0; t < N; ++t) {
@@ -2970,9 +3001,9 @@ __device__ __forceinline__ void block_products(int count, const BlockMxfp8* w, c
     }
 }
 
-// Writes the products of up to `N` tokens with `count` matrices of MXFP8, a warp a row: a token's `cols` inputs for each
-// matrix lie one after another's in `x`, and its `rows` outputs of each alike in `out`.
-template <int N>
+// Writes the products of up to `N` tokens with `count` matrices, a warp a row: a token's `cols` inputs for each matrix lie
+// one after another's in `x`, and its `rows` outputs of each alike in `out`.
+template <typename Run, int N>
 __device__ __forceinline__ void grouped_products(const Matrices& matrices, const float* x, float* out, int rows,
                                                  int cols, int count, int tokens) {
     const int at = warp_row();
@@ -2980,24 +3011,25 @@ __device__ __forceinline__ void grouped_products(const Matrices& matrices, const
         return;
     }
     const int m = at / rows, row = at % rows;
-    const BlockMxfp8* w = static_cast<const BlockMxfp8*>(matrices.pick(m)) + static_cast<size_t>(row) * (cols / 128);
-    block_products<N>(tokens, w, x + static_cast<size_t>(m) * cols, out + at, cols, count * cols, count * rows);
+    const auto* blocks = static_cast<const typename Run::Block*>(matrices.pick(m));
+    const auto* w = blocks + static_cast<size_t>(row) * (cols / Run::PER);
+    row_ahead<Run, N>(tokens, w, x + static_cast<size_t>(m) * cols, out + at, cols, count * cols, count * rows);
 }
 
 // `grouped_products` of one token, of up to 3 and of up to `TOKENS`: a launch takes registers for the most it serves.
 extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_grouped(Matrices matrices, const float* x, float* out, int rows,
                                                             int cols, int count, int tokens) {
-    grouped_products<1>(matrices, x, out, rows, cols, count, tokens);
+    grouped_products<Mxfp8Run, 1>(matrices, x, out, rows, cols, count, tokens);
 }
 
 extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_grouped_3(Matrices matrices, const float* x, float* out, int rows,
                                                               int cols, int count, int tokens) {
-    grouped_products<3>(matrices, x, out, rows, cols, count, tokens);
+    grouped_products<Mxfp8Run, 3>(matrices, x, out, rows, cols, count, tokens);
 }
 
 extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_grouped_8(Matrices matrices, const float* x, float* out, int rows,
                                                               int cols, int count, int tokens) {
-    grouped_products<TOKENS>(matrices, x, out, rows, cols, count, tokens);
+    grouped_products<Mxfp8Run, TOKENS>(matrices, x, out, rows, cols, count, tokens);
 }
 
 // The matrices of a launch that read the same int8 rows, each into its own floats, taken by value: matrix `m` takes

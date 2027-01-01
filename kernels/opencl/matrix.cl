@@ -104,20 +104,33 @@ inline float mxfp8_scale(uint scale, bool none) {
     return as_float(none ? 0x7FC00000u : max(scale << 23, 0x00400000u));
 }
 
-inline void run_mxfp8(__global const Block_mxfp8* blocks, int col, float* run) {
+// What a lane loads for four values of a row from column `col`, their codes or levels and the scale over them, and the
+// values.
+inline uint2 loaded_mxfp8(__global const Block_mxfp8* blocks, int col) {
     __global const Block_mxfp8* block = blocks + col / 128;
-    const uint codes = *(__global const uint*)(block->codes + col % 128);
-    const float scale = mxfp8_scale(block->scales[col % 128 / 32], e4m3_none(codes));
+    return (uint2)(*(__global const uint*)(block->codes + col % 128), block->scales[col % 128 / 32]);
+}
+inline void values_mxfp8(uint2 loaded, float* run) {
+    const float scale = mxfp8_scale(loaded.y, e4m3_none(loaded.x));
     for (int k = 0; k < 4; ++k) {
-        run[k] = e4m3(codes >> (8 * k)) * scale;
+        run[k] = e4m3(loaded.x >> (8 * k)) * scale;
     }
 }
 
-inline void run_hc8(__global const Block_hc8* blocks, int col, float* run) {
+inline uint2 loaded_hc8(__global const Block_hc8* blocks, int col) {
     __global const Block_hc8* block = blocks + col / 64;
-    const char4 levels = *(__global const char4*)(block->levels + col % 64);
-    const float4 values = from_f16(block->scales[col % 64 / 32]) * convert_float4(levels);
+    return (uint2)(*(__global const uint*)(block->levels + col % 64), block->scales[col % 64 / 32]);
+}
+inline void values_hc8(uint2 loaded, float* run) {
+    const float4 values = from_f16((ushort)loaded.y) * convert_float4(as_char4(loaded.x));
     run[0] = values.x, run[1] = values.y, run[2] = values.z, run[3] = values.w;
+}
+
+inline void run_mxfp8(__global const Block_mxfp8* blocks, int col, float* run) {
+    values_mxfp8(loaded_mxfp8(blocks, col), run);
+}
+inline void run_hc8(__global const Block_hc8* blocks, int col, float* run) {
+    values_hc8(loaded_hc8(blocks, col), run);
 }
 
 MATRIX_KERNEL(f32, float, 1, 1)
