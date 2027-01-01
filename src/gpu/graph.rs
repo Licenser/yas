@@ -5,19 +5,22 @@
 mod tests;
 
 use crate::gpu::handles::{Captured, Exec, Stretch};
-use crate::gpu::{Choice, Event, Freed, Gpu, GpuError, INLINE_PIECE, LANDED, Queue, Spare, Way};
+use crate::gpu::{
+    Bytes, Choice, Event, Freed, Gpu, GpuError, INLINE_PIECE, LANDED, Queue, Spare, Way,
+};
 use std::ffi::c_void;
 use std::ops::Range;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fmt, mem};
 
 /// Work captured from a GPU's stream, to be launched as one; each capture updates it.
 #[derive(Default)]
 pub struct Graph {
-    /// The executable graphs of its captures, one for each number of pieces of work they held, as captures may
-    /// alternate between them; the last capture's is the last.
+    /// The executable graphs of its captures, one for each of the last [`CAPTURES_EACH`] numbers of pieces of work they
+    /// held, as captures may alternate between them; the last capture's is the last.
     execs: Vec<(usize, Exec)>,
     held: Held,
     /// Memory its capture's work freed, which its launch may still read, for the work after it.
@@ -51,8 +54,50 @@ impl Drop for Graph {
     }
 }
 
+/// The executable graphs that each graph keeps and is left memory for: 14.2% of Hy4.1 Flash's captures make one anew, and
+/// 12.5% where all are kept, which took 8 GiB (BF16 heads, A40).
+const CAPTURES_EACH: usize = 3;
+
+/// Takes the one of `nodes` pieces of work from `execs`, the last used last; where there is none and
+/// [`CAPTURES_EACH`] are held the first is dropped, whose memory the driver then has for a new one.
+fn take_alike<E>(execs: &mut Vec<(usize, E)>, nodes: usize) -> Option<E> {
+    let alike = execs.iter().position(|&(held, _)| held == nodes);
+    if alike.is_none() && execs.len() == CAPTURES_EACH {
+        execs.remove(0);
+    }
+    alike.map(|at| execs.remove(at).1)
+}
+
+/// The GPU memory that executable graphs take beside all buffers; the driver keeps a dropped one's for later ones.
+#[derive(Default)]
+struct Taken {
+    /// What making them took.
+    all: AtomicUsize,
+    /// What the first ones of a model's steps took of that.
+    first: AtomicUsize,
+}
+
+impl Taken {
+    fn add(&self, bytes: Bytes) {
+        self.all.fetch_add(bytes.0, Ordering::Relaxed);
+    }
+
+    /// Takes those made until now as the first of each.
+    fn first_are_made(&self) {
+        let all = self.all.load(Ordering::Relaxed);
+        self.first.store(all, Ordering::Relaxed);
+    }
+
+    /// What later ones may still take.
+    fn to_come(&self) -> Bytes {
+        let most = CAPTURES_EACH * self.first.load(Ordering::Relaxed);
+        Bytes(most.saturating_sub(self.all.load(Ordering::Relaxed)))
+    }
+}
+
 /// A GPU's means to capture its work.
 pub(super) struct Capture {
+    taken: Taken,
     /// What the launches of the running capture upload and record, while one runs.
     held: Mutex<Option<Held>>,
     /// A stream that allocates the memory a capture's work uses, outside the capture.
@@ -66,6 +111,7 @@ impl Capture {
     /// The means to capture, its memory allocated on `allocating`.
     pub(super) fn new(allocating: Queue) -> Self {
         Self {
+            taken: Taken::default(),
             held: Mutex::default(),
             allocating,
             #[cfg(test)]
@@ -144,15 +190,18 @@ impl Graph {
     }
 
     /// Takes the work of `captured`: where it `updates`, the driver changes the executable graph of as many pieces of
-    /// work if it can, else makes it anew.
-    fn take(&mut self, captured: &Captured, updates: bool) -> Result<(), GpuError> {
+    /// work if it can, else `make` makes it anew.
+    fn take(
+        &mut self,
+        captured: &Captured,
+        updates: bool,
+        make: impl FnOnce() -> Result<Exec, GpuError>,
+    ) -> Result<(), GpuError> {
         let nodes = captured.nodes()?;
-        let alike = self.execs.iter().position(|&(held, _)| held == nodes);
-        let alike = alike.map(|at| self.execs.remove(at).1);
-        let exec = match alike {
+        let exec = match take_alike(&mut self.execs, nodes) {
             // TODO: on a Blackwell card, time graphs made anew: no update turns a plain launch into a dependent one.
             Some(exec) if updates && exec.update(captured)? => exec,
-            _ => Exec::of(captured)?,
+            _ => make()?,
         };
         self.execs.push((nodes, exec));
         Ok(())
@@ -349,12 +398,32 @@ impl Gpu {
         graph.freed = Some((Arc::clone(&self.spare), self.spare().kept.held()));
         graph.held = self.capturing().take().expect("held while capturing");
         let (value, captured) = captured?;
-        graph.take(&captured, self.backend().updates_graphs())?;
+        let updates = self.backend().updates_graphs();
+        graph.take(&captured, updates, || self.executable(&captured))?;
         // Sent here, while the host waits for the GPU anyway, the changes do not hold up the launch.
         if let Some((_, exec)) = graph.execs.last() {
             self.stream.send_changes(exec)?;
         }
         Ok(value)
+    }
+
+    /// The executable graph of `captured`, whose memory counts as taken.
+    fn executable(&self, captured: &Captured) -> Result<Exec, GpuError> {
+        let before = self.memory()?.free;
+        let exec = Exec::of(captured)?;
+        let after = self.memory()?.free;
+        (self.capture.taken).add(Bytes(before.0.saturating_sub(after.0)));
+        Ok(exec)
+    }
+
+    /// Takes the graphs made until now as the first of each layer and size of a step.
+    pub(crate) fn first_graphs_are_made(&self) {
+        self.capture.taken.first_are_made();
+    }
+
+    /// The memory that later graphs of a model's steps may still take.
+    pub(crate) fn graphs_to_come(&self) -> Bytes {
+        self.capture.taken.to_come()
     }
 
     /// Queues the work `graph` captured last, after its uploads. The memory its work freed is kept from the work

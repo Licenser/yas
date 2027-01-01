@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::experts::limits::STEP_TOKENS;
 use crate::gpu::GpuError;
 use crate::model::Model;
 use crate::progress::{LoadProgress, Phase};
@@ -63,10 +64,40 @@ pub fn run(model: &Model, first: TokenId) -> Result<(), GpuError> {
     Ok(())
 }
 
+/// Runs a step of each size that graphs are made for on `model` from `first` on, where experts may be lent memory: the
+/// graphs then take theirs before.
+fn capture(model: &Model, first: TokenId) -> Result<(), GpuError> {
+    let places = model.places();
+    let Some(gpu) = places.layers_on().filter(|_| !places.are_settled()) else {
+        return Ok(());
+    };
+    let most = STEP_TOKENS.min(places.most_of_a_step().0 as usize);
+    places.unnoticed(|| -> Result<(), GpuError> {
+        let (mut sequence, mut fed) = (model.sequence(), 0);
+        for tokens in 1..=most {
+            fed += tokens;
+            if fed > model.context().0 as usize {
+                break;
+            }
+            model.forward(&vec![first; tokens], &mut sequence)?;
+        }
+        Ok(())
+    })?;
+    gpu.first_graphs_are_made();
+    tracing::debug!(
+        "graphs to come may take {} MiB",
+        gpu.graphs_to_come().0 >> 20
+    );
+    Ok(())
+}
+
 /// Readies `model` for answers: sets how long a step may be, fills the cards' unused memory and times steps.
 pub fn after_load(model: &Model, drafts: bool, first: TokenId, progress: &LoadProgress) {
     let most = if drafts { model.sequence().back() } else { 1 };
     (model.places()).steps_of_up_to(StepTokens(u32::try_from(most).unwrap_or(u32::MAX)));
+    if let Err(err) = capture(model, first) {
+        tracing::warn!("cannot tell what the graphs of steps take of the GPU's memory: {err}");
+    }
     let filling = Instant::now();
     match model.fill_unused() {
         Ok(count) => {

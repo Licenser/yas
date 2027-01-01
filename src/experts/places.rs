@@ -1843,8 +1843,21 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    /// The bytes that the card of the loan `at` may lend beside a pass of `pass` tokens, those lent already among them.
+    /// The bytes that the card of the loan `at` may lend beside a pass of `pass` tokens and the graphs of later ones, those
+    /// lent already among them.
     fn unused(&self, at: usize, pass: usize, lending: &mut Lending) -> Result<Bytes, GpuError> {
+        let graphs = self.cards[self.loans[at].card].gpu.graphs_to_come();
+        let unused = self.unused_by_passes(at, pass, lending)?;
+        Ok(Bytes(unused.0.saturating_sub(graphs.0)))
+    }
+
+    /// As [`State::unused`], beside the pass alone.
+    fn unused_by_passes(
+        &self,
+        at: usize,
+        pass: usize,
+        lending: &mut Lending,
+    ) -> Result<Bytes, GpuError> {
         let Loan {
             card, long, lent, ..
         } = &self.loans[at];
@@ -2677,7 +2690,7 @@ impl<'a> Held<'_, 'a> {
     /// routes and has its experts run where they then lie, or it picks them by a table and they stay where they
     /// are until the pass has run it, or the table is brought up to date before the work is launched. Where any
     /// that the table picks may move, the pass's card has a price for a run of that size, which a capture does
-    /// not time.
+    /// not time, or the pass is to teach none.
     #[must_use]
     pub fn captures(&self, moe: &Moe, tokens: usize) -> bool {
         if !self.picks_here(moe, tokens) {
@@ -2686,7 +2699,8 @@ impl<'a> Held<'_, 'a> {
         let card = &self.state.cards[self.here];
         let timed = (card.table(moe.run.owner))
             .is_some_and(|table| card.prices(tokens, table.over(tokens, moe.router.used())));
-        (self.settled || timed) && (self.still(moe) || self.keeps_table(moe))
+        let unnoticed = self.state.moves == Moves::Unnoticed;
+        (self.settled || timed || unnoticed) && (self.still(moe) || self.keeps_table(moe))
     }
 
     /// Whether the GPU picks among the experts of `moe` by itself for `tokens` tokens, by

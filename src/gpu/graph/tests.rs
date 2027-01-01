@@ -1,3 +1,4 @@
+use super::{CAPTURES_EACH, Taken, take_alike};
 #[cfg(feature = "cuda")]
 use crate::gpu::own_of_each_cuda_architecture;
 use crate::gpu::{
@@ -8,6 +9,7 @@ use crate::matrix::Matrix;
 use crate::model_files::NumberFormat;
 #[cfg(feature = "cuda")]
 use cudarc::driver::sys;
+use proptest::collection::vec;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -34,6 +36,49 @@ fn drawn(seed: u64, tokens: usize, cols: usize) -> Vec<f32> {
     (0..tokens * cols)
         .map(|_| rng.random_range(-4.0..4.0))
         .collect()
+}
+
+proptest! {
+    /// Whatever the captures hold, those kept are of the last different numbers of pieces of work, the last used last, and
+    /// one of a number that is kept is found.
+    #[test]
+    fn the_executable_graphs_used_last_are_kept(captures in vec(0..6_usize, 0..60)) {
+        let mut execs = Vec::new();
+        for (at, &nodes) in captures.iter().enumerate() {
+            let mut last: Vec<usize> = Vec::new();
+            for &before in captures[..at].iter().rev() {
+                if last.len() < CAPTURES_EACH && !last.contains(&before) {
+                    last.insert(0, before);
+                }
+            }
+            let kept: Vec<usize> = execs.iter().map(|&(nodes, ())| nodes).collect();
+            prop_assert_eq!(&kept, &last);
+            prop_assert_eq!(take_alike(&mut execs, nodes).is_some(), last.contains(&nodes));
+            execs.push((nodes, ()));
+        }
+    }
+
+    /// Before the first graphs are made nothing is kept for later ones; then it is what their other captures take, less
+    /// by what each later one took, down to nothing.
+    #[test]
+    fn graphs_to_come_are_left_what_those_made_did_not_take(
+        first in vec(0..1_000_usize, 0..20),
+        later in vec(0..1_000_usize, 0..60),
+    ) {
+        let taken = Taken::default();
+        for &bytes in &first {
+            taken.add(Bytes(bytes));
+            prop_assert_eq!(taken.to_come(), Bytes(0));
+        }
+        taken.first_are_made();
+        let mut left = (CAPTURES_EACH - 1) * first.iter().sum::<usize>();
+        prop_assert_eq!(taken.to_come(), Bytes(left));
+        for bytes in later {
+            taken.add(Bytes(bytes));
+            left = left.saturating_sub(bytes);
+            prop_assert_eq!(taken.to_come(), Bytes(left));
+        }
+    }
 }
 
 proptest! {
