@@ -107,7 +107,6 @@ pub struct Limits {
 }
 
 /// How a GPU is connected, none where it does not tell, and what else runs on it.
-#[cfg(feature = "warps")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Connected {
     /// The generation and the lanes of the fastest PCI Express link that it can have in this machine.
@@ -238,7 +237,6 @@ impl Teller {
         ask!(self, device => device.limits())
     }
 
-    #[cfg(feature = "warps")]
     pub(super) fn connected(&self) -> Connected {
         ask!(self, device => device.connected())
     }

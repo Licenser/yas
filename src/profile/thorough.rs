@@ -12,11 +12,13 @@ mod tests;
 use super::apart::{Bare, Speeds, text_of};
 use super::{Profile, ProfileError};
 use crate::alone::{Alone, Build, Operation};
+#[cfg(feature = "warps")]
 use crate::gpu::basics::Basics;
 use crate::gpu::{Gpu, GpuError, HeldError, Ordinal};
 use crate::model::asked::{Asked, Named};
 use parts::{CARD, Folder, LeftOut, Part, Work};
 use serde::Serialize;
+#[cfg(feature = "warps")]
 use std::cmp::Reverse;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -81,6 +83,7 @@ pub struct Model {
 }
 
 /// The most memory that the basic speeds are measured with.
+#[cfg(feature = "warps")]
 const MOST: usize = 512 << 20;
 
 impl Measuring {
@@ -170,6 +173,9 @@ impl Measuring {
         let output = folder.path(&part.file);
         match part.work {
             Work::Tests(_) => return Err(ThoroughError::NoPart(part.file)),
+            #[cfg(not(feature = "warps"))]
+            Work::Basics => return Err(ThoroughError::NoCard),
+            #[cfg(feature = "warps")]
             Work::Basics => {
                 let gpu = Gpu::new(gpu)?;
                 let free = gpu.free()?.0;
@@ -232,6 +238,7 @@ fn told_left(each: Duration, runs: usize) -> String {
 
 /// The card to measure: the one `asked` for, or else the roomiest of NVIDIA's and AMD's.
 // TODO: measure Intel's cards too, once the basic speeds have kernels in OpenCL and there is a card to test them on.
+#[cfg(feature = "warps")]
 fn measured_card(asked: Option<Ordinal>) -> Result<Ordinal, ThoroughError> {
     if let Some(ordinal) = asked {
         Basics::new(&Gpu::new(ordinal)?)?;
@@ -248,6 +255,12 @@ fn measured_card(asked: Option<Ordinal>) -> Result<Ordinal, ThoroughError> {
     }
     let (_, Reverse(ordinal)) = roomiest.ok_or(ThoroughError::NoCard)?;
     Ok(ordinal)
+}
+
+/// None, as this build has kernels for Intel's cards alone.
+#[cfg(not(feature = "warps"))]
+fn measured_card(_: Option<Ordinal>) -> Result<Ordinal, ThoroughError> {
+    Err(ThoroughError::NoCard)
 }
 
 /// Adds `measured` to the file at `path`, as one line of JSON.

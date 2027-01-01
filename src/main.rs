@@ -40,7 +40,6 @@ use yas::model::load::{LoadError, Loaded, Opened};
 use yas::model_files::{Metadata, MetadataError};
 use yas::openai::ModelId;
 use yas::payoff::Chooser;
-#[cfg(feature = "warps")]
 use yas::profile::thorough::{Measuring, Model, ThoroughError};
 use yas::profile::{Profile, ProfileError};
 use yas::progress::LoadProgress;
@@ -146,14 +145,8 @@ enum StartError {
     Opening(#[from] OpeningError),
     #[error(transparent)]
     Profile(#[from] Box<ProfileError>),
-    #[cfg(feature = "warps")]
     #[error(transparent)]
     Thorough(#[from] ThoroughError),
-    #[cfg(not(feature = "warps"))]
-    #[error(
-        "--thorough needs an NVIDIA or AMD card, and this yas was built without kernels for them"
-    )]
-    NoCards,
     #[error("cannot write {}: {source}", path.display())]
     Output { path: PathBuf, source: io::Error },
     #[error("the settings do not hold what was timed")]
@@ -312,7 +305,6 @@ fn profile(profiling: &Profiling) -> Result<(), StartError> {
 
 /// Measures a card for some hours by itself and with the models of `profiling`, or does the part of that which it
 /// names.
-#[cfg(feature = "warps")]
 fn profile_thoroughly(profiling: &Profiling) -> Result<(), StartError> {
     let models = profiling.all_chosen(cli::installed().as_ref())?.into_iter();
     let models = models.map(|chosen| Model {
@@ -333,12 +325,6 @@ fn profile_thoroughly(profiling: &Profiling) -> Result<(), StartError> {
         None => measuring.all(|line| println!("{line}")),
     };
     Ok(done?)
-}
-
-/// Tells that this build has no kernels to measure.
-#[cfg(not(feature = "warps"))]
-fn profile_thoroughly(_: &Profiling) -> Result<(), StartError> {
-    Err(StartError::NoCards)
 }
 
 /// Does what is `asked` with the installed models and LoRAs, with downloads shown on `console`.

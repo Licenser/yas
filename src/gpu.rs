@@ -20,6 +20,7 @@ mod graph;
 mod handles;
 #[cfg(feature = "amd")]
 pub(crate) mod hip;
+pub(crate) mod holds;
 mod launches;
 pub(crate) mod links;
 #[cfg(feature = "arc")]
@@ -46,7 +47,9 @@ use allowance::Allowance;
 pub(crate) use choices::Begun;
 use choices::Choices;
 pub use choices::{Changed, Choice, ChoiceFor, Ranked, TimedChoice, Way, Written};
-pub use clocks::{Celsius, During, HeldBy, Limits, Megahertz, Reason, Share, Watch, Watts};
+pub use clocks::{
+    Celsius, Connected, During, HeldBy, Limits, Megahertz, Reason, Share, Watch, Watts,
+};
 #[cfg(feature = "cuda")]
 pub use cuda::Capability;
 pub use formed::Formed;
@@ -101,8 +104,6 @@ use crate::quant::stq::Code;
 use crate::quant::{Rounding, TURNED, WeightType};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
-#[cfg(feature = "warps")]
-pub use clocks::Connected;
 use half::f16;
 #[cfg(feature = "arc")]
 use opencl::cards::{self, Card};
@@ -4372,7 +4373,6 @@ impl Gpu {
     }
 
     /// How the GPU is connected, and what else runs on it.
-    #[cfg(feature = "warps")]
     #[must_use]
     pub fn connected(&self) -> Connected {
         self.teller().map_or_default(|teller| teller.connected())

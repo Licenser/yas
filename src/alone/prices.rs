@@ -5,7 +5,7 @@
 mod tests;
 
 use super::Operation;
-use crate::gpu::basics::Holds;
+use crate::gpu::holds::Holds;
 use crate::gpu::{Bytes, Gpu, GpuError, Lane};
 use crate::model_files::NumberFormat;
 use crate::threads::crew;

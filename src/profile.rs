@@ -2,7 +2,6 @@
 //! machines like it. It holds numbers, names that yas knows, and what [`Words`] lets through of those that the system
 //! tells: no paths, prompts or answers.
 
-#[cfg(feature = "warps")]
 mod apart;
 mod clocks;
 mod decoding;
@@ -13,7 +12,6 @@ mod reading;
 #[cfg(test)]
 mod tests;
 mod text;
-#[cfg(feature = "warps")]
 pub mod thorough;
 
 use crate::attention::kept::Precision;

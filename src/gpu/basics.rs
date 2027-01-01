@@ -4,7 +4,8 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Architecture, Function, Gpu, GpuError, Graph, Lane, LaunchConfig, TimedWork};
+use super::holds::Holds;
+use super::{Architecture, Gpu, GpuError, Graph, Lane, LaunchConfig, TimedWork};
 use crate::kernels::Entry;
 #[cfg(feature = "amd")]
 use crate::kernels::rdna4;
@@ -34,41 +35,6 @@ pub struct Speed {
 /// How often each speed is measured.
 const TIMES: usize = 5;
 
-/// More clocks than any card has in a second.
-const CLOCKS_A_SECOND: f64 = 4e9;
-
-/// Keeps a card busy while the host queues work, so that the card alone tells how long that takes.
-pub(crate) struct Holds<'g> {
-    gpu: &'g Gpu,
-    hold: Function,
-}
-
-impl<'g> Holds<'g> {
-    /// For `gpu`.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot load the kernel.
-    pub(crate) fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let hold = gpu.function(Kernels::of(gpu.architecture())?.hold)?;
-        Ok(Self { gpu, hold })
-    }
-
-    /// Holds what is queued next for `time`, or somewhat longer.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot start the kernel.
-    pub(crate) fn hold(&self, time: Duration) -> Result<(), GpuError> {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let clocks = (time.as_secs_f64() * CLOCKS_A_SECOND) as u64;
-        let mut launch = self.gpu.launcher(&self.hold);
-        launch.arg(&clocks);
-        // SAFETY: the kernel reads and writes no memory.
-        unsafe { launch.launch(grid(1, 1)) }
-    }
-}
-
 /// `blocks` blocks of `threads` threads.
 const fn grid(blocks: u32, threads: u32) -> LaunchConfig {
     LaunchConfig {
@@ -87,7 +53,6 @@ const COMPUTED: u32 = 8 * 4096;
 
 /// The kernels that measure the cards of an architecture.
 struct Kernels {
-    hold: Entry,
     /// One without work, and where the cards have them, one that starts beside the kernel before it.
     nothing: Entry,
     nothing_ahead: Option<Entry>,
@@ -114,7 +79,6 @@ macro_rules! of_each {
     ($architecture:ident, $by_32:literal, $others:literal) => {{
         use crate::kernels::$architecture::basics;
         Kernels {
-            hold: basics::HOLD,
             nothing: basics::NOTHING,
             nothing_ahead: None,
             clusters: None,

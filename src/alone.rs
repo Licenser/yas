@@ -10,7 +10,7 @@ mod tests;
 pub use operations::Operation;
 
 use crate::backend::TileForm;
-use crate::gpu::basics::Holds;
+use crate::gpu::holds::Holds;
 #[cfg(feature = "resized-kernels")]
 use crate::gpu::{Architecture, Sizes};
 use crate::gpu::{
