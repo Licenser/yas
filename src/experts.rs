@@ -1924,14 +1924,12 @@ impl<'a> Moe<'a> {
             row,
             shared,
         } = early;
-        #[cfg(feature = "glados-program")]
-        program::queued(gpu);
+        gpu.has_all_work()?;
         let picks = self.picks_of(routing, TokenCount::of(tokens), &spread)?;
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         let picked = picked_of(&groups);
         spread.bring(&groups)?;
-        #[cfg(feature = "glados-program")]
-        program::queues(gpu);
+        gpu.gets_work()?;
         let memories = spread.routed.take();
         // The experts that are copied over for this layer alone.
         let room = (memories.as_ref()).map(|both| self.room_in(both, &groups));
@@ -1989,8 +1987,7 @@ impl<'a> Moe<'a> {
                 hand_over(ahead.as_mut(), rows)?;
             }
             let back = self.run_apart(apart, spread.row, ahead.as_mut())?;
-            #[cfg(feature = "glados-program")]
-            program::queued(gpu);
+            gpu.has_all_work()?;
             Ok((here, back))
         };
         let finished = |out, copies, host, ahead: Option<Handing<'_, 'a>>| Finished {
@@ -2001,8 +1998,7 @@ impl<'a> Moe<'a> {
         };
         let Some(OnHost { rows, listed }) = &on_host else {
             let ((mut out, copies), back) = beside()?;
-            #[cfg(feature = "glados-program")]
-            program::queues(gpu);
+            gpu.gets_work()?;
             Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
             return Ok(finished(out, copies, None, ahead));
         };
@@ -2017,8 +2013,7 @@ impl<'a> Moe<'a> {
         let (row, over) = (|token| listed.row(token), Sums::Over(sums.values()?));
         let (((mut out, copies), back), took) =
             self.add_routed(&elsewhere, x, row, over, &spread, beside)?;
-        #[cfg(feature = "glados-program")]
-        program::queues(gpu);
+        gpu.gets_work()?;
         listed.add(kernels, &sums.sent()?, &mut out)?;
         Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
         let host = self.hosted(&elsewhere, &spread).map(|bytes| (bytes, took));
@@ -2789,6 +2784,7 @@ impl<'a> Moe<'a> {
         }
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         let card = &here.cards[here.here];
+        card.gpu.gets_work()?;
         // TODO: sum the first picks from zero in their launch: a fill less, 2.6 us of a layer with experts there (A40, calculated).
         let mut sums = card.gpu.zeros(inputs.len())?;
         let dim = self.width();
@@ -2814,7 +2810,9 @@ impl<'a> Moe<'a> {
                 None,
             )?;
         }
-        card.gpu.queue_download(&sums)
+        let sums = card.gpu.queue_download(&sums)?;
+        card.gpu.has_all_work()?;
+        Ok(sums)
     }
 
     /// Runs the experts `held` in memory on their `rows` of `x`, then `adds`, as one job beside `beside`.

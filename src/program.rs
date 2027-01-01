@@ -316,8 +316,7 @@ pub(crate) fn ends(gpu: &Gpu) {
 /// `gpu` gets work from now on.
 pub(crate) fn queues(gpu: &Gpu) {
     note(|recorder| {
-        let has = matches!(recorder.cards.last(), Some((_, [_, None])));
-        if recorder.now.is_none() || has || gpu.is_capturing() {
+        if recorder.now.is_none() || recorder.has_work(gpu).is_some() || gpu.is_capturing() {
             return Ok(());
         }
         let from = recorder.reached(gpu)?;
@@ -329,12 +328,10 @@ pub(crate) fn queues(gpu: &Gpu) {
 /// `gpu` has all the work that there is until something else is done.
 pub(crate) fn queued(gpu: &Gpu) {
     note(|recorder| {
-        let has = matches!(recorder.cards.last(), Some((_, [_, None])));
-        if has && !gpu.is_capturing() {
+        let under_way = recorder.has_work(gpu).filter(|_| !gpu.is_capturing());
+        if let Some(at) = under_way {
             let to = recorder.reached(gpu)?;
-            if let Some((_, [_, end])) = recorder.cards.last_mut() {
-                *end = Some(to);
-            }
+            recorder.cards[at].1[1] = Some(to);
         }
         Ok(())
     });
@@ -552,6 +549,12 @@ impl Recorder {
         };
         let at = program.rows.binary_search(&row).ok()?;
         Some(Item::Layer(Layer(counted(at))))
+    }
+
+    /// Where the stretch of work that `gpu` has under way lies among those of the cards.
+    fn has_work(&self, gpu: &Gpu) -> Option<usize> {
+        let last = (self.cards.iter()).rposition(|(card, _)| *card == gpu.ordinal())?;
+        self.cards[last].1[1].is_none().then_some(last)
     }
 
     /// The point after the work queued on `gpu` so far.

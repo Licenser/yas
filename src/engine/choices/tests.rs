@@ -57,6 +57,16 @@ fn a_half_that_typically_slows_passes_is_taken_back() {
     assert_eq!(taken_back, [slows]);
 }
 
+/// Choices are judged by the work of the GPUs that they are on, each counted once.
+#[test]
+fn choices_are_judged_by_their_own_gpus() {
+    let on = |gpu: usize, tokens: u32| (gpu, change(tokens).1);
+    let changed = vec![on(0, 1), on(0, 2), on(2, 3)];
+    let whole = Whole::new(changed, Duration::from_millis(10));
+    let worked = [1, 20, 300].map(Duration::from_millis);
+    assert_eq!(whole.on_its_gpus(&worked), Duration::from_millis(301));
+}
+
 proptest! {
     /// Passes are timed with every count of a step's tokens, and with fewer than any read has but no fewer than half.
     #[test]

@@ -24,6 +24,7 @@ mod launches;
 pub(crate) mod links;
 #[cfg(feature = "arc")]
 pub mod opencl;
+mod own_work;
 mod pci;
 pub(crate) mod per_gpu;
 mod picked;
@@ -57,6 +58,7 @@ pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Dependent, Host, Pages, Waits};
 pub use launches::Launched;
+use own_work::OwnWork;
 use picked::{Packing, Picked, PickedBy, PickedReads};
 use reads::Reads;
 pub(crate) use rounded::{EachRounding, Roundings};
@@ -569,6 +571,8 @@ pub struct Gpu {
     clusters: bool,
     /// What is known of the launches that several kernels can do.
     choices: Mutex<Choices>,
+    /// How long it works in a pass, where that is timed.
+    own_work: OwnWork,
     /// What is known of the forms of its kernels' tiles.
     tiles: Mutex<Tiles>,
     /// Whether launches of floats that would take tiles may multiply in f16, their products slightly different.
@@ -2085,6 +2089,7 @@ impl Gpu {
             multiprocessors,
             clusters,
             choices: Mutex::default(),
+            own_work: OwnWork::default(),
             tiles: Mutex::default(),
             f16_products: false,
             fp8_products: false,

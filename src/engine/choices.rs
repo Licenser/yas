@@ -1,6 +1,7 @@
 //! Times the ways that the GPUs' launches have to choose from in passes of the model, between answers. Every choice of
-//! a pass takes turns with its ways at once, and then whole passes are run both ways: only what makes them clearly
-//! quicker stays. Of passes too long for that some launches run by themselves.
+//! a pass takes turns with its ways at once, and then whole passes are run both ways: only what clearly has the GPUs
+//! work less in them stays, whatever the host takes meanwhile. Of passes too long for that some launches run by
+//! themselves.
 
 #[cfg(test)]
 mod tests;
@@ -37,8 +38,8 @@ const LONGEST: Duration = Duration::from_millis(300);
 /// How a prompt's experts are taken and the blocks for each such way are timed one after another, in up to 294 passes.
 const MOST: usize = 300;
 
-/// The part of a pass that a choice must save by its launches' own times for whole passes to tell: less is lost in what
-/// they stray by.
+/// The part of its GPU's work in a pass that a choice must save by its launches' own times for whole passes to tell:
+/// less is lost in what they stray by.
 const TELLS: u32 = 1_000;
 
 /// The part of what several choices save by their launches' own times that whole passes must gain for all of them to
@@ -247,10 +248,16 @@ impl Whole {
         of.chain(left.flat_map(|left| &left.of))
     }
 
-    /// Learns what the next pass took.
-    fn learn(&mut self, took: Duration) {
+    /// How long the GPUs of the choices under way worked in a pass in which each GPU `worked` so long.
+    fn on_its_gpus(&self, worked: &[Duration]) -> Duration {
+        let of: BTreeSet<usize> = self.now.of.iter().map(|&(at, _)| at).collect();
+        of.into_iter().map(|at| worked[at]).sum()
+    }
+
+    /// Learns how long the GPUs of its choices worked in the next pass.
+    fn learn(&mut self, worked: Duration) {
         match self.before {
-            0 => self.turns.learn(took),
+            0 => self.turns.learn(worked),
             _ => self.before -= 1,
         }
     }
@@ -549,15 +556,17 @@ impl<'g> Passes<'g> {
                 _ => gpu.begin_pass(),
             }
         }
+        self.cards.iter().for_each(Gpu::time_own_work);
         let started = Instant::now();
         // TODO: draft after steps too, so that a drafter's launches of shapes of its own are timed.
         let ran = model.forward(&text, &mut sequence);
         for gpu in self.cards {
             gpu.hold_back(BTreeSet::new());
         }
-        ran?;
-        self.cards.iter().try_for_each(Gpu::synchronize)?;
+        let worked: Vec<_> = self.cards.iter().map(Gpu::own_work).collect();
         let took = started.elapsed();
+        ran?;
+        let worked = worked.into_iter().collect::<Result<Vec<_>, _>>()?;
         trial.passes += 1;
         if step {
             trial.sequence = Some((sequence, start + tokens));
@@ -569,7 +578,7 @@ impl<'g> Passes<'g> {
             self.long.extend(long);
             self.left.retain(|&left| left < tokens);
         }
-        self.learn(trial, took)
+        self.learn(trial, took, &worked)
     }
 
     /// Reads the next `piece` tokens of the text before timed steps on `model`.
@@ -597,10 +606,16 @@ impl<'g> Passes<'g> {
         from.skip(start % self.text.len()).take(tokens).collect()
     }
 
-    /// Takes what the pass of `trial` that `took` so long told, and gives whether more follow.
-    fn learn(&mut self, trial: &mut Trial, took: Duration) -> Result<Came, GpuError> {
+    /// Takes what the pass of `trial` that `took` so long told, in which each GPU `worked` so long, and gives whether
+    /// more follow.
+    fn learn(
+        &mut self,
+        trial: &mut Trial,
+        took: Duration,
+        worked: &[Duration],
+    ) -> Result<Came, GpuError> {
         if let Stage::Whole(whole) = &mut trial.stage {
-            whole.learn(took);
+            whole.learn(whole.on_its_gpus(worked));
             if whole.next().is_none() {
                 self.judge(trial.tokens, whole);
             }
@@ -621,8 +636,8 @@ impl<'g> Passes<'g> {
         for (at, gpu) in self.cards.iter().enumerate() {
             let found = gpu.end_trial();
             self.done.timed += found.timed;
-            let (tell, too_little): (Vec<_>, _) =
-                (found.changed.into_iter()).partition(|changed| changed.saves * TELLS >= took);
+            let (tell, too_little): (Vec<_>, _) = (found.changed.into_iter())
+                .partition(|changed| changed.saves * TELLS >= worked[at]);
             self.take_back(too_little.into_iter().map(|changed| (at, changed)));
             changed.extend(tell.into_iter().map(|changed| (at, changed)));
         }
@@ -661,8 +676,8 @@ impl<'g> Passes<'g> {
             Judged::Halved => "are timed in halves",
         };
         tracing::info!(
-            "passes of {tokens} tokens took {begun:.3} ms, and {timed:.3} ms with {of} choices by their launches' times, \
-             which save {saves:?} there; quicker in {won} of {turns} turns, so they {become_of}"
+            "GPUs worked {begun:.3} ms in passes of {tokens} tokens, and {timed:.3} ms with {of} choices by their \
+             launches' times, which save {saves:?} there; less in {won} of {turns} turns, so they {become_of}"
         );
     }
 }

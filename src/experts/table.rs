@@ -13,8 +13,6 @@ use crate::gpu::{
     Beside, Buffer, Bytes, Download, EachRounding, ForkPoint, Gpu, GpuError, GpuMatrix, Int8Rows,
     Lane, MatrixTable, Running, Slice, TokenPicks, Tokens, ToldBy, int8_row_bytes,
 };
-#[cfg(feature = "glados-program")]
-use crate::program;
 use crate::rows::given::{GivenOrder, PickOrder};
 use crate::rows::{Activated, RowKernels};
 use crate::tokens::TokenCount;
@@ -331,8 +329,7 @@ impl<'a> Moe<'a> {
             Some(Back::Ids(ids)) => return Ok((products, Known::Later(ids))),
             None => return Ok((products, Known::Nothing)),
         };
-        #[cfg(feature = "glados-program")]
-        program::queued(gpu);
+        gpu.has_all_work()?;
         let read = back.read()?;
         if let Some(ahead) = &mut ahead {
             ahead.known();
@@ -401,8 +398,7 @@ impl<'a> Moe<'a> {
             )?;
             host = self.hosted(&elsewhere, &spread).map(|bytes| (bytes, took));
             host_done = host.map(|_| Instant::now());
-            #[cfg(feature = "glados-program")]
-            program::queues(gpu);
+            gpu.gets_work()?;
             for (token, (route, sums)) in routes.iter().zip(sums.chunks_exact(dim)).enumerate() {
                 if let Some(pick) = route.iter().position(|choice| lacks(choice.expert)) {
                     let row = (token * used + pick) * dim;
@@ -410,8 +406,7 @@ impl<'a> Moe<'a> {
                 }
             }
         }
-        #[cfg(feature = "glados-program")]
-        program::queues(gpu);
+        gpu.gets_work()?;
         if let Some((ahead, done)) = ahead.zip(host_done) {
             ahead.host_done(done);
         }

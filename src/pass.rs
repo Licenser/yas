@@ -11,8 +11,6 @@ use crate::experts::places::Held;
 use crate::gpu::{Buffer, Choice, Gpu, GpuError, Graph};
 use crate::lookup::LookedUp;
 use crate::pass::reach::Reach;
-#[cfg(feature = "glados-program")]
-use crate::program;
 use crate::rows::Lifted;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -166,12 +164,14 @@ pub fn run<'a, L: Layers<'a>>(
         held.copy_ahead(layers.moe(layer), reach.experts)?;
         layers.ready(layer, looked_up)?;
         if reach.experts == 0 {
+            gpu.gets_work()?;
             return layers.keep(layer);
         }
         let started = if let Some((started, graph)) = captured.take() {
             held.launch(layers.moe(layer), reach.experts, graph)?;
             started
         } else {
+            gpu.gets_work()?;
             let router = layers.moe(layer).router().matrix_on(gpu);
             let (choice, within) = (router.map(Choice::forked_work), layers.within_a_fork());
             let start = || start(layers, layer, None, held);
@@ -180,8 +180,7 @@ pub fn run<'a, L: Layers<'a>>(
         // The link is idle until the layer's routes are back.
         let next = (layer + 1 < layers.count()).then(|| layers.moe(layer + 1));
         held.copy_guessed(layers.moe(layer), next)?;
-        #[cfg(feature = "glados-program")]
-        program::queued(gpu);
+        gpu.has_all_work()?;
         // A layer whose experts still move is queued once they are there.
         let ahead = layer + 1 < layers.count()
             && held.captures(layers.moe(layer + 1), layers.reach(layer + 1).experts);
@@ -195,7 +194,9 @@ pub fn run<'a, L: Layers<'a>>(
         if layer + 1 < layers.count() {
             held.announce(layers.moe(layer + 1), layers.reach(layer + 1).experts);
         }
+        gpu.gets_work()?;
         layers.finish(layer, started, held)?;
+        gpu.has_all_work()?;
         // The next table's rows go over before the next layer's experts, which would hold them up.
         looked_up.copy(layer + 1)?;
         // Queued after the layer's uploads, which would otherwise wait behind the copy.
@@ -203,7 +204,8 @@ pub fn run<'a, L: Layers<'a>>(
             held.copy_ahead(layers.moe(layer + 1), layers.reach(layer + 1).experts)?;
         }
     }
-    held.enter(None)
+    held.enter(None)?;
+    gpu.gets_work()
 }
 
 /// Queues the work of `layer` that waits for no routes, as [`Layers::start`] does, and what its rows tell of the picks of the

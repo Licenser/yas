@@ -379,6 +379,7 @@ impl Gpu {
                 to += piece.len() as u64;
             }
         }
+        self.gets_work()?;
         // SAFETY: the graph's memory is held until its launch is done.
         unsafe { self.stream.launch(exec) }?;
         let end = Arc::clone(graph.launched.as_ref().expect("a capture gave it one"));
