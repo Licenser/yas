@@ -195,14 +195,14 @@ const SUB: usize = 32;
 /// Fills `$out` by groups of `$tokens`: `$counted` where `$simd` has a loop for the count, else `$any`.
 macro_rules! by_count {
     ($simd:ident, |$tokens:ident, $out:ident| $counted:expr, $any:expr) => {
-        const { assert!($simd::COUNTED <= 8, "a loop for each count") }
+        const { assert!(GROUP == 8, "a loop for each count") }
         for ($tokens, $out) in $tokens.chunks(GROUP).zip($out.chunks_mut(GROUP)) {
             by_count!(1 2 3 4 5 6 7 8: $simd, $tokens, $out, $counted, $any);
         }
     };
     ($($n:literal)*: $simd:ident, $tokens:ident, $out:ident, $counted:expr, $any:expr) => {
         match $tokens.len() {
-            $($n if $n <= $simd::COUNTED => {
+            $($n if !$simd::SCALAR => {
                 let $tokens = $tokens.first_chunk::<$n>().expect("a group's tokens");
                 $out.copy_from_slice(&$counted);
             })*
@@ -231,9 +231,9 @@ fn each<T: Copy, R: Copy, const N: usize>(of: [T; N], to: impl Fn(T) -> R) -> [R
 ///
 /// Each method runs only on a CPU with its implementation's instruction set.
 trait Simd: Sized {
-    /// The most tokens that a loop compiled for their count takes.
-    const COUNTED: usize;
-
+    /// Whether one loop takes any count of tokens and multiplies levels of either sign, in place of a loop for each count
+    /// that multiplies magnitudes or raised levels.
+    const SCALAR: bool = false;
     /// A sub-block's 32 bytes.
     type Bytes: Copy;
     /// The scales of a sub-block's two halves.
@@ -504,14 +504,15 @@ unsafe fn products_of_any<S: Simd, const B: usize, U>(
             *total = start(&unpacked, token, b);
         }
         for ib in 0..BLOCK / SUB {
-            let weights = decode(block, &unpacked, ib);
+            let Weights {
+                magnitudes,
+                signs,
+                scales,
+            } = decode(block, &unpacked, ib);
+            let levels = signs.map_or(magnitudes, |signs| unsafe { S::sign(magnitudes, signs) });
             for (total, token) in totals.iter_mut().zip(tokens) {
                 let values = &token.values.as_chunks::<SUB>().0[b * BLOCK / SUB + ib];
-                *total = unsafe {
-                    let values = S::load(values);
-                    let signed = weights.signs.map_or(values, |signs| S::sign(values, signs));
-                    S::add(*total, weights.magnitudes, signed, weights.scales)
-                };
+                *total = unsafe { S::add(*total, levels, S::load(values), scales) };
             }
         }
         // SAFETY: the CPU has `S`'s instruction set.
@@ -611,6 +612,13 @@ fn alone<const N: usize>(block: &[u8], at: usize) -> [u8; N] {
 /// The 8 bytes of `block` from `at` on.
 fn eight(block: &[u8], at: usize) -> [u8; 8] {
     *block[at..].first_chunk().expect("8 bytes")
+}
+
+/// The 32 signed bytes of `block` from `at` on.
+fn signed_at(block: &[u8], at: usize) -> &[i8; SUB] {
+    let bytes = block[at..].first_chunk::<SUB>().expect("32 bytes");
+    // SAFETY: both types are of a byte, and any bits are an i8.
+    unsafe { &*std::ptr::from_ref(bytes).cast() }
 }
 
 /// `value` in every byte.
@@ -735,8 +743,14 @@ unsafe fn raised<S: Simd, const B: usize, const N: usize>(
         let words = [first & 0xFFFF, first >> 16, last & 0xFFFF, last >> 16].map(eight);
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
+            let magnitudes = S::words_at(words);
             Weights::<S> {
-                magnitudes: S::words_at(words),
+                // Through memory in scalar code, where products with words in registers stay off vectors.
+                magnitudes: if S::SCALAR {
+                    *black_box(&magnitudes)
+                } else {
+                    magnitudes
+                },
                 signs: None,
                 scales: S::scales_of(unpacked.scales, ib),
             }
@@ -862,23 +876,18 @@ unsafe fn scaled_blocks_of_any<
     for (b, blocks) in spans.iter().enumerate() {
         let d = scales(blocks);
         let levels: [S::Bytes; 8] = std::array::from_fn(|ib| levels(blocks, ib));
-        // SAFETY: the CPU has `S`'s instruction set, as for each call below.
-        let magnitudes = levels.map(|levels| unsafe { S::abs(levels) });
         for (sum, token) in sums.iter_mut().zip(tokens) {
-            let (values, _) = token.values.as_chunks::<SUB>();
-            let values = &values[b * BLOCK / SUB..(b + 1) * BLOCK / SUB];
-            let pairs: [S::Pairs; 8] = std::array::from_fn(|ib| unsafe {
-                S::pairs(magnitudes[ib], S::sign(S::load(&values[ib]), levels[ib]))
-            });
-            let (halves, _) = pairs.as_chunks::<4>();
-            let fours = unsafe {
-                [
-                    S::fours::<LARGEST>(halves[0]),
-                    S::fours::<LARGEST>(halves[1]),
-                ]
+            let values = &token.values.as_chunks::<SUB>().0.as_chunks::<8>().0[b];
+            // SAFETY: the CPU has `S`'s instruction set.
+            let total = unsafe {
+                let pairs = |ib: usize| S::pairs(levels[ib], S::load(&values[ib]));
+                let fours = [
+                    S::fours::<LARGEST>([pairs(0), pairs(1), pairs(2), pairs(3)]),
+                    S::fours::<LARGEST>([pairs(4), pairs(5), pairs(6), pairs(7)]),
+                ];
+                scaled_total::<H>(&S::joined(fours), &d)
             };
-            let totals = unsafe { S::joined(fours) };
-            *sum += token.scales[b] * scaled_total(&totals, &d);
+            *sum += token.scales[b] * total;
         }
     }
     out.copy_from_slice(&sums[..out.len()]);
@@ -1378,6 +1387,11 @@ unsafe fn q8_0<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
     let scale = |block: &[u8; 34]| unsafe { S::first_half(alone(block, 0)) };
     let levels = |block: &[u8; 34]| {
+        if S::SCALAR {
+            // SAFETY: as below.
+            return unsafe { S::load(signed_at(block, 2)) };
+        }
+        // As words, which the compiler reads in an order that one token's products take 7 to 10% less time by.
         let (words, _) = block[2..].as_chunks::<8>();
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe { S::words(std::array::from_fn(|w| u64::from_le_bytes(words[w]))) }
@@ -1402,9 +1416,8 @@ unsafe fn q8_f32<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         [f32::from_le_bytes(*scale); 8]
     };
     let levels = |[block]: &[[u8; 260]; 1], ib: usize| {
-        let (words, _) = block[4 + SUB * ib..].as_chunks::<8>();
         // SAFETY: the CPU has `S`'s instruction set.
-        unsafe { S::words(std::array::from_fn(|w| u64::from_le_bytes(words[w]))) }
+        unsafe { S::load(signed_at(block, 4 + SUB * ib)) }
     };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { scaled_blocks::<S, 260, 1, 128>(row, tokens, out, scales, levels) }
@@ -1446,9 +1459,8 @@ unsafe fn s8_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
     let scales = |[block]: &[[u8; 262]; 1]| unsafe { quarter_scales::<S>(block, 1.0 / 255.0) };
     let levels = |[block]: &[[u8; 262]; 1], ib: usize| {
-        let (words, _) = block[6 + SUB * ib..].as_chunks::<8>();
         // SAFETY: the CPU has `S`'s instruction set.
-        unsafe { S::words(std::array::from_fn(|w| u64::from_le_bytes(words[w]))) }
+        unsafe { S::load(signed_at(block, 6 + SUB * ib)) }
     };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { scaled_blocks::<S, 262, 1, 128>(row, tokens, out, scales, levels) }

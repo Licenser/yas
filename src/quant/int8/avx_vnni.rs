@@ -2,7 +2,7 @@
 
 use super::as_avx2::{as_avx2, decoding_as_avx2};
 use super::avx2::Avx2;
-use super::{GROUP, Product, Q8Token, SUB, Signs, Simd, integers, products_in};
+use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in};
 use crate::quant::WeightType;
 use std::arch::x86_64::{
     __m256i, _mm256_dpbusd_avx_epi32, _mm256_dpwssd_avx_epi32, _mm256_hadd_epi32,
@@ -13,8 +13,6 @@ use std::arch::x86_64::{
 pub(super) struct AvxVnni;
 
 impl Simd for AvxVnni {
-    const COUNTED: usize = GROUP;
-
     type Total = __m256i;
     /// The sums of each four neighbours' products.
     type Pairs = __m256i;

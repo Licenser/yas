@@ -1,9 +1,7 @@
 //! The operations of the integer products in SSE4.1 vectors, a sub-block's 32 values in two.
 
 use super::avx2::{four_at_in, numbers_in};
-use super::{
-    GROUP, Minimums, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized,
-};
+use super::{Minimums, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
 use crate::quant::{WeightType, trellis};
 use half::f16;
 use std::arch::x86_64::{
@@ -44,8 +42,6 @@ macro_rules! halves {
 }
 
 impl Simd for Sse41 {
-    const COUNTED: usize = GROUP;
-
     type Bytes = [__m128i; 2];
     type Scales = [__m128i; 2];
     /// The first halves' scales and the second halves', a sub-block's at its index.

@@ -8,8 +8,7 @@ use half::f16;
 pub(super) struct Native;
 
 impl Simd for Native {
-    /// One, as a scalar loop for each count makes the code eight times as large.
-    const COUNTED: usize = 1;
+    const SCALAR: bool = true;
 
     type Bytes = [i8; SUB];
     type Scales = [i32; 2];
@@ -20,11 +19,7 @@ impl Simd for Native {
     type Fours = [[i32; 2]; 4];
 
     unsafe fn words(words: [u64; 4]) -> [i8; SUB] {
-        let mut bytes = [0; SUB];
-        for (eight, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-            *eight = word.to_le_bytes().map(u8::cast_signed);
-        }
-        bytes
+        std::array::from_fn(|i| words[i / 8].to_le_bytes()[i % 8].cast_signed())
     }
 
     unsafe fn words_at(words: [&u64; 4]) -> [i8; SUB] {
@@ -113,22 +108,16 @@ impl Simd for Native {
         0
     }
 
-    // TODO: from four tokens on `IQ1_M` and `IQ1_S` lose 15 to 37% here to signed levels, at one and two they gain 13 to 69%.
     unsafe fn less<const N: usize>(minimums: &[i16; N], sums: &[i16; N]) -> i32 {
         -(minimums.iter().zip(sums))
             .map(|(&minimum, &sum)| i32::from(minimum) * i32::from(sum))
             .sum::<i32>()
     }
 
-    unsafe fn add(total: i32, magnitudes: [i8; SUB], values: [i8; SUB], scales: [i32; 2]) -> i32 {
-        let half = |h: usize| -> i32 {
-            let span = h * SUB / 2..(h + 1) * SUB / 2;
-            let pairs = magnitudes[span.clone()].iter().zip(&values[span]);
-            pairs
-                .map(|(&m, &v)| i32::from(m.cast_unsigned()) * i32::from(v))
-                .sum()
-        };
-        total + scales[0] * half(0) + scales[1] * half(1)
+    unsafe fn add(total: i32, levels: [i8; SUB], values: [i8; SUB], scales: [i32; 2]) -> i32 {
+        let (levels, values) = (levels.as_chunks().0, values.as_chunks().0);
+        let half = |h: usize| scales[h] * sum_of_16(&levels[h], &values[h]);
+        total + half(0) + half(1)
     }
 
     unsafe fn sum(total: i32) -> i32 {
@@ -150,15 +139,16 @@ impl Simd for Native {
         })
     }
 
-    unsafe fn pairs(magnitudes: [i8; SUB], values: [i8; SUB]) -> [i32; 2] {
-        let sum = |magnitudes: &[i8], values: &[i8]| {
-            let pairs = magnitudes.iter().zip(values);
-            pairs
-                .map(|(&m, &v)| i32::from(m.cast_unsigned()) * i32::from(v))
-                .sum()
-        };
-        let ((m, last_m), (v, last_v)) = (magnitudes.split_at(SUB / 2), values.split_at(SUB / 2));
-        [sum(m, v), sum(last_m, last_v)]
+    // TODO: at one token a loop over the whole block in one function is 2 to 5% faster for `MXFP4`, `NVFP4`, `S3_K`, `T4_K`
+    // and `T5_K`; from two tokens on this is the faster one.
+    unsafe fn pairs(levels: [i8; SUB], values: [i8; SUB]) -> [i32; 2] {
+        /// A function of its own, as the compiler puts its loops on vectors in few of its callers.
+        #[inline(never)]
+        fn apart(levels: &[i8; 16], values: &[i8; 16]) -> i32 {
+            sum_of_16(levels, values)
+        }
+        let (levels, values) = (levels.as_chunks().0, values.as_chunks().0);
+        [apart(&levels[0], &values[0]), apart(&levels[1], &values[1])]
     }
 
     unsafe fn fours<const LARGEST: u8>(sums: [[i32; 2]; 4]) -> [[i32; 2]; 4] {
@@ -259,6 +249,18 @@ impl Simd for Native {
             block[number].cast_signed()
         })
     }
+}
+
+/// The sum of the products of 16 signed `levels` with `values`, two at a time as vectors add them.
+#[inline]
+fn sum_of_16(levels: &[i8; 16], values: &[i8; 16]) -> i32 {
+    let mut pairs = [0; 8];
+    let twos = (levels.as_chunks::<2>().0.iter()).zip(values.as_chunks::<2>().0);
+    for (pair, (levels, values)) in pairs.iter_mut().zip(twos) {
+        *pair = i32::from(levels[0]) * i32::from(values[0])
+            + i32::from(levels[1]) * i32::from(values[1]);
+    }
+    pairs.iter().sum()
 }
 
 products_in!(

@@ -239,8 +239,6 @@ fn block_sums<const H: usize>(quads: [__m512i; 4]) -> [[i32; 8]; H] {
 }
 
 impl<const VNNI: bool, const GROUP: usize> Simd for Avx512<VNNI, GROUP> {
-    const COUNTED: usize = EIGHT;
-
     type Total = __m256i;
     type Pairs = __m256i;
     type Fours = __m256i;
