@@ -161,8 +161,8 @@ fn quantized(x: &[f32], minimums: Minimums) -> Q8Token {
         let max = lanes.into_iter().fold(0.0, f32::max);
         let inverse = if max > 0.0 { 127.0 / max } else { 0.0 };
         for (q, v) in values.iter_mut().zip(block) {
-            // Cut, as the inverse of a tiny largest value is infinite.
-            let step = (v * inverse).clamp(-128.0, 127.0);
+            // Cut, as the inverse of a tiny largest value is infinite, to values whose negatives are bytes too.
+            let step = (v * inverse).clamp(-127.0, 127.0);
             // Added to 1.5 * 2^23, it leaves the integer nearest to it, ties to even, in the low bits.
             let [low, ..] = (step + 12_582_912.0).to_bits().to_le_bytes();
             *q = low.cast_signed();

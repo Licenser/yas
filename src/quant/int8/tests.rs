@@ -121,7 +121,7 @@ proptest! {
         }
     }
 
-    /// Each value is its step rounded to even, bit for bit, also where its inverse scale is infinite.
+    /// Each value is its step rounded to even, bit for bit, and within 127 also where its inverse scale is infinite.
     #[test]
     fn values_round_to_even((mut x, exponent, ties) in (activations(1), -149_i32..100, any::<bool>())) {
         // In two factors, as `powi` inverts 2^149, which is beyond f32.
@@ -134,8 +134,9 @@ proptest! {
         }
         let max = largest(&x);
         let inverse = if max > 0.0 { 127.0 / max } else { 0.0 };
-        #[expect(clippy::cast_possible_truncation, reason = "saturates")]
-        let want: Vec<i8> = x.iter().map(|v| (v * inverse).round_ties_even() as i8).collect();
+        let step = |v: &f32| (v * inverse).round_ties_even().clamp(-127.0, 127.0);
+        #[expect(clippy::cast_possible_truncation, reason = "within an i8")]
+        let want: Vec<i8> = x.iter().map(|v| step(v) as i8).collect();
         prop_assert_eq!(&Q8Token::new(&x).values, &want);
         prop_assert_eq!(quantized(&x, Minimums::None).values, want);
     }
@@ -277,7 +278,7 @@ fn by_each_form(
     })
 }
 
-/// No sum overflows: the largest levels with values of 127 and -128 give the scalar products.
+/// No sum overflows: the largest levels with values of 127 and -127 give the scalar products.
 #[test]
 fn the_largest_sums_are_the_scalar_sums() {
     for &kind in KINDS.iter() {
