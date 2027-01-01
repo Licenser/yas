@@ -175,9 +175,6 @@ fn experts_take_the_kernels_that_suit_their_layer() {
         (DEEPSEEK_GATES, IQ4_NL, PickedBy::Rows),
         (of(2, DEEPSEEK_GATES), IQ4_NL, packed(16)),
         (DEEPSEEK_GATES, IQ3_XXS, PickedBy::Rows),
-        (of(2, DEEPSEEK_GATES), IQ3_XXS, packed(16)),
-        (of(4, DEEPSEEK_GATES), IQ2_S, PickedBy::Rows),
-        (of(8, DEEPSEEK_GATES), IQ2_S, packed(16)),
         (of(8, NANO_DOWNS), IQ2_S, PickedBy::Rows),
         (of(8, NANO_DOWNS), IQ3_XXS, packed(16)),
     ] {
@@ -190,6 +187,8 @@ fn experts_take_the_kernels_that_suit_their_layer() {
         (of(8, FLASH_UPS), false, false),
         (NANO_UPS, true, true),
         (of(3, NANO_UPS), false, true),
+        (of(2, DEEPSEEK_GATES), false, false),
+        (of(8, DEEPSEEK_GATES), false, false),
     ] {
         let by = by(picked, IQ2_S, ROOM);
         assert!(
@@ -255,7 +254,7 @@ fn last_picks_leave_room_for_longer_work_beside_them() {
     }
 }
 
-/// Rows that eight lanes divide spread up to 4,096 columns, and beyond where packed ones take eight lanes too.
+/// One token's rows that eight lanes divide spread up to 4,096 columns, and beyond where packed ones take eight lanes too.
 #[test]
 fn rows_spread_by_their_width() {
     let spread = |cols: usize| {

@@ -265,14 +265,15 @@ impl Picked {
         rounds_of(blocks, picks, most)
     }
 
-    /// Whether the spread kernels outran the others at as many columns on the cards timed.
+    /// Whether the spread kernels outran the others at as many columns and tokens on the cards timed.
+    // TODO: begin with them at one token's 6,144 columns on Turing: GLM's IQ1_M gates and ups take 147 us for 349 on an RTX 2080 Ti.
     fn spreads_soon(self) -> bool {
         let narrow = !self.cols.is_multiple_of(64 * 8);
         self.cols >= NARROW
             && if narrow {
                 self.cols < FOUR_LANES
             } else {
-                self.cols < WIDE || packed_lanes(self.cols) == 8
+                self.cols < WIDE || packed_lanes(self.cols) == 8 || self.tokens > 1
             }
     }
 
