@@ -1,5 +1,3 @@
-#[cfg(feature = "arc")]
-use super::Architecture;
 use super::picked::Picked;
 use super::{
     BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, BytesError, CopyMemory, Download, EachRounding,
@@ -7,7 +5,7 @@ use super::{
     INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile, LANDING,
     LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, Moved, OfKind, Parts, ProductsTo, ROWS_PER_BLOCK,
     Roundings, SPAN_ALIGN, STAGE, Slice, SquaredRows, TILE_COLS, TILE_ROWS, TILE_THREADS,
-    TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, architecture, each_architecture,
+    TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, Way, architecture, each_architecture,
     form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn, int8_row_bytes,
     monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once, row_form_for,
     tile_for, tiles_of, token_blocks,
@@ -1325,10 +1323,11 @@ fn tokens_multiply_together_with_int8_matrices_of_one_shape() {
     }
 }
 
-/// Matrices of `MXFP8` that one launch multiplies, each with its own columns of a few tokens, give the floats that
-/// each gives alone, whatever their number and shape: a launch takes neither other shapes nor more of them or of tokens.
+/// Matrices of `MXFP8` or `HC8` that one launch multiplies, each with its own columns of a few tokens, give the floats
+/// that each gives alone, by either length of steps, whatever their number and shape: a launch takes neither other shapes
+/// nor more of them or of tokens.
 #[test]
-fn matrices_of_mxfp8_multiply_their_own_columns_together_as_alone() {
+fn float_matrices_multiply_their_own_columns_together_as_alone() {
     let mut rng = StdRng::seed_from_u64(17);
     let shapes = [
         (1, 1, 128),
@@ -1337,18 +1336,18 @@ fn matrices_of_mxfp8_multiply_their_own_columns_together_as_alone() {
         (8, 9, 1280),
         (8, 64, 640),
     ];
+    // A row of `HC8` may end in half of the 128 columns that a warp takes at a time.
+    let halves = [(1, 9, 64), (3, 17, 960)].map(|shape| (NumberFormat::HC8, shape));
+    let kinds = [NumberFormat::MXFP8, NumberFormat::HC8];
+    let whole = kinds.map(|kind| shapes.map(|shape| (kind, shape)));
     for gpu in each_architecture() {
-        #[cfg(feature = "arc")]
-        if matches!(gpu.architecture(), Architecture::OpenCl | Architecture::Xe2) {
-            continue;
-        }
-        for (count, rows, cols) in shapes {
+        for (kind, (count, rows, cols)) in whole.into_iter().flatten().chain(halves) {
             let bytes: Vec<Vec<u8>> = (0..count)
-                .map(|_| drawn(NumberFormat::MXFP8, rows, cols, &mut rng))
+                .map(|_| drawn(kind, rows, cols, &mut rng))
                 .collect();
             let dims = [cols as u64, rows as u64];
             let matrices: Vec<Matrix> = (bytes.iter())
-                .map(|bytes| Matrix::new(NumberFormat::MXFP8, &dims, bytes).unwrap())
+                .map(|bytes| Matrix::new(kind, &dims, bytes).unwrap())
                 .collect();
             let on: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
             let on: Vec<&GpuMatrix> = on.iter().collect();
@@ -1359,22 +1358,30 @@ fn matrices_of_mxfp8_multiply_their_own_columns_together_as_alone() {
                 let x: Vec<f32> = (0..tokens * count * cols)
                     .map(|_| rng.random_range(-1.0..1.0))
                     .collect();
-                let mut out = gpu.zeros(tokens * count * rows).unwrap();
                 let input = gpu.upload(&x).unwrap();
-                gpu.grouped_float_products(&on, &input, &mut out.slice_mut(..))
-                    .unwrap();
-                let got = gpu.download(&out).unwrap();
-                for (m, matrix) in matrices.iter().enumerate() {
-                    let own = x.chunks_exact(cols).skip(m).step_by(count);
-                    let own: Vec<f32> = own.flatten().copied().collect();
-                    let its = got.chunks_exact(rows).skip(m).step_by(count);
-                    let its: Vec<u32> = its.flatten().map(|v| v.to_bits()).collect();
-                    let alone = products_on(gpu, matrix, &own);
-                    let alone: Vec<u32> = alone.iter().map(|v| v.to_bits()).collect();
-                    assert_eq!(
-                        its, alone,
-                        "matrix {m} of {count}, {tokens} tokens, {gpu:?}"
-                    );
+                let alone: Vec<Vec<u32>> = (matrices.iter().enumerate())
+                    .map(|(m, matrix)| {
+                        let own = x.chunks_exact(cols).skip(m).step_by(count);
+                        let own: Vec<f32> = own.flatten().copied().collect();
+                        let alone = products_on(gpu, matrix, &own);
+                        alone.iter().map(|v| v.to_bits()).collect()
+                    })
+                    .collect();
+                let ways = [Way::StepsAhead, Way::LongStepsAhead];
+                let runs = |way: &Way| gpu.grouped_floats_kernel(*way, &on, tokens).is_some();
+                for way in ways.into_iter().filter(runs) {
+                    let mut out = gpu.zeros(tokens * count * rows).unwrap();
+                    gpu.grouped_floats_in_way(way, &on, &input, &mut out.slice_mut(..))
+                        .unwrap();
+                    let got = gpu.download(&out).unwrap();
+                    for (m, alone) in alone.iter().enumerate() {
+                        let its = got.chunks_exact(rows).skip(m).step_by(count);
+                        let its: Vec<u32> = its.flatten().map(|v| v.to_bits()).collect();
+                        assert_eq!(
+                            &its, alone,
+                            "matrix {m} of {count} in {kind:?}, {tokens} tokens, {way:?}, {gpu:?}"
+                        );
+                    }
                 }
             }
         }

@@ -104,8 +104,7 @@ inline float mxfp8_scale(uint scale, bool none) {
     return as_float(none ? 0x7FC00000u : max(scale << 23, 0x00400000u));
 }
 
-// What a lane loads for four values of a row from column `col`, their codes or levels and the scale over them, and the
-// values.
+// What a lane loads for four values of a row from column `col`, codes or levels and their scale; and the values.
 inline uint2 loaded_mxfp8(__global const Block_mxfp8* blocks, int col) {
     __global const Block_mxfp8* block = blocks + col / 128;
     return (uint2)(*(__global const uint*)(block->codes + col % 128), block->scales[col % 128 / 32]);
@@ -687,6 +686,70 @@ KERNEL void to_half(__global ushort* out, __global const float* x, ulong n) {
 typedef struct {
     ulong8 at;
 } Matrices;
+
+// Defines `matrix_name_grouped<suffix>`, CUDA's `grouped_products` of up to `MOST` tokens, by `STEP` steps a load.
+// TODO: time the steps, and longer ones in threads of twice the registers as CUDA's `_grouped_long`, on an Arc card.
+#define GROUPED_FLOATS(name, suffix, PER_BLOCK, MOST, STEP)                                                        \
+    KERNEL void matrix_##name##_grouped##suffix(Matrices matrices, __global const float* x, __global float* out,   \
+                                                int rows, int cols, int count, int tokens) {                       \
+        const int at = warp_row(), lane = LANE;                                                                    \
+        if (at >= count * rows) {                                                                                  \
+            return;                                                                                                \
+        }                                                                                                          \
+        const int m = at / rows, row = at % rows;                                                                  \
+        const size_t stride = (size_t)count * cols;                                                                \
+        __global const Block_##name* w =                                                                           \
+            (__global const Block_##name*)matrices.at[m] + (size_t)row * (cols / PER_BLOCK);                       \
+        __global const float* inputs = x + (size_t)m * cols;                                                       \
+        float sums[MOST];                                                                                          \
+        for (int t = 0; t < MOST; ++t) {                                                                           \
+            sums[t] = 0.0f;                                                                                        \
+        }                                                                                                          \
+        for (int col = 4 * lane; col < cols; col += 128 * STEP) {                                                  \
+            uint2 loaded[STEP];                                                                                    \
+            float4 in[STEP][MOST];                                                                                 \
+            for (int s = 0; s < STEP; ++s) {                                                                       \
+                const int from = col + 128 * s;                                                                    \
+                if (from < cols) {                                                                                 \
+                    loaded[s] = loaded_##name(w, from);                                                            \
+                    for (int t = 0; t < MOST; ++t) {                                                               \
+                        if (t < tokens) {                                                                          \
+                            in[s][t] = *(__global const float4*)(inputs + t * stride + from);                      \
+                        }                                                                                          \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+            for (int s = 0; s < STEP; ++s) {                                                                       \
+                if (col + 128 * s < cols) {                                                                        \
+                    float run[4];                                                                                  \
+                    values_##name(loaded[s], run);                                                                 \
+                    for (int t = 0; t < MOST; ++t) {                                                               \
+                        if (t < tokens) {                                                                          \
+                            sums[t] = fma(run[0], in[s][t].x, sums[t]);                                            \
+                            sums[t] = fma(run[1], in[s][t].y, sums[t]);                                            \
+                            sums[t] = fma(run[2], in[s][t].z, sums[t]);                                            \
+                            sums[t] = fma(run[3], in[s][t].w, sums[t]);                                            \
+                        }                                                                                          \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+        for (int t = 0; t < MOST; ++t) {                                                                           \
+            if (t < tokens) {                                                                                      \
+                const float sum = warp_sum(sums[t]);                                                               \
+                if (lane == 0) {                                                                                   \
+                    out[(size_t)t * count * rows + at] = sum;                                                      \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+#define GROUPED_FLOAT_KERNELS(name, PER_BLOCK)                                                                     \
+    GROUPED_FLOATS(name, , PER_BLOCK, 1, 4)                                                                        \
+    GROUPED_FLOATS(name, _3, PER_BLOCK, 3, 2)                                                                      \
+    GROUPED_FLOATS(name, _8, PER_BLOCK, 8, 2)
+
+GROUPED_FLOAT_KERNELS(mxfp8, 128)
+GROUPED_FLOAT_KERNELS(hc8, 64)
 
 // The matrices of a launch of the single-token kernels that read one int8 row, each into its own floats, taken
 // by value: matrix `m` takes the blocks from `first[m]` on, an unused one none.

@@ -394,7 +394,6 @@ FEW_KERNEL(f16, uint16_t, from_f16)
 FEW_KERNEL(bf16, uint16_t, from_bf16)
 
 // Defines `matrix_name_few` of BYTES_KERNEL's types: `matrix_name` for few tokens.
-// TODO: load several runs of a row before their sums, as `add_steps` does for a value a lane.
 #define FEW_BYTES_KERNEL(name, Block, PER)                                                                       \
     extern "C" __global__ void FOUR_BLOCKS matrix_##name##_few(const Block* w, const float* x, float* out,       \
                                                                int rows, int cols, int tokens) {                 \
@@ -2940,10 +2939,10 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
 }
 
 // Stretches of 128 columns of a row a lane loads from at once in a warp of `N` tokens, so that a row waits for its loads
-// once a step.
+// once a step; LONG in the kernels of half the blocks.
 // TODO: time the steps on Ada and Blackwell cards: timed on an A40 and a 2080 Ti.
-template <int N>
-constexpr int STRETCHES_A_STEP = N == 1 ? 4 : 2;
+template <int N, bool LONG>
+constexpr int STRETCHES_A_STEP = LONG ? (N == 1 ? 8 : N <= 4 ? 4 : 2) : N == 1 ? 4 : 2;
 
 // Adds the products of `STEP` stretches of a row from `w` with the inputs at `x` of each token, `stride` apart, to its sum.
 template <typename Run, int N, int STEP>
@@ -2971,26 +2970,44 @@ __device__ __forceinline__ void add_stretches(float (&sums)[N], const typename R
     }
 }
 
+// Adds the `left` stretches after a row's whole steps, under twice `STEP`: `STEP` of them where it fits, then half.
+template <typename Run, int N, int STEP>
+__device__ __forceinline__ void add_last_stretches(float (&sums)[N], const typename Run::Block* w, const float* x,
+                                                   int stride, int left) {
+    if (left & STEP) {
+        add_stretches<Run, N, STEP>(sums, w, x, stride);
+        w += STEP * (128 / Run::PER);
+        x += 128 * STEP;
+    }
+    if constexpr (STEP > 1) {
+        add_last_stretches<Run, N, STEP / 2>(sums, w, x, stride, left);
+    }
+}
+
 // Writes the products of `count` tokens, from 1 to `N`, with the row at `w`: their inputs lie `stride` apart from `x` on,
 // their outputs `out_stride` apart from `out` on.
-template <typename Run, int N>
+template <typename Run, int N, bool LONG>
 __device__ __forceinline__ void row_ahead(int count, const typename Run::Block* w, const float* x, float* out, int cols,
                                           int stride, int out_stride) {
     if constexpr (N > 1) {
         if (count < N) {
-            row_ahead<Run, N - 1>(count, w, x, out, cols, stride, out_stride);
+            row_ahead<Run, N - 1, LONG>(count, w, x, out, cols, stride, out_stride);
             return;
         }
     }
-    constexpr int STEP = STRETCHES_A_STEP<N>, BLOCKS = 128 / Run::PER;
+    constexpr int STEP = STRETCHES_A_STEP<N, LONG>, BLOCKS = 128 / Run::PER;
     const int stretches = cols / 128;
     float sums[N] = {};
     int at = 0;
     for (; at + STEP <= stretches; at += STEP) {
         add_stretches<Run, N, STEP>(sums, w + at * BLOCKS, x + 128 * at, stride);
     }
-    for (; at < stretches; ++at) {
-        add_stretches<Run, N, 1>(sums, w + at * BLOCKS, x + 128 * at, stride);
+    add_last_stretches<Run, N, STEP / 2>(sums, w + at * BLOCKS, x + 128 * at, stride, stretches - at);
+    if constexpr (Run::PER < 128) {
+        // A row of smaller blocks may end in half a stretch, of which the first lanes have values.
+        if (4 * static_cast<int>(threadIdx.x % 32) < cols % 128) {
+            add_stretches<Run, N, 1>(sums, w + stretches * BLOCKS, x + 128 * stretches, stride);
+        }
     }
 #pragma unroll
     for (int t = 0; t < N; ++t) {
@@ -3003,7 +3020,7 @@ __device__ __forceinline__ void row_ahead(int count, const typename Run::Block* 
 
 // Writes the products of up to `N` tokens with `count` matrices, a warp a row: a token's `cols` inputs for each matrix lie
 // one after another's in `x`, and its `rows` outputs of each alike in `out`.
-template <typename Run, int N>
+template <typename Run, int N, bool LONG>
 __device__ __forceinline__ void grouped_products(const Matrices& matrices, const float* x, float* out, int rows,
                                                  int cols, int count, int tokens) {
     const int at = warp_row();
@@ -3013,24 +3030,26 @@ __device__ __forceinline__ void grouped_products(const Matrices& matrices, const
     const int m = at / rows, row = at % rows;
     const auto* blocks = static_cast<const typename Run::Block*>(matrices.pick(m));
     const auto* w = blocks + static_cast<size_t>(row) * (cols / Run::PER);
-    row_ahead<Run, N>(tokens, w, x + static_cast<size_t>(m) * cols, out + at, cols, count * cols, count * rows);
+    row_ahead<Run, N, LONG>(tokens, w, x + static_cast<size_t>(m) * cols, out + at, cols, count * cols, count * rows);
 }
 
-// `grouped_products` of one token, of up to 3 and of up to `TOKENS`: a launch takes registers for the most it serves.
-extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_grouped(Matrices matrices, const float* x, float* out, int rows,
-                                                            int cols, int count, int tokens) {
-    grouped_products<Mxfp8Run, 1>(matrices, x, out, rows, cols, count, tokens);
-}
+// Defines `matrix_name_grouped`, `_3` and `_8`, `grouped_products` of up to as many tokens: a launch takes registers for
+// the most it serves. Their `_long` forms take longer steps in half the blocks, for rows that do not fill the GPU.
+#define GROUPED_KERNEL(name, Run, N, LONG, PER)                                                                  \
+    extern "C" __global__ void __launch_bounds__(THREADS, PER)                                                   \
+        name(Matrices matrices, const float* x, float* out, int rows, int cols, int count, int tokens) {         \
+        grouped_products<Run, N, LONG>(matrices, x, out, rows, cols, count, tokens);                             \
+    }
+#define GROUPED_KERNELS(name, Run)                                                                               \
+    GROUPED_KERNEL(matrix_##name##_grouped, Run, 1, false, 4)                                                    \
+    GROUPED_KERNEL(matrix_##name##_grouped_3, Run, 3, false, 4)                                                  \
+    GROUPED_KERNEL(matrix_##name##_grouped_8, Run, TOKENS, false, 4)                                             \
+    GROUPED_KERNEL(matrix_##name##_grouped_long, Run, 1, true, 2)                                                \
+    GROUPED_KERNEL(matrix_##name##_grouped_long_3, Run, 3, true, 2)                                              \
+    GROUPED_KERNEL(matrix_##name##_grouped_long_8, Run, TOKENS, true, 2)
 
-extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_grouped_3(Matrices matrices, const float* x, float* out, int rows,
-                                                              int cols, int count, int tokens) {
-    grouped_products<Mxfp8Run, 3>(matrices, x, out, rows, cols, count, tokens);
-}
-
-extern "C" __global__ void FOUR_BLOCKS matrix_mxfp8_grouped_8(Matrices matrices, const float* x, float* out, int rows,
-                                                              int cols, int count, int tokens) {
-    grouped_products<Mxfp8Run, TOKENS>(matrices, x, out, rows, cols, count, tokens);
-}
+GROUPED_KERNELS(mxfp8, Mxfp8Run)
+GROUPED_KERNELS(hc8, Hc8Run)
 
 // The matrices of a launch that read the same int8 rows, each into its own floats, taken by value: matrix `m` takes
 // the blocks from `first[m]` on, or the rows from it on where they spread; an unused one none.

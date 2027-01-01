@@ -2904,18 +2904,28 @@ impl Gpu {
     /// Whether [`Gpu::grouped_float_products`] takes `matrices` and `tokens` tokens: up to
     /// [`MOST_MATRICES`] of one shape and one type that has kernels for it, and up to [`FEW_TOKENS`].
     pub(crate) fn multiplies_grouped_floats(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
-        self.grouped_floats_kernel(matrices, tokens).is_some()
+        (self.grouped_floats_kernel(Way::StepsAhead, matrices, tokens)).is_some()
     }
 
-    /// The kernel that multiplies `matrices`, each with its own columns of `tokens` tokens, if one does.
-    fn grouped_floats_kernel(&self, matrices: &[&GpuMatrix], tokens: usize) -> Option<&Kernel> {
+    /// The kernel that multiplies `matrices`, each with its own columns of `tokens` tokens, in `way`, if one does.
+    fn grouped_floats_kernel(
+        &self,
+        way: Way,
+        matrices: &[&GpuMatrix],
+        tokens: usize,
+    ) -> Option<&Kernel> {
         let first = matrices.first()?;
         let of = |m: &GpuMatrix| (m.kind, m.rows, m.cols);
         let takes = matrices.len() <= MOST_MATRICES
             && tokens > 0
             && matrices.iter().all(|m| of(m) == of(first));
         let at = GROUPED_TOKENS.iter().position(|&most| tokens <= most)?;
-        let kernels = self.floats_of(first.kind()?)?.grouped.as_ref()?;
+        let floats = self.floats_of(first.kind()?)?;
+        let kernels = match way {
+            Way::StepsAhead => floats.grouped.as_ref(),
+            Way::LongStepsAhead => floats.grouped_long.as_ref(),
+            _ => None,
+        }?;
         takes.then_some(&kernels[at])
     }
 
@@ -2929,15 +2939,27 @@ impl Gpu {
     /// # Panics
     ///
     /// When [`Gpu::multiplies_grouped_floats`] refuses `matrices`, or `x` or `out` does not hold whole tokens.
+    // TODO: have yas time the longer steps for several matrices too: DeepSeek's 8 of 1,024 rows fill an A40.
     pub(crate) fn grouped_float_products(
         &self,
         matrices: &[&GpuMatrix],
         x: &Slice<f32>,
         out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
+        self.grouped_floats_in_way(Way::StepsAhead, matrices, x, out)
+    }
+
+    /// [`Gpu::grouped_float_products`] in `way`, which a kernel takes `matrices` and the tokens in.
+    fn grouped_floats_in_way(
+        &self,
+        way: Way,
+        matrices: &[&GpuMatrix],
+        x: &Slice<f32>,
+        out: &mut ViewMut<f32>,
+    ) -> Result<(), GpuError> {
         let (count, first) = (matrices.len(), matrices[0]);
         let tokens = x.len() / (count * first.cols());
-        let kernel = (self.grouped_floats_kernel(matrices, tokens))
+        let kernel = (self.grouped_floats_kernel(way, matrices, tokens))
             .expect("a few tokens and matrices of one shape, in floats");
         assert_eq!(x.len(), tokens * count * first.cols(), "whole tokens");
         assert_eq!(
@@ -6501,14 +6523,12 @@ impl GpuMatrix {
             columns: self.cols.unsigned_abs(),
         };
         let (begun, share) = gpu.begun_rows(kind, rows, tokens);
-        let runs = |way| match way {
-            Way::StepsAhead => gpu.multiplies_grouped_floats(&[self], tokens),
-            way => gpu.rows_in_way(way, kind, rows, tokens, share).is_some(),
-        };
+        // The kernels for groups of matrices load several steps of a row before their sums.
+        let ahead = |way| (gpu.grouped_floats_kernel(way, &[self], tokens)).is_some();
+        let runs = |way| ahead(way) || gpu.rows_in_way(way, kind, rows, tokens, share).is_some();
         gpu.choose(choice, tokens, begun, runs, |way| {
-            // The kernels for groups of matrices load several blocks of a row before their sums.
-            if way == Way::StepsAhead {
-                return gpu.grouped_float_products(&[self], x, &mut out.slice_mut(..));
+            if ahead(way) {
+                return gpu.grouped_floats_in_way(way, &[self], x, &mut out.slice_mut(..));
             }
             let launch = gpu.rows_in_way(way, kind, rows, tokens, share);
             let launch = launch.expect("a way it runs in");

@@ -352,8 +352,9 @@ pub enum Way {
     Tokens2048,
     #[serde(rename = "4096_tokens")]
     Tokens4096,
-    /// Several steps through a row loaded before their sums, or each before its own.
+    /// Several steps through a row loaded before their sums, more of them in half the blocks, or each before its own.
     StepsAhead,
+    LongStepsAhead,
     StepByStep,
     /// The streams of a value loaded four at once, or each as the sum gets to it.
     StreamsAhead,
@@ -548,6 +549,7 @@ impl Choice {
                 Way::FourRowsEightTokens,
                 Way::TilesInOrder,
                 Way::StepsAhead,
+                Way::LongStepsAhead,
             ],
             Self::LongProducts { .. } => &[Way::Tiles, Way::DecodedToF16, Way::DecodedToFp8],
             Self::StqProducts { .. } => &[Way::Tiles, Way::DecodedToFp8],
