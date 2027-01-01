@@ -1622,7 +1622,7 @@ struct S2E8PLevelsBy {
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
-    static constexpr int ROWS = 1;
+    static constexpr int ROWS = 2;
     // Gives `take` each word's magnitudes with its place among the 16 and the masks of their signs, and their scales.
     template <typename Take>
     __device__ __forceinline__ static void each_word(const Block* blocks, int col, float (&d)[2], const Take& take) {
@@ -2262,7 +2262,7 @@ struct Q2_0Levels {
     static constexpr int VALUES = 64;
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
-    static constexpr int ROWS = 4;
+    static constexpr int ROWS = 2;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
         // A row holds whole pairs of blocks, 36 bytes, so its odd blocks end on a word and its even ones start on one.
         const int odd = col / 64 % 2;

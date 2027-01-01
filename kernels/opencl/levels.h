@@ -202,6 +202,7 @@ inline void scale_min_k4(int j, __global const uchar* q, int* scale, int* min) {
 #define Q5_K_VALUES 256
 #define Q5_K_SCALE 32
 #define Q5_K_MINIMUMS 1
+// TODO: time CUDA's counts on an Arc card: 1 row for `Q5_K` and `T5_K`, 2 for `T4_K`, `Q2_0` and `S2_E8P`.
 #define Q5_K_ROWS 4
 #define Q5_K_DOTS 0
 inline void decode_q5_k(__global const Block_q5_k* blocks, int col, int* q, float* d, float* m) {

@@ -622,7 +622,7 @@ __device__ __forceinline__ void trellis_levels(const uint32_t (&table)[1 << (BIT
 template <typename B, bool FIRST, bool AHEAD>
 struct TrellisLevels {
     using Block = B;
-    static constexpr int VALUES = 256, SCALE = 32, ROWS = 4;
+    static constexpr int VALUES = 256, SCALE = 32, ROWS = FIRST && Block::BITS == 4 ? 2 : 1;
     static constexpr bool MINIMUMS = true;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
         constexpr int BITS = Block::BITS;
