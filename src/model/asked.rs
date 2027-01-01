@@ -18,7 +18,7 @@ use std::str::FromStr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Named {
     One(Ordinal),
-    /// Every one that yas has kernels for and that is not named beside it, the roomiest first.
+    /// Every one that yas has kernels for and that is not named beside it.
     All,
 }
 
@@ -153,7 +153,7 @@ pub struct Asked {
     pub tables: Vec<PathBuf>,
     /// The LoRAs the model takes on, all for every request.
     pub loras: Vec<lora::Source>,
-    /// The cards to use, the first running the blocks and holding the hottest experts.
+    /// The cards that the model may use.
     pub cards: Vec<Named>,
     /// A profile to place the experts by.
     pub expert_profile: Option<PathBuf>,

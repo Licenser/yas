@@ -1175,7 +1175,7 @@ impl Loading {
         loaded: &SyncSender<Result<TokenCount, StartError>>,
         alive: oneshot::Sender<()>,
     ) {
-        let cards = match self.opened.cards() {
+        let mut cards = match self.opened.cards() {
             Ok(cards) => cards,
             Err(err) => {
                 // A send that fails finds the server gone, with no one left to tell.
@@ -1187,7 +1187,7 @@ impl Loading {
             engine::know_kernels(&cards.gpus, &store.kept);
         }
         let kept = self.store.as_mut().map(|store| &mut store.kept);
-        self.opened.measure(&cards, kept);
+        self.opened.settle(&mut cards, kept);
         let Loaded {
             mut model,
             drafter,

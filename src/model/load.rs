@@ -11,7 +11,7 @@ pub use lack::{Kind, Lack};
 use super::asked::{
     self, Answer, Answers, Asked, DraftSource, Drafts, MaxContext, Named, Note, Roundings,
 };
-use super::cards::{TokenWork, measured};
+use super::cards::{Room, Routing, TokenWork, measured};
 use super::{Model, Network};
 use crate::attention::kept::Precision;
 use crate::config::{Kept, TimedModel};
@@ -46,7 +46,8 @@ use crate::vision;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use std::{error, fs, io, iter};
+use std::{error, fs, io, iter, mem};
+use yas_plan::homes::Homes;
 
 /// Why a model cannot be loaded as asked.
 #[derive(Debug, thiserror::Error)]
@@ -210,6 +211,8 @@ struct Routed {
     experts: usize,
     /// The most experts of a layer of either network.
     widest: usize,
+    /// How many experts of a layer a token of the model picks.
+    picks: usize,
 }
 
 /// Why a model that has no drafts of its own decodes without any.
@@ -520,6 +523,7 @@ impl Architecture {
                     beside: stages.as_ref().map(|stages| stages.layers.len()),
                     experts: model.experts,
                     widest: stages.map_or(model.experts, |of| of.moe.experts.max(model.experts)),
+                    picks: model.used,
                 }
             }
             Self::Qwen4(config) => Routed {
@@ -527,24 +531,28 @@ impl Architecture {
                 beside: Some(usize::from(config.next.is_some())),
                 experts: config.moe.experts,
                 widest: config.moe.experts,
+                picks: config.moe.used,
             },
             Self::NemoChonk(config) => Routed {
                 layers: config.routed_layers(),
                 beside: Some(usize::from(config.next)),
                 experts: config.moe.experts,
                 widest: config.moe.experts,
+                picks: config.moe.used,
             },
             Self::Glm(config) => Routed {
                 layers: config.routed().count(),
                 beside: Some(usize::from(config.next)),
                 experts: config.moe.experts,
                 widest: config.moe.experts,
+                picks: config.moe.used,
             },
             Self::Hy(config) => Routed {
                 layers: config.layers.len() - config.dense(),
                 beside: Some(0),
                 experts: config.moe.experts,
                 widest: config.moe.experts,
+                picks: config.moe.used,
             },
         })
     }
@@ -775,7 +783,7 @@ pub struct Opened {
     profile: Option<Profile>,
     /// What is asked that the model acts on.
     asked: Asked,
-    /// The model's GPUs, the first running the blocks.
+    /// The GPUs that the model may use.
     cards: Vec<Ordinal>,
     lack: Option<Lack>,
     /// Whether the cap on its context lowers the GPU memory kept for a conversation.
@@ -795,6 +803,20 @@ impl Cards {
         let runs = |gpu: &&Gpu| Some(gpu.ordinal()) == self.layers_on;
         let layers = self.gpus.iter().filter(runs);
         layers.chain(self.gpus.iter().filter(move |gpu| !runs(gpu)))
+    }
+
+    /// Has the weights go where `homes` says, and lets go of the GPUs that get none.
+    fn settle(&mut self, homes: &Homes) {
+        let used = iter::once(homes.layers_on).chain(homes.beside.iter().copied());
+        let mut gpus: Vec<Option<Gpu>> = mem::take(&mut self.gpus).into_iter().map(Some).collect();
+        self.gpus = used.filter_map(|at| gpus[at].take()).collect();
+        self.layers_on = self.gpus.first().map(Gpu::ordinal);
+        for gpu in gpus.into_iter().flatten() {
+            tracing::info!(
+                "leaving out GPU {}: answers come sooner without it",
+                gpu.ordinal()
+            );
+        }
     }
 }
 
@@ -1081,29 +1103,91 @@ impl Opened {
                 tracing::warn!("{option} does nothing: no GPU of the model is of NVIDIA's {name}");
             }
         }
+        // Until they are measured, the one with the most room for the weights that every token needs.
+        let free = |card: &Gpu| card.free().map_or(0, |free| free.0);
+        let own = cards
+            .iter()
+            .filter(|card| self.cards.contains(&card.ordinal()));
         Ok(Cards {
-            layers_on: cards.first().map(Gpu::ordinal),
+            layers_on: own.max_by_key(|card| free(card)).map(Gpu::ordinal),
             gpus: cards,
         })
     }
 
-    /// Measures what each of `cards` takes for the model's work, where there are several, and tells it. What `kept` has of
+    /// Has the weights go where a request is calculated to be done soonest, by what each of `cards` is measured to take for
+    /// the model's work: picks the one that runs the layers and drops those that would make it later. What `kept` has of
     /// the times is taken from there, and what is new is kept there.
-    pub fn measure(&self, cards: &Cards, kept: Option<&mut Kept>) {
+    pub fn settle(&self, cards: &mut Cards, kept: Option<&mut Kept>) {
         if cards.gpus.len() < 2 {
             return;
         }
         let began = Instant::now();
+        match self.homes(cards, kept) {
+            Ok(Some(homes)) => cards.settle(&homes),
+            Ok(None) => {}
+            Err(err) => tracing::warn!("cannot measure the GPUs for the model's work: {err}"),
+        }
+        let took = began.elapsed().as_millis();
+        tracing::info!("chose where the weights go in {took} ms");
+    }
+
+    /// The places of the weights among `cards` with which a request is done soonest, none where no card has the room for
+    /// what every token needs.
+    fn homes(&self, cards: &Cards, kept: Option<&mut Kept>) -> Result<Option<Homes>, LoadError> {
         let next = self.next_layer();
         let drafts = |name: &str| next.as_ref().is_some_and(|next| name.starts_with(next));
         // TODO: count each run of a looped layer, as `Config::runs` tells them.
         let work = TokenWork::of(&self.files, drafts);
-        match measured(&cards.gpus, &work, kept) {
-            Ok(measured) => measured.tell(),
-            Err(err) => tracing::warn!("cannot measure the GPUs for the model's work: {err}"),
+        let measured = measured(&cards.gpus, &work, kept)?;
+        measured.tell();
+        let routed = self.architecture.routed(self.drafter.as_ref())?;
+        let routing = Routing {
+            files: &self.files,
+            layers: routed.layers,
+            experts: routed.experts,
+            picks: routed.picks,
+            profile: self.profile.as_ref(),
+        };
+        let drafts_on = self.asked.drafts.as_ref().and_then(|drafts| drafts.card);
+        let drafter = self.drafter.iter().filter(|_| drafts_on.is_none());
+        let dense = drafter
+            .flat_map(ModelFiles::tensors)
+            .filter(|(name, _)| !of_experts(name));
+        let pass = Bytes(
+            self.architecture.room().0 + dense.map(|(_, tensor)| tensor.size()).sum::<usize>(),
+        );
+        // What was timed on the cards leaves its memory in their pools, which counts as taken.
+        cards.gpus.iter().try_for_each(Gpu::hand_back)?;
+        let room = |gpu: &Gpu| {
+            Ok::<_, GpuError>(Room {
+                free: gpu.free()?,
+                pass,
+            })
+        };
+        let rooms = cards.gpus.iter().map(room).collect::<Result<Vec<_>, _>>()?;
+        let mut choices = measured.homes(&work, &routing, drafts, &rooms);
+        let ordinal = |at: &usize| cards.gpus[*at].ordinal();
+        choices.retain(|(homes, _)| {
+            let used = |on| {
+                ordinal(&homes.layers_on) == on || homes.beside.iter().any(|at| ordinal(at) == on)
+            };
+            self.cards.contains(&ordinal(&homes.layers_on)) && drafts_on.is_none_or(used)
+        });
+        for (homes, takes) in &choices {
+            let beside: Vec<_> = homes
+                .beside
+                .iter()
+                .map(|at| ordinal(at).to_string())
+                .collect();
+            tracing::info!(
+                "calculated for the layers on GPU {} and experts beside it on [{}]: {:.2} ms a token, {:.0} ms for the prompt",
+                ordinal(&homes.layers_on),
+                beside.join(", "),
+                takes.step.0 * 1e3,
+                takes.read.0 * 1e3,
+            );
         }
-        let took = began.elapsed().as_millis();
-        tracing::info!("measured the GPUs in {took} ms");
+        Ok(choices.into_iter().next().map(|(homes, _)| homes))
     }
 
     /// Rounds the experts of the network that drafts where the weights do not all fit in the `free`

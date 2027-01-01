@@ -6,6 +6,7 @@
 //!   hot they are. [`example`] only builds examples.
 //! - [`executor`]: the one executor. Events go in, actions to start come out; it does no I/O.
 //! - [`sim`]: feeds the executor events from a modelled machine and records a [`trace`].
+//! - [`homes`]: which card runs the layers, and which run experts beside it.
 //! - [`heat`]: the picks each expert got of late, for a planner to go by.
 //! - [`flow`]: what moves and the devices' runs came to over steps, for a view of GLADOS's work.
 //! - [`scene`]: that view: the machine's parts, the links between them and how busy each was.
@@ -25,6 +26,7 @@ pub mod example;
 pub mod executor;
 pub mod flow;
 pub mod heat;
+pub mod homes;
 pub mod live;
 pub mod machine;
 pub mod model;

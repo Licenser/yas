@@ -1,11 +1,13 @@
-use super::{Alike, CardTimes, TokenWork};
+use super::{Alike, CardTimes, Routing, TokenWork};
 use crate::alone::prices::{Price, Product};
+use crate::experts::profile::Profile;
 use crate::gpu::links::Link;
 use crate::gpu::{Bytes, Ordinal};
 use crate::model_files::NumberFormat;
 use crate::model_files::fixture::{model, spec};
 use crate::stats::BytesPerSecond;
 use std::time::Duration;
+use yas_plan::units;
 
 /// Zeros for `values` values in `kind`.
 fn zeros(kind: NumberFormat, values: usize) -> Vec<u8> {
@@ -102,4 +104,44 @@ fn dense_weights_take_what_their_types_take() {
     assert_eq!(times.dense, Duration::from_micros(20 + 1000 + 4 + 1500));
     assert_eq!(times.dense_read, Duration::ZERO);
     assert_eq!((times.gpu, times.picked), (Ordinal(1), None));
+}
+
+/// GLADOS sees the experts of each layer that has some by their bytes, without those that only draft, and as likely as
+/// they were picked before; those of a layer that no profile counts lean to the first.
+#[test]
+fn experts_are_as_likely_as_they_were_picked() {
+    let layer = |blk: usize, kind, dims: [u64; 3]| {
+        let values: u64 = dims.iter().product();
+        let name = format!("blk.{blk}.ffn_down_exps.weight");
+        spec(
+            &name,
+            kind,
+            &dims,
+            zeros(kind, usize::try_from(values).unwrap()),
+        )
+    };
+    let tensors = [
+        layer(3, NumberFormat::Q2_K, [256, 256, 4]),
+        layer(10, NumberFormat::Q4_K, [256, 256, 4]),
+        layer(11, NumberFormat::Q4_K, [256, 256, 4]),
+    ];
+    let files = model(&[], &tensors);
+    let profile = Profile::of_rows(4, [&[5, 0, 1, 2][..], &[0; 4]]);
+    let routing = Routing {
+        files: &files,
+        layers: 2,
+        experts: 4,
+        picks: 2,
+        profile: Some(&profile),
+    };
+    let seen = routing.model(|name| name.starts_with("blk.11."));
+    let bytes = |kind| units::Bytes(zeros(kind, 256 * 256).len() as u64);
+    assert_eq!(
+        seen.expert_bytes,
+        [bytes(NumberFormat::Q2_K), bytes(NumberFormat::Q4_K)]
+    );
+    let chances: Vec<f64> = seen.chances.iter().map(|chance| chance.0).collect();
+    assert_eq!(chances[..4], [5.0, 0.0, 1.0, 2.0]);
+    assert!(chances[4..].is_sorted_by(|one, next| one > next));
+    assert!(seen.check().is_ok());
 }

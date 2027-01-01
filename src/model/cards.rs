@@ -7,13 +7,18 @@ mod tests;
 use super::load::multiplies_passes;
 use crate::alone::prices::{Price, Product, READ};
 use crate::config::{Kept, New};
+use crate::experts::profile::Profile;
 use crate::gpu::links::{self, Link};
 use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use crate::model_files::{ModelFiles, NumberFormat, TensorRef};
 use crate::stats::BytesPerSecond;
 use crate::tensors::of_experts;
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::time::Duration;
+use yas_plan::homes::{self, Homes, Takes};
+use yas_plan::model::Model;
+use yas_plan::units::{self, Chance, Experts, Layers, Picks, Rate, Seconds};
 
 /// The matrices of one type that tokens multiply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,8 +179,8 @@ pub(super) fn measured(
             .map_or(Ok(None), |picked| picked.trip_to(gpu))?
             .unwrap_or_default();
         // A row goes by way of memory: from the card with the layers, and to this one where another has them.
-        // TODO: price steps of as many tokens as drafts make, whose waits are longer: Qwen4-35B's layers on an A40 take 34 us more beside a 2080 Ti for one token, 79 for five.
-        // TODO: take what layers of the model took on a card once they ran there: besides experts, Qwen4-35B's take 5.4 ms on an A40 and 9.4 on a 2080 Ti that waits for the A40, where the products alone say 6.7 for both.
+        // TODO: take what the model's layers took on a card once they ran there: besides experts a token of Qwen4-35B takes 5.1 ms on an A40 and 9.4 on a 2080 Ti, where the products alone say 6.7 for both.
+        // TODO: price steps of as many tokens as drafts make: a layer of Qwen4-35B on an A40 waits 38 us more for a 2080 Ti at five tokens, none at one.
         let [trip, to_host] = [2 * row, row];
         all.push(CardTimes::of(
             gpu.ordinal(),
@@ -270,5 +275,139 @@ impl Measured {
         if let Some(Price { start, each_gib }) = self.on_host {
             tracing::info!("the CPU: experts {start:.0} us a layer and {each_gib:.0} us a GiB");
         }
+    }
+}
+
+/// The experts of a model before they are loaded.
+pub(super) struct Routing<'a> {
+    pub files: &'a ModelFiles,
+    /// The layers with experts, how many experts each has and how many of them a token picks.
+    pub layers: usize,
+    pub experts: usize,
+    pub picks: usize,
+    /// How often each was picked before, where that is known.
+    pub profile: Option<&'a Profile>,
+}
+
+/// A small count as GLADOS takes it.
+fn counted(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// How experts' chances lean where no profile tells: the `n`-th of a layer as likely as `1 / n^LEAN`.
+const LEAN: f64 = 1.0;
+
+impl Routing<'_> {
+    /// Them as GLADOS sees a model, whose tensors that `drafts` names only draft.
+    fn model(&self, drafts: impl Fn(&str) -> bool) -> Model {
+        let mut sizes = BTreeMap::<usize, usize>::new();
+        for (name, tensor) in self.files.tensors() {
+            let layer = name
+                .strip_prefix("blk.")
+                .and_then(|rest| rest.split_once('.'));
+            let layer = layer.and_then(|(layer, _)| layer.parse().ok());
+            if let Some(layer) = layer.filter(|_| of_experts(name) && !drafts(name)) {
+                *sizes.entry(layer).or_default() += tensor.size();
+            }
+        }
+        let mut bytes: Vec<units::Bytes> = (sizes.into_values())
+            .map(|all| units::Bytes((all / self.experts) as u64))
+            .collect();
+        let last = bytes.last().copied().unwrap_or(units::Bytes(0));
+        bytes.resize(self.layers, last);
+        let leaning = (1..=counted(self.experts)).map(|n| f64::from(n).powf(-LEAN));
+        let rows: Vec<&[u32]> = self
+            .profile
+            .map_or_else(Vec::new, |profile| profile.rows().collect());
+        let chances = (0..self.layers).flat_map(|layer| {
+            let row = rows
+                .get(layer)
+                .filter(|row| row.iter().any(|&picks| picks > 0));
+            let own: Vec<f64> = match row {
+                Some(row) => row
+                    .iter()
+                    .take(self.experts)
+                    .map(|&picks| f64::from(picks))
+                    .collect(),
+                None => leaning.clone().collect(),
+            };
+            own.into_iter().map(Chance)
+        });
+        Model {
+            name: String::new(),
+            layers: Layers(counted(self.layers)),
+            experts: Experts(counted(self.experts)),
+            expert_bytes: bytes,
+            own_bytes: Vec::new(),
+            picks: Picks(counted(self.picks)),
+            chances: chances.collect(),
+            types: Vec::new(),
+            own: Vec::new(),
+        }
+    }
+}
+
+/// The tokens of the prompt of a request that choices are compared by.
+const PROMPT: u32 = 1024;
+
+/// What a card has free, and what the longest pass and its conversation take of the one that runs the layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Room {
+    pub free: Bytes,
+    pub pass: Bytes,
+}
+
+impl Measured {
+    /// Where the weights of a model with the experts `routing` go among the cards, which have `rooms`, and what a request
+    /// takes then: every choice, the soonest first.
+    pub(super) fn homes(
+        &self,
+        work: &TokenWork,
+        routing: &Routing,
+        drafts: impl Fn(&str) -> bool,
+        rooms: &[Room],
+    ) -> Vec<(Homes, Takes)> {
+        let dense: usize = work.dense.iter().map(|alike| alike.bytes.0).sum();
+        let several = self.cards.len() > 1;
+        let cards = self
+            .cards
+            .iter()
+            .zip(rooms)
+            .map(|(card, room)| homes::Card {
+                room: units::Bytes(room.free.0 as u64),
+                pass: units::Bytes(room.pass.0 as u64),
+                step: Seconds(card.dense.as_secs_f64()),
+                read: Seconds(card.dense_read.as_secs_f64() * f64::from(PROMPT)),
+                experts: priced(card.picked),
+                trip: Seconds(card.trip.as_secs_f64()),
+                to_host: Seconds(card.to_host.as_secs_f64()),
+                copies: Rate(
+                    if several {
+                        card.link.to_card_among
+                    } else {
+                        card.link.to_card
+                    }
+                    .0,
+                ),
+            });
+        let cards: Vec<_> = cards.collect();
+        let host = homes::Host {
+            experts: priced(self.on_host),
+        };
+        homes::homes(
+            &routing.model(drafts),
+            units::Bytes(dense as u64),
+            &cards,
+            &host,
+        )
+    }
+}
+
+/// `price` as GLADOS counts, nothing where it is not known.
+fn priced(price: Option<Price>) -> homes::Price {
+    let Price { start, each_gib } = price.unwrap_or_default();
+    homes::Price {
+        start: Seconds(start / 1e6),
+        each_byte: Seconds(each_gib / 1e6 / f64::from(1 << 30)),
     }
 }

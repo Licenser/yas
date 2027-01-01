@@ -17,6 +17,7 @@ use crate::gpu::{Gpu, GpuError, HeldError, Ordinal};
 use crate::model::asked::{Asked, Named};
 use parts::{CARD, Folder, LeftOut, Part, Work};
 use serde::Serialize;
+use std::cmp::Reverse;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -236,14 +237,17 @@ fn measured_card(asked: Option<Ordinal>) -> Result<Ordinal, ThoroughError> {
         Basics::new(&Gpu::new(ordinal)?)?;
         return Ok(ordinal);
     }
+    let mut roomiest = None;
     for ordinal in Gpu::usable()? {
-        match Basics::new(&Gpu::new(ordinal)?) {
-            Ok(_) => return Ok(ordinal),
+        let gpu = Gpu::new(ordinal)?;
+        match Basics::new(&gpu) {
+            Ok(_) => roomiest = roomiest.max(Some((gpu.memory()?.total.0, Reverse(ordinal)))),
             Err(GpuError::CudaOnly(_)) => {}
             Err(err) => return Err(err.into()),
         }
     }
-    Err(ThoroughError::NoCard)
+    let (_, Reverse(ordinal)) = roomiest.ok_or(ThoroughError::NoCard)?;
+    Ok(ordinal)
 }
 
 /// Adds `measured` to the file at `path`, as one line of JSON.

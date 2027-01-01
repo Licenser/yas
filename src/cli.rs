@@ -512,8 +512,9 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_EXPERT_BONUS")]
     expert_bonus: Option<ExpertBonus>,
 
-    /// The ordinals of the GPUs to use, the first holding the weights every token needs. `all` stands for every GPU not
-    /// named beside it, the roomiest first, without those that other programs filled.
+    /// The ordinals of the GPUs that yas may use, in any order: it measures them and puts the weights where answers come
+    /// soonest, which may leave some out. `all` stands for every GPU not named beside it, without those that other programs
+    /// filled.
     #[arg(
         long = "gpu",
         env = "YAS_GPUS",
@@ -539,8 +540,8 @@ pub struct ModelOptions {
     // TODO: have yas find the precision that pays, out of more than these two.
     full_drafter_precision: bool,
 
-    /// The ordinal of the GPU that holds the drafter's dense weights; the first of `--gpu` when none
-    /// is given. One outside `--gpu` is the last of the GPUs for experts, the model's among them.
+    /// The ordinal of the GPU that holds the drafter's dense weights; the one that runs the model's layers when none is
+    /// given. One outside `--gpu` holds experts too, the model's among them, and runs no layers of the model.
     #[arg(long, env = "YAS_DRAFT_CARD")]
     draft_card: Option<Ordinal>,
 

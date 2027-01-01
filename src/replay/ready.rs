@@ -173,11 +173,11 @@ impl Opening {
         chooser: Chooser,
         work: impl FnOnce(Ready<'_, '_>) -> R,
     ) -> Result<R, LoadError> {
-        let cards = self.opened.cards()?;
+        let mut cards = self.opened.cards()?;
         if let Some(kept) = &self.kept {
             engine::know_kernels(&cards.gpus, kept);
         }
-        self.opened.measure(&cards, self.kept.as_mut());
+        self.opened.settle(&mut cards, self.kept.as_mut());
         self.on(&cards, chooser, work)
     }
 
