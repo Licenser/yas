@@ -211,6 +211,20 @@ macro_rules! by_count {
     };
 }
 
+/// What `to` gives for each of `of`, compiled where it is called, which an array's `map` may not be.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+fn each<T: Copy, R: Copy, const N: usize>(of: [T; N], to: impl Fn(T) -> R) -> [R; N] {
+    let mut given = [to(of[0]); N];
+    for (given, of) in given.iter_mut().zip(of) {
+        *given = to(of);
+    }
+    given
+}
+
 /// The operations the products are written in, one implementation per instruction set.
 ///
 /// # Safety
@@ -530,16 +544,19 @@ unsafe fn products_of<S: Simd, const B: usize, U, const N: usize>(
     start: impl Fn(&U, &Q8Token, usize) -> S::Total,
 ) -> [f32; N] {
     let (blocks, _) = row.as_chunks::<B>();
+    // TODO: for two and four tokens an array's `map` in `each`'s place makes `IQ3_S` 7 to 22% faster with SSE4.1, but costs
+    // `IQ2_S` and `IQ3_S` 2% with AVX2.
+    // TODO: find what holds `IQ1_S` in RAM at 739 billion products a second for four tokens; by `map` some runs reach 780.
     // Cut to the row's blocks, so a block's index has one bound for all tokens.
-    let values = tokens
-        .each_ref()
-        .map(|t| &t.values.as_chunks::<BLOCK>().0[..blocks.len()]);
-    let scales = tokens.each_ref().map(|t| &t.scales[..blocks.len()]);
+    let values = each(tokens.each_ref(), |t| {
+        &t.values.as_chunks::<BLOCK>().0[..blocks.len()]
+    });
+    let scales = each(tokens.each_ref(), |t| &t.scales[..blocks.len()]);
     let mut sums = [0.0; N];
     for (b, block) in blocks.iter().enumerate() {
         // Looked up first, so no check of a bound stands between the decoded weights and their use.
-        let values = values.map(|values| values[b].as_chunks::<SUB>().0);
-        let scales = scales.map(|scales| &scales[b]);
+        let values = each(values, |values| values[b].as_chunks::<SUB>().0);
+        let scales = each(scales, |scales| &scales[b]);
         let unpacked = unpack(block);
         // SAFETY: the CPU has `S`'s instruction set.
         let mut totals = [unsafe { S::zero() }; N];
@@ -569,7 +586,7 @@ unsafe fn products_of<S: Simd, const B: usize, U, const N: usize>(
             add_block(sum, d, *scale, unsafe { S::sum(total) });
         }
     }
-    sums.map(|sum| sum * 0.125)
+    each(sums, |sum| sum * 0.125)
 }
 
 /// Adds a block's integer `total`, scaled by the block's scale `d` and the token's `scale`, to
@@ -969,13 +986,13 @@ unsafe fn scaled_blocks_of<
         };
     }
     // Cut to the row's spans, so a span's index has one bound for all tokens.
-    let values = tokens
-        .each_ref()
-        .map(|t| &t.values.as_chunks::<{ BLOCK / 2 }>().0.as_chunks::<2>().0[..spans.len()]);
-    let token_scales = tokens.each_ref().map(|t| &t.scales[..spans.len()]);
+    let values = each(tokens.each_ref(), |t| {
+        &t.values.as_chunks::<{ BLOCK / 2 }>().0.as_chunks::<2>().0[..spans.len()]
+    });
+    let token_scales = each(tokens.each_ref(), |t| &t.scales[..spans.len()]);
     let mut sums = [0.0; T];
     for (b, blocks) in spans.iter().enumerate() {
-        let values = values.map(|values| &values[b]);
+        let values = each(values, |values| &values[b]);
         let half = |t: usize, half: usize| -> &[[i8; SUB]; 4] {
             values[t][half]
                 .as_chunks()
@@ -1095,9 +1112,9 @@ unsafe fn mxfp4<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
 )]
 #[inline(always)]
 fn nvfp4_scales(blocks: &[[u8; 76]; 2]) -> [[f32; 8]; 2] {
-    let [first, second] = blocks.each_ref().map(|block| {
+    let [first, second] = each(blocks.each_ref(), |block| {
         let d = f32::from_le_bytes(alone(block, 0));
-        eight(block, 4).map(|scale| ue4m3_half(scale) * d)
+        each(eight(block, 4), |scale| ue4m3_half(scale) * d)
     });
     let of = |half: usize| {
         std::array::from_fn(|ib| match ib {

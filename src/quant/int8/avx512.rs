@@ -5,8 +5,8 @@ mod decoded;
 use super::as_avx2::{as_avx2, decoding_as_avx2};
 use super::avx2::Avx2;
 use super::{
-    BLOCK, Minimums, Product, Q8Token, SUB, Signs, Simd, Weights, add_block, integers, quantized,
-    scaled_total,
+    BLOCK, Minimums, Product, Q8Token, SUB, Signs, Simd, Weights, add_block, each, integers,
+    quantized, scaled_total,
 };
 use crate::quant::WeightType;
 use std::arch::x86_64::{
@@ -411,14 +411,14 @@ unsafe fn products_of<const VNNI: bool, const SIGNED: bool, const B: usize, U, c
 ) -> [f32; N] {
     let (blocks, _) = row.as_chunks::<B>();
     // Cut to the row's blocks, so a block's index has one bound for all tokens.
-    let values = tokens
-        .each_ref()
-        .map(|t| &t.values.as_chunks::<BLOCK>().0[..blocks.len()]);
-    let scales = tokens.each_ref().map(|t| &t.scales[..blocks.len()]);
+    let values = each(tokens.each_ref(), |t| {
+        &t.values.as_chunks::<BLOCK>().0[..blocks.len()]
+    });
+    let scales = each(tokens.each_ref(), |t| &t.scales[..blocks.len()]);
     let mut out = [0.0; N];
     for (b, block) in blocks.iter().enumerate() {
-        let values = values.map(|values| values[b].as_chunks::<TWO>().0);
-        let scales = scales.map(|scales| &scales[b]);
+        let values = each(values, |values| values[b].as_chunks::<TWO>().0);
+        let scales = each(scales, |scales| &scales[b]);
         let unpacked = unpack(block);
         // SAFETY: the CPU has the instruction sets, as for each call below.
         let mut totals = [unsafe { _mm512_setzero_si512() }; N];
@@ -449,7 +449,7 @@ unsafe fn products_of<const VNNI: bool, const SIGNED: bool, const B: usize, U, c
             add_block(out, d, *scale, total);
         }
     }
-    out.map(|sum| sum * 0.125)
+    each(out, |sum| sum * 0.125)
 }
 
 /// What `of` gives for each two of a block's sub-blocks.
