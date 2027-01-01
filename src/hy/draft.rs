@@ -150,9 +150,13 @@ impl DraftSettings {
             let flag = "confidence_head_with_lc";
             read.check(flag, read.bool(flag)?, "must be set")?;
         }
+        // A stage turns its queries as the layer whose keys it reads.
+        let turning = model.layers[targets[0]].rope_base;
         let layer = Layer {
             heads: read.size("attention.head_count")?,
-            rope_base: read.float("rope.freq_base")?,
+            rope_base: read
+                .optional("rope.freq_base", Settings::float)?
+                .unwrap_or(turning),
             over: Over::Picks,
             feed: Feed::Dense {
                 hidden: read.size("feed_forward_length")?,

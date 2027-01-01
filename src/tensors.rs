@@ -371,7 +371,8 @@ impl<'a> Tensors<'a> {
         Matrix::stack(tensor.kind, &dims, in_file(name, &tensor)?).map_err(undecodable(name))
     }
 
-    /// [`Tensors::stack`]'s matrices, which the model multiplies with, still in the model's file.
+    /// [`Tensors::stack`]'s matrices, which the model multiplies with, still in the model's file or yet to be made where
+    /// each is a tensor of its own.
     pub(crate) fn stacked_weights(
         &self,
         name: &str,
@@ -379,6 +380,13 @@ impl<'a> Tensors<'a> {
         rows: usize,
         count: usize,
     ) -> Result<Vec<Weights<'a>>, TensorError> {
+        let (stem, end) = name.rsplit_once('.').unwrap_or((name, ""));
+        let own = |number: usize| format!("{stem}.{number}.{end}");
+        if !self.has(name) && self.has(&own(0)) {
+            return (0..count)
+                .map(|number| self.weights(&own(number), cols, rows))
+                .collect();
+        }
         let matrices = self.stack(name, cols, rows, count)?;
         let weights = matrices.into_iter().map(Weights::Mapped);
         let changes = self

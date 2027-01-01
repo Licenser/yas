@@ -4,6 +4,7 @@ mod aether;
 mod deepseek;
 mod dfly;
 mod hy;
+mod maya;
 mod mistral;
 pub(super) mod pictures;
 mod strata;
@@ -24,7 +25,7 @@ struct Scheme {
 
 /// The schemes besides yas's own names, which are those of llama.cpp.
 /// The first that fits is taken, so one that adds to another's names goes before it.
-const SCHEMES: [Scheme; 7] = [
+const SCHEMES: [Scheme; 8] = [
     Scheme {
         names: deepseek::names,
         translate: deepseek::translate,
@@ -36,6 +37,10 @@ const SCHEMES: [Scheme; 7] = [
     Scheme {
         names: dfly::names,
         translate: dfly::translate,
+    },
+    Scheme {
+        names: maya::names,
+        translate: maya::translate,
     },
     Scheme {
         names: pictures::names,
