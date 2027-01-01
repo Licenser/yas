@@ -1330,7 +1330,13 @@ fn tokens_multiply_together_with_int8_matrices_of_one_shape() {
 #[test]
 fn matrices_of_mxfp8_multiply_their_own_columns_together_as_alone() {
     let mut rng = StdRng::seed_from_u64(17);
-    let shapes = [(1, 1, 128), (3, 130, 384), (8, 9, 1280), (8, 64, 640)];
+    let shapes = [
+        (1, 1, 128),
+        (1, 130, 1408),
+        (3, 130, 384),
+        (8, 9, 1280),
+        (8, 64, 640),
+    ];
     for gpu in each_architecture() {
         #[cfg(feature = "arc")]
         if matches!(gpu.architecture(), Architecture::OpenCl | Architecture::Xe2) {

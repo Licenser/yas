@@ -6501,8 +6501,15 @@ impl GpuMatrix {
             columns: self.cols.unsigned_abs(),
         };
         let (begun, share) = gpu.begun_rows(kind, rows, tokens);
-        let runs = |way| gpu.rows_in_way(way, kind, rows, tokens, share).is_some();
+        let runs = |way| match way {
+            Way::StepsAhead => gpu.multiplies_grouped_floats(&[self], tokens),
+            way => gpu.rows_in_way(way, kind, rows, tokens, share).is_some(),
+        };
         gpu.choose(choice, tokens, begun, runs, |way| {
+            // The kernels for groups of matrices load several blocks of a row before their sums.
+            if way == Way::StepsAhead {
+                return gpu.grouped_float_products(&[self], x, &mut out.slice_mut(..));
+            }
             let launch = gpu.rows_in_way(way, kind, rows, tokens, share);
             let launch = launch.expect("a way it runs in");
             self.multiply_floats(gpu, launch, x, out, count)

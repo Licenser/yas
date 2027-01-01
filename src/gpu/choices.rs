@@ -547,6 +547,7 @@ impl Choice {
                 Way::TwoRowsFourTokens,
                 Way::FourRowsEightTokens,
                 Way::TilesInOrder,
+                Way::StepsAhead,
             ],
             Self::LongProducts { .. } => &[Way::Tiles, Way::DecodedToF16, Way::DecodedToFp8],
             Self::StqProducts { .. } => &[Way::Tiles, Way::DecodedToFp8],
