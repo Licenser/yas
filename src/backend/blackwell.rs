@@ -5,9 +5,9 @@ use super::ampere::{DECODED_SHARED, OnBlackwell};
 use super::{
     Ampere, AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows,
     ClusterReads, Clustered, Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8,
-    Fp8Experts, Fp8Tiles, Heads, Index, IndexWide, ManyReads, ManyRoutes, PickedTokens, Product,
-    Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock, Stq, TileSums, Vision, Warps,
-    WriteReads,
+    Fp8Experts, Fp8Tiles, Heads, Index, IndexWide, ManyReads, ManyRoutes, OneTokenRows,
+    PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled, ScoreBlock, Stq,
+    TileSums, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -191,6 +191,10 @@ impl Backend for Blackwell {
 
     fn row_share(&self) -> RowShare {
         self.forms().row_share()
+    }
+
+    fn one_token_rows(&self) -> OneTokenRows {
+        self.forms().one_token_rows()
     }
 
     fn joined_in_parts(&self) -> Bytes {

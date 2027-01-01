@@ -8,8 +8,8 @@ use super::ampere::{ATTEND_SHARED, DECODED_SHARED};
 use super::{
     Ampere, AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows,
     Clustered, Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Heads, Index,
-    IndexWide, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare,
-    Rows, Scaled, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
+    IndexWide, ManyReads, ManyRoutes, OneTokenRows, PickedTokens, Product, Qwen4, ReadShape, Reads,
+    RowShare, Rows, Scaled, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -52,6 +52,10 @@ impl Backend for Ada {
 
     fn row_share(&self) -> RowShare {
         Ampere.row_share()
+    }
+
+    fn one_token_rows(&self) -> OneTokenRows {
+        Ampere.one_token_rows()
     }
 
     fn joined_in_parts(&self) -> Bytes {

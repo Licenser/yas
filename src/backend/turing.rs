@@ -4,10 +4,11 @@ use super::{
     AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
     Common, DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few,
     FewBlocks, Fp8, Grouped, Heads, Index, IndexWide, LatentForm, Many, ManyReads, ManyRoutes,
-    NearFrom, NormsHalf, OtherColumns, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare,
-    Rows, ScoreBlock, Stq, TileForm, TileSums, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix,
-    few_bit, float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated,
-    row_and_tiles, spread_by_8_bytes, spread_row, squared, tile_sums, wider, write_reads,
+    NearFrom, NormsHalf, OneTokenRows, OtherColumns, PickedTokens, Product, Qwen4, ReadShape,
+    Reads, RowShare, Rows, ScoreBlock, Stq, TileForm, TileSums, Vision, Warps, WriteReads,
+    by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order, kib,
+    levels, reads, rotated, row_and_tiles, spread_by_8_bytes, spread_row, squared, tile_sums,
+    wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -276,6 +277,14 @@ impl Backend for Turing {
         RowShare {
             alone: 2,
             tokens: 4,
+        }
+    }
+
+    fn one_token_rows(&self) -> OneTokenRows {
+        // Timed on a 2080 Ti in whole passes.
+        OneTokenRows {
+            half_blocks: false,
+            ahead: true,
         }
     }
 

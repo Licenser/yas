@@ -298,6 +298,10 @@ pub enum Way {
     FewTokensAWarp,
     ATokenABlock,
     FourTokensABlock,
+    /// A warp to each row and token, loading several steps before their sums, in whole blocks (`StepsAhead`) or in half.
+    StepsAheadInHalfBlocks,
+    /// The kernel of a warp a row or more that suits the count of rows and tokens, in half blocks.
+    HalfBlocks,
     /// So many rows and tokens a warp.
     TwoRowsTwoTokens,
     TwoRowsFourTokens,
@@ -544,6 +548,8 @@ impl Choice {
                 Way::FewTokensAWarp,
                 Way::ATokenABlock,
                 Way::FourTokensABlock,
+                Way::HalfBlocks,
+                Way::StepsAheadInHalfBlocks,
                 Way::TwoRowsTwoTokens,
                 Way::TwoRowsFourTokens,
                 Way::FourRowsEightTokens,

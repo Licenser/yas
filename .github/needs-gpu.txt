@@ -60,6 +60,7 @@ gpu::tests::a_matrix_split_by_columns_multiplies_as_a_whole_in_any_batch
 gpu::tests::a_table_mended_is_the_one_made_anew
 gpu::tests::blocks_in_groups_of_token_tiles_multiply_as_in_any_order
 gpu::tests::every_code_of_s2_e8p_multiplies_as_decoded
+gpu::tests::every_way_of_float_rows_sums_as_a_warp
 gpu::tests::float_matrices_multiply_their_own_columns_together_as_alone
 gpu::tests::float_products_sum_as_a_warp
 gpu::tests::matrices_of_any_rows_reading_a_few_rows_together_give_their_own_products

@@ -170,6 +170,8 @@ impl Setting {
             | Self::SeveralFloatRowsAWarp
             | Self::FloatRowsWithATokenABlock
             | Self::FloatRowsTokensABlock
+            | Self::OneTokensFloatRowsInHalfBlocks
+            | Self::OneTokensFloatRowsLoadedAhead
             | Self::PartsOfASplitMatrixInTurn
             | Self::TokenTilesAGroup
             | Self::MostWarpsOfSpreadRows

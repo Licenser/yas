@@ -1,14 +1,14 @@
 use super::picked::Picked;
 use super::{
-    BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, BytesError, CopyMemory, Download, EachRounding,
-    FEW_TOKENS, Form, Formed, Forms, Gpu, GpuError, GpuMatrix, GroupedKernels, IN_TURN_PARTS,
-    INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile, LANDING,
-    LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, Moved, OfKind, Parts, ProductsTo, ROWS_PER_BLOCK,
-    Roundings, SPAN_ALIGN, STAGE, Slice, SquaredRows, TILE_COLS, TILE_ROWS, TILE_THREADS,
-    TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, Way, architecture, each_architecture,
-    form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn, int8_row_bytes,
-    monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once, row_form_for,
-    tile_for, tiles_of, token_blocks,
+    BLOCKS_PER_MULTIPROCESSOR, Buffer, Bytes, BytesError, Choice, CopyMemory, Download,
+    EachRounding, FEW_TOKENS, Form, Formed, Forms, Gpu, GpuError, GpuMatrix, GroupedKernels,
+    IN_TURN_PARTS, INLINE_FILLED, INLINE_PIECE, INT8_GROUP, INT8_TOKEN_GROUP, INT8_WIDE, Int8Tile,
+    LANDING, LaunchConfig, MATRIX_ALIGN, MOST_MATRICES, Moved, OfKind, Parts, ProductsTo,
+    ROWS_PER_BLOCK, Roundings, SPAN_ALIGN, STAGE, Slice, SquaredRows, TILE_COLS, TILE_ROWS,
+    TILE_THREADS, TOKENS_PER_WARP, Timing, TokenPicks, TokenRows, Tokens, Way, architecture,
+    each_architecture, form_blocks, gpu_of, group_blocks, idles, in_order_launch, in_turn,
+    int8_row_bytes, monotonic_ns, own_with_stand_ins, packed_lanes, parts_order, reads_once,
+    row_form_for, tile_for, tiles_of, token_blocks,
 };
 #[cfg(feature = "cuda")]
 use crate::backend::{Ampere, Backend, Turing};
@@ -2256,7 +2256,7 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// A float row product is 32 lanes' fused sums of every 32nd step, added pairwise from 16 apart to 1.
+    /// A float row product is 32 lanes' fused sums of every 32nd step, added pairwise from 16 apart to 1, in every way.
     #[test]
     fn float_products_sum_as_a_warp(
         architecture in architecture(),
@@ -2277,8 +2277,78 @@ proptest! {
         let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
         let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let got: Vec<u32> = products_on(gpu, &matrix, &x).iter().map(|v| v.to_bits()).collect();
-        prop_assert_eq!(got, warp_sums(&matrix, &x));
+        let want = warp_sums(&matrix, &x);
+        prop_assert_eq!(&got, &want);
+        for (way, got) in by_ways_of_rows(gpu, &matrix, &x) {
+            let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+            prop_assert_eq!(&got, &want, "{:?}", way);
+        }
     }
+}
+
+/// Every way that a few tokens' float rows go gives a row and token a warp's sums, with blocks and loads part filled.
+#[test]
+fn every_way_of_float_rows_sums_as_a_warp() {
+    let mut rng = StdRng::seed_from_u64(18);
+    // Most lanes take 41 steps of 32 columns, the first 8 a step more.
+    let (rows, cols) = (45, 1_320);
+    for gpu in each_architecture() {
+        for &kind in &KINDS[0] {
+            let cols = whole(kind, cols);
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+            let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+            for tokens in [1, 2, 4] {
+                let x: Vec<f32> = (0..tokens * cols)
+                    .map(|_| rng.random_range(-1.0..1.0))
+                    .collect();
+                let want = warp_sums(&matrix, &x);
+                let all = by_ways_of_rows(gpu, &matrix, &x);
+                let ahead = (all.iter()).any(|(way, _)| *way == Way::StepsAheadInHalfBlocks);
+                // Those that take four values a lane load ahead for several tokens too.
+                let by_four = matches!(kind, NumberFormat::MXFP8 | NumberFormat::HC8);
+                assert_eq!(ahead, tokens == 1 || by_four);
+                for (way, got) in all {
+                    let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                    let on = gpu.architecture();
+                    assert_eq!(got, want, "{way:?}, {tokens} tokens of {kind:?} on {on:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The products of a matrix of floats with `x`'s tokens in each way that `gpu` multiplies rows.
+fn by_ways_of_rows(gpu: &Gpu, matrix: &Matrix, x: &[f32]) -> Vec<(Way, Vec<f32>)> {
+    let (rows, tokens) = (matrix.rows(), x.len() / matrix.cols());
+    let weights = gpu.matrix(matrix).unwrap();
+    let kind = weights.kind().unwrap();
+    let input = gpu.upload(x).unwrap();
+    let choice = Choice::FloatRows {
+        kind: weights.kind,
+        rows: weights.rows.unsigned_abs(),
+        columns: weights.cols.unsigned_abs(),
+    };
+    let grouped = choice.ways().iter().filter_map(|&way| {
+        gpu.grouped_floats_kernel(way, &[&weights], tokens)?;
+        let mut out = gpu.zeros(tokens * rows).unwrap();
+        gpu.grouped_floats_in_way(way, &[&weights], &input, &mut out.slice_mut(..))
+            .unwrap();
+        Some((way, gpu.download(&out).unwrap()))
+    });
+    let launches = (choice.ways().iter())
+        .filter_map(|&way| Some((way, gpu.rows_in_way(way, kind, rows, tokens)?)));
+    launches
+        .map(|(way, (kernel, config))| {
+            let mut out = gpu.zeros(tokens * rows).unwrap();
+            let (across, along, _) = config.grid_dim;
+            let blocks = (kernel, (across, along), config.block_dim.0);
+            let count = i32::try_from(tokens).unwrap();
+            products_by(gpu, blocks, &weights, &input, &mut out, count);
+            (way, gpu.download(&out).unwrap())
+        })
+        .chain(grouped)
+        .collect()
 }
 
 /// The bits of `matrix`'s products with `x`'s tokens as a warp a row adds them, a lane taking a value at a time, or

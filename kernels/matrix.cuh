@@ -190,8 +190,7 @@ __device__ void products(Decode decode, int row, const float* x, float* out, int
 // Steps of 32 columns a lane loads at once in a warp of `N` tokens, so that a row waits for its loads once a batch.
 // TODO: time the batches on Ada and Blackwell cards: timed with `matrix_bf16_few` on an A40 and a 2080 Ti.
 // TODO: time batches of their own for f32: `matrix_f32_few` is up to 8% (A40), 20% (2080 Ti) behind `matrix_f32`.
-// TODO: time BF16 rows copied ahead to shared memory at 1 and 2 tokens: 256 x 5,120 in 6.78 us for 7.40 (Mistral 5 Nano, A40).
-// TODO: have yas time 32 for one token: BF16 33 us a pass less on an RTX 2080 Ti, 5 on an A40 (Mistral 5 Nano).
+// TODO: time rows copied ahead to shared memory on Ada and Blackwell: BF16 43 us a pass more on an A40 (Mistral 5 Nano, one token).
 template <int N>
 constexpr int OWN_BATCH = N == 1 ? 1 : N == 3 ? 12 : N <= 4 ? 16 : N == 5 ? 8 : N <= 7 ? 6 : 2;
 template <int N>
@@ -251,20 +250,20 @@ __device__ __forceinline__ void add_rest(float (&sums)[N], Value value, const fl
     }
 }
 
-// Writes the sums of `some_products<N, 1>` for a row of floats `value(col)`, a lane loading `BATCH<N>` steps at once.
-template <int N, typename Value>
+// Writes the sums of `some_products<N, 1>` for a row of floats `value(col)`, a lane loading `STEPS` steps at once.
+template <int N, int STEPS = BATCH<N>, typename Value>
 __device__ __forceinline__ void some_float_products(Value value, int row, const float* x, float* out,
                                                     int rows, int cols) {
-    if constexpr (BATCH<N> == 1) {
+    if constexpr (STEPS == 1) {
         some_products<N, 1>([=](int col, float (&w)[1]) { w[0] = value(col); }, row, x, out, rows, cols);
     } else {
         const int lane = threadIdx.x % 32;
         float sums[N] = {};
         int col = lane;
-        for (; col + 32 * (BATCH<N> - 1) < cols; col += 32 * BATCH<N>) {
-            add_steps<N, BATCH<N>, GROUP<N>>(sums, value, x, cols, col);
+        for (; col + 32 * (STEPS - 1) < cols; col += 32 * STEPS) {
+            add_steps<N, STEPS, GROUP<N>>(sums, value, x, cols, col);
         }
-        add_rest<N, rest_of(BATCH<N>)>(sums, value, x, cols, col);
+        add_rest<N, rest_of(STEPS)>(sums, value, x, cols, col);
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const float sum = warp_sum(sums[t]);
@@ -392,6 +391,28 @@ BYTES_KERNEL(hc8, BlockHc8, 64)
 FEW_KERNEL(f32, float, )
 FEW_KERNEL(f16, uint16_t, from_f16)
 FEW_KERNEL(bf16, uint16_t, from_bf16)
+
+// Columns of its row and token that a lane loads at once in `matrix_<type>_ahead`, before their products.
+// TODO: time other counts on Ada and Blackwell cards: timed with BF16 on an A40 and a 2080 Ti.
+constexpr int AHEAD = 32;
+
+// Defines `matrix_name_ahead`: `matrix_name_few` for a token a block, a lane loading `AHEAD` steps at once.
+#define AHEAD_KERNEL(name, Value, from)                                                                          \
+    extern "C" __global__ void FOUR_BLOCKS matrix_##name##_ahead(const Value* w, const float* x, float* out,     \
+                                                                 int rows, int cols, int) {                      \
+        const int row = warp_row();                                                                              \
+        if (row >= rows) {                                                                                       \
+            return;                                                                                              \
+        }                                                                                                        \
+        const Value* values = w + static_cast<size_t>(row) * cols;                                               \
+        const size_t t = blockIdx.y;                                                                             \
+        some_float_products<1, AHEAD>([=](int col) { return from(values[col]); }, row, x + t * cols,             \
+                                      out + t * rows, rows, cols);                                               \
+    }
+
+AHEAD_KERNEL(f32, float, )
+AHEAD_KERNEL(f16, uint16_t, from_f16)
+AHEAD_KERNEL(bf16, uint16_t, from_bf16)
 
 // Defines `matrix_name_few` of BYTES_KERNEL's types: `matrix_name` for few tokens.
 #define FEW_BYTES_KERNEL(name, Block, PER)                                                                       \

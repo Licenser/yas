@@ -6,11 +6,11 @@ use super::{
     AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
     Common, DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few,
     FewBlocks, Fp8, Fp8Experts, Fp8Tiles, Grouped, Heads, IQ3_S_TABLES, Index, IndexWide,
-    LatentForm, Many, ManyReads, ManyRoutes, NearFrom, NormsHalf, OtherColumns, PickedTokens,
-    Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, Scaled, ScoreBlock, Stq, TileForm,
-    TileSums, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared,
-    floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes,
-    spread_row, squared, tile_sums, wider, write_reads,
+    LatentForm, Many, ManyReads, ManyRoutes, NearFrom, NormsHalf, OneTokenRows, OtherColumns,
+    PickedTokens, Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, Scaled, ScoreBlock,
+    Stq, TileForm, TileSums, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit,
+    float_reads_shared, floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles,
+    spread_by_8_bytes, spread_row, squared, tile_sums, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -228,6 +228,14 @@ impl Backend for Rdna3 {
         RowShare {
             alone: 2,
             tokens: 4,
+        }
+    }
+
+    // TODO: time the forms of one token's float rows in a pass on a Radeon card.
+    fn one_token_rows(&self) -> OneTokenRows {
+        OneTokenRows {
+            half_blocks: false,
+            ahead: false,
         }
     }
 
@@ -643,6 +651,10 @@ impl Backend for Rdna4 {
 
     fn row_share(&self) -> RowShare {
         Rdna3.row_share()
+    }
+
+    fn one_token_rows(&self) -> OneTokenRows {
+        Rdna3.one_token_rows()
     }
 
     fn joined_in_parts(&self) -> Bytes {

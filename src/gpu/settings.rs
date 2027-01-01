@@ -77,6 +77,10 @@ pub enum Setting {
     FloatRowsWithATokenABlock,
     /// Tokens that a block of float rows takes before another one shares them.
     FloatRowsTokensABlock,
+    /// One token's float rows go in blocks of half as many.
+    OneTokensFloatRowsInHalfBlocks,
+    /// A lane loads several steps of one token's float rows before their products.
+    OneTokensFloatRowsLoadedAhead,
     /// The columns of a matrix of few rows are split into parts.
     SplitAMatrixByColumns,
     /// Those parts take launches in turn, in place of one launch and a sum.
@@ -405,7 +409,7 @@ fn matrices(backend: &dyn Backend) -> Vec<Values> {
         };
         forms.map(value).collect()
     });
-    let share = backend.row_share();
+    let (share, one_token) = (backend.row_share(), backend.one_token_rows());
     let counts = backend.counts();
     let tiles = u32::try_from(counts.float_tiles).expect("tiles fit in u32");
     let decodes_stq = backend.fp8().is_some_and(|fp8| fp8.experts.is_some());
@@ -447,6 +451,14 @@ fn matrices(backend: &dyn Backend) -> Vec<Values> {
         (
             Setting::FloatRowsTokensABlock,
             any(Value::Tokens(TokenCount(share.tokens))),
+        ),
+        (
+            Setting::OneTokensFloatRowsInHalfBlocks,
+            any(Value::Used(one_token.half_blocks)),
+        ),
+        (
+            Setting::OneTokensFloatRowsLoadedAhead,
+            any(Value::Used(one_token.ahead)),
         ),
         (Setting::SplitAMatrixByColumns, any(parts)),
         (Setting::PartsOfASplitMatrixInTurn, any(in_turn)),

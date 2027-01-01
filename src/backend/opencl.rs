@@ -5,9 +5,9 @@
 use super::{
     AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
     Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Heads, Index,
-    IndexWide, LatentForm, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape,
-    Reads, RowShare, Rows, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads, floats, kib,
-    levels, reads, rotated, tile_sums, write_reads,
+    IndexWide, LatentForm, Many, ManyReads, ManyRoutes, OneTokenRows, PickedTokens, Product, Qwen4,
+    ReadShape, Reads, RowShare, Rows, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads, floats,
+    kib, levels, reads, rotated, tile_sums, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -145,6 +145,14 @@ macro_rules! opencl_backend {
                 RowShare {
                     alone: 2,
                     tokens: 4,
+                }
+            }
+
+            // TODO: time the forms of one token's float rows in a pass on an Arc card.
+            fn one_token_rows(&self) -> OneTokenRows {
+                OneTokenRows {
+                    half_blocks: false,
+                    ahead: false,
                 }
             }
 

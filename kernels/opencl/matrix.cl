@@ -144,7 +144,7 @@ inline int token_share(int tokens, int group) {
     return share > group ? (share + group - 1) / group * group : share;
 }
 
-// TODO: load several steps of a row of floats before their sums, as CUDA's `add_steps` does, timed on OpenCL.
+// TODO: load several steps of a row of floats before their sums for 2 to 8 tokens too, as CUDA's `add_steps` does, timed on OpenCL.
 // Defines `matrix_name_few`: `matrix_name` for up to `TOKENS` tokens, each block taking `token_share` of them.
 #define FEW_KERNEL(name, T, PER_BLOCK, RUN)                                                                        \
     KERNEL void matrix_##name##_few(__global const T* w, __global const float* x, __global float* out, int rows,   \
@@ -192,6 +192,45 @@ FEW_KERNEL(f16, ushort, 1, 1)
 FEW_KERNEL(bf16, ushort, 1, 1)
 FEW_KERNEL(mxfp8, Block_mxfp8, 128, 4)
 FEW_KERNEL(hc8, Block_hc8, 64, 4)
+
+// Steps of its row and token that a lane loads at once in `matrix_name_ahead`, before their products.
+#define AHEAD 32
+
+// Defines `matrix_name_ahead`: `matrix_name_few` for a token a block, a lane loading `AHEAD` steps at once.
+#define AHEAD_KERNEL(name, T, from)                                                                                \
+    KERNEL void matrix_##name##_ahead(__global const T* w, __global const float* x, __global float* out, int rows, \
+                                      int cols, int tokens) {                                                      \
+        const int row = warp_row(), lane = LANE;                                                                   \
+        if (row >= rows) {                                                                                         \
+            return;                                                                                                \
+        }                                                                                                          \
+        __global const T* values = w + (size_t)row * cols;                                                         \
+        __global const float* inputs = x + (size_t)blockIdx_y * cols;                                              \
+        float sum = 0.0f;                                                                                          \
+        for (int col = lane; col < cols; col += 32 * AHEAD) {                                                      \
+            T raw[AHEAD];                                                                                          \
+            float in[AHEAD];                                                                                       \
+            for (int s = 0; s < AHEAD; ++s) {                                                                      \
+                if (col + 32 * s < cols) {                                                                         \
+                    raw[s] = values[col + 32 * s];                                                                 \
+                    in[s] = inputs[col + 32 * s];                                                                  \
+                }                                                                                                  \
+            }                                                                                                      \
+            for (int s = 0; s < AHEAD; ++s) {                                                                      \
+                if (col + 32 * s < cols) {                                                                         \
+                    sum = fma((float)from(raw[s]), in[s], sum);                                                    \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+        sum = warp_sum(sum);                                                                                       \
+        if (lane == 0) {                                                                                           \
+            out[(size_t)blockIdx_y * rows + row] = sum;                                                            \
+        }                                                                                                          \
+    }
+
+AHEAD_KERNEL(f32, float, )
+AHEAD_KERNEL(f16, ushort, from_f16)
+AHEAD_KERNEL(bf16, ushort, from_bf16)
 
 // Rows of a block of the tiled kernels, and the columns they take a step.
 #define TILE_ROWS 64
