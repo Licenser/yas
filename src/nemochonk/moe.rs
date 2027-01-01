@@ -79,7 +79,8 @@ impl<'a> Moe<'a> {
         let rows = self.down.apply_on_gpu(kernels.gpu, x.tokens())?;
         let tokens = rows.len() / self.down.rows();
         if held.picks_here(&self.routed, tokens) {
-            let (ids, weights) = self.routed.router().pick_on_gpu(kernels, x.tokens())?;
+            let (router, lifted) = (self.routed.router(), held.lifted(&self.routed));
+            let (ids, weights) = router.pick_on_gpu(kernels, x.tokens(), lifted.as_ref())?;
             let picks = || held.start_picks(&self.routed, (&rows).into(), (&ids, &weights));
             let ((), picking) = held.beside_picks(&self.routed, || Ok(()), picks)?;
             let waits = picking.waits();

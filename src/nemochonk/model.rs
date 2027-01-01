@@ -34,7 +34,7 @@ use crate::pass::reach::{self, Keeps, Reach};
 use crate::pass::{self, Foretold, Graphs, Layers};
 use crate::payoff;
 use crate::probes;
-use crate::rows::{Likeliest, MOST_STREAMS, RowKernels};
+use crate::rows::{Lifted, Likeliest, MOST_STREAMS, RowKernels};
 use crate::sequence::{self, Parts, Walk};
 use crate::stats::ExpertCount;
 use crate::tensors::{TensorError, Tensors};
@@ -1051,13 +1051,17 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         self.start_block(&self.model.trunk.blocks[block], held)
     }
 
-    fn foresee(&mut self, block: usize) -> Result<Option<Foretold>, GpuError> {
+    fn foresee(
+        &mut self,
+        block: usize,
+        lifted: Option<&Lifted>,
+    ) -> Result<Option<Foretold>, GpuError> {
         let moe = &self.model.trunk.blocks[block].moe;
         let (rows, router) = (&self.model.kernels.rows, moe.routed.router());
         let read = moe.read.as_ref().unwrap_or(&moe.read_shared);
         let forms = router.reads(rows.gpu, self.tokens()) | Forms::FLOATS;
         let x = self.streams.read(rows, read, forms)?;
-        router.pick_on_gpu(rows, x.tokens()).map(Some)
+        router.pick_on_gpu(rows, x.tokens(), lifted).map(Some)
     }
 
     fn finish(

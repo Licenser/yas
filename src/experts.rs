@@ -52,7 +52,7 @@ use crate::program;
 use crate::quant::int8::{BLOCK, Q8Blocks};
 use crate::quant::{Rounding, WeightType};
 use crate::rows::given::{GivenOrder, GivenRows, PickOrder, RowWeights};
-use crate::rows::{Activated, Biased, NearLogits, RoutedBy, RowKernels, Score};
+use crate::rows::{Activated, Biased, Lifted, NearLogits, RoutedBy, RowKernels, Score};
 use crate::stats::ExpertCount;
 use crate::threads::crew;
 use crate::tokens::TokenCount;
@@ -602,7 +602,7 @@ impl<'a> Router<'a> {
     }
 
     /// The experts each token of `x` goes to and the weights of their outputs, on the GPU of
-    /// `kernels`.
+    /// `kernels`, under the bonus of `lifted` where there is one.
     ///
     /// # Errors
     ///
@@ -611,9 +611,10 @@ impl<'a> Router<'a> {
         &self,
         kernels: &RowKernels,
         x: GpuTokens,
+        lifted: Option<&Lifted>,
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
         let scores = self.scores_on_gpu(kernels.gpu, x)?;
-        self.pick_by(kernels, &scores)
+        self.pick_by(kernels, &scores, lifted)
     }
 
     /// [`Router::pick_on_gpu`] from the tokens' `scores` by [`Router::scores_on_gpu`].
@@ -625,6 +626,7 @@ impl<'a> Router<'a> {
         &self,
         kernels: &RowKernels,
         scores: &Slice<f32>,
+        lifted: Option<&Lifted>,
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
         let Picking {
             score,
@@ -633,7 +635,7 @@ impl<'a> Router<'a> {
             normalize,
         } = self.picking;
         let bias = self.bias_on(kernels.gpu)?;
-        kernels.route(scores, bias, used, normalize, scale, score)
+        kernels.route(scores, (bias, lifted), used, normalize, scale, score)
     }
 
     /// The experts each token goes to, from its row of the router's `logits`, `pictured` those of a picture.

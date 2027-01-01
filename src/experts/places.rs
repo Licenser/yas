@@ -64,6 +64,7 @@ use crate::pass::family::Runs;
 use crate::probes::{self, Refusal};
 #[cfg(feature = "glados-program")]
 use crate::program;
+use crate::rows::Lifted;
 use crate::stats::{ExpertCount, Took};
 use crate::threads::{Awake, crew};
 use crate::tokens::TokenCount;
@@ -2663,13 +2664,27 @@ impl<'a> Held<'_, 'a> {
     }
 
     /// Whether the GPU picks among the experts of `moe` by itself for `tokens` tokens, by
-    /// [`Held::start_picks`]: a layer readied, of a few tokens whose picks no bonus steers.
+    /// [`Held::start_picks`]: a layer readied, of a few tokens.
     #[must_use]
     pub fn picks_here(&self, moe: &Moe, tokens: usize) -> bool {
         let table = || self.state.cards[self.here].table(moe.run.owner).is_some();
-        // TODO: steer picks on the card too, for layers with a bonus.
-        let steered = || moe.steering.bonus().is_some() && !self.state.on_cards(moe.run.owner);
-        tokens <= STEP_TOKENS && table() && !steered()
+        tokens <= STEP_TOKENS && table()
+    }
+
+    /// What the bonus that steers the picks of `moe`, if any, lifts in those that the card makes: the experts that cards
+    /// run, where some run elsewhere.
+    #[must_use]
+    pub fn lifted(&self, moe: &Moe) -> Option<Lifted> {
+        let bonus = moe.steering.bonus()?;
+        let mut on = vec![false; moe.routed.count()];
+        for card in &self.state.cards {
+            for (on, copy) in on.iter_mut().zip(&card.copies(moe.run.owner).experts) {
+                *on |= copy.is_some();
+            }
+        }
+        let on_cards = on.iter().enumerate().filter(|(_, on)| **on);
+        (!on.iter().all(|on| *on))
+            .then(|| Lifted::of(bonus.0, on_cards.map(|(id, _)| ExpertId(id))))
     }
 
     /// Runs `picks`, which routes the few tokens of the layer of `moe` and starts their picks, and beside it `work`, what

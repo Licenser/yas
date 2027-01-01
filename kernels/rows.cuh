@@ -558,6 +558,16 @@ extern "C" __global__ void route(const float* logits, const float* bias, unsigne
                 experts, used, normalize, scale, score_by, blockDim.x, [] { __syncthreads(); });
 }
 
+// As `route`, under a bonus that lifts the experts `on` cards by `share` of the range of a token's values.
+extern "C" __global__ void route_steered(const float* logits, const float* bias, unsigned* ids, float* weights,
+                                         int experts, int used, int normalize, float scale, int score_by, float share,
+                                         OnCards on) {
+    const size_t token = blockIdx.x;
+    route_steered_token([=](int e) { return logits[token * experts + e]; }, bias, ids + token * used,
+                        weights + token * used, experts, used, normalize, scale, score_by, share, on, blockDim.x,
+                        [] { __syncthreads(); });
+}
+
 // Picks a thread of `add_picks` loads at once.
 constexpr int PICKS_AHEAD = 8;
 

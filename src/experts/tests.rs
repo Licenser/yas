@@ -23,7 +23,7 @@ use crate::pass::length::SLACK;
 use crate::quant::WeightType;
 use crate::quant::exl3::Bits;
 use crate::quant::stq::Rate;
-use crate::rows::{Biased, RowKernels, Score};
+use crate::rows::{Biased, Lifted, RowKernels, Score};
 use crate::threads::crew;
 use crate::tokens::{TokenCount, TokenId};
 use crate::weights::Weights;
@@ -1224,6 +1224,55 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Under a bonus the GPU picks the host's experts, ties and all, weighed to within the rounding of `exp`; where the
+    /// bonus is none, those it picks without one, whatever scores them.
+    #[test]
+    fn steered_picks_on_the_gpu_are_the_hosts(
+        experts in select(vec![8_usize, 48, 256, 384, 1024]),
+        tokens in 1..=STEP_TOKENS,
+        used in 1_usize..9,
+        share in select(vec![0.1_f32, 0.3, 1.0]),
+        held in 0.0..1.0_f64,
+        normalize: bool,
+        other in select(vec![Score::SqrtSoftplus, Score::Softmax, Score::Sigmoid(Biased::Score)]),
+        seed: u64,
+    ) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        // A few levels, for ties.
+        let mut levels = |of: usize, step: f32| -> Vec<f32> {
+            (0..of).map(|_| f32::from(rng.random_range(-9_i8..9)) * step).collect()
+        };
+        let (logits, bias) = (levels(tokens * experts, 0.5), levels(experts, 0.25));
+        let on: Vec<bool> = (0..experts).map(|_| rng.random_bool(held)).collect();
+        let lifted = |share| {
+            Lifted::of(share, on.iter().enumerate().filter(|(_, on)| **on).map(|(id, _)| ExpertId(id)))
+        };
+        let bonus = ExpertBonus::try_from(share).unwrap();
+        for kernels in KERNELS.each() {
+            let router = scoring(Score::Sigmoid(Biased::Logit), bias.clone(), used, normalize);
+            let on_gpu = kernels.gpu.upload(&logits).unwrap();
+            let (ids, weights) = router.pick_by(kernels, &on_gpu, Some(&lifted(share))).unwrap();
+            let want: Vec<Choice> = logits
+                .chunks_exact(experts)
+                .flat_map(|row| router.steered(row, &router.bias, bonus, |id| on[id.0]))
+                .collect();
+            let ids: Vec<usize> = kernels.gpu.download(&ids).unwrap().iter().map(|id| *id as usize).collect();
+            prop_assert_eq!(ids, self::ids(&want));
+            let want: Vec<f32> = want.iter().map(|choice| choice.weight).collect();
+            assert_close(&kernels.gpu.download(&weights).unwrap(), &want, 1e-6, "weights");
+            let router = scoring(other, bias.clone(), used, normalize);
+            let picks = |lifted: Option<&Lifted>| {
+                let (ids, weights) = router.pick_by(kernels, &on_gpu, lifted).unwrap();
+                (kernels.gpu.download(&ids).unwrap(), kernels.gpu.download(&weights).unwrap())
+            };
+            prop_assert_eq!(picks(Some(&lifted(0.0))), picks(None));
+        }
+    }
+}
+
 /// On each architecture, a steered layer runs a token's and a step's picks as its router steers them
 /// to the experts on its card, and a longer chunk's tokens as routed; with every expert on the card
 /// none is steered.
@@ -1257,16 +1306,13 @@ fn a_steered_layer_runs_the_picks_steered_to_its_card() {
         };
         let parted = laid(&|e| if off.contains(&e) { MEMORY } else { on(0) });
         let whole = laid(&|_| on(0));
+        let picks_taken = |layer: &Laid, each: u32| -> Vec<u32> {
+            let picks = layer.places.take_picks().swap_remove(0);
+            picks.iter().map(|picks| picks.0 / each).collect()
+        };
         let run = |layer: &Laid, x: &[f32], each: u32| {
             let out = layer.run(x);
-            let picks = layer.places.take_picks().swap_remove(0);
-            (
-                out,
-                picks
-                    .iter()
-                    .map(|picks| picks.0 / each)
-                    .collect::<Vec<u32>>(),
-            )
+            (out, picks_taken(layer, each))
         };
         for tokens in [1, 2, STEP_TOKENS] {
             let x = &x[..tokens * dim];
@@ -1301,6 +1347,14 @@ fn a_steered_layer_runs_the_picks_steered_to_its_card() {
             assert!(
                 off <= 0.03,
                 "{tokens} tokens off by {off} on {:?}",
+                cards[0]
+            );
+            let (picked, _) = parted.picked(x).expect("a layer that the card picks for");
+            assert_eq!(picks_taken(&parted, DECODED.0), counted(&steered));
+            let steered = steered.iter().flatten().map(|choice| choice.expert.0);
+            assert!(
+                picked.iter().map(|id| *id as usize).eq(steered),
+                "{tokens} tokens' picks made on {:?}",
                 cards[0]
             );
             let (_, picks) = run(&whole, x, DECODED.0);

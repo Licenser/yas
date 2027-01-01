@@ -455,6 +455,16 @@ KERNEL void route(__global const float* logits, __global const float* bias, __gl
                 normalize, scale, score_by, blockDim_x, &shared);
 }
 
+// As `route`, under a bonus that lifts the experts `on` cards by `share` of the range of a token's values.
+KERNEL void route_steered(__global const float* logits, __global const float* bias, __global uint* ids,
+                          __global float* weights, int experts, int used, int normalize, float scale, int score_by,
+                          float share, struct OnCards on) {
+    __local struct SteeredShared shared;
+    const size_t token = blockIdx_x;
+    route_steered_token(logits + token * experts, bias, ids + token * used, weights + token * used, experts, used,
+                        normalize, scale, score_by, share, on, blockDim_x, &shared);
+}
+
 // Picks a thread of `add_picks` loads at once.
 #define PICKS_AHEAD 8
 

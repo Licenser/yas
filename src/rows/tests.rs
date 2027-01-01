@@ -1023,7 +1023,7 @@ proptest! {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let (logits, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&[0.0; 64]).unwrap());
-        let (ids, weights) = kernels.route(&logits, &bias, used, true, 1.5, Score::SqrtSoftplus).unwrap();
+        let (ids, weights) = kernels.route(&logits, (&bias, None), used, true, 1.5, Score::SqrtSoftplus).unwrap();
         let (ids, weights) = (gpu.download(&ids).unwrap(), gpu.download(&weights).unwrap());
         let by = [RoutedBy { tokens: 0..tokens, bias: &bias }];
         let on_host = kernels.route_to_host(&logits, &by, used, true, 1.5, Score::SqrtSoftplus).unwrap();
@@ -1056,7 +1056,7 @@ proptest! {
         let total: f32 = logits.iter().map(|l| (l - most).exp()).sum();
         let (on_gpu, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&[0.0; 64]).unwrap());
         let (ids, weights) =
-            kernels.route(&on_gpu, &bias, used, false, 1.0, Score::Softmax).unwrap();
+            kernels.route(&on_gpu, (&bias, None), used, false, 1.0, Score::Softmax).unwrap();
         let (ids, weights) = (gpu.download(&ids).unwrap(), gpu.download(&weights).unwrap());
         let want: Vec<u32> = order[..used].iter().map(|&e| u32::try_from(e).unwrap()).collect();
         prop_assert_eq!(ids, want);
@@ -1160,7 +1160,7 @@ proptest! {
         let gpu = kernels.gpu;
         let logits: Vec<f32> = levels[..tokens * experts].iter().map(|&l| f32::from(l)).collect();
         let (on_gpu, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&vec![0.0; experts]).unwrap());
-        let (ids, _) = kernels.route(&on_gpu, &bias, used, true, 1.0, score).unwrap();
+        let (ids, _) = kernels.route(&on_gpu, (&bias, None), used, true, 1.0, score).unwrap();
         let mut want = Vec::new();
         for row in logits.chunks_exact(experts) {
             let mut order: Vec<u32> = (0..u32::try_from(experts).unwrap()).collect();

@@ -20,7 +20,7 @@ use crate::ngram::Hashes;
 use crate::pass::reach::{Reach, Rows, reaches};
 use crate::pass::{self, Foretold, Graphs, Layers};
 use crate::probes;
-use crate::rows::{Norm, RowKernels};
+use crate::rows::{Lifted, Norm, RowKernels};
 use crate::sequence::STEP;
 use crate::stream_parts::COPIES;
 use crate::tokens::{Position, TokenId};
@@ -423,10 +423,11 @@ impl<'a> Pass<'_, 'a> {
         let gates = gates.expect("gates that write");
         let run_shared = || shared.alone_on_gpu(rows, x.tokens());
         if held.picks_here(routed, tokens) {
-            let mut picked_rows = None;
+            let (mut picked_rows, lifted) = (None, held.lifted(routed));
             let (shared, picking) = held.beside_picks(routed, run_shared, || {
                 let narrow = down.apply_on_gpu(gpu, x.tokens())?;
-                let (ids, weights) = routed.router().pick_on_gpu(rows, x.tokens())?;
+                let (ids, weights) =
+                    (routed.router()).pick_on_gpu(rows, x.tokens(), lifted.as_ref())?;
                 let picking = held.start_picks(routed, (&narrow).into(), (&ids, &weights))?;
                 picked_rows = Some(narrow);
                 Ok(picking)
@@ -538,7 +539,11 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         Ok(None)
     }
 
-    fn foresee(&mut self, row: usize) -> Result<Option<Foretold>, GpuError> {
+    fn foresee(
+        &mut self,
+        row: usize,
+        lifted: Option<&Lifted>,
+    ) -> Result<Option<Foretold>, GpuError> {
         let (model, l) = (self.model, self.dense + row);
         let router = (model.layers[l].experts().expect("a layer with experts")).router();
         let (gpu, rows) = (self.on_gpu.gpu, &self.on_gpu.kernels.rows);
@@ -546,7 +551,7 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         let connection = &model.layers[l].around_feed.connection;
         let by = (&*self.on_gpu.layers[l].feed.before, model.config.norm_eps);
         let (x, _) = self.streams.read(rows, connection, by, forms)?;
-        router.pick_on_gpu(rows, x.tokens()).map(Some)
+        router.pick_on_gpu(rows, x.tokens(), lifted).map(Some)
     }
 
     fn finish(

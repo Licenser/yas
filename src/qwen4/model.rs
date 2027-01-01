@@ -47,7 +47,7 @@ use crate::qwen4::kernels::{
 };
 use crate::qwen4::memory::{self, Drafted};
 use crate::qwen4::moe::{self, FEW, Gates, Moe, Output};
-use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
+use crate::rows::{Lifted, Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
 use crate::stats::ExpertCount;
 use crate::tensors::{TensorError, Tensors, dense_in_tiles};
@@ -1532,9 +1532,10 @@ impl<'a> Model<'a> {
         held: &mut Held<'_, 'a>,
     ) -> Result<Option<Started<'a>>, GpuError> {
         let count = streams.rows.len() / (self.config.hyper.copies * self.config.dim);
-        let routes = held
-            .picks_here(&layer.moe.routed, count)
-            .then(|| layer.moe.routed.router());
+        // The read routes by the plain values, so under a bonus the routing is a launch of its own.
+        let routes = (held.picks_here(&layer.moe.routed, count)
+            && held.lifted(&layer.moe.routed).is_none())
+        .then(|| layer.moe.routed.router());
         self.mix_block(layer, state, streams, span, routes)?;
         probes::moe_start(layer.number, count);
         let forms = layer.moe.reads(&self.kernels, held, count);
@@ -2621,7 +2622,11 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         Ok(started)
     }
 
-    fn foresee(&mut self, layer: usize) -> Result<Option<Foretold>, GpuError> {
+    fn foresee(
+        &mut self,
+        layer: usize,
+        lifted: Option<&Lifted>,
+    ) -> Result<Option<Foretold>, GpuError> {
         let (
             model,
             Layer {
@@ -2634,12 +2639,17 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         let forms = router.reads(model.gpu, tokens) | Forms::FLOATS;
         let Read {
             x, route, begun, ..
-        } = model.read_on(&mut self.streams, before_moe, forms, Some(router))?;
+        } = model.read_on(
+            &mut self.streams,
+            before_moe,
+            forms,
+            lifted.is_none().then_some(router),
+        )?;
         begun.map_or(Ok(()), |begun| model.gpu.end(begun))?;
         match route {
             Some(Route { ids, weights }) => Ok(Some((ids, weights))),
             None => router
-                .pick_on_gpu(&model.kernels.rows, x.tokens())
+                .pick_on_gpu(&model.kernels.rows, x.tokens(), lifted)
                 .map(Some),
         }
     }

@@ -1428,7 +1428,7 @@ proptest! {
                 .unwrap();
             let mut logits = gpu.zeros(experts).unwrap();
             router.apply(gpu, Tokens::Floats(&want.mixed), &mut logits).unwrap();
-            let (ids, weights) = kernels.rows.route(&logits, &bias, used, true, 1.0, Score::Softmax).unwrap();
+            let (ids, weights) = kernels.rows.route(&logits, (&bias, None), used, true, 1.0, Score::Softmax).unwrap();
 
             let mut got_rows = int8_rows(gpu, dim, dim);
             let got = kernels

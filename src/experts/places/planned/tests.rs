@@ -870,7 +870,7 @@ fn step_beside(laid: &Laid<'static>, x: &[f32], unused: Bytes) {
     if held.picks_here(moe, 1) {
         let (ids, weights) = moe
             .router()
-            .pick_on_gpu(&kernels, Tokens::Floats(&x))
+            .pick_on_gpu(&kernels, Tokens::Floats(&x), None)
             .unwrap();
         let picking = held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights));
         held.finish_picks(moe, picking.unwrap(), Tokens::Floats(&x))

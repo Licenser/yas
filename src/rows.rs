@@ -10,6 +10,7 @@ pub use ngram::{Match, Ngrams, Signal};
 
 use crate::attention::or_null;
 use crate::backend::{ManyRoutes, Rows};
+use crate::experts::ExpertId;
 use crate::experts::activation::Activation;
 use crate::gpu::{
     Buffer, Bytes, CLUSTER, Choice, DeviceRepr, Download, EachRounding, Formed, Forms, Function,
@@ -153,6 +154,36 @@ pub struct Norm<'w> {
     pub eps: f32,
     pub squares: Squares,
 }
+
+/// A bonus for the experts of a layer that cards run: by it a token's picks but the highest go by values that it lifts by a
+/// share of their range.
+#[derive(Clone, Debug)]
+pub struct Lifted {
+    share: f32,
+    on: OnCards,
+}
+
+impl Lifted {
+    /// A lift by `share` for the experts `on` cards.
+    pub(crate) fn of(share: f32, on: impl Iterator<Item = ExpertId>) -> Self {
+        let mut bits = [0; MOST_EXPERTS / 32];
+        for ExpertId(id) in on {
+            bits[id / 32] |= 1 << (id % 32);
+        }
+        Self {
+            share,
+            on: OnCards(bits),
+        }
+    }
+}
+
+/// Experts of a layer, a bit each, as the kernels' `OnCards`.
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+struct OnCards([u32; MOST_EXPERTS / 32]);
+
+// SAFETY: as many words as the kernels' `OnCards` has, and nothing else.
+unsafe impl DeviceRepr for OnCards {}
 
 /// Some of the tokens that are routed at once, next to each other, and what is added to their experts' scores.
 #[derive(Clone, Debug)]
@@ -1272,13 +1303,13 @@ impl<'g> RowKernels<'g> {
     pub fn route(
         &self,
         logits: &Slice<f32>,
-        bias: &Slice<f32>,
+        by: (&Slice<f32>, Option<&Lifted>),
         used: usize,
         normalize: bool,
         scale: f32,
         score: Score,
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
-        let tokens = logits.len() / bias.len();
+        let tokens = logits.len() / by.0.len();
         // SAFETY: route writes each token's ids and weights, a thread each.
         let (mut ids, mut weights) = unsafe {
             (
@@ -1290,7 +1321,7 @@ impl<'g> RowKernels<'g> {
         let (ids_at, ids_written) = ids.device_ptr_mut(&queue);
         let (weights_at, weights_written) = weights.device_ptr_mut(&queue);
         let to = [ids_at, weights_at];
-        self.queue_route(&logits.slice(..), bias, used, normalize, scale, score, to)?;
+        self.queue_route(&logits.slice(..), by, used, normalize, scale, score, to)?;
         drop((ids_written, weights_written));
         Ok((ids, weights))
     }
@@ -1320,19 +1351,19 @@ impl<'g> RowKernels<'g> {
             for RoutedBy { tokens, bias } in by {
                 let to = picks_at(at, all, tokens.start * used);
                 let logits = logits.slice(tokens.start * experts..tokens.end * experts);
-                self.queue_route(&logits, bias, used, normalize, scale, score, to)?;
+                self.queue_route(&logits, (bias, None), used, normalize, scale, score, to)?;
             }
             Ok(())
         })
     }
 
-    /// Launches `route`, the tokens' experts to the first address of `to`, their weights to the
-    /// second.
+    /// Launches `route`, or `route_steered` under a bonus, the tokens' experts to the first address of `to`, their weights
+    /// to the second.
     #[expect(clippy::too_many_arguments, reason = "the kernel's arguments")]
     fn queue_route(
         &self,
         logits: &View<f32>,
-        bias: &Slice<f32>,
+        (bias, lifted): (&Slice<f32>, Option<&Lifted>),
         used: usize,
         normalize: bool,
         scale: f32,
@@ -1351,7 +1382,11 @@ impl<'g> RowKernels<'g> {
         let [experts, used, normalize, score] =
             [experts, used, usize::from(normalize), score.number()].map(int);
         // TODO: route in the launch of the router's product in short passes, as Qwen4's read does.
-        let mut launch = self.gpu.launcher(&self.functions.route);
+        let (function, name) = match lifted {
+            None => (&self.functions.route, c"route"),
+            Some(_) => (&self.functions.route_steered, c"route_steered"),
+        };
+        let mut launch = self.gpu.launcher(function);
         launch
             .arg(logits)
             .arg(bias)
@@ -1362,7 +1397,10 @@ impl<'g> RowKernels<'g> {
             .arg(&normalize)
             .arg(&scale)
             .arg(&score);
-        self.gpu.timed(c"route", 0, || {
+        if let Some(Lifted { share, on }) = lifted {
+            launch.arg(share).arg(on);
+        }
+        self.gpu.timed(name, 0, || {
             // SAFETY: a block reads its token's logits and writes its token's ids and weights, for
             // which the callers hold room at `to`.
             unsafe { launch.launch(config) }?;

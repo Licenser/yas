@@ -159,14 +159,14 @@ impl<'a> Moe<'a> {
         let ones = self.ones.slice(..tokens);
         let shared = || self.shared.weighed_on_gpu(rows, read(), &ones);
         let gates = || kernels.shared_gates(x.floats(), &self.shared_gate);
-        let router = self.routed.router();
+        let (router, lifted) = (self.routed.router(), held.lifted(&self.routed));
         let start_picks = |x: Tokens, chosen: Chosen| held.start_picks(&self.routed, x, chosen);
         // TODO: time all gates and ups in one launch, all downs in one: 0.033 ms less at most at one token, more at 4 (Qwen4-35B, A40).
         let (shared, gates, picking) = if order == Way::WithRoute && route.is_none() {
             let gates = gpu.fork(gates)?;
             let scores = router.scores_on_gpu(gpu, x.floats().into())?;
             let routing = gpu.fork_point()?;
-            let (ids, weights) = router.pick_by(rows, &scores)?;
+            let (ids, weights) = router.pick_by(rows, &scores, lifted.as_ref())?;
             let shared = gpu.fork_from(routing, shared)?;
             let picking = start_picks(read(), (&ids, &weights))?;
             (shared.join()?, Some(gates.join()?), picking)
@@ -185,7 +185,7 @@ impl<'a> Moe<'a> {
                 || {
                     let (ids, weights) = match route {
                         Some(Route { ids, weights }) => (ids, weights),
-                        None => router.pick_on_gpu(rows, x.floats().into())?,
+                        None => router.pick_on_gpu(rows, x.floats().into(), lifted.as_ref())?,
                     };
                     start_picks(read(), (&ids, &weights))
                 },

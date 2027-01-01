@@ -326,7 +326,8 @@ pub(super) fn step_ahead<'a>(
         if !held.picks_here(moe, tokens) {
             return held.start(moe, rows(), rows()).map(Started::Routed);
         }
-        let (ids, weights) = moe.router().pick_on_gpu(&kernels, rows())?;
+        let (ids, weights) =
+            (moe.router()).pick_on_gpu(&kernels, rows(), held.lifted(moe).as_ref())?;
         (held.start_picks(moe, rows(), (&ids, &weights))).map(Started::Picked)
     };
     let mut graphs: Vec<Graph> = layers.iter().map(|_| Graph::default()).collect();
@@ -444,7 +445,11 @@ impl<'a> Laid<'a> {
         let (ids, weights) = self
             .moe
             .router()
-            .pick_on_gpu(&kernels, Tokens::Floats(&x))
+            .pick_on_gpu(
+                &kernels,
+                Tokens::Floats(&x),
+                held.lifted(&self.moe).as_ref(),
+            )
             .unwrap();
         let picking = (held.start_picks(&self.moe, Tokens::Floats(&x), (&ids, &weights))).unwrap();
         let products = held

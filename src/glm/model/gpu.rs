@@ -22,7 +22,7 @@ use crate::pass::reach::{Reach, Rows, reaches};
 use crate::pass::{self, Foretold, Graphs, Layers};
 use crate::probes;
 use crate::quant::Rounding;
-use crate::rows::RowKernels;
+use crate::rows::{Lifted, RowKernels};
 use crate::sequence::STEP;
 use crate::tokens::{Position, TokenId};
 use std::ops::Range;
@@ -464,8 +464,10 @@ impl<'p, 'a> Pass<'p, 'a> {
             .read(rows, &self.on_gpu.layers[layer].feed, forms)?;
         let run_shared = || shared.alone_on_gpu(rows, x.tokens());
         if picks {
+            let lifted = held.lifted(moe);
             let (shared, picking) = held.beside_picks(moe, run_shared, || {
-                let (ids, weights) = moe.router().pick_on_gpu(rows, x.tokens())?;
+                let (ids, weights) =
+                    (moe.router()).pick_on_gpu(rows, x.tokens(), lifted.as_ref())?;
                 held.start_picks(moe, x.tokens(), (&ids, &weights))
             })?;
             let x = Box::new(x);
@@ -554,7 +556,11 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         Ok(None)
     }
 
-    fn foresee(&mut self, row: usize) -> Result<Option<Foretold>, GpuError> {
+    fn foresee(
+        &mut self,
+        row: usize,
+        lifted: Option<&Lifted>,
+    ) -> Result<Option<Foretold>, GpuError> {
         let at = self.dense + row;
         let (gpu, rows) = (self.on_gpu.gpu, &self.on_gpu.kernels.rows);
         let (router, feed) = (
@@ -563,7 +569,7 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         );
         let forms = router.reads(gpu, self.streams.tokens()) | Forms::FLOATS;
         let x = self.streams.read(rows, feed, forms)?;
-        router.pick_on_gpu(rows, x.tokens()).map(Some)
+        router.pick_on_gpu(rows, x.tokens(), lifted).map(Some)
     }
 
     fn finish(

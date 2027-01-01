@@ -614,6 +614,7 @@ group! {
         add_given_picks,
         norm_sums,
         route,
+        route_steered,
         activate,
         activate_given,
         activate_squared,

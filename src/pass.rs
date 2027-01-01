@@ -13,6 +13,7 @@ use crate::lookup::LookedUp;
 use crate::pass::reach::Reach;
 #[cfg(feature = "glados-program")]
 use crate::program;
+use crate::rows::Lifted;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The experts that a router picks for a few tokens, each token's together, and their weights, on the pass's card.
@@ -57,13 +58,17 @@ pub trait Layers<'a> {
     ) -> Result<Self::Started, GpuError>;
 
     /// The experts that the router of `layer` picks for a few tokens by the streams' rows as they are once the layer before it
-    /// is started, and their weights; none where the model does not tell. Where that layer started its picks by
-    /// [`Held::beside_picks`], this waits for no work it queued since.
+    /// is started, under the bonus of `lifted` where there is one, and their weights; none where the model does not tell.
+    /// Where that layer started its picks by [`Held::beside_picks`], this waits for no work it queued since.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    fn foresee(&mut self, _layer: usize) -> Result<Option<Foretold>, GpuError> {
+    fn foresee(
+        &mut self,
+        _layer: usize,
+        _lifted: Option<&Lifted>,
+    ) -> Result<Option<Foretold>, GpuError> {
         Ok(None)
     }
 
@@ -212,19 +217,20 @@ fn start<'a, L: Layers<'a>>(
     let started = layers.start(layer, after, held)?;
     let sent = held.picks_sent();
     let earliest = if held.guesses_early() { EARLIEST } else { 1 };
-    let guessed: Vec<usize> = (1..=earliest)
+    let guessed: Vec<(usize, Option<Lifted>)> = (1..=earliest)
         .filter(|early| {
             let next = layer + early;
             next < layers.count()
                 && (layers.reach(layer).foretells(layers.reach(next)))
                     .is_some_and(|tokens| held.guesses(layers.moe(next), tokens))
         })
+        .map(|early| (early, held.lifted(layers.moe(layer + early))))
         .collect();
     if !guessed.is_empty() {
         held.beside_sent(sent, || {
             let mut foreseen = Vec::new();
-            for early in guessed {
-                let Some((ids, weights)) = layers.foresee(layer + early)? else {
+            for (early, lifted) in guessed {
+                let Some((ids, weights)) = layers.foresee(layer + early, lifted.as_ref())? else {
                     continue;
                 };
                 let moe = layers.moe(layer + early);
