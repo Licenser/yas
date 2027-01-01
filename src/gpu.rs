@@ -48,7 +48,7 @@ pub use formed::Formed;
 pub(crate) use formed::Forms;
 use fp8::{Fp8Rows, LongRows, whole};
 pub use graph::Graph;
-pub(crate) use graph::{Beside, Running};
+pub(crate) use graph::{Beside, ForkPoint, Running};
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Dependent, Host, Waits};

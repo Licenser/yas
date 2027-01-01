@@ -2541,7 +2541,7 @@ pub struct Held<'p, 'a> {
 
 impl<'a> Held<'_, 'a> {
     /// Whether the pass's card runs every expert of the layer of `moe`, those of work captured until its launch.
-    fn whole(&self, moe: &Moe) -> bool {
+    pub(crate) fn whole(&self, moe: &Moe) -> bool {
         let card = &self.state.cards[self.here];
         card.copies(moe.run.owner).count() == moe.routed.count()
             && (!card.gpu.is_capturing() || self.still(moe))
@@ -2635,8 +2635,32 @@ impl<'a> Held<'_, 'a> {
         tokens <= STEP_TOKENS && table() && !steered()
     }
 
+    /// Runs `picks`, which routes the few tokens of the layer of `moe` and starts their picks, and beside it `work`, what
+    /// else of the layer waits for no routes: where the host waits for the routes, only once these are on their way.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot order the work, and the closures' own errors.
+    pub fn beside_picks<T>(
+        &self,
+        moe: &Moe<'a>,
+        work: impl FnOnce() -> Result<T, GpuError>,
+        picks: impl FnOnce() -> Result<Picking<'a>, GpuError>,
+    ) -> Result<(T, Picking<'a>), GpuError> {
+        let gpu = self.state.cards[self.here].gpu;
+        if self.whole(moe) {
+            return gpu.beside(work, picks);
+        }
+        let mut picking = picks()?;
+        let value = match picking.sent.take() {
+            Some(sent) => gpu.fork_from(sent, work)?.join()?,
+            None => work()?,
+        };
+        Ok((value, picking))
+    }
+
     /// Runs the picks `chosen`, their experts' ids and weights, of the tokens of `x` on the pass's
-    /// card, without waiting for the host to know them.
+    /// card, without waiting for the host to know them; called within [`Held::beside_picks`].
     ///
     /// # Errors
     ///

@@ -461,7 +461,7 @@ impl<'p, 'a> Pass<'p, 'a> {
             .read(rows, &self.on_gpu.layers[layer].feed, forms)?;
         let run_shared = || shared.alone_on_gpu(rows, x.tokens());
         if picks {
-            let (shared, picking) = gpu.beside(run_shared, || {
+            let (shared, picking) = held.beside_picks(moe, run_shared, || {
                 let (ids, weights) = moe.router().pick_on_gpu(rows, x.tokens())?;
                 held.start_picks(moe, x.tokens(), (&ids, &weights))
             })?;

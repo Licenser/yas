@@ -118,13 +118,15 @@ impl<'a> Moe<'a> {
     ) -> Result<Started<'a>, GpuError> {
         let tokens = x.tokens().len() / self.routed.width();
         if held.picks_here(&self.routed, tokens) {
+            if !held.whole(&self.routed) {
+                return self.start_few(kernels, held, x, route, Way::WithRouter);
+            }
             // Outside a capture the work beside other work goes in the order it is queued.
             let orders = route.is_none() && kernels.gpu.is_capturing();
             let runs = |way| way == Way::WithRouter || (way == Way::WithRoute && orders);
             let (choice, begun) = (self.shared_expert(kernels), Way::WithRouter);
-            let picks = |x: Tokens, chosen: Chosen| held.start_picks(&self.routed, x, chosen);
             return (kernels.gpu).choose(choice, tokens, begun, runs, |order| {
-                self.start_few(kernels, x, route, order, picks)
+                self.start_few(kernels, held, x, route, order)
             });
         }
         let mut early = held.start(&self.routed, x.tokens(), x.tokens())?;
@@ -140,15 +142,15 @@ impl<'a> Moe<'a> {
         Choice::shared_expert(down, self.routed.count(), self.routed.router().used())
     }
 
-    /// [`Moe::start`] for a few tokens, whose experts the GPU picks by itself, as `start_picks` starts them, the
+    /// [`Moe::start`] for a few tokens, whose experts the GPU picks by itself where `held` has them, the
     /// shared expert in `order` where the tokens are still to be routed.
     fn start_few(
         &self,
         kernels: &Kernels,
+        held: &Held<'_, 'a>,
         x: &Formed,
         route: Option<Route>,
         order: Way,
-        start_picks: impl FnOnce(Tokens, Chosen) -> Result<Picking<'a>, GpuError>,
     ) -> Result<Started<'a>, GpuError> {
         let (gpu, rows, dim) = (kernels.gpu, &kernels.rows, self.routed.width());
         let tokens = x.tokens().len() / dim;
@@ -158,6 +160,7 @@ impl<'a> Moe<'a> {
         let shared = || self.shared.weighed_on_gpu(rows, read(), &ones);
         let gates = || kernels.shared_gates(x.floats(), &self.shared_gate);
         let router = self.routed.router();
+        let start_picks = |x: Tokens, chosen: Chosen| held.start_picks(&self.routed, x, chosen);
         // TODO: time all gates and ups in one launch, all downs in one: 0.033 ms less at most at one token, more at 4 (Qwen4-35B, A40).
         let (shared, gates, picking) = if order == Way::WithRoute && route.is_none() {
             let gates = gpu.fork(gates)?;
@@ -169,7 +172,8 @@ impl<'a> Moe<'a> {
             (shared.join()?, Some(gates.join()?), picking)
         } else {
             // The shared expert and its gates read the tokens alone, so they run beside the routing and the picks.
-            let ((shared, gates), picking) = gpu.beside(
+            let ((shared, gates), picking) = held.beside_picks(
+                &self.routed,
                 || {
                     // TODO: fork the gates at one token: 0.05 to 0.07 ms less on an A40, 0.1 to 0.12 on a 2080 Ti, more at 2 to 8.
                     let shared = shared()?;

@@ -419,7 +419,7 @@ impl<'a> Pass<'_, 'a> {
         let gates = gates.expect("gates that write");
         let run_shared = || shared.alone_on_gpu(rows, x.tokens());
         if held.picks_here(routed, tokens) {
-            let (shared, picking) = gpu.beside(run_shared, || {
+            let (shared, picking) = held.beside_picks(routed, run_shared, || {
                 let narrow = down.apply_on_gpu(gpu, x.tokens())?;
                 let (ids, weights) = routed.router().pick_on_gpu(rows, x.tokens())?;
                 held.start_picks(routed, (&narrow).into(), (&ids, &weights))

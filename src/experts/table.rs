@@ -9,8 +9,8 @@ use crate::experts::{
     activated_to_int8, each_pick, picked_of,
 };
 use crate::gpu::{
-    Beside, Buffer, Bytes, Download, EachRounding, Gpu, GpuError, GpuMatrix, Int8Rows, Lane,
-    MatrixTable, Slice, TokenPicks, Tokens, int8_row_bytes,
+    Beside, Buffer, Bytes, Download, EachRounding, ForkPoint, Gpu, GpuError, GpuMatrix, Int8Rows,
+    Lane, MatrixTable, Slice, TokenPicks, Tokens, int8_row_bytes,
 };
 #[cfg(feature = "glados-program")]
 use crate::program;
@@ -215,6 +215,8 @@ pub struct Picking<'g> {
     /// The bytes the card goes over for them.
     pub(super) bytes: Bytes,
     back: Option<Back<'g>>,
+    /// The point after they went to the host, where this waits for them.
+    pub(super) sent: Option<ForkPoint<'g>>,
 }
 
 impl Picking<'_> {
@@ -265,9 +267,15 @@ impl<'a> Moe<'a> {
                 Back::Whole(card.kernels.picks_and_rows(ids, weights, floats)?)
             })
         };
-        // The card changes engines for a copy, so in a capture its kernels go on without waiting for these.
-        let back = learns.then(|| gpu.fork(back)).transpose()?;
-        let back = back.map(Beside::leave);
+        let (back, sent) = if whole {
+            // The card changes engines for a copy, so in a capture its kernels go on without waiting for these.
+            let back = learns.then(|| gpu.fork(back)).transpose()?;
+            (back.map(Beside::leave), None)
+        } else {
+            // The host waits for these, so no other kernel takes the card's cores from theirs.
+            let back = learns.then(back).transpose()?;
+            (back, Some(gpu.fork_point()?))
+        };
         let table = card.table(self.run.owner).expect("a layer with a table");
         let rows = table.read(gpu, x, dim)?;
         let picks = TokenPicks {
@@ -284,6 +292,7 @@ impl<'a> Moe<'a> {
             used,
             bytes,
             back,
+            sent,
         })
     }
 
