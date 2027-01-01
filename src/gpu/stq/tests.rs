@@ -240,7 +240,7 @@ proptest! {
             let table = gpu.matrix_table(&matrices).unwrap();
             let kernels = gpu.stq_launches(None).unwrap();
             let (ids, x) = (&gpu.upload(&ids).unwrap(), &gpu.upload(&x).unwrap());
-            let named = TokenPicks { ids, tokens, per_row, awaited: false };
+            let named = TokenPicks { ids, tokens, per_row, awaited: false, in_order: false };
             let mut got = gpu.upload(&vec![LEFT; runs * count * rows]).unwrap();
             kernels.picked(parts, &table, named, x, runs, &mut got).unwrap();
             let there: Vec<_> = (0..runs * count)
@@ -671,6 +671,7 @@ mod dependents {
                     tokens,
                     per_row: span,
                     awaited: false,
+                    in_order: false,
                 };
                 let mut out = gpu.upload(&vec![super::LEFT; runs * count * rows]).unwrap();
                 let kernels = gpu.stq_launches(None).unwrap();

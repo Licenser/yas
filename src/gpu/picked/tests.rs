@@ -4,8 +4,8 @@ use crate::backend::{Ampere, Backend, Product, Turing};
 use crate::backend::{Counts, PickedTokens};
 use crate::gpu::Choice;
 use crate::gpu::Kind::Rows;
-use crate::gpu::in_turn;
-use crate::gpu::tests::assert_picked_as_alone;
+use crate::gpu::tests::{KINDS, assert_picked_as_alone};
+use crate::gpu::{in_turn, single_lanes};
 use crate::model_files::NumberFormat;
 use crate::quant::WeightType;
 use proptest::prelude::*;
@@ -62,6 +62,7 @@ const FLASH_NEXT_GATES: Picked = Picked {
     tokens: 1,
     per_row: 10,
     awaited: true,
+    in_order: false,
     aside: None,
 };
 
@@ -300,13 +301,13 @@ proptest! {
     fn every_way_of_picks_takes_rows_as_its_kernel_does(
         (rows, cols) in (1_usize..400, 1_usize..256).prop_map(|(rows, steps)| (rows * 32, steps * 64)),
         (tokens, per_token) in (1_usize..9, 1_usize..10),
-        (awaited, kind) in (any::<bool>(), select(vec![IQ2_S, IQ3_XXS, IQ4_NL, Q2_K, Q8_0, S2_E8P])),
+        (awaited, in_order, kind) in (any::<bool>(), any::<bool>(), select(vec![IQ2_S, IQ3_XXS, IQ4_NL, Q2_K, Q8_0, S2_E8P])),
         by_16_bytes in any::<Option<bool>>(),
         bulk_row in proptest::option::of(1_usize..5000),
         room in 0_usize..=ROOM,
     ) {
         let kind = Kind { by_16_bytes, bulk_row: bulk_row.zip(Some(Counts::default().bulk)), ..kind };
-        let picked = Picked { rows, cols, count: tokens * per_token, tokens, awaited, ..FLASH_NEXT_DOWNS };
+        let picked = Picked { rows, cols, count: tokens * per_token, tokens, awaited, in_order, ..FLASH_NEXT_DOWNS };
         prop_assert!(picked.in_way(picked.begun(kind, room), kind, room).is_some());
         let choice = Choice::PickedRows { kind: Rows(WeightType::IQ2_S), rows: 1, columns: 1, picks: 1, runs: 1, awaited };
         for &way in choice.ways() {
@@ -322,6 +323,9 @@ proptest! {
                 }
                 Some(PickedBy::Bulk(tiles)) => {
                     prop_assert!(bulk_row.is_some() && tiles.shared as usize <= room);
+                }
+                Some(PickedBy::WholeTable) => {
+                    prop_assert!(in_order && single_lanes(cols) * 64 >= cols, "a step for each thread");
                 }
                 Some(PickedBy::Rows | PickedBy::Rounds(_)) | None => {}
             }
@@ -346,6 +350,28 @@ fn mixed_types_and_one_more_are_the_single_token_kernels() {
                 ..of(tokens, NANO_UPS)
             };
             assert_picked_as_alone(gpu, &kinds, picked);
+        }
+    }
+}
+
+/// Matrices of every type that tokens pick in the table's order multiply to the floats of their own single-token
+/// kernels, for each count of tokens that a block has code for and for more.
+#[test]
+fn whole_tables_are_the_single_token_kernels() {
+    for gpu in in_turn() {
+        for &kind in &KINDS[1] {
+            for (tokens, cols) in [(1, 2048), (2, 768), (3, 2048), (4, 256), (7, 512)] {
+                let picked = Picked {
+                    rows: 140,
+                    cols,
+                    count: 3 * tokens,
+                    tokens,
+                    awaited: true,
+                    in_order: true,
+                    ..FLASH_NEXT_DOWNS
+                };
+                assert_picked_as_alone(gpu, &[kind], picked);
+            }
         }
     }
 }

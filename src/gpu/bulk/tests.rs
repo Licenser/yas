@@ -152,6 +152,7 @@ fn picks_copied_in_bulk_multiply_as_where_they_lie() {
             tokens,
             per_row,
             awaited: true,
+            in_order: false,
         };
         for of in &table.kinds {
             let (bytes, block) = (of.bytes / rows, gpu.counts().bulk);

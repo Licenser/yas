@@ -983,6 +983,45 @@ inline int reversed(int n, int count) {
         }                                                                                                          \
     }
 
+// Defines `step_product_name_TOKENS`: the products of a row with each of `tokens`, its `lanes` threads taking one step
+// of 64 columns each.
+#define STEP_PRODUCT(name, NAME, TOKENS)                                                                           \
+    inline void step_product_##name##_##TOKENS(__global const Block_##name* w, __global const uchar* const* tokens,\
+                                               int rows, int cols, int block, int lanes, int* row_of,              \
+                                               float* sums) {                                                      \
+        const int col = 64 * (threadIdx_x % lanes), row = block * (blockDim_x / lanes) + threadIdx_x / lanes;      \
+        *row_of = row;                                                                                             \
+        __global const Block_##name* blocks = w + (size_t)row * (cols / NAME##_VALUES);                            \
+        for (int t = 0; t < TOKENS; ++t) {                                                                         \
+            sums[t] = 0.0f;                                                                                        \
+        }                                                                                                          \
+        if (row < rows && col < cols) {                                                                            \
+            int q[16], dots[64 / NAME##_SCALE];                                                                    \
+            float d[64 / NAME##_SCALE], m[64 / NAME##_SCALE];                                                      \
+            if (TOKENS > 1) {                                                                                      \
+                decode_##name(blocks, col, q, d, m);                                                               \
+            }                                                                                                      \
+            for (int t = 0; t < TOKENS; ++t) {                                                                     \
+                __global const float* x_scales = (__global const float*)(tokens[t] + cols);                        \
+                int levels[16];                                                                                    \
+                token_levels(tokens[t], 0, false, col, levels);                                                    \
+                if (TOKENS > 1) {                                                                                  \
+                    decoded_dots(q, levels, NAME##_SCALE, dots);                                                   \
+                } else {                                                                                           \
+                    DOTS_##NAME(blocks, col, levels, dots, d, m);                                                  \
+                }                                                                                                  \
+                sums[t] = add_dots(dots, d, m, NAME##_SCALE, SUMMED(NAME), col, x_scales, x_scales + cols / 32,    \
+                                   sums[t]);                                                                       \
+                if (ADDED(NAME)) {                                                                                 \
+                    sums[t] = less_minimums(levels, m, x_scales[col / 32], x_scales[col / 32 + 1], sums[t]);       \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+        for (int t = 0; t < TOKENS; ++t) {                                                                         \
+            sums[t] = row_sum(sums[t], lanes);                                                                     \
+        }                                                                                                          \
+    }
+
 // These types take their dots from their decoded levels.
 #define DOTS_Q2_K dots_by_decode_q2_k
 #define DOTS_Q3_K dots_by_decode_q3_k

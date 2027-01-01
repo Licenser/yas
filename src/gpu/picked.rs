@@ -58,6 +58,8 @@ pub(super) struct Picked {
     pub(super) per_row: usize,
     /// Whether the picks' next products wait for these, as an expert's downs do for its ups.
     pub(super) awaited: bool,
+    /// Whether each token picks all of the table's matrices in their order.
+    pub(super) in_order: bool,
     /// The most blocks that the picks take at once, where longer work runs beside them.
     pub(super) aside: Option<u32>,
 }
@@ -100,13 +102,15 @@ pub(super) enum PickedBy {
     Rounds(u32),
     /// Blocks of one matrix's rows, copied into shared memory in such tiles.
     Bulk(BulkTiles),
+    /// Blocks of one matrix's rows for all tokens, [`single_lanes`] threads to each row.
+    WholeTable,
 }
 
 impl PickedBy {
     /// How many picks of one matrix share a read of it.
     pub(super) fn sharing(self) -> usize {
         match self {
-            Self::Spread { .. } | Self::Packed { .. } => SHARING,
+            Self::Spread { .. } | Self::Packed { .. } | Self::WholeTable => SHARING,
             Self::Rows | Self::Rounds(_) => 1,
             Self::Bulk(_) => FEW_TOKENS,
         }
@@ -142,7 +146,9 @@ impl Picked {
     /// The way they are multiplied until the ways are timed, of the type `of`, whose spread kernels take at most `room`
     /// bytes of shared memory a block.
     pub(super) fn begun(self, of: Kind, room: usize) -> Way {
-        if self.spreads_soon() && self.in_way(Way::Spread, of, room).is_some() {
+        if self.in_way(Way::WholeTable, of, room).is_some() {
+            Way::WholeTable
+        } else if self.spreads_soon() && self.in_way(Way::Spread, of, room).is_some() {
             Way::Spread
         } else if self.takes_warps(of) {
             Way::WarpARow
@@ -193,6 +199,11 @@ impl Picked {
                 .and_then(|(bytes, block)| BulkTiles::of(self.cols, bytes, block, room))
                 .filter(|tiles| tiles.take(self.rows))
                 .map(PickedBy::Bulk),
+            Way::WholeTable => {
+                let in_a_step = self.cols <= 64 * MOST_LANES;
+                let own_rows = self.per_row == 1 && self.runs == 1;
+                (self.in_order && own_rows && in_a_step).then_some(PickedBy::WholeTable)
+            }
             _ => None,
         }
     }

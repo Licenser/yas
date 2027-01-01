@@ -814,18 +814,44 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
     return found;
 }
 
+// Defines `table_products_name_TOKENS`: the products of the block's rows of `w`, matrix `at` of `all`, with the rows of
+// `x` for it of TOKENS tokens from `first`.
+#define TABLE_PRODUCTS(name, NAME, TOKENS)                                                                         \
+    STEP_PRODUCT(name, NAME, TOKENS)                                                                               \
+    inline void table_products_##name##_##TOKENS(__global const Block_##name* w, int at, int all, int first,       \
+                                                 __global const uchar* x, __global float* out, int rows, int cols, \
+                                                 int x_stride, int lanes) {                                        \
+        __global const uchar* tokens[TOKENS];                                                                      \
+        for (int t = 0; t < TOKENS; ++t) {                                                                         \
+            tokens[t] = x + ((size_t)(first + t) * all + at) * x_stride;                                           \
+        }                                                                                                          \
+        int row;                                                                                                   \
+        float sums[TOKENS];                                                                                        \
+        step_product_##name##_##TOKENS(w, tokens, rows, cols, blockIdx_x, lanes, &row, sums);                      \
+        if (threadIdx_x % lanes == 0 && row < rows) {                                                              \
+            for (int t = 0; t < TOKENS; ++t) {                                                                     \
+                out[((size_t)(first + t) * all + at) * rows + row] = sums[t];                                      \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+
 // The few-token kernels: `tokens` rows of `x`, at most FEW_TOKENS; the grouped one multiplies matrix
 // `blockIdx.y` with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after
 // another's. The spans one takes tiles as the grouped int8 kernels do, of at most FEW_TOKENS tokens. In the picked one,
 // `lanes` threads to a row, the first of the picks that name a matrix takes all of those; the packed one of one token
 // takes picks that each name a matrix of their own. `shared_products` multiplies `w` with the int8 rows of the `naming`
 // picks `same`, at most FEW_TOKENS, its rows decoded once for each four.
+// `int8_table_name_8` takes picks by which each token picks all of the table's matrices in their order.
 // TODO: time the packed ones' blocks of 128 threads against 256 on an Intel card.
 // TODO: time Q6_K, S8_K and IQ4_NL there with their words loaded 16 bytes at a time, as `kernels/quads.cuh` does.
 #define FEW_PRODUCTS(name, NAME)                                                                                   \
     PACKED_PRODUCT(name, NAME, 1)                                                                                  \
     PACKED_PRODUCT(name, NAME, 2)                                                                                  \
     PACKED_PRODUCT(name, NAME, 4)                                                                                  \
+    TABLE_PRODUCTS(name, NAME, 1)                                                                                  \
+    TABLE_PRODUCTS(name, NAME, 2)                                                                                  \
+    TABLE_PRODUCTS(name, NAME, 3)                                                                                  \
+    TABLE_PRODUCTS(name, NAME, 4)                                                                                  \
     inline void shared_products_##name(__global const Block_##name* w, const int* same, int naming,                \
                                        __global const uchar* x, __global float* out, int rows, int cols,           \
                                        int x_stride, int per_row, int lanes) {                                     \
@@ -963,6 +989,31 @@ inline int same_picks(__global const uint* picks, int count, int pick, int* same
         packed_product_##name##_1(w, tokens, rows, cols, blockIdx_x, 1, lanes, &row, sums);                        \
         if (threadIdx_x % lanes == 0 && row < rows) {                                                              \
             out[(size_t)m * rows + row] = sums[0];                                                                 \
+        }                                                                                                          \
+    }                                                                                                              \
+    KERNEL_OF(128)                                                                                                 \
+    void int8_table_##name##_8(__global const ulong* table, __global const uint* picks, __global const uchar* x,   \
+                               __global float* out, int rows, int cols, int x_stride, int per_row, int count,      \
+                               int span, int lanes) {                                                              \
+        const int at = blockIdx_y, all = gridDim_y, tokens = count / all;                                          \
+        __global const Block_##name* w = (__global const Block_##name*)table[at];                                  \
+        if (w == 0) {                                                                                              \
+            return;                                                                                                \
+        }                                                                                                          \
+        for (int first = 0; first < tokens; first += PACKED_TOKENS) {                                              \
+            switch (min(tokens - first, PACKED_TOKENS)) {                                                          \
+                case 1:                                                                                            \
+                    table_products_##name##_1(w, at, all, first, x, out, rows, cols, x_stride, lanes);             \
+                    break;                                                                                         \
+                case 2:                                                                                            \
+                    table_products_##name##_2(w, at, all, first, x, out, rows, cols, x_stride, lanes);             \
+                    break;                                                                                         \
+                case 3:                                                                                            \
+                    table_products_##name##_3(w, at, all, first, x, out, rows, cols, x_stride, lanes);             \
+                    break;                                                                                         \
+                default:                                                                                           \
+                    table_products_##name##_4(w, at, all, first, x, out, rows, cols, x_stride, lanes);             \
+            }                                                                                                      \
         }                                                                                                          \
     }
 

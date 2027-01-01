@@ -870,6 +870,7 @@ impl Drawn {
                 tokens,
                 per_row,
                 awaited: first,
+                in_order: false,
             };
             let _held = &matrices;
             if in_stq {

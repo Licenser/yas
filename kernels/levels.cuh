@@ -1096,6 +1096,43 @@ __device__ __forceinline__ void packed_product(const typename Levels::Block* w, 
     }
 }
 
+// The products of a row with each of `tokens`, its `lanes` threads taking one step of 64 columns each.
+template <typename Levels, int TOKENS>
+__device__ __forceinline__ void step_product(const typename Levels::Block* w, const uint8_t* const (&tokens)[TOKENS],
+                                             int rows, int cols, int block, int lanes, int& row,
+                                             float (&sums)[TOKENS]) {
+    constexpr int SCALES = 64 / Levels::SCALE;
+    const int col = 64 * (threadIdx.x % lanes);
+    row = block * (blockDim.x / lanes) + threadIdx.x / lanes;
+    const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
+#pragma unroll
+    for (int t = 0; t < TOKENS; ++t) {
+        sums[t] = 0.0f;
+    }
+    if (row < rows && col < cols) {
+        int q[16];
+        float d[SCALES], m[SCALES];
+        if constexpr (TOKENS > 1) {
+            Levels::decode(blocks, col, q, d, m);
+        }
+#pragma unroll
+        for (int t = 0; t < TOKENS; ++t) {
+            const float* x_scales = reinterpret_cast<const float*>(tokens[t] + cols);
+            int levels[16];
+            token_levels(tokens[t], nullptr, false, col, levels);
+            if constexpr (TOKENS > 1) {
+                add_decoded<Levels>(q, d, m, levels, col, x_scales, x_scales + cols / 32, sums[t]);
+            } else {
+                add_step<Levels>(blocks, col, levels, x_scales, x_scales + cols / 32, sums[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TOKENS; ++t) {
+        sums[t] = row_sum(sums[t], lanes);
+    }
+}
+
 // Whether `packed_product` for one token comes sooner with a lane's next words loaded while it multiplies those before.
 template <typename Levels>
 constexpr bool PACKED_AHEAD = false;

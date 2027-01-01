@@ -1352,13 +1352,17 @@ pub(crate) struct TokenPicks<'a> {
     pub(crate) per_row: usize,
     /// Whether the picks' next products wait for these, as an expert's downs do for its ups.
     pub(crate) awaited: bool,
+    /// Whether each token picks all of the table's matrices in their order, as heads do.
+    pub(crate) in_order: bool,
 }
 
 /// A kernel that multiplies the picked matrices of one type, in blocks of rows of one pick each.
 struct PickedLaunch<'a> {
     kernel: &'a Kernel,
-    /// The blocks a pick takes.
+    /// The blocks a pick takes, or a matrix where `for_all`.
     blocks: u32,
+    /// Whether blocks take their matrix's rows for all of its picks.
+    for_all: bool,
     /// What the kernel takes after the arguments of all of them.
     last: Option<i32>,
     /// Bytes of shared memory a block takes at its launch.
@@ -1520,6 +1524,10 @@ impl MatrixTable {
         assert!(count > 0 && picks.per_row > 0, "some picks");
         assert!(self.is_whole(), "a matrix in every place");
         let matrices = self.len();
+        assert!(
+            !picks.in_order || count == picks.tokens * matrices,
+            "every matrix for each token"
+        );
         assert!(
             runs > 0 && matrices.is_multiple_of(runs),
             "{runs} equal runs of {matrices} matrices"
@@ -3261,6 +3269,7 @@ impl Gpu {
             tokens,
             per_row,
             awaited,
+            in_order,
             ..
         } = picks;
         let count = picks.ids.len();
@@ -3275,10 +3284,12 @@ impl Gpu {
             tokens,
             per_row,
             awaited,
+            in_order,
             aside: (self.is_aside()).then_some(self.multiprocessors * self.counts.blocks_beside),
         };
         let of_all = |n: usize| u32::try_from(n).expect("fits in u32");
         let (a_token, runs_of) = (of_all(count / tokens), of_all(runs));
+        // TODO: a kernel for whole tables of the mixed types, for heads in several of them.
         if let Some(mixed) = &table.mixed {
             let choice = Choice::MixedPicks {
                 rows,
@@ -3385,6 +3396,19 @@ impl Gpu {
                 PickedLaunch {
                     kernel,
                     blocks: rows.div_ceil(kernel.threads / lanes),
+                    for_all: false,
+                    last: Some(lanes.cast_signed()),
+                    shared: 0,
+                    sharing,
+                }
+            }
+            PickedBy::WholeTable => {
+                let lanes = u32::try_from(single_lanes(cols)).expect("at most 32 lanes");
+                let kernel = &kernels.whole_table;
+                PickedLaunch {
+                    kernel,
+                    blocks: rows.div_ceil(kernel.threads / lanes),
+                    for_all: true,
                     last: Some(lanes.cast_signed()),
                     shared: 0,
                     sharing,
@@ -3393,6 +3417,7 @@ impl Gpu {
             PickedBy::Rows => PickedLaunch {
                 kernel: &kernels.picked,
                 blocks: single_blocks(&kernels.picked, rows as usize, cols),
+                for_all: false,
                 last: None,
                 shared: 0,
                 sharing,
@@ -3404,6 +3429,7 @@ impl Gpu {
                 PickedLaunch {
                     kernel: &bulk.expect("a type with kernels in bulk").picked,
                     blocks: tiles.over(rows as usize).min(each),
+                    for_all: false,
                     last: Some(tiles.lanes.cast_signed()),
                     shared: tiles.shared,
                     sharing,
@@ -3515,6 +3541,7 @@ impl Gpu {
         Some(PickedLaunch {
             kernel,
             blocks: single_blocks(kernel, rows, cols).div_ceil(rounds),
+            for_all: false,
             last: Some(rounds.cast_signed()),
             shared: 0,
             sharing: PickedBy::Rounds(rounds).sharing(),
@@ -3528,6 +3555,7 @@ impl Gpu {
         PickedLaunch {
             kernel,
             blocks,
+            for_all,
             last,
             shared,
             sharing,
@@ -3539,12 +3567,9 @@ impl Gpu {
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let count = picks.ids.len();
+        let over = runs * count / if for_all { picks.tokens } else { 1 };
         let config = LaunchConfig {
-            grid_dim: (
-                blocks,
-                u32::try_from(runs * count).expect("picks fit in u32"),
-                1,
-            ),
+            grid_dim: (blocks, u32::try_from(over).expect("picks fit in u32"), 1),
             block_dim: (kernel.threads, 1, 1),
             shared_mem_bytes: shared,
         };

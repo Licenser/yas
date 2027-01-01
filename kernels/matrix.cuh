@@ -3238,10 +3238,64 @@ struct PackedLevels<LevelsBy<WholeGrids>, ONE> {
     using Type = std::conditional_t<NIBBLES, LevelsBy<RankedGrids>, LevelsBy<WholeGrids>>;
 };
 
+// The products of the block's rows of `w`, matrix `at` of `all`, with the rows of `x` for it of `TOKENS` tokens from
+// `first`: a token's rows for all matrices lie before the next one's, and its outputs too.
+template <typename Levels, int TOKENS>
+__device__ __forceinline__ void table_products(const typename Levels::Block* w, int at, int all, int first,
+                                               const uint8_t* x, float* out, int rows, int cols, int x_stride,
+                                               int lanes) {
+    const auto place = [&](int t) { return static_cast<size_t>(first + t) * all + at; };
+    const uint8_t* tokens[TOKENS];
+#pragma unroll
+    for (int t = 0; t < TOKENS; ++t) {
+        tokens[t] = x + place(t) * x_stride;
+    }
+    int row;
+    float sums[TOKENS];
+    step_product<Levels>(w, tokens, rows, cols, blockIdx.x, lanes, row, sums);
+    if (threadIdx.x % lanes == 0 && row < rows) {
+#pragma unroll
+        for (int t = 0; t < TOKENS; ++t) {
+            out[place(t) * rows + row] = sums[t];
+        }
+    }
+}
+
+// As `picked_products` where each of `tokens` tokens picks all of the table's matrices in their order, with a row for
+// each, and a row of a matrix has a thread for every 64 columns. Each count of tokens has code of its own.
+template <typename Levels>
+__device__ __forceinline__ void whole_table(const typename Levels::Block* const* table, const uint8_t* x, float* out,
+                                            int rows, int cols, int x_stride, int tokens, int lanes) {
+    using Single = typename PackedLevels<Levels, true>::Type;
+    using Several = typename PackedLevels<Levels, false>::Type;
+    const int at = blockIdx.y, all = gridDim.y;
+    const typename Levels::Block* w = table[at];
+    if (w == nullptr) {
+        return;
+    }
+    __builtin_assume(__isGlobal(w));
+#pragma unroll 1
+    for (int first = 0; first < tokens; first += PACKED_TOKENS) {
+        switch (min(tokens - first, PACKED_TOKENS)) {
+            case 1:
+                table_products<Single, 1>(w, at, all, first, x, out, rows, cols, x_stride, lanes);
+                break;
+            case 2:
+                table_products<Several, 2>(w, at, all, first, x, out, rows, cols, x_stride, lanes);
+                break;
+            case 3:
+                table_products<Several, 3>(w, at, all, first, x, out, rows, cols, x_stride, lanes);
+                break;
+            default:
+                table_products<Several, PACKED_TOKENS>(w, at, all, first, x, out, rows, cols, x_stride, lanes);
+        }
+    }
+}
+
 // The few-token kernels: `tokens` rows of `x`, at most `FEW_TOKENS`; the grouped one multiplies matrix `blockIdx.y`
 // with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after another's.
 // The spans one takes tiles as the grouped int8 kernels do, of at most `FEW_TOKENS` tokens. The picked ones are
-// `picked_products` and `picked_once`.
+// `picked_products` and `picked_once`, and the table one is `whole_table` with their arguments.
 #define FEW_PRODUCTS(name, Levels)                                                                               \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_8(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {  \
@@ -3306,6 +3360,12 @@ struct PackedLevels<LevelsBy<WholeGrids>, ONE> {
                                       int per_row, int count, int span, int lanes) {                             \
         picked_once<typename PackedLevels<Levels, true>::Type>(table, picks, x, out, rows, cols, x_stride,       \
                                                                per_row, count, span, lanes);                     \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(PACKED_THREADS, 1)                                              \
+        int8_table_##name##_8(const Levels::Block* const* table, const unsigned*, const uint8_t* x, float* out,  \
+                              int rows, int cols, int x_stride, int, int count, int, int lanes) {                \
+        const int tokens = count / static_cast<int>(gridDim.y);                                                  \
+        whole_table<Levels>(table, x, out, rows, cols, x_stride, tokens, lanes);                                 \
     }
 
 FEW_PRODUCTS(iq2_xxs, Iq2XxsLevels)

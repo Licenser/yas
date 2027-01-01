@@ -512,6 +512,8 @@ enum Products {
         one_row: bool,
         awaited: bool,
     },
+    /// Of all matrices of a table, which each token picks in their order.
+    WholeTable,
 }
 
 fn products() -> impl Strategy<Value = Products> {
@@ -522,6 +524,7 @@ fn products() -> impl Strategy<Value = Products> {
         2 => any::<bool>().prop_map(|halves| Products::Spans { halves }),
         3 => (1..=2_usize, any::<bool>(), any::<bool>())
             .prop_map(|(runs, one_row, awaited)| Products::Picked { runs, one_row, awaited }),
+        2 => Just(Products::WholeTable),
     ]
 }
 
@@ -537,7 +540,7 @@ fn kinds(products: Products) -> BoxedStrategy<Vec<NumberFormat>> {
             NumberFormat::IQ2_S,
         ])
         .boxed(),
-        Products::Picked { .. } => {
+        Products::Picked { .. } | Products::WholeTable => {
             // The types whose packed picks read a grid in 4 bits a value.
             let ranked = one(&[
                 NumberFormat::IQ1_M,
@@ -560,7 +563,9 @@ fn tokens(products: Products) -> BoxedStrategy<usize> {
         Products::Alone | Products::InFull | Products::Spans { .. } => {
             prop_oneof![1..=40_usize, select(vec![129_usize, 300, 640])].boxed()
         }
-        Products::Together | Products::Picked { .. } => (1..=FEW_TOKENS).boxed(),
+        Products::Together | Products::Picked { .. } | Products::WholeTable => {
+            (1..=FEW_TOKENS).boxed()
+        }
     }
 }
 
@@ -598,14 +603,15 @@ proptest! {
         prop_assume!(!float || matches!(products, Products::Alone | Products::InFull));
         let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let x = gpu.upload(&x).unwrap();
+        let in_order = matches!(products, Products::WholeTable);
         let picks: Vec<u32> = (0..tokens)
-            .flat_map(|_| sample(&mut rng, count, count.min(2)).into_vec())
+            .flat_map(|_| if in_order { (0..count).collect() } else { sample(&mut rng, count, count.min(2)).into_vec() })
             .map(|pick| u32::try_from(pick).unwrap())
             .collect();
         let spans: Vec<(usize, usize)> =
             (0..count).map(|at| (at * tokens / count, (at + 1) * tokens / count - at * tokens / count)).collect();
         let pass = || -> Vec<u32> {
-            let of_each = if let Products::Picked { .. } = products { runs * picks.len() } else { tokens };
+            let of_each = if let Products::Picked { .. } | Products::WholeTable = products { runs * picks.len() } else { tokens };
             let mut out = gpu.zeros(rows * of_each).unwrap();
             match products {
                 Products::Alone | Products::InFull | Products::Together => {
@@ -627,12 +633,16 @@ proptest! {
                 Products::Spans { halves: false } => {
                     gpu.grouped_products(&all, &spans, &rows_for(gpu, &all, &x, cols), None, &mut out).unwrap();
                 }
-                Products::Picked { one_row, awaited, .. } => {
+                Products::Picked { .. } | Products::WholeTable => {
+                    let (one_row, awaited) = match products {
+                        Products::Picked { one_row, awaited, .. } => (one_row, awaited),
+                        _ => (false, true),
+                    };
                     let table = gpu.matrix_table(&all.iter().copied().map(Some).collect::<Vec<_>>()).unwrap();
                     let per_token = picks.len() / tokens;
                     let (of, per_row) = if one_row { (gpu.rows_of(&x, cols, 1), per_token) } else { (gpu.rows_of(&x, cols, per_token), 1) };
                     let ids = gpu.upload(&picks).unwrap();
-                    let picked = TokenPicks { ids: &ids, tokens, per_row, awaited };
+                    let picked = TokenPicks { ids: &ids, tokens, per_row, awaited, in_order };
                     let rounded = rows_for(gpu, &all, &of, cols);
                     gpu.picked_int8_products(&table, picked, (&rounded, int8_row_bytes(cols)), runs, &mut out).unwrap();
                 }
@@ -702,7 +712,7 @@ proptest! {
         let Some(odd) = table(0) else { return Ok(()) };
         let products = |(table, rounded): &(_, _), cols: usize| -> Vec<u32> {
             let mut out = gpu.zeros(tokens * count * rows).unwrap();
-            let picked = TokenPicks { ids: &ids, tokens, per_row: 1, awaited };
+            let picked = TokenPicks { ids: &ids, tokens, per_row: 1, awaited, in_order: true };
             gpu.picked_int8_products(table, picked, (rounded, int8_row_bytes(cols)), 1, &mut out).unwrap();
             gpu.download(&out).unwrap().into_iter().map(f32::to_bits).collect()
         };

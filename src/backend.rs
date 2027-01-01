@@ -1795,6 +1795,8 @@ pub(crate) struct Int8<K = Entry> {
     pub(crate) picked: K,
     pub(crate) picked_packed: K,
     pub(crate) picked_packed_single: K,
+    /// All matrices of a table in their order, each with a row of its own of each of up to 8 tokens.
+    pub(crate) whole_table: K,
     /// The packed ones of up to 8 tokens with their levels loaded 16 bytes at a time, where there are such.
     pub(crate) picked_by_16_bytes: Option<By16Bytes<K>>,
     /// Matrices of any rows that read one token, or up to 8.
@@ -1833,6 +1835,7 @@ impl Int8 {
             picked: load(self.picked)?,
             picked_packed: load(self.picked_packed)?,
             picked_packed_single: load(self.picked_packed_single)?,
+            whole_table: load(self.whole_table)?,
             picked_by_16_bytes: (self.picked_by_16_bytes)
                 .map(|by| {
                     Ok(By16Bytes {
@@ -2543,6 +2546,7 @@ macro_rules! levels {
                     picked: $matrix::[<INT8_PICKED_ $kind _1>],
                     picked_packed: $matrix::[<INT8_PICKED_ $kind _8>],
                     picked_packed_single: $matrix::[<INT8_PICKED_ $kind _PACKED_1>],
+                    whole_table: $matrix::[<INT8_TABLE_ $kind _8>],
                     picked_by_16_bytes: None,
                     one_row: $matrix::[<INT8_ONE_ROW_ $kind _1>],
                     one_row_few: $matrix::[<INT8_ONE_ROW_ $kind _8>],

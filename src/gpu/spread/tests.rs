@@ -428,7 +428,7 @@ proptest! {
         let (n, per_row) = (picks.len(), if one_row { used } else { 1 });
         let staged = n / per_row;
         // Rows of their own for many picks are more than a block holds.
-        let picked = Picked { rows, cols, count: n, runs, tokens, per_row, awaited, aside: None };
+        let picked = Picked { rows, cols, count: n, runs, tokens, per_row, awaited, in_order: false, aside: None };
         prop_assume!(table.kinds.iter().all(|of| spreads(gpu, picked, of.kind)));
         let x = self::tokens(staged, cols, &mut rng);
         let on_gpu: Vec<&GpuMatrix> = on.iter().collect();
@@ -436,7 +436,7 @@ proptest! {
         let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
         let ids = gpu.upload(&ids).unwrap();
         let mut out = gpu.zeros(runs * n * rows).unwrap();
-        let named = TokenPicks { ids: &ids, tokens, per_row, awaited };
+        let named = TokenPicks { ids: &ids, tokens, per_row, awaited, in_order: false };
         gpu.picked_int8_products(&table, named, (&rounded, int8_row_bytes(cols)), runs, &mut out)
             .unwrap();
         let got = gpu.download(&out).unwrap();
@@ -476,7 +476,7 @@ proptest! {
         let rounded = rows_for(gpu, &on_gpu, &gpu.upload(&x).unwrap(), cols);
         let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
         let ids = gpu.upload(&ids).unwrap();
-        let named = TokenPicks { ids: &ids, tokens: 1, per_row, awaited: false };
+        let named = TokenPicks { ids: &ids, tokens: 1, per_row, awaited: false, in_order: false };
         let of = &table.kinds[0];
         let by = gpu.picked_in_rounds(of.kind, (rows, cols), rounds).unwrap();
         let rounded = (&**rounded.get(of.kind.rounding()), int8_row_bytes(cols));
@@ -719,6 +719,7 @@ fn a_tokens_gates_and_ups_are_the_single_token_kernels() {
         tokens: 1,
         per_row: 10,
         awaited: true,
+        in_order: false,
         aside: None,
     };
     for gpu in each_architecture() {

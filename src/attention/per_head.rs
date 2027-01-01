@@ -210,6 +210,7 @@ impl<'a> HeadMatrices<'a> {
                 tokens,
                 per_row: 1,
                 awaited: true,
+                in_order: true,
             };
             let rounded = (&rounded, int8_row_bytes(cols));
             gpu.picked_int8_products(&table.matrices, own, rounded, 1, &mut out)?;

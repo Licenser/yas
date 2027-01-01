@@ -290,6 +290,7 @@ impl<'a> Moe<'a> {
             tokens,
             per_row: used,
             awaited: true,
+            in_order: false,
         };
         let bytes = table.over(tokens, used);
         let products = || table.products(&card.kernels, &rows, picks, weights, !whole);

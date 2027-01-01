@@ -537,7 +537,6 @@ pub(super) fn rows_for(
 /// Asserts that the products of `picked` from a table of matrices of `kinds` in turn are the floats of the
 /// matrices' own single-token kernels.
 pub(super) fn assert_picked_as_alone(gpu: &Gpu, kinds: &[NumberFormat], picked: Picked) {
-    const PLACES: usize = 16;
     let Picked {
         rows,
         cols,
@@ -546,8 +545,10 @@ pub(super) fn assert_picked_as_alone(gpu: &Gpu, kinds: &[NumberFormat], picked: 
         tokens,
         per_row,
         awaited,
+        in_order,
         ..
     } = picked;
+    let places = if in_order { count / tokens } else { 16 };
     let mut rng = StdRng::seed_from_u64(7);
     let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
     let on: Vec<GpuMatrix> = (kinds.iter().cycle().take(kinds.len().max(3)))
@@ -558,11 +559,17 @@ pub(super) fn assert_picked_as_alone(gpu: &Gpu, kinds: &[NumberFormat], picked: 
         })
         .collect();
     let at = |place: usize| &on[place % on.len()];
-    let there: Vec<_> = (0..runs * PLACES).map(|place| Some(at(place))).collect();
+    let there: Vec<_> = (0..runs * places).map(|place| Some(at(place))).collect();
     let table = gpu.matrix_table(&there).unwrap();
     // A token picks no matrix twice.
     let picks: Vec<usize> = (0..tokens)
-        .flat_map(|_| sample(&mut rng, PLACES, count / tokens).into_vec())
+        .flat_map(|_| {
+            if in_order {
+                (0..places).collect()
+            } else {
+                sample(&mut rng, places, count / tokens).into_vec()
+            }
+        })
         .collect();
     let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
     let x: Vec<f32> = (0..count / per_row * cols)
@@ -579,6 +586,7 @@ pub(super) fn assert_picked_as_alone(gpu: &Gpu, kinds: &[NumberFormat], picked: 
         tokens,
         per_row,
         awaited,
+        in_order,
     };
     let mut got = gpu.zeros(runs * count * rows).unwrap();
     gpu.picked_int8_products(
@@ -597,7 +605,7 @@ pub(super) fn assert_picked_as_alone(gpu: &Gpu, kinds: &[NumberFormat], picked: 
         let (run, pick) = (i / count, i % count);
         let token = gpu.upload(&x[pick / per_row * cols..][..cols]).unwrap();
         let mut alone = gpu.zeros(rows).unwrap();
-        at(run * PLACES + picks[pick])
+        at(run * places + picks[pick])
             .apply(gpu, &token, &mut alone)
             .unwrap();
         assert!(got == bits(&alone), "{kinds:?}, product {i}");
@@ -994,7 +1002,7 @@ proptest! {
         let mut got = gpu.zeros(runs * n * rows).unwrap();
         let stride = int8_row_bytes(cols);
         let ids = gpu.upload(&ids).unwrap();
-        let picked = TokenPicks { ids: &ids, tokens, per_row, awaited };
+        let picked = TokenPicks { ids: &ids, tokens, per_row, awaited, in_order: false };
         gpu.picked_products(&table, picked, (&rounded, stride), runs, |_| once, &mut got).unwrap();
         let bits = |b: &Slice<f32>| gpu.download(b).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let got = bits(&got);

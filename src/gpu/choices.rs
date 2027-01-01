@@ -291,6 +291,8 @@ pub enum Way {
     PackedBy16Bytes,
     #[serde(rename = "packed_twice_by_16_bytes")]
     PackedTwiceBy16Bytes,
+    /// All matrices of a table in their order, with a thread of a row for every 64 columns.
+    WholeTable,
     /// A warp to each row by the kernel for a few tokens, its blocks taking as many tokens as the backend says, or one
     /// or four.
     FewTokensAWarp,
@@ -533,6 +535,7 @@ impl Choice {
                 Way::PackedBy16Bytes,
                 Way::PackedTwiceBy16Bytes,
                 Way::InBulk,
+                Way::WholeTable,
             ],
             Self::MixedPicks { .. } => &[Way::Packed, Way::PackedTwice],
             Self::FloatRows { .. } => &[
