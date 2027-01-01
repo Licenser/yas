@@ -1161,7 +1161,7 @@ impl<'d, 'a> Idle<'d, 'a> {
 
     /// The host memory that the saved ones and all copies may take as things stand.
     fn room(&self) -> Bytes {
-        saved_room(self.taken(), host::available(), self.most, self.files)
+        saved_room(self.taken(), host::spare(), self.most, self.files)
     }
 
     /// The memory the conversations hold: those on the GPU there, the saved ones and the copies in

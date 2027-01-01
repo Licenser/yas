@@ -1,7 +1,7 @@
 use super::{
-    KEPT, LARGE_PAGE, Pages, advise, available, block, evictable, group, installed, interleave,
-    left_in, list, make_writable, most_in, movable, near, node, page, pages_for, pages_from,
-    read_into, room, room_for, swapless, total, write_in,
+    IN_USE, KEPT, LARGE_PAGE, Pages, advise, available, beside_files_in_use, block, evictable,
+    group, installed, interleave, left_in, list, make_writable, most_in, movable, near, node, page,
+    pages_for, pages_from, read_into, room, room_for, swapless, total, write_in,
 };
 use crate::gpu::Bytes;
 use memmap2::MmapMut;
@@ -161,6 +161,26 @@ proptest! {
         prop_assert_eq!(roomy(taken + more, free - more), now);
         prop_assert_eq!(room(Bytes(taken), None, most), most.unwrap_or(Bytes(0)));
     }
+}
+
+/// What yas can do without never takes so much that less than the files in use need stays available, however often it
+/// takes all it may.
+#[test]
+fn what_yas_can_do_without_leaves_the_files_in_use_their_memory() {
+    let (mut taken, mut free) = (Bytes(0), Bytes::gib(4));
+    for _ in 0..8 {
+        let may = room(taken, Some(beside_files_in_use(free)), None);
+        let more = may.0.saturating_sub(taken.0);
+        (taken, free) = (Bytes(taken.0 + more), Bytes(free.0 - more));
+    }
+    assert!(
+        taken > Bytes(0) && free >= IN_USE,
+        "{taken:?} taken, {free:?} free"
+    );
+    assert_eq!(
+        room(Bytes(0), Some(beside_files_in_use(Bytes::gib(2))), None),
+        Bytes(0)
+    );
 }
 
 /// A file's bytes come from where they are asked for, and those after its end fail.

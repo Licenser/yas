@@ -231,7 +231,7 @@ pub fn begin<'t, 'a: 't>(
     files: &ModelFiles,
     tables: impl IntoIterator<Item = &'t mut LookupTable<'a>>,
 ) {
-    begin_in(host::available(), files, tables);
+    begin_in(host::spare(), files, tables);
 }
 
 /// [`begin`] with `free` bytes of memory.
@@ -269,7 +269,7 @@ pub fn settle<'t, 'a: 't>(
     files: &ModelFiles,
     tables: impl IntoIterator<Item = &'t mut LookupTable<'a>>,
 ) {
-    settle_in(host::available(), files, tables);
+    settle_in(host::spare(), files, tables);
 }
 
 /// [`settle`] with `free` bytes of memory.

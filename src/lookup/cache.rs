@@ -177,7 +177,7 @@ pub(super) fn follow_memory(caches: &[Arc<Cache>], free: Option<Bytes>) {
             if there.is_empty() {
                 return;
             }
-            fit(&there, host::available());
+            fit(&there, host::spare());
         }
     };
     let thread = thread::Builder::new().name("rows-room".into());

@@ -228,6 +228,19 @@ pub(crate) fn available() -> Option<Bytes> {
     available_beside(0)
 }
 
+/// The memory that stays available beside all that yas can do without: the pages of files in use, yas's own code and the
+/// GPU driver's among them, count as available, and where little else is, the system takes them, to be read again from disk.
+const IN_USE: Bytes = Bytes::mib(2560);
+
+/// What is [`available`] to what yas can do without.
+pub(crate) fn spare() -> Option<Bytes> {
+    available().map(beside_files_in_use)
+}
+
+fn beside_files_in_use(free: Bytes) -> Bytes {
+    Bytes(free.0.saturating_sub(IN_USE.0))
+}
+
 /// As [`available`], the memory that can be locked for the GPUs: none of the regions that the kernel
 /// keeps for what it can move.
 pub(crate) fn lockable() -> Option<Bytes> {
