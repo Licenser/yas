@@ -7,9 +7,9 @@ mod tests;
 use super::ampere::{ATTEND_SHARED, DECODED_SHARED};
 use super::{
     Ampere, AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows,
-    Clustered, Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide,
-    ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows, Scaled,
-    ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
+    Clustered, Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Heads, Index,
+    IndexWide, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare,
+    Rows, Scaled, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -72,6 +72,10 @@ impl Backend for Ada {
 
     fn rows(&self) -> Rows {
         Ampere.rows()
+    }
+
+    fn heads(&self) -> Heads {
+        Ampere.heads()
     }
 
     fn index(&self) -> Index {

@@ -6,8 +6,8 @@ mod tests;
 use std::fmt;
 
 use crate::gpu::{
-    Buffer, FEW_TOKENS, Forms, Gpu, GpuError, GpuMatrix, MatrixTable, Roundings, TokenPicks,
-    Tokens, int8_row_bytes,
+    Buffer, FEW_TOKENS, FloatHeads, Forms, Gpu, GpuError, GpuMatrix, MatrixTable, Roundings,
+    TokenPicks, Tokens, int8_row_bytes,
 };
 use crate::products;
 use crate::threads::crew;
@@ -19,6 +19,8 @@ pub struct HeadMatrices<'a> {
     each: Vec<Weights<'a>>,
     /// Those on a GPU, for one launch to multiply all heads of a few tokens.
     table: Option<HeadTable>,
+    /// The same where they are in floats.
+    floats: Option<FloatHeads>,
 }
 
 /// The heads' matrices as a kernel picks among them.
@@ -76,6 +78,7 @@ impl<'a> HeadMatrices<'a> {
         Self {
             each: matrices,
             table: None,
+            floats: None,
         }
     }
 
@@ -98,6 +101,7 @@ impl<'a> HeadMatrices<'a> {
         let Some(matrices) = matrices.collect::<Option<Vec<&GpuMatrix>>>() else {
             return Ok(());
         };
+        self.floats = gpu.float_heads(&matrices)?;
         if matrices[0].is_in_stq() || !gpu.picks_among(&matrices) {
             return Ok(());
         }
@@ -202,7 +206,15 @@ impl<'a> HeadMatrices<'a> {
         };
         // SAFETY: each matrix's products write its rows for every token.
         let mut out = unsafe { gpu.unwritten::<f32>(tokens * heads * rows) }?;
-        if let Some(table) = (self.table.as_ref()).filter(|_| (1..=FEW_TOKENS).contains(&tokens)) {
+        let few = (1..=FEW_TOKENS).contains(&tokens);
+        if let Some(own) = self.floats.as_ref().filter(|_| few) {
+            gpu.float_head_products(own, floats(), &mut out)?;
+            return Ok(HeadProducts {
+                rows: out,
+                order: HeadOrder::ByToken,
+            });
+        }
+        if let Some(table) = self.table.as_ref().filter(|_| few) {
             let roundings = Roundings::taken_by(matrices.iter().copied());
             let rounded = roundings.each(|rounding| x.int8_rows(gpu, cols, rounding))?;
             let own = TokenPicks {

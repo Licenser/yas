@@ -5,12 +5,12 @@
 use super::{
     AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
     Common, DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few,
-    FewBlocks, Fp8, Fp8Experts, Fp8Tiles, Grouped, IQ3_S_TABLES, Index, IndexWide, LatentForm,
-    Many, ManyReads, ManyRoutes, NearFrom, NormsHalf, OtherColumns, PickedTokens, Product, Qwen4,
-    ReadShape, Reads, RoutedFew, RowShare, Rows, Scaled, ScoreBlock, Stq, TileForm, TileSums,
-    Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats,
-    head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes, spread_row,
-    squared, tile_sums, wider, write_reads,
+    FewBlocks, Fp8, Fp8Experts, Fp8Tiles, Grouped, Heads, IQ3_S_TABLES, Index, IndexWide,
+    LatentForm, Many, ManyReads, ManyRoutes, NearFrom, NormsHalf, OtherColumns, PickedTokens,
+    Product, Qwen4, ReadShape, Reads, RoutedFew, RowShare, Rows, Scaled, ScoreBlock, Stq, TileForm,
+    TileSums, Vision, Warps, WriteReads, by_16_bytes, by_ldmatrix, few_bit, float_reads_shared,
+    floats, head_rows, in_order, kib, levels, reads, rotated, row_and_tiles, spread_by_8_bytes,
+    spread_row, squared, tile_sums, wider, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -355,6 +355,10 @@ impl Backend for Rdna3 {
         Rows::RDNA3
     }
 
+    fn heads(&self) -> Heads {
+        Heads::RDNA3
+    }
+
     fn index(&self) -> Index {
         Index::RDNA3
     }
@@ -659,6 +663,10 @@ impl Backend for Rdna4 {
 
     fn rows(&self) -> Rows {
         Rdna3.rows()
+    }
+
+    fn heads(&self) -> Heads {
+        Rdna3.heads()
     }
 
     fn index(&self) -> Index {

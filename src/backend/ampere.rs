@@ -3,7 +3,7 @@
 use super::{
     AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
     Common, DeepSeek, Delta, DeltaChunks, DeltaMany, DeltaNet, DeltaWalk, ExpertsFew, Few,
-    FewBlocks, Fp8, Grouped, IQ3_S_TABLES, Index, IndexWide, LatentForm, Many, ManyReads,
+    FewBlocks, Fp8, Grouped, Heads, IQ3_S_TABLES, Index, IndexWide, LatentForm, Many, ManyReads,
     ManyRoutes, NearFrom, NormsHalf, OtherColumns, PickedTokens, Product, Qwen4, ReadShape, Reads,
     RoutedFew, RowShare, Rows, ScoreBlock, Stq, TileForm, TileSums, Vision, Warps, WriteReads,
     by_16_bytes, by_ldmatrix, few_bit, float_reads_shared, floats, head_rows, in_order, kib,
@@ -372,6 +372,10 @@ macro_rules! forms {
 
             fn rows(&self) -> Rows {
                 Rows::$group
+            }
+
+            fn heads(&self) -> Heads {
+                Heads::$group
             }
 
             fn index(&self) -> Index {

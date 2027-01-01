@@ -18,6 +18,7 @@ mod formed;
 mod fp8;
 mod graph;
 mod handles;
+mod heads;
 #[cfg(feature = "amd")]
 pub(crate) mod hip;
 pub(crate) mod holds;
@@ -60,6 +61,7 @@ pub(crate) use graph::{Beside, ForkPoint, Running};
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Dependent, Host, Pages, Waits};
+pub(crate) use heads::FloatHeads;
 pub use launches::Launched;
 use own_work::OwnWork;
 use picked::{Packing, Picked, PickedBy, PickedReads};

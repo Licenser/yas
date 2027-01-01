@@ -4,10 +4,10 @@
 
 use super::{
     AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
-    Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Index, IndexWide,
-    LatentForm, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads,
-    RowShare, Rows, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads, floats, kib, levels,
-    reads, rotated, tile_sums, write_reads,
+    Common, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Few, Fp8, Grouped, Heads, Index,
+    IndexWide, LatentForm, Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape,
+    Reads, RowShare, Rows, ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads, floats, kib,
+    levels, reads, rotated, tile_sums, write_reads,
 };
 use crate::gpu::{Bytes, Case, Setting, TimedOn};
 use crate::kernels::Entry;
@@ -169,6 +169,10 @@ macro_rules! opencl_backend {
 
             fn rows(&self) -> Rows {
                 Rows::$groups
+            }
+
+            fn heads(&self) -> Heads {
+                Heads::$groups
             }
 
             fn index(&self) -> Index {

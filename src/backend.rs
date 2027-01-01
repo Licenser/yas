@@ -97,6 +97,9 @@ pub(crate) trait Backend: Sync {
     /// The kernels over rows that any model runs.
     fn rows(&self) -> Rows;
 
+    /// The products of attention heads by a matrix of floats each.
+    fn heads(&self) -> Heads;
+
     /// The lightning indexer's kernels that any model runs.
     fn index(&self) -> Index;
 
@@ -645,6 +648,15 @@ group! {
         mean_streams,
         gate_parts,
         gate_streams,
+    }
+}
+
+group! {
+    /// The kernels of `kernels/heads.cuh`.
+    Heads in heads {
+        heads_f32,
+        heads_f16,
+        heads_bf16,
     }
 }
 

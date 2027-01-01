@@ -4,8 +4,8 @@
 use super::Sizes;
 use super::{
     AttendHeld, AttendLatent, AttendWide, Attention, AttentionShared, Backend, BulkRows, Clustered,
-    Common, Counts, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Index, IndexWide, Many,
-    ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows,
+    Common, Counts, DeepSeek, Delta, DeltaMany, DeltaNet, ExpertsFew, Fp8, Heads, Index, IndexWide,
+    Many, ManyReads, ManyRoutes, PickedTokens, Product, Qwen4, ReadShape, Reads, RowShare, Rows,
     ScoreBlock, Stq, TileSums, Vision, Warps, WriteReads,
 };
 use crate::gpu::{At, Bytes, Case, Held, Setting, TimedOn};
@@ -201,6 +201,7 @@ impl Backend for Holding {
         fn experts_few(kind: WeightType) -> Option<ExpertsFew>;
         fn experts_few_halves(kind: WeightType) -> Option<ExpertsFew>;
         fn rows() -> Rows;
+        fn heads() -> Heads;
         fn index() -> Index;
         fn attention() -> Attention;
         fn attention_shared() -> AttentionShared;
