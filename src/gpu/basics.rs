@@ -6,6 +6,9 @@ mod tests;
 
 use super::{Architecture, Function, Gpu, GpuError, Graph, Lane, LaunchConfig, TimedWork};
 use crate::kernels::Entry;
+#[cfg(feature = "amd")]
+use crate::kernels::rdna4;
+#[cfg(feature = "cuda")]
 use crate::kernels::{ada, blackwell};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -147,13 +150,17 @@ impl Kernels {
     )]
     fn of(architecture: Architecture) -> Result<Self, GpuError> {
         Ok(match architecture {
+            #[cfg(feature = "cuda")]
             Architecture::Turing => of_each!(turing, 4, 2),
+            #[cfg(feature = "cuda")]
             Architecture::Ampere => of_each!(ampere, 1, 1),
+            #[cfg(feature = "cuda")]
             Architecture::Ada => {
                 let mut kernels = of_each!(ampere, 1, 1);
                 (kernels.instructions).push((ada::basics::MULTIPLIES_FP8, 1));
                 kernels
             }
+            #[cfg(feature = "cuda")]
             Architecture::Blackwell => {
                 use blackwell::basics;
                 let mut kernels = of_each!(blackwell, 1, 1);
@@ -173,10 +180,19 @@ impl Kernels {
                     ..kernels
                 }
             }
+            // `WMMA` takes 16 columns an instruction.
+            #[cfg(feature = "amd")]
+            Architecture::Rdna3 => of_each!(rdna3, 2, 1),
+            #[cfg(feature = "amd")]
+            Architecture::Rdna4 => {
+                let mut kernels = of_each!(rdna3, 2, 1);
+                (kernels.instructions).push((rdna4::basics::MULTIPLIES_FP8, 1));
+                kernels
+            }
             // TODO: measure the basic speeds of OpenCL's cards too, once `yas profile --thorough` runs on them.
             #[cfg(feature = "arc")]
             Architecture::OpenCl | Architecture::Xe2 => {
-                return Err(GpuError::CudaOnly("measuring a card's basic speeds"));
+                return Err(GpuError::NotOnOpenCl("measuring a card's basic speeds"));
             }
         })
     }
@@ -198,7 +214,7 @@ impl<'g> Basics<'g> {
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when the GPU cannot load the kernels, and [`GpuError::CudaOnly`] on one that CUDA does not run.
+    /// [`GpuError::Driver`] when the GPU cannot load the kernels, and [`GpuError::NotOnOpenCl`] on one of OpenCL's.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         Ok(Self {
             gpu,

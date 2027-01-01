@@ -13,7 +13,7 @@ use crate::fixture::{assert_close, layer_norm, needed, norm, values};
 #[cfg(feature = "cuda")]
 use crate::gpu::Bytes;
 use crate::gpu::{
-    Architecture, Formed, Forms, Gpu, Roundings, ToldBy, architecture, cuda_in_turn,
+    Architecture, Formed, Forms, Gpu, Roundings, ToldBy, architecture, capturing_in_turn,
     each_architecture, in_turn, int8_row_bytes, own_blackwell,
 };
 use crate::logits::{Logits, Needs};
@@ -329,7 +329,7 @@ proptest! {
 /// of the sum, is scaled by the float that the host's sum in double rounds to.
 #[test]
 fn means_between_two_floats_round_as_on_the_host() {
-    for gpu in cuda_in_turn() {
+    for gpu in capturing_in_turn() {
         let kernels = kernels_of(gpu.architecture());
         for (n, root) in [(64_usize, 8.0_f32), (256, 16.0), (1024, 32.0), (4096, 64.0)] {
             // Beside the two and the ones, whose squares sum to `n`: half a float more of the mean.

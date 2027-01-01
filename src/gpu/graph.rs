@@ -1,7 +1,7 @@
 //! Work captured from a GPU's stream into a graph, which the GPU runs as one launch, without the gap
 //! each kernel launched alone leaves after the one before.
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, feature = "warps"))]
 mod tests;
 
 use crate::gpu::handles::{Captured, Exec, Stretch};
@@ -320,7 +320,7 @@ impl Gpu {
         work: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
         if !self.stream.captures() {
-            return Err(GpuError::CudaOnly("capturing work into a graph"));
+            return Err(GpuError::NotOnOpenCl("capturing work into a graph"));
         }
         // Synced queues record events around each use of a buffer, which a capture cannot hold.
         assert!(!self.tracks(), "a capture of unsynced work");

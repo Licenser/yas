@@ -43,7 +43,9 @@ pub(crate) fn full_after<T>(allocations: usize, run: impl FnOnce() -> T) -> (T, 
 fn full() -> GpuError {
     #[cfg(feature = "cuda")]
     let error = super::cuda::full();
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(all(feature = "amd", not(feature = "cuda")))]
+    let error = super::hip::full();
+    #[cfg(not(feature = "warps"))]
     let error = super::opencl::ClError::Call {
         call: "clCreateBuffer",
         code: super::opencl::Code(-4),
@@ -97,9 +99,29 @@ pub(crate) fn own_blackwell() -> Option<&'static Gpu> {
     None
 }
 
+/// As [`own_ada`], of RDNA 4's own modules.
+fn own_rdna4() -> Option<&'static Gpu> {
+    #[cfg(feature = "amd")]
+    {
+        static RDNA4: LazyLock<Option<Gpu>> = LazyLock::new(|| {
+            let mut ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
+            let gpu = ordinals.find_map(|ordinal| {
+                let gpu = Gpu::new(ordinal).unwrap();
+                (gpu.architecture() == Architecture::Rdna4).then_some(gpu)
+            });
+            gpu.map(|gpu| gpu.with_fp8_products(true))
+        });
+        RDNA4.as_ref()
+    }
+    #[cfg(not(feature = "amd"))]
+    None
+}
+
 /// The cards whose own kernels multiply in FP8, for all that are in the machine or stood in for.
 pub(crate) fn own_in_fp8() -> impl Iterator<Item = &'static Gpu> {
-    own_ada().into_iter().chain(own_blackwell())
+    (own_ada().into_iter())
+        .chain(own_blackwell())
+        .chain(own_rdna4())
 }
 
 /// A card with the own kernels of `architecture` that may multiply in FP8, if the machine has one to run them.
@@ -173,13 +195,16 @@ pub(crate) fn own_with_stand_ins() -> impl Iterator<Item = Own> {
     ordinals.map(Own::several).map(|[own]| own)
 }
 
-/// [`own_of_each_architecture`] of the architectures CUDA runs, for what only CUDA has: graphs,
-/// memory pools, waits in a stream for a word in memory.
+/// [`own_with_stand_ins`] of the GPUs whose work is captured into graphs.
+pub(crate) fn own_that_capture() -> impl Iterator<Item = Own> {
+    own_with_stand_ins().filter(|gpu| gpu.stream.captures())
+}
+
+/// [`own_of_each_architecture`] of the architectures CUDA runs, for what only CUDA has: waits in a stream for a word in
+/// memory.
+#[cfg(feature = "cuda")]
 pub(crate) fn own_of_each_cuda_architecture() -> impl Iterator<Item = Own> {
-    #[cfg(feature = "cuda")]
     let cuda = super::cuda::count().unwrap();
-    #[cfg(not(feature = "cuda"))]
-    let cuda = 0;
     let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
     let owned = ordinals
         .filter(move |ordinal| ordinal.0 < cuda)
@@ -284,9 +309,15 @@ pub(crate) fn in_turn() -> impl Iterator<Item = &'static Gpu> {
     (each_architecture().iter()).inspect(|gpu| println!("on {:?}", gpu.architecture()))
 }
 
-/// [`in_turn`] of the architectures CUDA runs, for what only CUDA has.
-pub(crate) fn cuda_in_turn() -> impl Iterator<Item = &'static Gpu> {
+/// [`in_turn`] of the GPUs whose work is captured into graphs.
+pub(crate) fn capturing_in_turn() -> impl Iterator<Item = &'static Gpu> {
     in_turn().filter(|gpu| gpu.stream.captures())
+}
+
+/// [`in_turn`] of the architectures CUDA runs, for what only CUDA has.
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_in_turn() -> impl Iterator<Item = &'static Gpu> {
+    in_turn().filter(|gpu| matches!(gpu.api, super::Api::Cuda(_)))
 }
 
 /// The architecture of one of [`each_architecture`], each as likely.

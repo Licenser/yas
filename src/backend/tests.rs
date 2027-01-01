@@ -1,8 +1,10 @@
 #[cfg(feature = "cuda")]
-use super::{
-    Ada, Ampere, AttendWide, Blackwell, DeepSeek, ExpertsFew, FewBlocks, Turing, Warps, kib,
-};
+use super::{Ada, Ampere, Blackwell, ExpertsFew, FewBlocks, Turing, Warps, kib};
 use super::{AttendHeld, Backend, Many};
+#[cfg(feature = "warps")]
+use super::{AttendWide, DeepSeek};
+#[cfg(feature = "amd")]
+use super::{AttentionShared, DeltaMany, DeltaNet, Rdna3, Rdna4};
 #[cfg(feature = "arc")]
 use super::{OpenCl, Xe2};
 #[cfg(feature = "cuda")]
@@ -25,6 +27,12 @@ const ARCHITECTURES: &[(&dyn Backend, Option<usize>)] = &[
     (&Blackwell { own: false }, Some(1024)),
     #[cfg(feature = "cuda")]
     (&Blackwell { own: true }, Some(1024)),
+    #[cfg(feature = "amd")]
+    (&Rdna3, Some(512)),
+    #[cfg(feature = "amd")]
+    (&Rdna4 { own: false }, Some(512)),
+    #[cfg(feature = "amd")]
+    (&Rdna4 { own: true }, Some(512)),
     #[cfg(feature = "arc")]
     (&OpenCl, None),
     #[cfg(feature = "arc")]
@@ -108,8 +116,23 @@ fn launches_leave_tiles_for_f16_only_where_allowed() {
     }
 }
 
-/// Ada and Blackwell cards run DeepSeek's kernels of their own modules, and with these turned off those of Ampere's.
-#[cfg(feature = "cuda")]
+/// The cards with kernels of their own modules, each with the card whose kernels it shares: with its own turned off and
+/// with them on.
+#[cfg(feature = "warps")]
+const WITH_OWN: &[(&dyn Backend, [&dyn Backend; 2])] = &[
+    #[cfg(feature = "cuda")]
+    (&Ampere, [&Ada { own: false }, &Ada { own: true }]),
+    #[cfg(feature = "cuda")]
+    (
+        &Ampere,
+        [&Blackwell { own: false }, &Blackwell { own: true }],
+    ),
+    #[cfg(feature = "amd")]
+    (&Rdna3, [&Rdna4 { own: false }, &Rdna4 { own: true }]),
+];
+
+/// Cards with kernels of their own modules run DeepSeek's by these, and with them turned off by those they share.
+#[cfg(feature = "warps")]
 #[test]
 fn own_kernels_can_be_turned_off() {
     let builds = |backend: &dyn Backend| {
@@ -119,59 +142,84 @@ fn own_kernels_can_be_turned_off() {
             ..
         } = backend.deepseek();
         let AttendWide::Tiles { all, sums, .. } = backend.attend_wide() else {
-            panic!("tiles on CUDA's cards");
+            panic!("tiles in kernels of warps");
         };
         [fp8_rows, attend_merge, all, sums].map(|kernel| kernel.module.build())
     };
-    let theirs = builds(&Ampere);
-    let cards: [[&dyn Backend; 2]; 2] = [
-        [&Ada { own: false }, &Ada { own: true }],
-        [&Blackwell { own: false }, &Blackwell { own: true }],
-    ];
-    for [shared, own] in cards {
+    for &(older, [shared, own]) in WITH_OWN {
+        let theirs = builds(older);
         assert_eq!(builds(shared), theirs);
         let own = builds(own);
         assert!(own.iter().all(|build| !theirs.contains(build)), "{own:?}");
     }
 }
 
-/// Only Ada and Blackwell cards with their own kernels multiply in FP8, in blocks of the shared memory that f16 takes.
-#[cfg(feature = "cuda")]
+/// Only cards with kernels of their own multiply in FP8, in blocks of the shared memory that f16 takes.
+#[cfg(feature = "warps")]
 #[test]
 fn fp8_products_come_with_own_kernels() {
-    let own: [&dyn Backend; 2] = [&Ada { own: true }, &Blackwell { own: true }];
-    let Many::Decoded { shared, .. } = *Ampere.product(WeightType::BF16).many() else {
-        panic!("products in f16");
-    };
-    for backend in own {
-        assert_eq!(backend.fp8().expect("products in FP8").shared, shared);
+    for &(older, [shares, own]) in WITH_OWN {
+        let Many::Decoded { shared, .. } = *older.product(WeightType::BF16).many() else {
+            panic!("products in f16");
+        };
+        assert_eq!(own.fp8().expect("products in FP8").shared, shared);
+        assert!(older.fp8().is_none() && shares.fp8().is_none());
     }
-    let others: [&dyn Backend; 4] = [
-        &Turing,
-        &Ampere,
-        &Ada { own: false },
-        &Blackwell { own: false },
-    ];
-    assert!(others.iter().all(|backend| backend.fp8().is_none()));
 }
 
 /// Every choice of blocks for a prompt's experts of few tokens has the threads that its tables need.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 #[test]
 fn chosen_blocks_fill_their_tables() {
-    let backends: [&dyn Backend; 4] = [
-        &Turing,
-        &Ampere,
-        &Ada { own: false },
-        &Blackwell { own: true },
-    ];
-    for backend in backends {
+    for &(backend, _) in ARCHITECTURES {
         for &kind in WeightType::ALL {
             for few in [backend.experts_few(kind), backend.experts_few_halves(kind)] {
                 let loaded = few.map(|few| few.load(Ok::<_, ()>).unwrap());
                 assert_eq!(loaded.is_some(), few.is_some(), "{kind:?}");
             }
         }
+    }
+}
+
+/// An RDNA card gives no block more than the 64 KB of shared memory that HIP launches one with.
+#[cfg(feature = "amd")]
+#[test]
+fn rdnas_blocks_fit_what_hip_launches() {
+    const MOST: u32 = 64 << 10;
+    for backend in [&Rdna3 as &dyn Backend, &Rdna4 { own: true }] {
+        let AttentionShared {
+            groups,
+            lists,
+            shared,
+        } = backend.attention_shared();
+        let held = backend.attend_held().expect("the keys held").shared;
+        let latent = backend.attend_latent();
+        let mut all = vec![groups, lists, shared, held];
+        all.extend([latent.many.shared, latent.few.shared]);
+        for net in [DeltaNet::Once, DeltaNet::Thrice] {
+            let DeltaMany::Chunks(chunks) = backend.delta_many(net) else {
+                panic!("chunks for the larger nets");
+            };
+            all.extend([chunks.whole.shared, chunks.split.shared]);
+        }
+        if let AttendWide::Tiles { shared, .. } = backend.attend_wide() {
+            all.push(shared);
+        }
+        for &kind in WeightType::ALL {
+            let product = backend.product(kind);
+            if let Many::Decoded { shared, .. } = *product.many() {
+                all.push(shared);
+            }
+        }
+        if let Some(fp8) = backend.fp8() {
+            let experts = fp8.experts.expect("experts in FP8");
+            let tiles = [experts.mxfp8, experts.mxfp4];
+            let narrow = tiles.map(|tiles| tiles.narrow.expect("narrow tiles").1);
+            all.extend(tiles.map(|tiles| tiles.shared));
+            all.extend(narrow);
+            all.push(fp8.shared);
+        }
+        assert!(all.iter().all(|&shared| shared <= MOST), "{all:?}");
     }
 }
 

@@ -124,8 +124,8 @@ pub struct Profiling {
     /// Measures for some hours instead of minutes: also each of yas's kernels by itself, the card's basic speeds, and
     /// each model with yas's settings at other values. Writes a report and every single time into a folder, the parts
     /// that tell the most first. The same command goes on where a run was stopped, and tries again what failed. Needs
-    /// an NVIDIA card, and measures one: the roomiest, or the one that `--gpu` names. What the parts print goes into a
-    /// file beside the folder, which can hold paths.
+    /// an NVIDIA or AMD card, and measures one: the roomiest, or the one that `--gpu` names. What the parts print goes
+    /// into a file beside the folder, which can hold paths.
     #[arg(
         long,
         action = ArgAction::Set,
@@ -360,7 +360,7 @@ fn args(loras: Vec<lora::Source>) -> Vec<LoraArg> {
     loras.into_iter().map(LoraArg::from).collect()
 }
 
-/// What NVIDIA's cards from Ada on do by kernels written for them.
+/// What NVIDIA's cards from Ada on and AMD's of RDNA 4 do by kernels written for them.
 #[derive(Clone, Copy, Debug, Args)]
 struct NewerCardsOptions {
     /// Turns off the kernels written for NVIDIA's Ada cards alone (the 40 series), which then run those that they
@@ -394,6 +394,22 @@ struct NewerCardsOptions {
         value_name = "BOOL"
     )]
     no_blackwell: bool,
+
+    /// Turns off the kernels written for AMD's RDNA 4 cards alone (the RX 9000 series), which then run those that they
+    /// share with the RX 7000 series. They are untested on such a card: should DeepSeek-V4.1, or any model with
+    /// --with-scissors=fp8, answer wrongly or fail to load on one, try this option and please report it.
+    // TODO: drop the option once the tests and `yas profile` have run on an RDNA 4 card.
+    #[arg(
+        long,
+        env = "YAS_NO_RDNA4",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
+    no_rdna4: bool,
 }
 
 impl NewerCardsOptions {
@@ -402,6 +418,7 @@ impl NewerCardsOptions {
         OwnKernels {
             ada: !self.no_ada,
             blackwell: !self.no_blackwell,
+            rdna4: !self.no_rdna4,
         }
     }
 }

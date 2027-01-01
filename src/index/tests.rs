@@ -413,7 +413,7 @@ fn scores_go_to_the_form_that_holds_them() {
 }
 
 /// Passes of enough tokens pick from scores in f16, those of a few from enough scores and those of many from enough keys.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 #[test]
 fn passes_pick_from_f16_scores_from_enough_of_them() {
     use super::NearFrom;

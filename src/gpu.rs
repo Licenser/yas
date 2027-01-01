@@ -66,11 +66,12 @@ pub use worked::{Streams, Worked};
 
 #[cfg(test)]
 pub(crate) use fixture::{
-    Each, Own, architecture, cuda_in_turn, each_architecture, full_after, gpu_of, in_turn, opened,
-    opened_for_models, own_ada, own_blackwell, own_of_each_architecture,
-    own_of_each_cuda_architecture, own_with_stand_ins, several_of_each_architecture, spreading,
-    spreads_all,
+    Each, Own, architecture, capturing_in_turn, each_architecture, full_after, gpu_of, in_turn,
+    opened, opened_for_models, own_ada, own_blackwell, own_of_each_architecture, own_that_capture,
+    own_with_stand_ins, several_of_each_architecture, spreading, spreads_all,
 };
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use fixture::{cuda_in_turn, own_of_each_cuda_architecture};
 
 #[cfg(feature = "resized-kernels")]
 pub use crate::backend::Sizes;
@@ -83,6 +84,8 @@ use crate::backend::{
 };
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
+#[cfg(feature = "amd")]
+use crate::backend::{Rdna3, Rdna4};
 use crate::host;
 use crate::kernels::{Entry, Kernel, Loader};
 use crate::matrix::Matrix;
@@ -131,6 +134,12 @@ pub(crate) enum Architecture {
     /// Compute capability 12.
     #[cfg(feature = "cuda")]
     Blackwell,
+    /// AMD's RX 7000 cards: int8 and f16 tiles of 16 × 16 × 16 by `WMMA`.
+    #[cfg(feature = "amd")]
+    Rdna3,
+    /// AMD's RX 9000 cards: RDNA 3's tiles, and FP8 in them.
+    #[cfg(feature = "amd")]
+    Rdna4,
     /// OpenCL C with warps of 32: Intel's subgroups of 32, or NVIDIA's warps through PTX.
     #[cfg(feature = "arc")]
     OpenCl,
@@ -157,6 +166,12 @@ impl Architecture {
             Self::Blackwell if own.blackwell => &Blackwell { own: true },
             #[cfg(feature = "cuda")]
             Self::Blackwell => &Blackwell { own: false },
+            #[cfg(feature = "amd")]
+            Self::Rdna3 => &Rdna3,
+            #[cfg(feature = "amd")]
+            Self::Rdna4 if own.rdna4 => &Rdna4 { own: true },
+            #[cfg(feature = "amd")]
+            Self::Rdna4 => &Rdna4 { own: false },
             #[cfg(feature = "arc")]
             Self::OpenCl => &OpenCl,
             #[cfg(feature = "arc")]
@@ -171,6 +186,8 @@ impl Architecture {
             Self::Ada => Some("--no-ada"),
             #[cfg(feature = "cuda")]
             Self::Blackwell => Some("--no-blackwell"),
+            #[cfg(feature = "amd")]
+            Self::Rdna4 => Some("--no-rdna4"),
             _ => None,
         }
     }
@@ -192,6 +209,7 @@ impl Architecture {
 pub struct OwnKernels {
     pub ada: bool,
     pub blackwell: bool,
+    pub rdna4: bool,
 }
 
 impl Default for OwnKernels {
@@ -199,42 +217,35 @@ impl Default for OwnKernels {
         Self {
             ada: true,
             blackwell: true,
+            rdna4: true,
         }
     }
 }
 
-/// Whether the kernels written for Ada or for Blackwell cards multiply long passes with matrices of `kind` in FP8, where
-/// they [may](Gpu::with_fp8_products).
-pub(crate) fn multiplies_in_fp8(kind: WeightType) -> bool {
+/// The backends whose own kernels multiply in FP8.
+const IN_FP8: &[&dyn Backend] = &[
     #[cfg(feature = "cuda")]
-    {
-        let own: [&dyn Backend; 2] = [&Ada { own: true }, &Blackwell { own: true }];
-        own.iter().any(|backend| {
-            let decoded = matches!(backend.product(kind).many(), Many::Decoded { .. });
-            decoded && backend.fp8().is_some()
-        })
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = kind;
-        false
-    }
+    &Ada { own: true },
+    #[cfg(feature = "cuda")]
+    &Blackwell { own: true },
+    #[cfg(feature = "amd")]
+    &Rdna4 { own: true },
+];
+
+/// Whether the kernels written for Ada, Blackwell or RDNA 4 cards multiply long passes with matrices of `kind` in FP8,
+/// where they [may](Gpu::with_fp8_products).
+pub(crate) fn multiplies_in_fp8(kind: WeightType) -> bool {
+    IN_FP8.iter().any(|backend| {
+        let decoded = matches!(backend.product(kind).many(), Many::Decoded { .. });
+        decoded && backend.fp8().is_some()
+    })
 }
 
-/// Whether the kernels written for Ada or for Blackwell cards multiply experts' matrices of `kind` together in FP8, where
-/// they [may](Gpu::with_fp8_products).
+/// Whether those kernels multiply experts' matrices of `kind` together in FP8, where they
+/// [may](Gpu::with_fp8_products).
 pub(crate) fn multiplies_experts_in_fp8(kind: WeightType) -> bool {
-    #[cfg(feature = "cuda")]
-    {
-        let own: [&dyn Backend; 2] = [&Ada { own: true }, &Blackwell { own: true }];
-        let experts = |backend: &&dyn Backend| backend.fp8()?.experts;
-        (own.iter().filter_map(experts)).any(|experts| experts.of(kind).is_some())
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = kind;
-        false
-    }
+    let experts = |backend: &&dyn Backend| backend.fp8()?.experts;
+    (IN_FP8.iter().filter_map(experts)).any(|experts| experts.of(kind).is_some())
 }
 
 /// Threads in a block of the tiled kernels.
@@ -434,8 +445,8 @@ pub enum GpuError {
     #[cfg(feature = "arc")]
     #[error("yas has no kernels for the OpenCL device {0}: it runs on Intel's GPUs")]
     Device(String),
-    #[error("{0} runs on GPUs that CUDA runs")]
-    CudaOnly(&'static str),
+    #[error("{0} runs on NVIDIA's and AMD's GPUs")]
+    NotOnOpenCl(&'static str),
     #[error("host memory the GPU copies into cannot take the copy's writes: {0}")]
     HostWrites(std::io::Error),
     #[error("cannot read an expert from the model's files: {0}")]

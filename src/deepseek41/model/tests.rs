@@ -10,7 +10,7 @@ use crate::experts::places::{Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks, PlaceId, STEP_TOKENS};
 use crate::gpu::{
-    Bytes, MATRIX_ALIGN, Own, own_of_each_architecture, own_of_each_cuda_architecture,
+    Bytes, MATRIX_ALIGN, Own, own_of_each_architecture, own_that_capture,
     several_of_each_architecture,
 };
 use crate::logits::Logits;
@@ -664,7 +664,7 @@ fn mixers_of_another_type_give_the_logits_of_their_values() {
 /// graph, give the logits of the same work queued directly, bit for bit.
 #[test]
 fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
-    for gpu in own_of_each_cuda_architecture() {
+    for gpu in own_that_capture() {
         let tiny = Reference::open("tiny.gguf");
         let gpus = slice::from_ref(&*gpu);
         // Short passes, so the keys' rows grow within the captures.
@@ -685,7 +685,7 @@ fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
 /// queued directly.
 #[test]
 fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
-    for gpu in own_of_each_cuda_architecture() {
+    for gpu in own_that_capture() {
         let tiny = Reference::open("tiny.gguf");
         let gpus = slice::from_ref(&*gpu);
         let pass = TokenCount(4);
@@ -705,7 +705,7 @@ fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
 /// queued directly.
 #[test]
 fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
-    for gpu in own_of_each_cuda_architecture() {
+    for gpu in own_that_capture() {
         let tiny = Reference::open("tiny.gguf");
         let gpus = slice::from_ref(&*gpu);
         let pass = TokenCount(4);

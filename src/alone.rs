@@ -81,6 +81,7 @@ impl Build {
         let shared = OwnKernels {
             ada: false,
             blackwell: false,
+            rdna4: false,
         };
         let gpu = match self {
             Self::Own | Self::OwnInFp8 | Self::OwnAgain => Gpu::running(ordinal, yas, &[]),

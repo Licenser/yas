@@ -1,4 +1,4 @@
-use crate::gpu::{Bytes, Gpu, cuda_in_turn};
+use crate::gpu::{Bytes, Gpu, capturing_in_turn};
 use crate::host;
 use crate::matrix::{Matrix, Space};
 use crate::model_files::fixture::{gguf, spec};
@@ -85,7 +85,7 @@ fn read_shared(path: &Path, memory: &File, gpu: Option<&'static Gpu>, writes: bo
 fn runs_share_weights() {
     let tiny = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deepseek41/testdata/tiny.gguf");
     let dir = tempfile::tempdir().unwrap();
-    for gpu in iter::once(None).chain(cuda_in_turn().map(Some)) {
+    for gpu in iter::once(None).chain(capturing_in_turn().map(Some)) {
         let path = dir.path().join("model.gguf");
         fs::copy(&tiny, &path).unwrap();
         let sizes = {
@@ -123,7 +123,7 @@ fn only_loads_from_disk_tell_its_speed() {
         chunk: host::block(&path),
         gap: 0,
     };
-    for gpu in cuda_in_turn() {
+    for gpu in capturing_in_turn() {
         let memory = share().unwrap();
         let tells = [false, true, false].map(|writes| {
             let progress = Arc::new(LoadProgress::default());

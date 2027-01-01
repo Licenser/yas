@@ -1,7 +1,7 @@
 #![deny(clippy::pedantic)]
 //! yas: an LLM inference server with an OpenAI-compatible API.
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 mod alone;
 pub mod api;
 pub mod aside;

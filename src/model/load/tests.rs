@@ -657,7 +657,7 @@ fn f16_products_need_a_matrix_that_can_multiply_in_f16() {
 
 /// A matrix in STQ or EXL3, a dense one that an Ada card multiplies long passes with in f16, or an expert in MXFP8 or
 /// MXFP4 can multiply them in FP8; other experts, routers, embeddings and matrices for int8 tiles alone cannot.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 #[test]
 fn fp8_products_need_a_matrix_that_multiplies_in_f16() {
     let acts = |name: &str, kind: NumberFormat| {

@@ -10,6 +10,8 @@ mod blackwell;
 mod held;
 #[cfg(feature = "arc")]
 mod opencl;
+#[cfg(feature = "amd")]
+mod rdna;
 #[cfg(feature = "resized-kernels")]
 mod sizes;
 #[cfg(test)]
@@ -26,6 +28,8 @@ pub(crate) use blackwell::Blackwell;
 pub(crate) use held::Holding;
 #[cfg(feature = "arc")]
 pub(crate) use opencl::{OpenCl, Xe2};
+#[cfg(feature = "amd")]
+pub(crate) use rdna::{Rdna3, Rdna4};
 #[cfg(feature = "resized-kernels")]
 pub use sizes::Sizes;
 #[cfg(feature = "cuda")]
@@ -288,7 +292,7 @@ pub(crate) struct ScoreBlock {
     pub(crate) shared: u32,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 impl ScoreBlock {
     /// That of the kernels' `index_scores_block`: two tiles of its keys and two of its tokens' four
     /// heads, 32 columns each.
@@ -337,7 +341,7 @@ impl<K> AttendHeld<K> {
 }
 
 /// Bytes of `rows` rows of a head 256 wide in f16, as the kernels of [`AttentionShared`] tile them.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 const fn head_rows(rows: u32) -> u32 {
     rows * 256 * 2
 }
@@ -546,6 +550,10 @@ macro_rules! group {
             const TURING: Self = Self {
                 $($kernel: crate::kernels::turing::$source::[<$kernel:upper>],)+
             };
+            #[cfg(feature = "amd")]
+            const RDNA3: Self = Self {
+                $($kernel: crate::kernels::rdna3::$source::[<$kernel:upper>],)+
+            };
             #[cfg(feature = "arc")]
             const OPENCL: Self = Self {
                 $($kernel: crate::kernels::opencl::$source::[<$kernel:upper>],)+
@@ -566,7 +574,7 @@ macro_rules! group {
             }
         }
     }};
-    // A group with kernels of Ada's own too.
+    // A group with kernels of Ada's and of RDNA 4's own too.
     ($(#[$about:meta])* $group:ident in $source:ident and ada { $($kernel:ident,)+ }) => {
         group! { $(#[$about])* $group in $source { $($kernel,)+ } }
         pastey::paste! {
@@ -574,6 +582,10 @@ macro_rules! group {
                 #[cfg(feature = "cuda")]
                 const ADA: Self = Self {
                     $($kernel: crate::kernels::ada::$source::[<$kernel:upper>],)+
+                };
+                #[cfg(feature = "amd")]
+                const RDNA4: Self = Self {
+                    $($kernel: crate::kernels::rdna4::$source::[<$kernel:upper>],)+
                 };
             }
         }
@@ -1177,7 +1189,7 @@ use {by_columns, reads, write_reads};
 
 /// The shared memory of CUDA's reads of `tokens` tokens through `BF16` or `HC8` matrices: the kernels'
 /// `FLOAT_SHARED`, or `FLOATS_SHARED` with `FLOATS_SHARED_EACH` for each of a few.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 fn float_reads_shared(tokens: usize) -> u32 {
     match u32::try_from(tokens).expect("tokens fit in u32") {
         1 => 73_856,
@@ -1199,7 +1211,7 @@ pub(crate) enum DeltaNet {
 /// How a GPU runs many tokens of a delta net.
 #[derive(Clone, Copy)]
 #[cfg_attr(
-    not(feature = "cuda"),
+    not(feature = "warps"),
     expect(dead_code, reason = "CUDA's architectures run the other forms")
 )]
 pub(crate) enum DeltaMany {
@@ -1237,7 +1249,7 @@ pub(crate) struct DeltaWalk {
 /// How a GPU attends with heads 512 wide, in whole blocks of 32.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(feature = "cuda"),
+    not(feature = "warps"),
     expect(dead_code, reason = "OpenCL's architectures run one form")
 )]
 pub(crate) enum AttendWide<K = Entry> {
@@ -1280,7 +1292,7 @@ pub(crate) struct LatentForm<K = Entry> {
 /// How a GPU scores index keys 128 wide that f16 holds.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(feature = "cuda"),
+    not(feature = "warps"),
     expect(dead_code, reason = "OpenCL's architectures run one form")
 )]
 pub(crate) enum IndexWide<K = Entry> {
@@ -1369,7 +1381,7 @@ impl Product {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 impl Product {
     /// The product, of int8 levels, with `kernels` for many tokens in f32.
     fn in_order(mut self, kernels: InOrder) -> Self {
@@ -1435,11 +1447,11 @@ impl Product {
 }
 
 /// Shared memory a block of the tiles of 256 tokens takes, the kernels' `INT8_WIDER_SHARED`.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 const WIDER_SHARED: Bytes = Bytes(63_488);
 
 /// The tiles of 256 tokens in the module `$matrix` of `$kind`, where many tokens multiply in tiles.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 macro_rules! wider {
     ($matrix:ident, $kind:expr) => {
         crate::backend::wider!(
@@ -1456,12 +1468,12 @@ macro_rules! wider {
         }
     };
 }
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 use wider;
 
 /// The packed picks by 16 bytes in the module `$matrix` of `$kind`, where its blocks align to fewer.
 // TODO: build them for OpenCL too, once an Arc card can time them.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 macro_rules! by_16_bytes {
     ($matrix:ident, $kind:expr) => {
         match $kind {
@@ -1472,11 +1484,11 @@ macro_rules! by_16_bytes {
         }
     };
 }
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 use by_16_bytes;
 
 /// The kernels in the module `$matrix` that spread rows of `$kind` by 8 bytes, where its blocks align to fewer.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 macro_rules! spread_by_8_bytes {
     ($matrix:ident, $kind:expr) => {
         crate::backend::spread_by_8_bytes!(
@@ -1497,12 +1509,12 @@ macro_rules! spread_by_8_bytes {
         }
     };
 }
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 use spread_by_8_bytes;
 
 /// The tiles by `ldmatrix` in the module `$matrix` of `$kind`, of one matrix and of many, where its
 /// fragments hold as many levels as share a scale.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 macro_rules! by_ldmatrix {
     ($matrix:ident, $kind:expr) => {
         crate::backend::by_ldmatrix!(
@@ -1523,12 +1535,12 @@ macro_rules! by_ldmatrix {
         }
     };
 }
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 use by_ldmatrix;
 
 /// The tiles in the module `$matrix` of `$kind` for experts whose activation is the squared `ReLU`, for the types
 /// that experts multiply in tiles.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 macro_rules! squared {
     ($matrix:ident, $kind:expr) => {
         crate::backend::squared!(
@@ -1551,7 +1563,7 @@ macro_rules! squared {
         }
     };
 }
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 use squared;
 
 /// Tokens a tile of each tiled kernel takes, the most first: `tiled_<type>`, then the kernels named by their tokens.
@@ -1737,7 +1749,7 @@ impl Wide {
     }
 
     /// The kernels `words` and `ldmatrix`, which launches begin with.
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "warps")]
     pub(crate) const fn by_ldmatrix(words: Entry, ldmatrix: Entry) -> Self {
         Self {
             words,
@@ -1867,7 +1879,7 @@ impl InOrder {
 /// How a GPU multiplies many tokens with one matrix.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(feature = "cuda"),
+    not(feature = "warps"),
     expect(dead_code, reason = "CUDA's architectures run the other forms")
 )]
 pub(crate) enum Many<K = Entry> {
@@ -2007,7 +2019,7 @@ impl<K> Many<K> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(feature = "cuda"),
-    expect(dead_code, reason = "CUDA's architectures multiply in FP8")
+    expect(dead_code, reason = "Ada's kernels scale whole rows")
 )]
 pub(crate) enum Scaled {
     /// All of them, by an f32.
@@ -2156,7 +2168,7 @@ impl Fp8 {
 /// How a GPU multiplies spans of several tokens with many matrices at once.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(feature = "cuda"),
+    not(feature = "warps"),
     expect(dead_code, reason = "CUDA's architectures run the other forms")
 )]
 pub(crate) enum Grouped<K = Entry> {
@@ -2319,7 +2331,7 @@ impl SpreadRows {
 /// How a GPU multiplies a few tokens with many matrices at once.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(all(feature = "cuda", feature = "arc")),
+    not(all(feature = "warps", feature = "arc")),
     expect(
         dead_code,
         reason = "CUDA's architectures run the spread forms and OpenCL the other"
@@ -2355,7 +2367,7 @@ pub(crate) enum Few<K = Entry> {
 
 /// The product of `$kind`, levels of a few bits, in the module `$matrix`: `$grouped` beside
 /// [`Few::Rows`], whose `whole` gives the floats of `$sums`, whole blocks or tiles.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 macro_rules! few_bit {
     ($matrix:ident, $kind:ident, $grouped:expr, $sums:ident) => {
         pastey::paste! {
@@ -2387,11 +2399,11 @@ macro_rules! few_bit {
         }
     };
 }
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 use few_bit;
 
 /// The [`SpreadRow`] of `$kind` in the module `$matrix`.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 macro_rules! spread_row {
     ($matrix:ident, Q5_K) => {
         crate::backend::SpreadRow {
@@ -2422,11 +2434,11 @@ macro_rules! spread_row {
         }
     };
 }
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 use spread_row;
 
 /// [`Few::RowAndTiles`] of `$kind` in the module `$matrix`.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 macro_rules! row_and_tiles {
     ($matrix:ident, $kind:ident) => {
         pastey::paste! {
@@ -2437,23 +2449,23 @@ macro_rules! row_and_tiles {
         }
     };
 }
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 use row_and_tiles;
 
 /// Bytes of the spread kernels' tables of grids and signs, by type.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 const IQ2_XXS_TABLES: usize = (256 + 128) * 4;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 const IQ2_XS_TABLES: usize = (512 + 128) * 4;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 const IQ1_M_TABLES: usize = 2 * 2048 * 4;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 const IQ3_XXS_TABLES: usize = 256 * 4 + 128 * 8;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 const IQ3_S_TABLES: usize = 512 * 4 + 256 * 8;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 const IQ2_S_TABLES: usize = (1024 + 256) * 4;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 const IQ1_S_TABLES: usize = 2048 * 4;
 
 /// `$kind`'s product, floats, in `$matrix`: many tokens as `$many`, several rows a warp from `$from` and `$tokens`,
@@ -2546,7 +2558,7 @@ macro_rules! levels {
 use levels;
 
 /// The [`InOrder`] kernels of `$kind` in the module `$matrix`.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 macro_rules! in_order {
     ($matrix:ident, $kind:ident) => {
         pastey::paste! {
@@ -2557,7 +2569,7 @@ macro_rules! in_order {
         }
     };
 }
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 use in_order;
 
 /// The product of `$kind`, rotated int8 levels, whose tokens are rotated as they are rounded: the tiles of

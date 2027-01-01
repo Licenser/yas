@@ -650,13 +650,18 @@ fn own_kernels_run_unless_turned_off() {
     let asked = |args: &[&str]| {
         let args = ["yas", "run"].iter().chain(args);
         let asked = options(Cli::try_parse_from(args).unwrap()).asked();
-        let OwnKernels { ada, blackwell } = asked.own_kernels;
-        [ada, blackwell, asked.fp8_products]
+        let OwnKernels {
+            ada,
+            blackwell,
+            rdna4,
+        } = asked.own_kernels;
+        [ada, blackwell, rdna4, asked.fp8_products]
     };
-    assert_eq!(asked(&[]), [true, true, false]);
-    assert_eq!(asked(&["--no-ada"]), [false, true, false]);
-    assert_eq!(asked(&["--no-blackwell"]), [true, false, false]);
-    assert_eq!(asked(&["--with-scissors=fp8"]), [true, true, true]);
+    assert_eq!(asked(&[]), [true, true, true, false]);
+    assert_eq!(asked(&["--no-ada"]), [false, true, true, false]);
+    assert_eq!(asked(&["--no-blackwell"]), [true, false, true, false]);
+    assert_eq!(asked(&["--no-rdna4"]), [true, true, false, false]);
+    assert_eq!(asked(&["--with-scissors=fp8"]), [true, true, true, true]);
 }
 
 /// Keys and values are kept as the model does by default unless a precision is named.

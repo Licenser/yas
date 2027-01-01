@@ -140,7 +140,7 @@ proptest! {
             drafts: Some(Drafts { from, full_precision: full, card: Some(Ordinal(2)) }),
             cache_precision: Some(Precision::Bytes),
             f16_products: true,
-            own_kernels: OwnKernels { ada: false, blackwell: false },
+            own_kernels: OwnKernels { ada: false, blackwell: false, rdna4: false },
             fp8_products: true,
             roundings: if any_rounding { Roundings::Any } else { Roundings::Listed },
             mmproj: Some("encoder".into()),
@@ -160,7 +160,7 @@ proptest! {
         };
         let (kept, notes) = asked.clone().within(answers, CONTEXT);
         let [file, card, itself, precision, products, no_ada, fp8, encoder] = acts;
-        // Ada cards multiply in FP8 by kernels of their own.
+        // Ada and RDNA 4 cards multiply in FP8 by kernels of their own.
         let no_ada = no_ada || fp8;
         let drafting = if own { itself } else { file };
         let drafts = asked.drafts.filter(|_| drafting).map(|drafts| Drafts {
@@ -171,7 +171,7 @@ proptest! {
         prop_assert_eq!(kept.cache_precision, precision.then_some(Precision::Bytes));
         prop_assert_eq!(kept.f16_products, products);
         prop_assert_eq!(kept.mmproj, encoder.then(|| "encoder".into()));
-        prop_assert_eq!(kept.own_kernels, OwnKernels { ada: !no_ada, blackwell: false });
+        prop_assert_eq!(kept.own_kernels, OwnKernels { ada: !no_ada, blackwell: false, rdna4: !no_ada });
         prop_assert_eq!(kept.fp8_products, fp8);
         let source = if own { "--full-drafter-precision" } else { "--drafter" };
         let options = [
@@ -181,6 +181,7 @@ proptest! {
             (fp8 || any_rounding, "--with-scissors=fp8"),
             (products || fp8 || !any_rounding, "--with-scissors"),
             (no_ada, "--no-ada"),
+            (no_ada, "--no-rdna4"),
             (precision, "--cache-precision"),
             (encoder, "--mmproj"),
         ];

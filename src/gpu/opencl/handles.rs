@@ -635,15 +635,18 @@ impl<T: DeviceRepr + ValidAsZeroBits> Host<T> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Stretch {}
 
-/// Work a capture took from a queue: uninhabited, as CUDA alone captures.
+/// Work a capture took from a queue: uninhabited, as CUDA and HIP alone capture.
 pub(crate) enum Captured {}
 
-/// Captured work to launch: uninhabited, as CUDA alone captures.
+/// Captured work to launch: uninhabited, as CUDA and HIP alone capture.
 pub(crate) enum Exec {}
+
+/// Memory that grows in place: uninhabited, as CUDA and HIP alone have it.
+pub(crate) enum Pages {}
 
 /// Refuses a capture of `_what`.
 pub(crate) fn no_capture<W, R>(_what: W) -> Result<R, GpuError> {
-    Err(GpuError::CudaOnly("capturing work into a graph"))
+    Err(GpuError::NotOnOpenCl("capturing work into a graph"))
 }
 
 /// A kernel built for a device.

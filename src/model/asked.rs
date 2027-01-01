@@ -345,6 +345,8 @@ impl Asked {
         let turned_off = fp8_products.map_or(answers.no_ada, |()| Answer::Acts);
         let no_ada = (!self.own_kernels.ada).then_some(());
         let no_ada = turned_off.keep("--no-ada", no_ada, &mut notes);
+        let no_rdna4 = (!self.own_kernels.rdna4).then_some(());
+        let no_rdna4 = turned_off.keep("--no-rdna4", no_rdna4, &mut notes);
         let max_context = self.max_context.and_then(|most| {
             let answer = if TokenCount::from(most) < context {
                 Answer::Acts
@@ -359,6 +361,7 @@ impl Asked {
             f16_products: products.is_some(),
             own_kernels: OwnKernels {
                 ada: no_ada.is_none(),
+                rdna4: no_rdna4.is_none(),
                 ..self.own_kernels
             },
             fp8_products: fp8_products.is_some(),

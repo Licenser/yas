@@ -1,7 +1,7 @@
 use super::cursor::Sizes;
 use super::{CopyTime, Plan, ReadError, Readers, buffers, fits};
 use crate::deepseek41::fixture::Reference;
-use crate::gpu::{Bytes, Gpu, architecture, cuda_in_turn, gpu_of, in_turn};
+use crate::gpu::{Bytes, Gpu, architecture, capturing_in_turn, gpu_of, in_turn};
 use crate::host;
 use crate::matrix::Matrix;
 use crate::model_files::{ModelFiles, NumberFormat};
@@ -153,11 +153,11 @@ fn matrices_outside_the_models_files_do_not_read() {
     }
 }
 
-/// The weights read into memory are page-locked when a CUDA GPU takes part in the plan or the plan
+/// The weights read into memory are page-locked when a GPU of CUDA's or HIP's takes part in the plan or the plan
 /// locks them for one, so it copies straight from them; without one they are left as they are.
 #[test]
 fn weights_in_memory_are_locked_when_a_gpu_takes_part() {
-    for gpu in cuda_in_turn() {
+    for gpu in capturing_in_turn() {
         let tiny = Reference::open("tiny.gguf");
         let [memory, on_gpu] =
             ["output.weight", "blk.0.attn_q_a.weight"].map(|name| tiny.matrix(name));

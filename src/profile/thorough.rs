@@ -242,7 +242,7 @@ fn measured_card(asked: Option<Ordinal>) -> Result<Ordinal, ThoroughError> {
         let gpu = Gpu::new(ordinal)?;
         match Basics::new(&gpu) {
             Ok(_) => roomiest = roomiest.max(Some((gpu.memory()?.total.0, Reverse(ordinal)))),
-            Err(GpuError::CudaOnly(_)) => {}
+            Err(GpuError::NotOnOpenCl(_)) => {}
             Err(err) => return Err(err.into()),
         }
     }

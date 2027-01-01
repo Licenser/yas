@@ -130,6 +130,7 @@ fn options_tell_no_paths() {
         own_kernels: OwnKernels {
             ada: true,
             blackwell: false,
+            rdna4: true,
         },
         held: vec!["split_a_matrix_by_columns=off".parse().unwrap()],
         fp8_products: true,

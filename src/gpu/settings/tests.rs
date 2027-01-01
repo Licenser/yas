@@ -1,12 +1,17 @@
-use super::{Case, Fixed, Setting, Value, most_warps, of};
+use super::{Case, Value, most_warps, of};
+#[cfg(any(feature = "cuda", feature = "arc"))]
+use super::{Fixed, Setting};
 use crate::backend::Backend;
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
 #[cfg(feature = "arc")]
 use crate::backend::{OpenCl, Xe2};
+#[cfg(feature = "amd")]
+use crate::backend::{Rdna3, Rdna4};
 use crate::quant::WeightType;
 use proptest::prelude::*;
 use proptest::sample::select;
+#[cfg(any(feature = "cuda", feature = "arc"))]
 use serde_json::{Value as Json, json};
 
 pub(super) const ARCHITECTURES: &[&dyn Backend] = &[
@@ -22,6 +27,12 @@ pub(super) const ARCHITECTURES: &[&dyn Backend] = &[
     &Blackwell { own: false },
     #[cfg(feature = "cuda")]
     &Blackwell { own: true },
+    #[cfg(feature = "amd")]
+    &Rdna3,
+    #[cfg(feature = "amd")]
+    &Rdna4 { own: false },
+    #[cfg(feature = "amd")]
+    &Rdna4 { own: true },
     #[cfg(feature = "arc")]
     &OpenCl,
     #[cfg(feature = "arc")]
@@ -29,6 +40,7 @@ pub(super) const ARCHITECTURES: &[&dyn Backend] = &[
 ];
 
 /// The entries of `setting` as the profile gives them.
+#[cfg(any(feature = "cuda", feature = "arc"))]
 fn told(all: &[Fixed], setting: Setting) -> Vec<Json> {
     let of = all.iter().filter(|fixed| fixed.setting == setting);
     of.map(|fixed| serde_json::to_value(fixed).unwrap())

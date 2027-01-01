@@ -524,7 +524,7 @@ fn matrices_decoded_first_keep_to_their_tokens() {
 }
 
 /// The kernels launched as dependents of the kernel before them.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 mod dependents {
     use super::super::{BUSY, BUSY_MANY, CHUNK, FEW, ROWS, Spanned, by_piece};
     use super::{decoded, exl3, stq};
