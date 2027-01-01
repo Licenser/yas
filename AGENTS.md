@@ -12,6 +12,10 @@
 - Putting work off is fine, but only with a `// TODO:` comment in the place where the change was skipped; `grep '// TODO:'` is the list.
 - No merge commits only clean fast forward, rebaser then FF merge.
 
+## Optimisations
+
+An optimisation made for one model or quantisation, once stable, goes to every other one that benefits, and so does what was learned from it. The task is complete when it is in all of those places, or a `// TODO:` comment marks each one left for later.
+
 ## Tracing
 
 - Find where time goes with yas's probes, in a build with `--features probes`: `sudo bpftrace -q -p <pid> tools/trace/lanes.bt > lanes.json`, attached by pid during the load so GPU work is timed too; open it in ui.perfetto.dev.
