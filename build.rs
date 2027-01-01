@@ -1,6 +1,7 @@
 //! Compiles each GPU kernel source in `kernels/<architecture>/` into a fat binary of that
-//! architecture's targets, preprocesses each OpenCL source in `kernels/opencl/` once a variant,
-//! and lists the kernels of each as constants for `src/kernels.rs`.
+//! architecture's targets, or for AMD's cards into code objects of some of its kernels each,
+//! preprocesses each OpenCL source in `kernels/opencl/` once a variant, and lists the kernels of
+//! each as constants for `src/kernels.rs`.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -15,6 +16,8 @@ use std::thread;
 
 #[path = "src/quant/grids.rs"]
 mod grids;
+#[path = "build/hip.rs"]
+mod hip;
 
 /// The compiler, and what it says of its version.
 struct Nvcc {
@@ -111,10 +114,12 @@ fn main() {
     println!("cargo::rerun-if-env-changed=CUDA_PATH");
     println!("cargo::rerun-if-changed=kernels");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let [cuda, arc] =
-        ["CARGO_FEATURE_CUDA", "CARGO_FEATURE_ARC"].map(|feature| env::var_os(feature).is_some());
-    if !cuda && !arc {
-        println!("cargo::error=yas runs on GPUs: build it with the feature `cuda`, `arc` or both");
+    let [cuda, amd, arc] = ["CUDA", "AMD", "ARC"]
+        .map(|feature| env::var_os(format!("CARGO_FEATURE_{feature}")).is_some());
+    if !cuda && !amd && !arc {
+        println!(
+            "cargo::error=yas runs on GPUs: build it with the features `cuda`, `amd` or `arc`, or several of them"
+        );
         return;
     }
     let mut constants = String::new();
@@ -123,6 +128,9 @@ fn main() {
         if env::var_os("CARGO_FEATURE_RESIZED_KERNELS").is_some() {
             constants += &resized_kernels(&out);
         }
+    }
+    if amd {
+        constants += &hip::kernels(&out);
     }
     if arc {
         constants += &opencl_variants(&out);
@@ -138,7 +146,7 @@ fn cuda_kernels(out: &Path) -> String {
         let modules = ARCHITECTURES.map(|(architecture, targets)| {
             let binaries = out.join(architecture);
             fs::create_dir_all(&binaries).expect("a directory for the architecture's binaries");
-            let compiled = sources(architecture).into_iter().map(|source| {
+            let compiled = sources(architecture, "cu").into_iter().map(|source| {
                 let (nvcc, binaries) = (&nvcc, binaries.clone());
                 scope.spawn(move || compile(&source, targets, &binaries, nvcc))
             });
@@ -261,11 +269,9 @@ fn preprocessed(source: &Path, defines: &[&str], generated: &Path, sources: &Pat
     fs::write(&whole, code).expect("a file for the preprocessed source");
     let kernels = opencl_kernels(&text);
     assert!(!kernels.is_empty(), "no kernels in {}", source.display());
-    listed(
-        source,
-        &format!("Module::OpenCl(Made {{ code: include_str!({whole:?}), build: {build:?} }})"),
-        &kernels,
-    )
+    let module =
+        format!("Module::OpenCl(Made {{ code: include_str!({whole:?}), build: {build:?} }})");
+    listed(source, &[(module, kernels)])
 }
 
 /// The grids, signs and `IQ4_NL` levels as OpenCL constants, from the tables the host decodes with.
@@ -325,12 +331,12 @@ fn opencl_kernels(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The kernel sources in `kernels/<architecture>/`, sorted.
-fn sources(architecture: &str) -> BTreeSet<PathBuf> {
+/// The kernel sources in `kernels/<architecture>/`, which end in `extension`, sorted.
+fn sources(architecture: &str, extension: &str) -> BTreeSet<PathBuf> {
     fs::read_dir(Path::new("kernels").join(architecture))
         .expect("a directory of the architecture's kernels")
         .map(|entry| entry.expect("a kernel source").path())
-        .filter(|path| path.extension().is_some_and(|e| e == "cu"))
+        .filter(|path| path.extension().is_some_and(|e| e == extension))
         .collect()
 }
 
@@ -338,7 +344,7 @@ fn sources(architecture: &str) -> BTreeSet<PathBuf> {
 fn compile(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Nvcc) -> String {
     let Built { binary, module } = built(source, targets, binaries, nvcc);
     let kernels = kernels_in(&binary, &nvcc.path.with_file_name("cuobjdump"));
-    listed(source, &module, &kernels)
+    listed(source, &[(module, kernels)])
 }
 
 /// The fat binary made of a kernel source, and the Rust `Module` of it.
@@ -449,28 +455,38 @@ fn kernels_in(binary: &Path, cuobjdump: &Path) -> BTreeSet<String> {
     kernels
 }
 
-/// A Rust module named as the kernel source at `source`, with the module `module` made of it and
-/// a constant for each of `kernels` in it; one named `tests` is there for the tests alone.
-fn listed(source: &Path, module: &str, kernels: &BTreeSet<String>) -> String {
+/// A Rust module named as the kernel source at `source`, with the modules made of it and a constant for
+/// each of the kernels in each; one named `tests` is there for the tests alone.
+fn listed(source: &Path, modules: &[(String, BTreeSet<String>)]) -> String {
     let name = source.file_stem().expect("a named kernel source");
     let only = if name == "tests" {
         "#[cfg(test)]\n"
     } else {
         ""
     };
-    let mut module = format!(
-        "/// The kernels of `{}`.\n{only}pub mod {} {{\nuse crate::kernels::{{Entry, Made, Module}};\n\
-         pub(in crate::kernels) static MODULE: Module = {module};\n",
+    let mut listed = format!(
+        "/// The kernels of `{}`.\n{only}pub mod {} {{\nuse crate::kernels::{{Entry, Made, Module}};\n",
         source.display(),
         name.display()
     );
-    for kernel in kernels {
-        let constant = kernel.to_uppercase();
+    for (i, (module, kernels)) in modules.iter().enumerate() {
+        let at = match i {
+            0 => "MODULE".to_owned(),
+            i => format!("MODULE_{i}"),
+        };
         writeln!(
-            module,
-            "pub const {constant}: Entry = Entry {{ module: &MODULE, name: c\"{kernel}\" }};"
+            listed,
+            "pub(in crate::kernels) static {at}: Module = {module};"
         )
         .expect("a string takes any text");
+        for kernel in kernels {
+            let constant = kernel.to_uppercase();
+            writeln!(
+                listed,
+                "pub const {constant}: Entry = Entry {{ module: &{at}, name: c\"{kernel}\" }};"
+            )
+            .expect("a string takes any text");
+        }
     }
-    module + "}\n"
+    listed + "}\n"
 }
