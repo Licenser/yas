@@ -125,6 +125,27 @@ proptest! {
         prop_assert!(spare.takes(share(0.99), picked) && !spare.takes(share(1.01), picked));
     }
 
+    /// Copies of both ways go one after the other, whatever their order.
+    #[test]
+    fn a_link_is_busy_until_the_copies_of_both_ways_are_done(
+        each in 1e-11_f64..1e-9,
+        copies in vec((any::<bool>(), 1_usize..1 << 24), 1..20),
+    ) {
+        let (mut link, now) = (link(each), Instant::now());
+        link.down.prices = prices(2.0 * each);
+        let mut takes = 0.0;
+        for (back, bytes) in copies {
+            if back {
+                link.queued_back(Bytes(bytes), now);
+            } else {
+                link.queued(Bytes(bytes), now);
+            }
+            takes += count(bytes) * each * if back { 2.0 } else { 1.0 };
+        }
+        // The link's clock tells nanoseconds.
+        prop_assert!((link.busy(now) - takes).abs() < 1e-6 * takes + 2e-8);
+    }
+
     /// An expert goes ahead only where the link had the time more often than not, and then so do a likelier one, one
     /// that saves more and one with fewer bytes before it.
     #[test]

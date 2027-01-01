@@ -5,14 +5,18 @@ pub mod length;
 pub mod reach;
 
 use crate::experts::Moe;
+use crate::experts::guessed::{EARLIEST, Foreseen};
 use crate::experts::limits::STEP_TOKENS;
 use crate::experts::places::Held;
-use crate::gpu::{Choice, Gpu, GpuError, Graph};
+use crate::gpu::{Buffer, Choice, Gpu, GpuError, Graph};
 use crate::lookup::LookedUp;
 use crate::pass::reach::Reach;
 #[cfg(feature = "glados-program")]
 use crate::program;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// The experts that a router picks for a few tokens, each token's together, and their weights, on the pass's card.
+pub type Foretold = (Buffer<u32>, Buffer<f32>);
 
 /// The layers of a model in a pass on a GPU, which [`run`] takes through them.
 pub trait Layers<'a> {
@@ -51,6 +55,17 @@ pub trait Layers<'a> {
         after: Option<&Self::Started>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Self::Started, GpuError>;
+
+    /// The experts that the router of `layer` picks for a few tokens by the streams' rows as they are once the layer before it
+    /// is started, and their weights; none where the model does not tell. Where that layer started its picks by
+    /// [`Held::beside_picks`], this waits for no work it queued since.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    fn foresee(&mut self, _layer: usize) -> Result<Option<Foretold>, GpuError> {
+        Ok(None)
+    }
 
     /// Queues the rest of `layer` after the work `started`, once its routes are back.
     ///
@@ -149,15 +164,17 @@ pub fn run<'a, L: Layers<'a>>(
             return layers.keep(layer);
         }
         let started = if let Some((started, graph)) = captured.take() {
-            // TODO: launch it early, behind a word the host sets: 0.2 ms less of a drafted DeepSeek pass of 30 (A40, calculated).
             held.launch(layers.moe(layer), reach.experts, graph)?;
             started
         } else {
             let router = layers.moe(layer).router().matrix_on(gpu);
             let (choice, within) = (router.map(Choice::forked_work), layers.within_a_fork());
-            let start = || layers.start(layer, None, held);
+            let start = || start(layers, layer, None, held);
             gpu.forking(choice, reach.tokens, within, start)?
         };
+        // The link is idle until the layer's routes are back.
+        let next = (layer + 1 < layers.count()).then(|| layers.moe(layer + 1));
+        held.copy_guessed(layers.moe(layer), next)?;
         #[cfg(feature = "glados-program")]
         program::queued(gpu);
         // A layer whose experts still move is queued once they are there.
@@ -166,7 +183,7 @@ pub fn run<'a, L: Layers<'a>>(
         if let Some(graph) = graphs.next().filter(|_| ahead) {
             // Its copies go on other queues, which a capture does not take in.
             held.keep_up()?;
-            let work = || layers.start(layer + 1, Some(&started), held);
+            let work = || start(layers, layer + 1, Some(&started), held);
             captured = Some((gpu.capture(graph, work)?, graph));
         }
         // Their copies go over while the layer waits for its other places.
@@ -182,4 +199,45 @@ pub fn run<'a, L: Layers<'a>>(
         }
     }
     held.enter(None)
+}
+
+/// Queues the work of `layer` that waits for no routes, as [`Layers::start`] does, and what its rows tell of the picks of the
+/// next ones, where copies ahead of those may save the host some.
+fn start<'a, L: Layers<'a>>(
+    layers: &mut L,
+    layer: usize,
+    after: Option<&L::Started>,
+    held: &mut Held<'_, 'a>,
+) -> Result<L::Started, GpuError> {
+    let started = layers.start(layer, after, held)?;
+    let sent = held.picks_sent();
+    let earliest = if held.guesses_early() { EARLIEST } else { 1 };
+    let guessed: Vec<usize> = (1..=earliest)
+        .filter(|early| {
+            let next = layer + early;
+            next < layers.count()
+                && (layers.reach(layer).foretells(layers.reach(next)))
+                    .is_some_and(|tokens| held.guesses(layers.moe(next), tokens))
+        })
+        .collect();
+    if !guessed.is_empty() {
+        held.beside_sent(sent, || {
+            let mut foreseen = Vec::new();
+            for early in guessed {
+                let Some((ids, weights)) = layers.foresee(layer + early)? else {
+                    continue;
+                };
+                let moe = layers.moe(layer + early);
+                foreseen.push(Foreseen {
+                    run: moe.run(),
+                    used: moe.router().used(),
+                    early,
+                    ids,
+                    weights,
+                });
+            }
+            Ok(foreseen)
+        })?;
+    }
+    Ok(started)
 }

@@ -13,8 +13,8 @@ use crate::fixture::{assert_close, layer_norm, needed, norm, values};
 #[cfg(feature = "cuda")]
 use crate::gpu::Bytes;
 use crate::gpu::{
-    Architecture, Formed, Forms, Gpu, Roundings, architecture, cuda_in_turn, each_architecture,
-    in_turn, int8_row_bytes, own_blackwell,
+    Architecture, Formed, Forms, Gpu, Roundings, ToldBy, architecture, cuda_in_turn,
+    each_architecture, in_turn, int8_row_bytes, own_blackwell,
 };
 use crate::logits::{Logits, Needs};
 use crate::matrix::Matrix;
@@ -778,7 +778,7 @@ proptest! {
         let (ids, weights): (Vec<u32>, Vec<u32>) = picks.into_iter().unzip();
         let floats = |bits: &[u32]| bits.iter().copied().map(f32::from_bits).collect::<Vec<_>>();
         let [weights_there, rows_there] = [&weights, &rows].map(|bits| gpu.upload(&floats(bits)).unwrap());
-        let sent = kernels.picks_and_rows(&gpu.upload(&ids).unwrap(), &weights_there, &rows_there);
+        let sent = kernels.picks_and_rows(&gpu.upload(&ids).unwrap(), &weights_there, Some(&rows_there), ToldBy::Itself);
         prop_assert_eq!(bits(&sent.unwrap().values().unwrap()), [ids, weights, rows].concat());
     }
 

@@ -167,6 +167,7 @@ fn together<'a>(
         looked_up: 0,
         room: Bytes(0),
         unused: Bytes(0),
+        foresees: false,
     };
     let last = files[files.len() - 1];
     let mut plan = Plan::new(last);

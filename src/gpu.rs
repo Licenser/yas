@@ -1196,6 +1196,15 @@ impl Drop for Landing {
     }
 }
 
+/// What tells the host that values are there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToldBy {
+    /// An event after them.
+    Itself,
+    /// In a capture the end of its graph, for values read after it: each event within takes the launch 3.3 us (A40).
+    Graph,
+}
+
 /// Values on their way to the host, copied behind the work queued before them while the work
 /// queued after runs on.
 pub struct Download<'g, T> {
@@ -4938,13 +4947,13 @@ impl Gpu {
             gpu: self,
             landing: ManuallyDrop::new(landing),
             len: values.len(),
-            done: self.landed()?,
+            done: self.landed(ToldBy::Itself)?,
             values: PhantomData,
         })
     }
 
     /// `len` values that the work `write` queues puts in host memory itself, from the address it is
-    /// given on; the host waits for it alone, while the work queued after runs on.
+    /// given on; the host waits for what `told` says, while the work queued after runs on.
     ///
     /// # Errors
     ///
@@ -4953,6 +4962,7 @@ impl Gpu {
     pub(crate) fn queue_written<T: DeviceRepr>(
         &self,
         len: usize,
+        told: ToldBy,
         write: impl FnOnce(u64) -> Result<(), GpuError>,
     ) -> Result<Download<'_, T>, GpuError> {
         let bytes = len * size_of::<T>();
@@ -4976,18 +4986,21 @@ impl Gpu {
             gpu: self,
             landing: ManuallyDrop::new(landing),
             len,
-            done: self.landed()?,
+            done: self.landed(told)?,
             values: PhantomData,
         })
     }
 
-    /// An event the GPU reaches after the work queued so far; in a capture, the graph's own, which
+    /// An event the GPU reaches after the work queued so far; in a capture, one of the graph's as `told` says, which
     /// each launch records.
-    fn landed(&self) -> Result<Arc<Event>, GpuError> {
+    fn landed(&self, told: ToldBy) -> Result<Arc<Event>, GpuError> {
         let mut capturing = self.capturing();
         let Some(held) = capturing.as_mut() else {
             return Ok(Arc::new(self.stream.record(LANDED)?));
         };
+        if told == ToldBy::Graph {
+            return Ok(held.end());
+        }
         let event = held.event(&self.stream)?;
         self.stream.record_captured(&event)?;
         Ok(event)
@@ -5324,6 +5337,15 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot queue the wait.
     pub(crate) fn copies_wait_for(&self, marker: &Marker) -> Result<(), GpuError> {
         self.copies.wait(&marker.0)
+    }
+
+    /// Makes the work queued next wait until the GPU is past `marker`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue the wait.
+    pub(crate) fn work_waits_for(&self, marker: &Marker) -> Result<(), GpuError> {
+        self.stream.wait(&marker.0)
     }
 
     /// A marker after the copies queued so far.

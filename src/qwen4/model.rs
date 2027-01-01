@@ -35,7 +35,7 @@ use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::pass::family::{Family, Runs};
 use crate::pass::length::{Lengths, passes};
 use crate::pass::reach::{self, Keeps, Reach};
-use crate::pass::{self, Graphs, Layers, Zeros};
+use crate::pass::{self, Foretold, Graphs, Layers, Zeros};
 use crate::payoff;
 use crate::probes;
 use crate::products::{self, Written};
@@ -755,6 +755,7 @@ impl<'a> Model<'a> {
             looked_up,
             room: lengths.room(),
             unused: lengths.unused(1, LENT_AHEAD),
+            foresees: true,
         };
         let placing = places.place(files, &mut plan, Some(blocks))?;
         let mut read = plan.read()?;
@@ -2618,6 +2619,29 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
             self.model.settle(streams)?;
         }
         Ok(started)
+    }
+
+    fn foresee(&mut self, layer: usize) -> Result<Option<Foretold>, GpuError> {
+        let (
+            model,
+            Layer {
+                moe, before_moe, ..
+            },
+        ) = (self.model, &self.model.layers[layer]);
+        let router = moe.routed.router();
+        model.settle(&mut self.streams)?;
+        let tokens = self.streams.rows.len() / before_moe.norm.len();
+        let forms = router.reads(model.gpu, tokens) | Forms::FLOATS;
+        let Read {
+            x, route, begun, ..
+        } = model.read_on(&mut self.streams, before_moe, forms, Some(router))?;
+        begun.map_or(Ok(()), |begun| model.gpu.end(begun))?;
+        match route {
+            Some(Route { ids, weights }) => Ok(Some((ids, weights))),
+            None => router
+                .pick_on_gpu(&model.kernels.rows, x.tokens())
+                .map(Some),
+        }
     }
 
     fn finish(

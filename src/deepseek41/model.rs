@@ -560,6 +560,7 @@ impl<'a> Model<'a> {
                 looked_up,
                 room: lengths.room(),
                 unused: lengths.unused(1, LENT_AHEAD),
+                foresees: false,
             }
         });
         let placing = places.place(files, &mut plan, runs)?;
@@ -1320,6 +1321,7 @@ impl Pass<'_, '_, '_> {
     }
 }
 
+// TODO: tell the next layer's likely experts by `Layers::foresee`, once its picks are made on the card.
 impl<'a> Layers<'a> for Pass<'_, 'a, '_> {
     type Started = Started<'a>;
 

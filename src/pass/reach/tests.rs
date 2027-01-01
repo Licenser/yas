@@ -37,6 +37,21 @@ fn layers_run_the_tokens_that_are_read() {
     assert_eq!(run(Rows::Each, 20, 0), [(20, true); 4]);
 }
 
+/// A router asked early reads the rows of every token through the earlier layer, however few run its own experts, and none
+/// where these do not run.
+#[test]
+fn a_router_asked_early_reads_all_rows_of_the_earlier_layer() {
+    let keeps = [Keeps::All, Keeps::All, Keeps::Window(4)];
+    let read = |tokens, ahead| {
+        let reaches = reaches(&keeps, Rows::Last, tokens, ahead);
+        reaches[1].foretells(reaches[2])
+    };
+    assert_eq!(read(3, 0), Some(3));
+    assert_eq!(read(20, 0), Some(20));
+    assert_eq!(read(20, 2), None);
+    assert_eq!(read(20, 20), None);
+}
+
 proptest! {
     /// Where a next-token layer drafts, every pass of a prompt runs all its tokens through every layer and its experts.
     #[test]

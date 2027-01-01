@@ -348,7 +348,7 @@ pub(super) fn step_ahead<'a>(
             captured = Some(gpu.capture(&mut graphs[at + 1], work).unwrap());
         }
         match started {
-            Started::Picked(picking) => held.finish_picks(moe, picking, tokens),
+            Started::Picked(picking) => held.finish_picks(moe, picking, rows()),
             Started::Routed(early) => held.finish(moe, rows(), early),
         }
         .unwrap()
@@ -404,6 +404,7 @@ impl<'a> Laid<'a> {
             looked_up: 0,
             room: Bytes(0),
             unused: Bytes(0),
+            foresees: true,
         });
         let mut plan = Plan::new(gguf);
         let placing = places.place(gguf, &mut plan, blocks).unwrap();
@@ -446,7 +447,9 @@ impl<'a> Laid<'a> {
             .pick_on_gpu(&kernels, Tokens::Floats(&x))
             .unwrap();
         let picking = (held.start_picks(&self.moe, Tokens::Floats(&x), (&ids, &weights))).unwrap();
-        let products = held.finish_picks(&self.moe, picking, tokens).unwrap();
+        let products = held
+            .finish_picks(&self.moe, picking, Tokens::Floats(&x))
+            .unwrap();
         held.end().unwrap();
         Some((
             gpu.download(&ids).unwrap(),

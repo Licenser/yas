@@ -50,6 +50,15 @@ pub struct Reach {
     pub experts: usize,
 }
 
+impl Reach {
+    /// Of how many tokens the rows before this layer's experts tell what the router of a later one, which runs `later`,
+    /// picks: none where its experts do not run.
+    #[must_use]
+    pub fn foretells(self, later: Self) -> Option<usize> {
+        (later.experts > 0).then_some(self.tokens)
+    }
+}
+
 /// How a pass of `tokens` tokens, `ahead` more of the prompt after them, runs through layers that
 /// keep `keeps`, to give the output after the last layer of the `rows` tokens of the prompt.
 pub fn reaches(keeps: &[Keeps], rows: Rows, tokens: usize, ahead: usize) -> Vec<Reach> {

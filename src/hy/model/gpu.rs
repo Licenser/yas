@@ -9,7 +9,7 @@ use crate::experts::places::{Blocks, Held, Lending};
 use crate::experts::table::Picking;
 use crate::experts::{Early, STEP_TOKENS};
 use crate::gated_streams::{GatedStreams, WriteGates};
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError};
+use crate::gpu::{Buffer, Bytes, Forms, Gpu, GpuError};
 use crate::hy::attention::gpu::{self, Constants, Kernels};
 use crate::hy::config::Config;
 use crate::hy::memory::{self, LayerRows, Sequence};
@@ -18,7 +18,7 @@ use crate::logits::{Logits, Needs};
 use crate::lookup::{self, LookedUp};
 use crate::ngram::Hashes;
 use crate::pass::reach::{Reach, Rows, reaches};
-use crate::pass::{self, Graphs, Layers};
+use crate::pass::{self, Foretold, Graphs, Layers};
 use crate::probes;
 use crate::rows::{Norm, RowKernels};
 use crate::sequence::STEP;
@@ -119,6 +119,7 @@ impl<'a> OnGpu<'a> {
             looked_up,
             room: lengths.room(),
             unused: lengths.unused(1, LENT_AHEAD),
+            foresees: true,
         }
     }
 }
@@ -276,8 +277,11 @@ struct Waiting<'g> {
 enum Routed<'g> {
     /// The routes on their way to it, and the rows the experts run.
     Early { early: Early<'g>, x: Buffer<f32> },
-    /// The picks of a few tokens, of which the GPU runs those it holds by itself.
-    Picked(Picking<'g>),
+    /// The picks of a few tokens, of which the GPU runs those it holds by itself, and the rows the experts run.
+    Picked {
+        picking: Picking<'g>,
+        x: Buffer<f32>,
+    },
 }
 
 /// A pass through the layers of `model` on the GPU of `on_gpu`.
@@ -419,13 +423,19 @@ impl<'a> Pass<'_, 'a> {
         let gates = gates.expect("gates that write");
         let run_shared = || shared.alone_on_gpu(rows, x.tokens());
         if held.picks_here(routed, tokens) {
+            let mut picked_rows = None;
             let (shared, picking) = held.beside_picks(routed, run_shared, || {
                 let narrow = down.apply_on_gpu(gpu, x.tokens())?;
                 let (ids, weights) = routed.router().pick_on_gpu(rows, x.tokens())?;
-                held.start_picks(routed, (&narrow).into(), (&ids, &weights))
+                let picking = held.start_picks(routed, (&narrow).into(), (&ids, &weights))?;
+                picked_rows = Some(narrow);
+                Ok(picking)
             })?;
             return Ok(Waiting {
-                routed: Routed::Picked(picking),
+                routed: Routed::Picked {
+                    picking,
+                    x: picked_rows.expect("the picks' rows"),
+                },
                 shared,
                 gates,
             });
@@ -453,9 +463,9 @@ impl<'a> Pass<'_, 'a> {
         let (gpu, rows) = (self.on_gpu.gpu, &self.on_gpu.kernels.rows);
         let sums = match waiting.routed {
             Routed::Early { early, x } => held.finish(routed, (&x).into(), early)?,
-            Routed::Picked(picking) => {
+            Routed::Picked { picking, x } => {
                 let (tokens, used) = (self.streams.tokens(), routed.router().used());
-                let picked = held.finish_picks(routed, picking, tokens)?;
+                let picked = held.finish_picks(routed, picking, (&x).into())?;
                 let in_order = self.on_gpu.in_order.slice(..tokens * used);
                 // TODO: sum the picks in the forms that `up` reads, as Mistral 5's normed sums are.
                 let mut sums = gpu.zeros(tokens * up.cols())?;
@@ -519,13 +529,24 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         let waiting = self.start_experts(l, held)?;
         let waits = match &waiting.routed {
             Routed::Early { .. } => true,
-            Routed::Picked(picking) => picking.waits(),
+            Routed::Picked { picking, .. } => picking.waits(),
         };
         if waits {
             return Ok(Some(waiting));
         }
         self.gather(l, waiting, held)?;
         Ok(None)
+    }
+
+    fn foresee(&mut self, row: usize) -> Result<Option<Foretold>, GpuError> {
+        let (model, l) = (self.model, self.dense + row);
+        let router = (model.layers[l].experts().expect("a layer with experts")).router();
+        let (gpu, rows) = (self.on_gpu.gpu, &self.on_gpu.kernels.rows);
+        let forms = router.reads(gpu, self.streams.tokens()) | Forms::FLOATS;
+        let connection = &model.layers[l].around_feed.connection;
+        let by = (&*self.on_gpu.layers[l].feed.before, model.config.norm_eps);
+        let (x, _) = self.streams.read(rows, connection, by, forms)?;
+        router.pick_on_gpu(rows, x.tokens()).map(Some)
     }
 
     fn finish(

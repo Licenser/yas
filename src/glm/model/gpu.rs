@@ -19,7 +19,7 @@ use crate::logits::{Logits, Needs};
 use crate::lookup::{self, LookedUp};
 use crate::nemochonk::streams::{Read, TokenStreams, Write};
 use crate::pass::reach::{Reach, Rows, reaches};
-use crate::pass::{self, Graphs, Layers};
+use crate::pass::{self, Foretold, Graphs, Layers};
 use crate::probes;
 use crate::quant::Rounding;
 use crate::rows::RowKernels;
@@ -131,6 +131,7 @@ impl<'a> OnGpu<'a> {
             looked_up: 0,
             room: lengths.room(),
             unused: lengths.unused(1, LENT_AHEAD),
+            foresees: true,
         }
     }
 }
@@ -281,10 +282,12 @@ impl<'a> Model<'a> {
 pub(super) enum Waiting<'g> {
     /// The routes on their way to the host, and the rows the experts run.
     Routed { early: Early<'g>, x: Box<Formed> },
-    /// The picks of a few tokens, of which the GPU runs those it holds by itself, and the shared expert's output.
+    /// The picks of a few tokens, of which the GPU runs those it holds by itself, the shared expert's output, and the rows
+    /// the experts run.
     Picked {
         picking: Picking<'g>,
         shared: Buffer<f32>,
+        x: Box<Formed>,
     },
 }
 
@@ -465,7 +468,8 @@ impl<'p, 'a> Pass<'p, 'a> {
                 let (ids, weights) = moe.router().pick_on_gpu(rows, x.tokens())?;
                 held.start_picks(moe, x.tokens(), (&ids, &weights))
             })?;
-            return Ok(Waiting::Picked { picking, shared });
+            let x = Box::new(x);
+            return Ok(Waiting::Picked { picking, shared, x });
         }
         let mut early = held.start(moe, x.tokens(), x.tokens())?;
         // The shared expert runs while the host waits for the routes.
@@ -484,8 +488,8 @@ impl<'p, 'a> Pass<'p, 'a> {
         let (moe, _) = self.experts(at);
         let (update, picked) = match waiting {
             Waiting::Routed { early, x } => (held.finish(moe, x.tokens(), early)?, None),
-            Waiting::Picked { picking, shared } => {
-                let picked = held.finish_picks(moe, picking, self.streams.tokens())?;
+            Waiting::Picked { picking, shared, x } => {
+                let picked = held.finish_picks(moe, picking, x.tokens())?;
                 (shared, Some(picked))
             }
         };
@@ -548,6 +552,18 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         }
         self.gather(at, waiting, held)?;
         Ok(None)
+    }
+
+    fn foresee(&mut self, row: usize) -> Result<Option<Foretold>, GpuError> {
+        let at = self.dense + row;
+        let (gpu, rows) = (self.on_gpu.gpu, &self.on_gpu.kernels.rows);
+        let (router, feed) = (
+            self.experts(at).0.router(),
+            &self.on_gpu.layers[self.order[at].layer].feed,
+        );
+        let forms = router.reads(gpu, self.streams.tokens()) | Forms::FLOATS;
+        let x = self.streams.read(rows, feed, forms)?;
+        router.pick_on_gpu(rows, x.tokens()).map(Some)
     }
 
     fn finish(

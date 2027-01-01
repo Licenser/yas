@@ -35,8 +35,11 @@ pub(super) enum Started<'g> {
     Summed(Buffer<f32>),
     /// The routes on their way to the host, and the rows the experts run.
     Routed { early: Early<'g>, x: Buffer<f32> },
-    /// The picks of a few tokens, of which the GPU runs those it holds by itself.
-    Picked { picking: Picking<'g>, tokens: usize },
+    /// The picks of a few tokens, of which the GPU runs those it holds by itself, and the rows the experts run.
+    Picked {
+        picking: Picking<'g>,
+        x: Buffer<f32>,
+    },
 }
 
 impl Started<'_> {
@@ -77,9 +80,10 @@ impl<'a> Moe<'a> {
         let tokens = rows.len() / self.down.rows();
         if held.picks_here(&self.routed, tokens) {
             let (ids, weights) = self.routed.router().pick_on_gpu(kernels, x.tokens())?;
-            let picking = held.start_picks(&self.routed, (&rows).into(), (&ids, &weights))?;
+            let picks = || held.start_picks(&self.routed, (&rows).into(), (&ids, &weights));
+            let ((), picking) = held.beside_picks(&self.routed, || Ok(()), picks)?;
             let waits = picking.waits();
-            let started = Started::Picked { picking, tokens };
+            let started = Started::Picked { picking, x: rows };
             if waits {
                 return Ok(started);
             }
@@ -110,9 +114,10 @@ impl<'a> Moe<'a> {
         let sums = match started {
             Started::Summed(update) => return Ok(update),
             Started::Routed { early, x } => held.finish(&self.routed, (&x).into(), early)?,
-            Started::Picked { picking, tokens } => {
+            Started::Picked { picking, x } => {
+                let tokens = x.len() / self.down.rows();
                 let used = self.routed.router().used();
-                let picked = held.finish_picks(&self.routed, picking, tokens)?;
+                let picked = held.finish_picks(&self.routed, picking, (&x).into())?;
                 let forms = self.up.reads(gpu, tokens);
                 let normed = kernels.normed_sums(&picked, used, &norm, forms)?;
                 return self.up.apply_on_gpu(gpu, normed.tokens());

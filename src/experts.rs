@@ -9,6 +9,7 @@ mod card;
 mod costs;
 #[cfg(test)]
 mod fixture;
+pub(crate) mod guessed;
 mod heat;
 pub(crate) mod limits;
 mod lists;
@@ -25,7 +26,8 @@ mod tests;
 use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Next};
 use crate::experts::card::Card;
-use crate::experts::costs::{Beside, Copying, Costs, Loose, Rows, Sharing, Timed, Told};
+use crate::experts::costs::{Beside, Copying, Costs, Loose, Prices, Rows, Sharing, Timed, Told};
+use crate::experts::guessed::Guessed;
 use crate::experts::limits::{EARLY_TOKENS, SPARE};
 use crate::experts::lists::{List, PickedTokens, PicksByExpert, by_expert};
 use crate::experts::matrices::Matrices;
@@ -300,6 +302,12 @@ pub(crate) struct Spread<'p, 'a> {
     watched: Option<&'p mut Vec<(usize, Vec<ExpertId>)>>,
     /// The graph of the layer's work up to its routes, beside whose end the experts on the pass's card may run.
     running: Option<Running<'a>>,
+    /// The likely experts of the layer that were copied to cards before its picks were known.
+    guessed: Option<&'p mut Guessed<'a>>,
+    /// The same once it is known which of them the cards run.
+    came: Option<&'p Guessed<'a>>,
+    /// What the host takes for a step's experts, by the bytes it goes over.
+    steps: Option<&'p Prices>,
 }
 
 impl<'p, 'a> Spread<'p, 'a> {
@@ -353,15 +361,20 @@ impl<'p, 'a> Spread<'p, 'a> {
 
     /// The first other card that runs expert `id`.
     fn other(&self, id: ExpertId) -> Option<&'p Card<'a>> {
-        let row = self.row;
-        self.others()
-            .find(|card| card.copies(row).get(id).is_some())
+        let holds = |card: &Card| card.copies(self.row).get(id).is_some();
+        let came = |c: usize| self.came.is_some_and(|guessed| guessed.runs(c, id));
+        let mut others = self.others_placed();
+        others
+            .find(|&(c, card)| holds(card) || came(c))
+            .map(|(_, card)| card)
     }
 }
 
 /// The sums of another card's experts' outputs on their way back, a token's after another's.
 struct Queued<'c, 'a> {
     card: &'c Card<'a>,
+    /// Whether it waits for copies of experts.
+    waits: bool,
     /// The bytes it goes over, and when the rows began their way to it.
     bytes: Bytes,
     began: Instant,
@@ -1680,6 +1693,11 @@ impl<'a> Moe<'a> {
         self.routed.count()
     }
 
+    /// Its run in a pass.
+    pub(crate) const fn run(&self) -> Run {
+        self.run
+    }
+
     pub(crate) fn router(&self) -> &Router<'a> {
         &self.router
     }
@@ -2087,7 +2105,7 @@ impl<'a> Moe<'a> {
             hand_over(ahead.as_deref_mut(), &rows)?;
             let inputs = of.card.gpu.take_in(rows)?;
             let (coming, at) = (of.coming.as_ref(), |token| listed.row(token));
-            let sums = self.queue_on(of.card, row, &inputs, &of.groups, coming, at)?;
+            let sums = self.queue_on(&Spread::on(of.card, row), &inputs, &of.groups, coming, at)?;
             Ok((listed, sums))
         });
         queued.collect()
@@ -2134,8 +2152,8 @@ impl<'a> Moe<'a> {
                 let here = spread.here(id).is_some();
                 let holds = |card: &&Card| card.copies(spread.row).get(id).is_some();
                 let others = spread.others().filter(holds).count();
-                let gets = || beside.iter().any(|(_, ids)| ids.binary_search(&id).is_ok());
-                let ran = if here || over.binary_search(&id).is_ok() {
+                let gets = || beside.iter().any(|(_, ids)| ids.contains(&id));
+                let ran = if here || over.contains(&id) {
                     Ran::Here
                 } else if others > 0 || gets() {
                     Ran::Other
@@ -2668,7 +2686,7 @@ impl<'a> Moe<'a> {
         for queued in queued {
             let Queued { tokens, sums, .. } = queued;
             let sums = sums.read()?;
-            if alone {
+            if alone && !queued.waits {
                 (queued.card).came_back(rows, queued.bytes, queued.began.elapsed());
             }
             for (token, sums) in tokens.iter().zip(sums.chunks_exact(dim)) {
@@ -2701,7 +2719,7 @@ impl<'a> Moe<'a> {
     ) -> Result<Vec<Queued<'c, 'a>>, GpuError> {
         let dim = self.width();
         let mut queued = Vec::new();
-        for card in spread.others() {
+        for (c, card) in spread.others_placed() {
             let here = |group: &&&[Pick]| {
                 (spread.other(group[0].0)).is_some_and(|first| ptr::eq(first, card))
             };
@@ -2722,9 +2740,24 @@ impl<'a> Moe<'a> {
                     }
                 })?;
             let at = |token| tokens.binary_search(&token).expect("a row for each token");
-            let sums = self.queue_on(card, spread.row, &inputs, &here, None, at)?;
+            let came = spread
+                .came
+                .and_then(|came| Some((came.copies(c), came.end_on(c)?)));
+            let waits = match came {
+                Some((_, end)) => !end.reached()?,
+                None => false,
+            };
+            if let Some((_, end)) = came {
+                card.gpu.work_waits_for(end)?;
+            }
+            let on = Spread {
+                ahead: came.map(|(copies, _)| copies),
+                ..Spread::on(card, spread.row)
+            };
+            let sums = self.queue_on(&on, &inputs, &here, None, at)?;
             queued.push(Queued {
                 card,
+                waits,
                 bytes: self.on_card(here.iter().copied()),
                 began,
                 tokens,
@@ -2734,13 +2767,11 @@ impl<'a> Moe<'a> {
         Ok(queued)
     }
 
-    /// Queues on `card`, which holds the experts of `groups` of the layer of row `row` or gets them as `coming`,
-    /// their weighted outputs for the rows `inputs`, a token's the one `at` gives, and their sums' way
-    /// back.
+    /// Queues on the card of `here`, which holds the experts of `groups` or gets them as `coming`, their weighted
+    /// outputs for the rows `inputs`, a token's the one `at` gives, and their sums' way back.
     fn queue_on(
         &self,
-        card: &Card<'a>,
-        row: usize,
+        here: &Spread<'_, 'a>,
         inputs: &Buffer<f32>,
         groups: &[&[Pick]],
         coming: Option<&Copies>,
@@ -2755,9 +2786,9 @@ impl<'a> Moe<'a> {
             );
         }
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        let card = &here.cards[here.here];
         // TODO: sum the first picks from zero in their launch: a fill less, 2.6 us of a layer with experts there (A40, calculated).
         let mut sums = card.gpu.zeros(inputs.len())?;
-        let here = Spread::on(card, row);
         let dim = self.width();
         let hidden = self.routed.file(groups[0][0].0).down.cols();
         let in_stq = |group: &&[Pick]| {
@@ -2775,7 +2806,7 @@ impl<'a> Moe<'a> {
                 Some(sums),
                 groups,
                 capacity,
-                &here,
+                here,
                 coming,
                 true,
                 None,

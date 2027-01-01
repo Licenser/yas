@@ -31,7 +31,7 @@ use crate::model_files::ModelFiles;
 use crate::pass::family::{Family, Runs};
 use crate::pass::length::{Lengths, passes};
 use crate::pass::reach::{self, Keeps, Reach};
-use crate::pass::{self, Graphs, Layers};
+use crate::pass::{self, Foretold, Graphs, Layers};
 use crate::payoff;
 use crate::probes;
 use crate::rows::{Likeliest, MOST_STREAMS, RowKernels};
@@ -275,6 +275,7 @@ impl<'a> Model<'a> {
             looked_up: 0,
             room: lengths.room(),
             unused: lengths.unused(1, LENT_AHEAD),
+            foresees: true,
         };
         let placing = places.place(files, &mut plan, Some(blocks))?;
         let mut read = plan.read()?;
@@ -956,9 +957,12 @@ impl<'p, 'a> Pass<'p, 'a> {
                     .expect("a shared expert on the GPU of its layer");
                 let experts = (moe.routed.count(), moe.routed.router().used());
                 let routed = || moe.start(rows, held, &x);
-                rows.gpu.in_blocks_beside(down, experts, tokens, || {
+                let both = rows.gpu.in_blocks_beside(down, experts, tokens, || {
                     (rows.gpu).beside(routed, || self.mix_and_share(block, next))
-                })?
+                })?;
+                // The next routers read the streams once the mixer wrote them.
+                drop(held.picks_sent());
+                both
             } else {
                 let routed = moe.start(rows, held, &x)?;
                 drop(x);
@@ -1045,6 +1049,15 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         let ahead = after.is_some_and(Option::is_some);
         self.streams.write_at_once(ahead);
         self.start_block(&self.model.trunk.blocks[block], held)
+    }
+
+    fn foresee(&mut self, block: usize) -> Result<Option<Foretold>, GpuError> {
+        let moe = &self.model.trunk.blocks[block].moe;
+        let (rows, router) = (&self.model.kernels.rows, moe.routed.router());
+        let read = moe.read.as_ref().unwrap_or(&moe.read_shared);
+        let forms = router.reads(rows.gpu, self.tokens()) | Forms::FLOATS;
+        let x = self.streams.read(rows, read, forms)?;
+        router.pick_on_gpu(rows, x.tokens()).map(Some)
     }
 
     fn finish(

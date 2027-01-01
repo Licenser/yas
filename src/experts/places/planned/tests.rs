@@ -873,7 +873,8 @@ fn step_beside(laid: &Laid<'static>, x: &[f32], unused: Bytes) {
             .pick_on_gpu(&kernels, Tokens::Floats(&x))
             .unwrap();
         let picking = held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights));
-        held.finish_picks(moe, picking.unwrap(), 1).unwrap();
+        held.finish_picks(moe, picking.unwrap(), Tokens::Floats(&x))
+            .unwrap();
     } else {
         let early = held
             .start(moe, Tokens::Floats(&x), Tokens::Floats(&x))

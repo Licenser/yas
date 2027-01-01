@@ -226,8 +226,7 @@ impl<'a> Moe<'a> {
                 gates,
                 picking,
             } => {
-                let tokens = x.tokens().len() / self.routed.width();
-                let picked = held.finish_picks(&self.routed, *picking, tokens)?;
+                let picked = held.finish_picks(&self.routed, *picking, x.tokens())?;
                 let gates = gates.map_or_else(
                     || Gates::Of {
                         x: x.floats.take().expect("the tokens in f32"),

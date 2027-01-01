@@ -386,10 +386,31 @@ impl Link {
         Ok(())
     }
 
-    /// Notes copies of `bytes` queued at `at`, which start once those before are done.
+    /// Notes copies of `bytes` to the card queued at `at`, which start once those before are done.
     pub(super) fn queued(&mut self, bytes: Bytes, at: Instant) {
+        self.takes(self.up.prices.takes(bytes), at);
+    }
+
+    /// Notes copies of `bytes` back to memory queued at `at`, which go over the same queue as those to the card.
+    pub(super) fn queued_back(&mut self, bytes: Bytes, at: Instant) {
+        self.takes(self.down.prices.takes(bytes), at);
+    }
+
+    /// Notes copies that take `took` queued at `at`.
+    fn takes(&mut self, took: Option<Duration>, at: Instant) {
         let start = self.done.map_or(at, |done| done.max(at));
-        self.done = self.up.prices.takes(bytes).map(|took| start + took);
+        self.done = took.map(|took| start + took);
+    }
+
+    /// The seconds from `at` until the copies queued so far are done.
+    pub(super) fn busy(&self, at: Instant) -> f64 {
+        let left = self.done.map(|done| done.saturating_duration_since(at));
+        left.unwrap_or_default().as_secs_f64()
+    }
+
+    /// When the copies queued so far are done, once copies have a price.
+    pub(super) fn done(&self) -> Option<Instant> {
+        self.done
     }
 
     /// The seconds by `at` since it was done with its copies, or below zero those until it is; none

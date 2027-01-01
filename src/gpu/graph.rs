@@ -83,6 +83,8 @@ pub(super) struct Held {
     uploads: Vec<(u64, Range<usize>)>,
     /// The events the graph's downloads record, in the order captured.
     events: Vec<Arc<Event>>,
+    /// Reached once its launch is done.
+    end: Option<Arc<Event>>,
     /// Events of `events` the capture has recorded.
     recorded: usize,
     /// Whether the work captured now is that of a [`Gpu::fork`].
@@ -112,6 +114,11 @@ impl Held {
         }
         self.recorded += 1;
         Ok(Arc::clone(&self.events[self.recorded - 1]))
+    }
+
+    /// The event of the graph's end.
+    pub(super) fn end(&self) -> Arc<Event> {
+        Arc::clone(self.end.as_ref().expect("a capture's graph ends"))
     }
 }
 
@@ -323,13 +330,17 @@ impl Gpu {
             "a capture starts outside forked work"
         );
         self.stream.rejoin()?;
-        if let Some(launched) = &graph.launched {
-            launched.synchronize()?;
-        }
+        let end = match graph.launched.take() {
+            Some(end) => end,
+            None => Arc::new(self.stream.event(LANDED)?),
+        };
+        end.synchronize()?;
+        graph.launched = Some(Arc::clone(&end));
         // Memory freed by a capture never launched is read by none.
         graph.give_freed();
         let mut held = mem::take(&mut graph.held);
         held.restart();
+        held.end = Some(end);
         *self.capturing() = Some(held);
         self.spare().kept.hold();
         self.timing.capture(true);
@@ -370,13 +381,8 @@ impl Gpu {
         }
         // SAFETY: the graph's memory is held until its launch is done.
         unsafe { self.stream.launch(exec) }?;
-        let end = match &graph.launched {
-            Some(end) => {
-                end.record(&self.stream)?;
-                Arc::clone(end)
-            }
-            None => Arc::clone(graph.launched.insert(Arc::new(self.stream.record(LANDED)?))),
-        };
+        let end = Arc::clone(graph.launched.as_ref().expect("a capture gave it one"));
+        end.record(&self.stream)?;
         let freed = graph.freed.take().map(|(_, freed)| freed);
         self.spare().kept.run(freed.unwrap_or_default());
         Ok(Running { gpu: self, end })

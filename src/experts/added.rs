@@ -1,5 +1,6 @@
-//! What copies beside a step and experts run by the host add to the time it takes, learned from steps as they
-//! come: how those of a batch differ, each from the others of as many tokens.
+//! What copies beside a step and experts left to the host add to the time it takes, learned from steps as they
+//! come: how those of a batch differ, each from the others of as many tokens. What a copy adds includes the copies
+//! of guessed experts that it leaves no time for.
 
 #[cfg(test)]
 mod tests;
@@ -32,7 +33,7 @@ pub(super) struct Stepped {
     pub(super) took: Duration,
     /// The bytes of the experts copied to cards and back since the step before.
     pub(super) copied: Bytes,
-    /// The bytes that the host went over to run experts.
+    /// The bytes that the host goes over to run the experts that no card held, those copied ahead for just their layer too.
     pub(super) on_host: Bytes,
 }
 

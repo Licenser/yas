@@ -968,8 +968,10 @@ impl<'a> Planned<'a> {
             state.copied.0 += bytes.0;
             #[cfg(feature = "glados-program")]
             let way = later.way();
+            let now = Instant::now();
             let queue = || match later {
                 Later::Up { card, expert, slot } => {
+                    state.cards[card].link.queued(bytes, now);
                     let copy = Box::new(state.queue_in(card, expert, &slot, After::Queued)?);
                     let copied = Copied::queued(state.cards[card].gpu)?;
                     Ok::<_, GpuError>(Coming::Up {
@@ -980,6 +982,7 @@ impl<'a> Planned<'a> {
                     })
                 }
                 Later::Down { card, expert, home } => {
+                    state.cards[card].link.queued_back(bytes, now);
                     let returning = state.send_back(card, expert, home, After::Queued)?;
                     Ok(Coming::Down(returning))
                 }

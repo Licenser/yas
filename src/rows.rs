@@ -13,8 +13,8 @@ use crate::backend::{ManyRoutes, Rows};
 use crate::experts::activation::Activation;
 use crate::gpu::{
     Buffer, Bytes, CLUSTER, Choice, DeviceRepr, Download, EachRounding, Formed, Forms, Function,
-    Gpu, GpuError, GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats, View, ViewMut, Way,
-    int8_row_bytes,
+    Gpu, GpuError, GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats, ToldBy, View, ViewMut,
+    Way, int8_row_bytes,
 };
 use crate::logits::{Logits, Needs};
 use crate::quant::{Rounding, WeightType};
@@ -1157,7 +1157,8 @@ impl<'g> RowKernels<'g> {
         Ok(to)
     }
 
-    /// The bits of the picks `ids`, their `weights` and then the values of `rows`, on their way to the host together.
+    /// The bits of the picks `ids`, their `weights` and then the values of `rows`, on their way to the host together, which
+    /// learns of them as `told`.
     ///
     /// # Errors
     ///
@@ -1166,16 +1167,19 @@ impl<'g> RowKernels<'g> {
     /// # Panics
     ///
     /// When there are not as many weights as picks.
-    pub fn picks_and_rows(
+    pub(crate) fn picks_and_rows(
         &self,
         ids: &Slice<u32>,
         weights: &Slice<f32>,
-        rows: &Slice<f32>,
+        rows: Option<&Slice<f32>>,
+        told: ToldBy,
     ) -> Result<Download<'g, f32>, GpuError> {
         assert_eq!(ids.len(), weights.len(), "a weight for each pick");
-        let all = 2 * ids.len() + rows.len();
-        self.gpu.queue_written(all, |to| {
-            let [picks, n] = [ids.len(), rows.len()].map(int);
+        let after = rows.map_or(0, Slice::len);
+        let rows = rows.unwrap_or(weights);
+        let all = 2 * ids.len() + after;
+        self.gpu.queue_written(all, told, |to| {
+            let [picks, n] = [ids.len(), after].map(int);
             let mut launch = self.gpu.launcher(&self.functions.picks_and_rows);
             launch.arg(ids).arg(weights).arg(rows);
             launch.arg(&picks).arg(&n).arg(&to);
@@ -1312,7 +1316,7 @@ impl<'g> RowKernels<'g> {
     ) -> Result<Download<'g, u32>, GpuError> {
         let experts = by[0].bias.len();
         let all = logits.len() / experts * used;
-        self.gpu.queue_written(2 * all, |at| {
+        self.gpu.queue_written(2 * all, ToldBy::Itself, |at| {
             for RoutedBy { tokens, bias } in by {
                 let to = picks_at(at, all, tokens.start * used);
                 let logits = logits.slice(tokens.start * experts..tokens.end * experts);
@@ -1465,7 +1469,7 @@ impl<'g> RowKernels<'g> {
         let [of, wide, picks, normalize, score] =
             [experts, cols, used, usize::from(normalize), score.number()].map(int);
         let rows = router.bytes();
-        self.gpu.queue_written(2 * all, |at| {
+        self.gpu.queue_written(2 * all, ToldBy::Itself, |at| {
             for RoutedBy { tokens, bias } in by {
                 let blocks = u32::try_from(tokens.len()).expect("blocks fit in u32");
                 let config = LaunchConfig {
@@ -1862,31 +1866,32 @@ impl<'g> RowKernels<'g> {
         let later = (exact.len().checked_sub(keys.len())).expect("a logit for each id named");
         let parts = n.div_ceil(LIKELIEST_PART);
         let [n, later, count] = [n, later, parts].map(int);
-        self.gpu.queue_written::<u32>(1 + parts, |pick| {
-            let blocks = self.gpu.cluster(CLUSTER);
-            let (mut launch, config) = if let Some(function) = clustered {
-                let config = LaunchConfig {
-                    grid_dim: (blocks, 1, 1),
-                    block_dim: (CLUSTER_THREADS, 1, 1),
-                    shared_mem_bytes: 0,
+        self.gpu
+            .queue_written::<u32>(1 + parts, ToldBy::Itself, |pick| {
+                let blocks = self.gpu.cluster(CLUSTER);
+                let (mut launch, config) = if let Some(function) = clustered {
+                    let config = LaunchConfig {
+                        grid_dim: (blocks, 1, 1),
+                        block_dim: (CLUSTER_THREADS, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    (self.gpu.clustered_launcher(function, blocks), config)
+                } else {
+                    let function = &self.functions.likeliest_candidate;
+                    (self.gpu.launcher(function), parts_of_rows(parts, 1))
                 };
-                (self.gpu.clustered_launcher(function, blocks), config)
-            } else {
-                let function = &self.functions.likeliest_candidate;
-                (self.gpu.launcher(function), parts_of_rows(parts, 1))
-            };
-            launch.arg(logits).arg(&n).arg(keys).arg(exact);
-            launch.arg(&later).arg(&pick);
-            if clustered.is_some() {
-                launch.arg(&count);
-            }
-            self.gpu.timed(c"likeliest_candidate", 0, || {
-                // SAFETY: the blocks read the logits, the keys and `exact`, and write the id and each part's
-                // share at `pick`, for which `queue_written` holds room.
-                unsafe { launch.launch(config) }?;
-                Ok(())
+                launch.arg(logits).arg(&n).arg(keys).arg(exact);
+                launch.arg(&later).arg(&pick);
+                if clustered.is_some() {
+                    launch.arg(&count);
+                }
+                self.gpu.timed(c"likeliest_candidate", 0, || {
+                    // SAFETY: the blocks read the logits, the keys and `exact`, and write the id and each part's
+                    // share at `pick`, for which `queue_written` holds room.
+                    unsafe { launch.launch(config) }?;
+                    Ok(())
+                })
             })
-        })
     }
 
     /// Queues to the host what `needs` names of each of the `rows` rows of `logits`, or all where the
@@ -1916,17 +1921,19 @@ impl<'g> RowKernels<'g> {
             }
         };
         let parts = n.div_ceil(LIKELIEST_PART);
-        let keys = self.gpu.queue_written(rows * parts * most, |to| {
-            let [n, most] = [n, most].map(int);
-            let mut launch = self.gpu.launcher(&self.functions.part_likeliest);
-            launch.arg(logits).arg(&n).arg(&most).arg(&to);
-            self.gpu.timed(c"part_likeliest", 0, || {
-                // SAFETY: a block reads its part of its row and writes that part's `most` keys, for
-                // which `queue_written` holds room at `to`.
-                unsafe { launch.launch(parts_of_rows(parts, rows)) }?;
-                Ok(())
-            })
-        })?;
+        let keys = self
+            .gpu
+            .queue_written(rows * parts * most, ToldBy::Itself, |to| {
+                let [n, most] = [n, most].map(int);
+                let mut launch = self.gpu.launcher(&self.functions.part_likeliest);
+                launch.arg(logits).arg(&n).arg(&most).arg(&to);
+                self.gpu.timed(c"part_likeliest", 0, || {
+                    // SAFETY: a block reads its part of its row and writes that part's `most` keys, for
+                    // which `queue_written` holds room at `to`.
+                    unsafe { launch.launch(parts_of_rows(parts, rows)) }?;
+                    Ok(())
+                })
+            })?;
         let queued = Queued::Likeliest { keys, most };
         Ok(QueuedLogits { queued, rows })
     }

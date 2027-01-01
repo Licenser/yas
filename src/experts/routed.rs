@@ -4,14 +4,14 @@ use crate::experts::activation::Activation;
 use crate::experts::matrices::Matrices;
 use crate::experts::placement::into_first;
 use crate::experts::{Copies, DECODED, Expert, ExpertId, PickedIn, Picks};
-use crate::gpu::{Arriving, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
+use crate::gpu::{Arriving, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, Marker, SPAN_ALIGN};
 use crate::matrix::{Matrix, Space};
 use crate::quant::WeightType;
 use crate::weights::Weights;
 use std::ops::Range;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The home of an expert that memory does not hold.
 const NOWHERE: usize = usize::MAX;
@@ -34,6 +34,8 @@ pub struct Routed<'a> {
     spaces: OnceLock<Arc<[Space]>>,
     /// Which of `spaces` holds each expert, or [`NOWHERE`].
     homes: Vec<AtomicUsize>,
+    /// The experts that copies ahead of the layer read in memory, and the ends of those copies.
+    read: Mutex<Vec<(ExpertId, Arc<Marker>)>>,
     /// Each expert's picks since they were last taken, in steps and in longer passes.
     picked: [Vec<AtomicU32>; 2],
     /// Each expert's picks taken so far, in steps and in longer passes.
@@ -70,6 +72,7 @@ impl<'a> Routed<'a> {
             activations: experts.iter().map(|expert| expert.activation).collect(),
             spaces: OnceLock::new(),
             homes: experts.iter().map(|_| AtomicUsize::new(NOWHERE)).collect(),
+            read: Mutex::default(),
             picked: [(); 2].map(|()| experts.iter().map(|_| AtomicU32::new(0)).collect()),
             taken: [(); 2].map(|()| experts.iter().map(|_| AtomicU64::new(0)).collect()),
         }
@@ -222,11 +225,29 @@ impl<'a> Routed<'a> {
 
     /// Has expert `id` lie in `home`, where its bytes lie, and gives the place it lay in before.
     pub(super) fn rehome(&self, id: ExpertId, Home(home): Home) -> Home {
+        self.wait_for_reads(id);
         Home(self.homes[id.0].swap(home, Ordering::AcqRel))
     }
 
-    /// Gives up expert `id`'s place in memory, which holds the expert no longer.
+    /// Notes that a copy of expert `id` reads its place in memory until `end`.
+    pub(super) fn read_until(&self, id: ExpertId, end: Arc<Marker>) {
+        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        read.retain(|(_, end)| !end.reached().unwrap_or(true));
+        read.push((id, end));
+    }
+
+    /// Waits until no copy noted reads the place of expert `id` in memory.
+    fn wait_for_reads(&self, id: ExpertId) {
+        let read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, end) in read.iter().filter(|(of, _)| *of == id) {
+            // A copy that failed reads no more either.
+            end.wait().ok();
+        }
+    }
+
+    /// Gives up expert `id`'s place in memory, which holds the expert no longer, once no copy noted reads it.
     pub(super) fn leave(&self, id: ExpertId) -> Home {
+        self.wait_for_reads(id);
         Home(self.homes[id.0].swap(NOWHERE, Ordering::AcqRel))
     }
 

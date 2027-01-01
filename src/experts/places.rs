@@ -24,8 +24,10 @@ use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::besides::{Besides, Elsewhere, LayerTime, Part, Ran, Turn};
 use crate::experts::card::{Backed, Card, Copied, Place};
 use crate::experts::costs::{
-    Alike, AtOnce, Copying, Costs, HostLanes, Lanes, PerToken, Prices, Rate, Spare, Told, Worth,
+    Alike, AtOnce, Copying, Costs, HostLanes, Lanes, Loose, PerToken, Prices, Rate, Spare, Told,
+    Worth,
 };
+use crate::experts::guessed::{Foreseen, Guess, Guessed, Guessing};
 use crate::experts::heat::{self, Heat, Heats, ReadHeats, Steps, Weight};
 use crate::experts::limits::{AT_ONCE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS};
 use crate::experts::matrices::Matrices;
@@ -52,8 +54,8 @@ use crate::experts::{
     PickedIn, Picks, PlaceId, Run, Spread, Steering, pass_beside,
 };
 use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Graph, Lane, Launched, Ordinal, Running,
-    Slice, Slot, Tokens,
+    Buffer, Bytes, CopyMemory, Download, ForkPoint, Gpu, GpuError, Graph, Lane, Launched, Ordinal,
+    Running, Slice, Slot, Tokens, ToldBy,
 };
 use crate::host;
 use crate::matrix::Space;
@@ -67,6 +69,7 @@ use crate::threads::{Awake, crew};
 use crate::tokens::TokenCount;
 use crate::weights::Weights;
 use crate::weights::plan::{CopyTime, Placed, Plan, Planned, ReadError};
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::{Range, RangeInclusive};
@@ -123,6 +126,10 @@ pub struct Blocks<'a> {
     pub room: Bytes,
     /// What short passes beside a short conversation leave unused of that.
     pub unused: Bytes,
+    /// Whether its layers tell the likely experts of later ones, by [`Layers::foresee`].
+    ///
+    /// [`Layers::foresee`]: crate::pass::Layers::foresee
+    pub foresees: bool,
 }
 
 /// What a network's passes leave unused of the memory they take of their GPU.
@@ -421,6 +428,8 @@ struct State<'a> {
     made: Instant,
     /// What cards lend experts between long passes, a card at most once.
     loans: Vec<Loan>,
+    /// Where a step's layers find likely experts copied ahead of them, where some lie off the card that runs the layers.
+    guessing: Option<Guessing>,
     /// The trades of the running pass to come, the last first, out of how many.
     trades: (Vec<Trade>, usize),
     /// The experts the running pass picked that the first GPU lacks.
@@ -460,7 +469,7 @@ struct Stepping {
     tokens: TokenCount,
     /// How many layers had waited for the disk by then.
     waited: usize,
-    /// The bytes the host went over so far to run its experts.
+    /// The bytes that the host went over so far, or had to without the copies guessed.
     on_host: Bytes,
 }
 
@@ -559,6 +568,7 @@ impl<'a> Places<'a> {
                 reads: AtOnce::default(),
                 made: Instant::now(),
                 loans: Vec::new(),
+                guessing: None,
                 trades: (Vec::new(), 0),
                 returning: Vec::new(),
                 planned: None,
@@ -757,11 +767,11 @@ impl<'a> Places<'a> {
         let mut state = self.state();
         let order = state.heats.hottest();
         let runs = blocks.map(|blocks| (state.card_of(blocks.gpu), blocks));
-        let frees = (state.cards.iter())
+        let mut frees = (state.cards.iter())
             .map(|card| card.gpu.free())
             .collect::<Result<Vec<_>, GpuError>>()?;
         // What the cards have for experts, beside the memory that prompts copy them into.
-        let rooms = |copied: Buffers| -> Vec<Room> {
+        let rooms = |frees: &[Bytes], copied: Buffers| -> Vec<Room> {
             let room = |(c, free): (usize, &Bytes)| {
                 let beside = copied.beside(Bytes(free.0.saturating_sub(SPARE.0))).0;
                 let copied = copied.size().0;
@@ -780,33 +790,44 @@ impl<'a> Places<'a> {
             frees.iter().enumerate().map(room).collect()
         };
         let sizes = |(row, id): Owner| state.layer(row).routed.sizes(id);
-        let seat = |copied: Buffers| {
+        let seat = |frees: &[Bytes], copied: Buffers| {
             let free = host::lockable();
             let left = |of: Bytes| Bytes(of.0.saturating_sub(plan.in_memory().0));
             let (free, most) = (free.map(left), self.most.map(left));
-            let rooms = rooms(copied);
+            let rooms = rooms(frees, copied);
             let bytes = order
                 .iter()
                 .map(|&expert| Bytes(sizes(expert).each().map(|b| b.0).sum()));
             let ram = making_way(bytes, &rooms, (free, most), self.ram);
             seats_within(&order, sizes, &rooms, plan.in_memory(), ram, self.most)
         };
-        let (mut seated, mut ram) = seat(Buffers::default());
-        // Long passes copy experts over that no GPU holds, into memory of their own.
+        let (mut seated, mut ram) = seat(&frees, Buffers::default());
+        let apart = |&(row, id): &Owner| (row, state.layer(row).routed.apart(id));
+        // Steps copy likely experts over that no GPU holds, into memory of their own on every card.
+        let foresees = runs.is_some_and(|(_, blocks)| blocks.foresees);
+        let likely = (foresees && seated.iter().any(|seat| seat.card.is_none()))
+            .then(|| order.iter().map(|expert| apart(expert).1).max())
+            .flatten();
+        if let Some(largest) = likely {
+            for free in &mut frees {
+                free.0 = free.0.saturating_sub(Guessing::size(largest).0);
+            }
+        }
+        // Long passes copy them too, into memory of their own.
         let mut buffers = Buffers::default();
         if let Some((runs, blocks)) = runs {
             state.lock_between(&seated, runs, blocks)?;
             let copies = blocks.pass >= PREFETCH_TOKENS;
             if copies && seated.iter().any(|seat| seat.card.is_none()) {
-                let apart = |&(row, id): &Owner| (row, state.layer(row).routed.apart(id));
                 let off = |(seated, _): &(Vec<Seat>, Bytes)| {
                     let off = (order.iter().zip(seated)).filter(|(_, seat)| seat.card.is_none());
                     Buffers::of(off.map(|(expert, _)| apart(expert)))
                 };
                 let whole = Buffers::of(order.iter().map(apart));
+                let seat = |copied| seat(&frees, copied);
                 ((seated, ram), buffers) = beside_copies(whole, seat, off);
             } else {
-                (seated, ram) = seat(Buffers::default());
+                (seated, ram) = seat(&frees, Buffers::default());
             }
         }
         tell_less(&seated, ram, self.ram);
@@ -814,6 +835,9 @@ impl<'a> Places<'a> {
         if let Some((card, Blocks { gpu, .. })) = runs.filter(|_| !seated.iter().all(here)) {
             let loans = self.loans(&state.cards, (card, gpu), buffers, &frees)?;
             state.loans.extend(loans);
+            let guessing =
+                |largest| Guessing::new(state.cards.iter().map(|card| card.gpu), largest);
+            state.guessing = likely.map(guessing);
         }
         let mut placing = state.plan(&order, &seated, files, plan)?;
         for (plan, _) in &mut placing.before {
@@ -1014,6 +1038,10 @@ impl<'a> Places<'a> {
             way,
             trades,
             ahead: Vec::new(),
+            guesses: Vec::new(),
+            guessed: None,
+            early: None,
+            sent: Cell::default(),
             next: None,
             begun: None,
             picked: None,
@@ -2433,6 +2461,7 @@ impl<'a> State<'a> {
             cards,
             here,
             row: run.owner,
+            steps: Some(&self.steps),
             disk: self.disk.as_mut().map(|disk| Fetch {
                 disk,
                 layers: &mut self.layers,
@@ -2522,6 +2551,14 @@ pub struct Held<'p, 'a> {
     trades: bool,
     /// Copies of layers' experts queued ahead of their runs, and their bytes.
     ahead: Vec<(Run, Copies<'a>, Bytes)>,
+    /// What the routers of a step's layers to come picked before their turn.
+    guesses: Vec<Guess<'a>>,
+    /// The likely experts of the layer finished next on their way to cards.
+    guessed: Option<Guessed<'a>>,
+    /// Those of the layer after it that were guessed earlier.
+    early: Option<Guessed<'a>>,
+    /// The point after the picks of the layer started last went to the host.
+    sent: Cell<Option<ForkPoint<'a>>>,
     /// The layer after the one finished next, when copies go over ahead of it.
     next: Option<Next<'a>>,
     /// The copies ahead of it once some may be queued.
@@ -2656,6 +2693,7 @@ impl<'a> Held<'_, 'a> {
             Some(sent) => gpu.fork_from(sent, work)?.join()?,
             None => work()?,
         };
+        self.sent.set(picking.foresees.take());
         Ok((value, picking))
     }
 
@@ -2679,7 +2717,7 @@ impl<'a> Held<'_, 'a> {
         moe.start_picks(card, x, chosen, !self.settled, self.whole(moe))
     }
 
-    /// The weighted outputs of the picks of `picking`, a row each in the routes' order: each place
+    /// The weighted outputs of the picks of `picking` for the tokens of `x`, a row each in the routes' order: each place
     /// runs the picked experts it holds, and the sum of a token's experts off the pass's card is in
     /// the row of the first of them.
     ///
@@ -2690,21 +2728,35 @@ impl<'a> Held<'_, 'a> {
         &mut self,
         moe: &Moe<'a>,
         picking: Picking<'a>,
-        tokens: usize,
+        x: Tokens,
     ) -> Result<Buffer<f32>, GpuError> {
         self.keep_up()?;
+        let tokens = x.len() / moe.width();
         debug_assert!(
             self.state.cards[self.here].table(moe.run.owner).is_some(),
             "a layer's experts stay while it runs"
         );
-        let here = self.state.cards[self.here].gpu;
-        let spread = self.state.spread(self.here, moe.run);
+        let mut guessed = self.guessed.take().filter(|guessed| guessed.run == moe.run);
+        let spread = Spread {
+            running: self.running.take(),
+            guessed: guessed.as_mut(),
+            ..self.state.spread(self.here, moe.run)
+        };
         let bytes = picking.bytes;
-        let (products, known) = moe.finish_picks(here, picking, spread)?;
+        let (products, known) = moe.finish_picks(picking, x, spread)?;
+        let State {
+            cards, guessing, ..
+        } = &mut *self.state;
+        if let Some((guessed, guessing)) = guessed.as_ref().zip(guessing.as_mut()) {
+            guessing.learn(guessed, cards);
+        }
         let (picked, host) = match &known {
             Known::Picked(picked, host) => (&picked[..], *host),
             Known::Later(_) | Known::Nothing => (&[][..], None),
         };
+        if let Some(guessed) = guessed {
+            self.spared(moe.run, &guessed, picked);
+        }
         self.ran(moe.run, Some(bytes), picked, host);
         match known {
             Known::Picked(picked, host) => {
@@ -2719,6 +2771,98 @@ impl<'a> Held<'_, 'a> {
             Known::Nothing => {}
         }
         Ok(products)
+    }
+
+    /// Whether the router of the layer of `moe` is asked before its turn what `tokens` tokens pick: where the host runs
+    /// some of a step's experts there, which a card may run from copies.
+    #[must_use]
+    pub fn guesses(&self, moe: &Moe<'a>, tokens: usize) -> bool {
+        self.state.guessing.is_some() && self.picks_here(moe, tokens) && !self.whole(moe)
+    }
+
+    /// The point after the picks of the layer started last went to the host, where [`Held::beside_picks`] started them.
+    pub(crate) fn picks_sent(&self) -> Option<ForkPoint<'a>> {
+        self.sent.take()
+    }
+
+    /// Whether the experts of a step's layers are guessed two layers early as well, for links too slow for a layer's notice.
+    #[must_use]
+    pub fn guesses_early(&self) -> bool {
+        self.state.guessing.as_ref().is_some_and(Guessing::early)
+    }
+
+    /// Sends the host what `foresee` gives, the picks of layers' routers before their turn, for [`Held::copy_guessed`]: from
+    /// the point `sent` on, where given.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work, and the errors of `foresee`.
+    pub(crate) fn beside_sent(
+        &mut self,
+        sent: Option<ForkPoint<'a>>,
+        foresee: impl FnOnce() -> Result<Vec<Foreseen>, GpuError>,
+    ) -> Result<(), GpuError> {
+        let Card { gpu, kernels, .. } = &self.state.cards[self.here];
+        // Read as the next layer begins, whose work waits for the graph's end anyway.
+        let told = ToldBy::Graph;
+        let guess = || {
+            let guess = |of: Foreseen| {
+                Ok(Guess {
+                    run: of.run,
+                    early: of.early,
+                    tokens: of.weights.len() / of.used,
+                    used: of.used,
+                    ids: kernels.picks_and_rows(&of.ids, &of.weights, None, told)?,
+                })
+            };
+            foresee()?
+                .into_iter()
+                .map(guess)
+                .collect::<Result<Vec<_>, GpuError>>()
+        };
+        let guesses = match sent {
+            Some(sent) => gpu.fork_from(sent, guess)?.join()?,
+            None => guess()?,
+        };
+        self.guesses.extend(guesses);
+        Ok(())
+    }
+
+    /// Copies to the cards the likeliest experts of the layer of `moe`, which begins, and of the one of `next` after it, that
+    /// no card holds, by what their routers picked early.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot queue the copies.
+    pub fn copy_guessed(&mut self, moe: &Moe<'a>, next: Option<&Moe<'a>>) -> Result<(), GpuError> {
+        let (here, picks) = (self.here, &mut self.guesses);
+        let State {
+            cards, guessing, ..
+        } = &mut *self.state;
+        let Some(guessing) = guessing else {
+            return Ok(());
+        };
+        let mut take = |of: &Moe, early: usize| {
+            let at =
+                (picks.iter()).position(|guess| guess.run == of.run && guess.early == early)?;
+            Some(picks.swap_remove(at))
+        };
+        let mut guessed = self.early.take().filter(|guessed| guessed.run == moe.run);
+        if let Some(guess) = take(moe, 1) {
+            let begin = || guessing.begin((moe.run, guess.tokens), &moe.routed, cards.len());
+            let guessed = guessed.get_or_insert_with(begin);
+            guessing.copy(&guess, guessed, &moe.routed, cards, here)?;
+        }
+        if let Some(guessed) = &mut guessed {
+            guessed.starts();
+        }
+        self.guessed = guessed;
+        if let Some((next, guess)) = next.and_then(|next| Some((next, take(next, 2)?))) {
+            let mut guessed = guessing.begin((next.run, guess.tokens), &next.routed, cards.len());
+            guessing.copy(&guess, &mut guessed, &next.routed, cards, here)?;
+            self.early = Some(guessed);
+        }
+        Ok(())
     }
 
     /// Has the copies ahead of the layer of `moe`, through which `tokens` tokens run, go over while
@@ -2819,7 +2963,8 @@ impl<'a> Held<'_, 'a> {
         // Ended before the launch, as its end gives all memory kept to the work queued next.
         self.running = None;
         let running = self.state.cards[self.here].gpu.launch(graph)?;
-        self.running = (!self.picks_here(moe, tokens)).then_some(running);
+        let beside = !self.picks_here(moe, tokens) || !self.whole(moe);
+        self.running = beside.then_some(running);
         Ok(())
     }
 
@@ -2901,6 +3046,7 @@ impl<'a> Held<'_, 'a> {
                 next: next.as_ref().map(|next| next.run.owner),
                 counts: watched.counts(),
             }),
+            ..Spread::default()
         };
         let (own, gpu) = (ahead.as_ref().map(|&(.., own)| own), card.gpu);
         let begin = |told: Option<Told>| {
@@ -2965,6 +3111,25 @@ impl<'a> Held<'_, 'a> {
             self.long = Some(layer.summed(reached));
         }
         Ok(())
+    }
+
+    /// Counts for the step those of the `picked` experts of `run` that cards ran from copies `guessed`, as if the host had.
+    fn spared(&mut self, run: Run, guessed: &Guessed, picked: &[Picked]) {
+        let State {
+            stepping, layers, ..
+        } = &mut *self.state;
+        let layer = layers[run.owner].as_ref().expect("a layer that joined");
+        if let Some(step) = stepping.as_mut().filter(|_| self.way == Way::Plan) {
+            for &Picked { expert, tokens, .. } in picked.iter().filter(|of| guessed.ran(of.expert))
+            {
+                let of = Loose {
+                    id: expert,
+                    tokens: tokens.0 as usize,
+                    bytes: layer.needs(expert),
+                };
+                step.on_host.0 += of.on_host().0;
+            }
+        }
     }
 
     /// Tells the step's program which place ran each of the experts `picked` in `run`.
