@@ -174,8 +174,8 @@ struct Q5KLevels {
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = true;
-    // Blocks of four rows leave a shorter tail at a launch's end than blocks of eight.
-    static constexpr int ROWS = 4;
+    // Blocks of more warps read a token's wide rows slower: a head of 154,880 x 6,144 in 1.42 ms for 0.97 on an A40.
+    static constexpr int ROWS = 1;
     // The words that 64 columns lie in, which `load` gives apart from their decoding.
     using Words = uint4[5];
     __device__ static void load(const Block* blocks, int col, Words& w) {
