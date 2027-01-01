@@ -472,6 +472,8 @@ struct Stepping {
     waited: usize,
     /// The bytes that the host went over so far, or had to without the copies guessed.
     on_host: Bytes,
+    /// Whether its layers guess the next ones' experts.
+    guesses: bool,
 }
 
 /// What moves experts between places in steps.
@@ -982,11 +984,12 @@ impl<'a> Places<'a> {
             state.end_plan()?;
         }
         if way != Way::Beside {
-            state.stepping = state.planned.is_some().then(|| Stepping {
+            state.stepping = (way == Way::Plan && !looped_alone).then(|| Stepping {
                 began,
                 tokens: TokenCount::of(tokens),
                 waited: state.waited(),
                 on_host: Bytes(0),
+                guesses: state.guessing.is_some() && state.added.guesses(),
             });
         }
         let learns = state.moves != Moves::Unnoticed;
@@ -1023,6 +1026,7 @@ impl<'a> Places<'a> {
         if by_plan && !settled && state.planned.is_none() && state.go_by_plan(&rows)? {
             // The start of a plan is no step's part.
             turn = None;
+            state.stepping = None;
             state.by_plan(ByPlan::begin)?;
         }
         // A step's layers ask the crew for their host experts in quick succession.
@@ -2014,6 +2018,7 @@ impl<'a> State<'a> {
                 took: at.saturating_duration_since(step.began),
                 copied,
                 on_host: step.on_host,
+                guessed: step.guesses,
             });
         }
     }
@@ -2789,10 +2794,12 @@ impl<'a> Held<'_, 'a> {
     }
 
     /// Whether the router of the layer of `moe` is asked before its turn what `tokens` tokens pick: where the host runs
-    /// some of a step's experts there, which a card may run from copies.
+    /// some of a step's experts there, which a card may run from copies, and steps gain by it.
     #[must_use]
     pub fn guesses(&self, moe: &Moe<'a>, tokens: usize) -> bool {
-        self.state.guessing.is_some() && self.picks_here(moe, tokens) && !self.whole(moe)
+        let stepping = self.state.stepping.as_ref();
+        let gains = stepping.map_or_else(|| self.state.added.guesses_pay(), |step| step.guesses);
+        gains && self.picks_here(moe, tokens) && !self.whole(moe)
     }
 
     /// The point after the picks of the layer started last went to the host, where [`Held::beside_picks`] started them.
