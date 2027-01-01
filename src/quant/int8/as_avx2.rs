@@ -32,6 +32,7 @@ macro_rules! decoding_as_avx2 {
             record_scale(record: [u8; 8]) -> __m256i;
             nibble_scales(bytes: [u8; 8]) -> __m256i;
             scales_of(block: __m256i, ib: usize) -> __m256i;
+            times(scales: __m256i, by: i16) -> __m256i;
             spread(four: u32) -> __m256i;
             indices(low: &[u8; 32], high: &[u8; 16]) -> [u32; 16];
             raised_scales(words: [u8; 8], high: &[u8; 16]) -> (__m256i, [i16; 32]);
@@ -50,6 +51,13 @@ macro_rules! decoding_as_avx2 {
             byte_scales(bytes: &[u8; 16]) -> __m256i;
             sub_scales(bytes: [u8; 8]) -> __m256i;
             nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64];
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn off(scales: __m256i, sums: &[i16; 16]) -> __m256i {
+            // SAFETY: the CPU has AVX2.
+            unsafe { Avx2::off(scales, sums) }
         }
 
         #[inline]

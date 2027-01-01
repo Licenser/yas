@@ -26,8 +26,10 @@ fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
 
 /// Whether rows of `kind` have minimums in a unit of their own beside the scale.
 fn has_unit(kind: WeightType) -> bool {
-    let eighths = [WeightType::IQ1_M, WeightType::IQ1_S].contains(&kind);
-    kind.minimums() != Minimums::None && !eighths
+    match kind.minimums() {
+        Minimums::None | Minimums::Of8 | Minimums::RaisedHalves => false,
+        Minimums::Of16 | Minimums::Of32 => kind != WeightType::IQ1_S,
+    }
 }
 
 /// `bytes`, blocks of `kind`, with each super-block scale set to `scale`; `MXFP4` blocks keep
@@ -320,7 +322,13 @@ proptest! {
     #[test]
     fn tokens_quantize_as_the_scalar_code_does(x in (1_usize..4).prop_flat_map(activations)) {
         let bits = |token: &Q8Token| token.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        for minimums in [Minimums::None, Minimums::Of16, Minimums::Of32] {
+        let all = [
+            Minimums::None,
+            Minimums::Of16,
+            Minimums::Of32,
+            Minimums::RaisedHalves,
+        ];
+        for minimums in all {
             let want = quantized(&x, minimums);
             for (on, quantize) in Runnable::all().iter().filter_map(|on| Some((on, quantize_in(*on)?))) {
                 let got = quantize(&x, minimums);

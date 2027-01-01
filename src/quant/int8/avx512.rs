@@ -143,6 +143,8 @@ fn add(total: __m512i, magnitudes: __m512i, values: __m512i, scales: __m512i) ->
     _mm512_add_epi32(total, _mm512_madd_epi16(pairs, scales))
 }
 
+// TODO: raised levels would save `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS` and `IQ3_S` the signs per token here, as the
+// sums' start costs nothing more where the total is added in one instruction; time it on a CPU with VNNI.
 /// [`add`], its second step in one instruction.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]

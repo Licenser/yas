@@ -119,7 +119,7 @@ fn block_sums(kind: WeightType) -> usize {
     match kind.minimums() {
         Minimums::None => 0,
         Minimums::Of8 => BLOCK / 8,
-        Minimums::Of16 => BLOCK / 16,
+        Minimums::Of16 | Minimums::RaisedHalves => BLOCK / 16,
         Minimums::Of32 => BLOCK / 32,
     }
 }

@@ -6,7 +6,10 @@ use super::super::{
     eight, iq4_xs_scales, less_minimums, less_trellis_minimums, nvfp4_scales, plus_minimums,
     quarter_scales, scales_and_minimums, scales_less_32, u16_at,
 };
-use super::{Avx512, Levels, TWO, Two, blocks_of_halves, both, each_two, products, scaled_blocks};
+use super::{
+    Avx512, Levels, TWO, Two, blocks_of_halves, both, each_two, products, products_above,
+    scaled_blocks,
+};
 use crate::quant::grids::KVALUES_IQ4NL;
 use crate::quant::{MXFP4_LEVELS, trellis};
 use std::arch::x86_64::{
@@ -17,12 +20,11 @@ use std::arch::x86_64::{
     _mm512_add_epi8, _mm512_add_epi32, _mm512_and_si512, _mm512_broadcast_i32x4,
     _mm512_broadcast_i64x4, _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepu8_epi16,
     _mm512_cvtepu8_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_mask_add_epi8,
-    _mm512_mask_blend_epi8, _mm512_mask_shuffle_epi8, _mm512_mask_sub_epi8, _mm512_mullo_epi16,
-    _mm512_or_si512, _mm512_permutex2var_epi32, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16,
-    _mm512_set1_epi8, _mm512_set1_epi32, _mm512_setr_epi32, _mm512_setr_epi64, _mm512_shuffle_epi8,
+    _mm512_mask_blend_epi8, _mm512_mask_shuffle_epi8, _mm512_mullo_epi16, _mm512_or_si512,
+    _mm512_permutex2var_epi32, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16, _mm512_set1_epi8,
+    _mm512_set1_epi32, _mm512_setr_epi32, _mm512_setr_epi64, _mm512_shuffle_epi8,
     _mm512_shuffle_i64x2, _mm512_slli_epi16, _mm512_slli_epi32, _mm512_srli_epi16,
     _mm512_srlv_epi16, _mm512_srlv_epi32, _mm512_srlv_epi64, _mm512_test_epi8_mask,
-    _mm512_testn_epi8_mask,
 };
 
 /// The `N` bytes of `block` from `at` on.
@@ -145,6 +147,46 @@ fn half_scales<const B: usize>(blocks: &[[u8; B]; 8], at: usize) -> [f32; 8] {
     scales
 }
 
+/// [`products`] by levels that `decode` gives `RAISE` above the weights, so that none is negative. What the raise adds is
+/// taken off a block at a time by its scales, which `unpack` gives.
+///
+/// # Safety
+///
+/// The CPU has AVX-512, with VNNI where `VNNI` is set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn lifted_products<
+    const VNNI: bool,
+    const GROUP: usize,
+    const RAISE: i16,
+    const B: usize,
+>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+    scale: impl Fn(&[u8; B]) -> u16 + Copy,
+    unpack: impl Fn(&[u8; B]) -> __m256i + Copy,
+    decode: impl Fn(&[u8; B], &__m256i, usize) -> Two + Copy,
+) {
+    let unpack = |block: &[u8; B]| {
+        let scales = unpack(block);
+        // SAFETY: the CPU has AVX2.
+        [scales, unsafe { Avx2::times(scales, RAISE) }]
+    };
+    let decode = |block: &[u8; B], [scales, _]: &[__m256i; 2], at: usize| decode(block, scales, at);
+    let start = |[_, lifted]: &[__m256i; 2], token: &Q8Token, b: usize| {
+        // SAFETY: the CPU has AVX2.
+        unsafe { Avx2::off(*lifted, &token.sums.as_chunks::<16>().0[b]) }
+    };
+    // SAFETY: the CPU has the instruction sets.
+    unsafe {
+        products_above::<VNNI, GROUP, false, B, _>(row, tokens, out, scale, unpack, decode, start);
+    }
+}
+
 /// The integer product of each type, for `GROUP` tokens at a time.
 macro_rules! products_of_types {
     ($($(#[$doc:meta])* $kind:ident($row:ident, $tokens:ident, $out:ident) $body:block)*) => {$(
@@ -197,7 +239,7 @@ products_of_types! {
         less_minimums::<Avx2, _, _>(row, tokens, out, minimums);
     }
 
-    /// [`int8::q3_k`]: a level is 4 less than its two low bits where its top bit is clear, and those bits elsewhere.
+    /// [`int8::q3_k`].
     q3_k(row, tokens, out) {
         let unpack = |block: &[u8; 110]| Avx2::byte_scales(&scales_less_32(alone::<12>(block, 96)));
         let decode = |block: &[u8; 110], scales: &__m256i, at: usize| {
@@ -205,17 +247,14 @@ products_of_types! {
             let four = _mm512_broadcast_i64x4(load_half(part(block, 32 + 32 * (at / 2))));
             let low = bits(four, 4 * (at % 2), 2, 3);
             let top = halves(0x0101 << (2 * at), 0x0101 << (2 * at + 1));
-            let negative = _mm512_testn_epi8_mask(tops, top);
+            let set = _mm512_test_epi8_mask(tops, top);
             Two {
-                levels: Levels {
-                    magnitudes: _mm512_mask_sub_epi8(low, negative, _mm512_set1_epi8(4), low),
-                    negative,
-                },
+                levels: Levels::unsigned(raised(low, set, 4)),
                 scales: scales_at(*scales, at),
             }
         };
         let scale = |block: &[u8; 110]| u16_at(block, 108);
-        products::<VNNI, GROUP, true, _, _>(row, tokens, out, scale, unpack, decode);
+        lifted_products::<VNNI, GROUP, 4, _>(row, tokens, out, scale, unpack, decode);
     }
 
     /// [`int8::q4_k`]: the low nibbles of 32 bytes are a sub-block and the high ones the next.
@@ -264,14 +303,13 @@ products_of_types! {
             let low = bits(load(part(block, 64 * (at / 2))), 4 * (at % 2), 0, 0xF);
             let four = _mm512_broadcast_i64x4(load_half(part(block, 128 + 32 * (at / 2))));
             let high = _mm512_slli_epi16::<4>(bits(four, 4 * (at % 2), 2, 3));
-            let levels = _mm512_add_epi8(_mm512_or_si512(low, high), _mm512_set1_epi8(-32));
             Two {
-                levels: Levels::of(levels),
+                levels: Levels::unsigned(_mm512_or_si512(low, high)),
                 scales: scales_at(*scales, at),
             }
         };
         let scale = |block: &[u8; 210]| u16_at(block, 208);
-        products::<VNNI, GROUP, true, _, _>(row, tokens, out, scale, unpack, decode);
+        lifted_products::<VNNI, GROUP, 32, _>(row, tokens, out, scale, unpack, decode);
     }
 
     /// [`int8::iq4_xs`].

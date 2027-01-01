@@ -141,6 +141,12 @@ impl Simd for Sse41 {
 
     #[inline]
     #[target_feature(enable = "sse4.1")]
+    unsafe fn times(scales: [__m128i; 2], by: i16) -> [__m128i; 2] {
+        halves!(|h| _mm_mullo_epi16(scales[h], _mm_set1_epi16(by)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
     unsafe fn spread(four: u32) -> [__m128i; 2] {
         // Byte `i` of `four` to bytes `8 i` to `8 i + 7`.
         let four = _mm_set1_epi32(four.cast_signed());
@@ -223,6 +229,17 @@ impl Simd for Sse41 {
             total = _mm_sub_epi32(total, products);
         }
         total
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn off(scales: [__m128i; 2], sums: &[i16; 16]) -> __m128i {
+        let sums = sums.as_chunks::<8>().0;
+        // SAFETY: each of `sums` holds the 16 bytes read.
+        let [first, last] = halves!(|h| _mm_madd_epi16(scales[h], unsafe {
+            _mm_loadu_si128(sums[h].as_ptr().cast())
+        }));
+        _mm_add_epi32(first, last)
     }
 
     #[inline]

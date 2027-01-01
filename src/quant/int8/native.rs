@@ -77,6 +77,10 @@ impl Simd for Native {
         block[ib]
     }
 
+    unsafe fn times(scales: [[i32; 2]; 8], by: i16) -> [[i32; 2]; 8] {
+        scales.map(|halves| halves.map(|scale| scale * i32::from(by)))
+    }
+
     unsafe fn spread(four: u32) -> [i8; SUB] {
         std::array::from_fn(|i| four.to_le_bytes()[i / 8].cast_signed())
     }
@@ -112,6 +116,11 @@ impl Simd for Native {
         -(minimums.iter().zip(sums))
             .map(|(&minimum, &sum)| i32::from(minimum) * i32::from(sum))
             .sum::<i32>()
+    }
+
+    unsafe fn off(scales: [[i32; 2]; 8], sums: &[i16; 16]) -> i32 {
+        let product = |(i, &sum): (usize, &i16)| scales[i % 8][i / 8] * i32::from(sum);
+        sums.iter().enumerate().map(product).sum()
     }
 
     unsafe fn add(total: i32, levels: [i8; SUB], values: [i8; SUB], scales: [i32; 2]) -> i32 {

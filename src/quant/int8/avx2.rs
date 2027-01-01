@@ -169,6 +169,12 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
+    unsafe fn times(scales: __m256i, by: i16) -> __m256i {
+        _mm256_mullo_epi16(scales, _mm256_set1_epi16(by))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
     unsafe fn spread(four: u32) -> __m256i {
         // Byte `i` of `four` to bytes `8 i` to `8 i + 7`.
         _mm256_shuffle_epi8(
@@ -281,6 +287,13 @@ impl Simd for Avx2 {
             total = _mm256_sub_epi32(total, _mm256_zextsi128_si256(products));
         }
         total
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn off(scales: __m256i, sums: &[i16; 16]) -> __m256i {
+        // SAFETY: `sums` holds the 32 bytes read.
+        _mm256_madd_epi16(scales, unsafe { _mm256_loadu_si256(sums.as_ptr().cast()) })
     }
 
     #[inline]
