@@ -1,20 +1,21 @@
 //! The operations of the integer products in SSE4.1 vectors, a sub-block's 32 values in two.
 
 use super::avx2::{four_at_in, numbers_in};
-use super::{Minimums, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
+use super::{Lift, Minimums, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
 use crate::quant::{WeightType, trellis};
 use half::f16;
 use std::arch::x86_64::{
-    __m128i, _mm_abs_epi8, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_and_si128,
-    _mm_castpd_si128, _mm_castps_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cvtepi8_epi16,
-    _mm_cvtepu8_epi16, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_hadd_epi16, _mm_hadd_epi32,
-    _mm_insert_ps, _mm_load_sd, _mm_load_ss, _mm_loadh_pd, _mm_loadl_epi64, _mm_loadu_si128,
-    _mm_madd_epi16, _mm_maddubs_epi16, _mm_mullo_epi16, _mm_mullo_epi32, _mm_or_si128,
+    __m128, __m128i, _mm_abs_epi8, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_add_ps,
+    _mm_add_ss, _mm_and_si128, _mm_castpd_si128, _mm_castps_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16,
+    _mm_cvtepi8_epi16, _mm_cvtepi16_epi32, _mm_cvtepi32_ps, _mm_cvtepu8_epi16, _mm_cvtsi64_si128,
+    _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_hadd_epi16, _mm_hadd_epi32, _mm_insert_ps, _mm_load_sd,
+    _mm_load_ss, _mm_loadh_pd, _mm_loadl_epi64, _mm_loadu_ps, _mm_loadu_si128, _mm_madd_epi16,
+    _mm_maddubs_epi16, _mm_movehl_ps, _mm_mul_ps, _mm_mullo_epi16, _mm_mullo_epi32, _mm_or_si128,
     _mm_sad_epu8, _mm_set_epi16, _mm_set_epi32, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi16,
     _mm_set1_epi32, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32,
-    _mm_sign_epi8, _mm_slli_epi16, _mm_slli_epi32, _mm_slli_epi64, _mm_srai_epi16, _mm_srl_epi16,
-    _mm_srli_epi16, _mm_srli_epi32, _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi8,
-    _mm_unpacklo_epi8, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
+    _mm_shuffle_ps, _mm_sign_epi8, _mm_slli_epi16, _mm_slli_epi32, _mm_slli_epi64, _mm_srai_epi16,
+    _mm_srl_epi16, _mm_srli_epi16, _mm_srli_epi32, _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi8,
+    _mm_unpackhi_epi64, _mm_unpacklo_epi8, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
 };
 use std::ptr;
 
@@ -277,6 +278,12 @@ impl Simd for Sse41 {
 
     #[inline]
     #[target_feature(enable = "sse4.1")]
+    unsafe fn split(codes: &[u8; 16]) -> [__m128i; 2] {
+        nibbles_of(sixteen(codes))
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
     unsafe fn nibble_levels(codes: &[u8; 16], table: &[i8; 16]) -> [__m128i; 2] {
         let codes = nibbles_of(sixteen(codes));
         // SAFETY: `table` holds the 16 bytes read.
@@ -304,7 +311,12 @@ impl Simd for Sse41 {
 
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    unsafe fn joined<const H: usize>([first, last]: [[__m128i; 2]; 2]) -> [[i32; 8]; H] {
+    unsafe fn scaled<const H: usize>(
+        [first, last]: [[__m128i; 2]; 2],
+        lift: Option<Lift>,
+        raises: &[[i16; 8]; H],
+        d: &[[f32; 8]; H],
+    ) -> f32 {
         const { assert!(H == 1 || H == 2) }
         let of_halves = if H == 1 {
             let whole = [
@@ -315,12 +327,52 @@ impl Simd for Sse41 {
         } else {
             halves!(|h| [first[h], last[h]])
         };
-        let mut sums = [[0; 8]; H];
-        for (sums, of_half) in sums.iter_mut().zip(of_halves) {
-            // SAFETY: an array of integers of the same size holds any bits.
-            *sums = unsafe { std::mem::transmute::<[__m128i; 2], [i32; 8]>(of_half) };
+        let scaled = |h: usize| {
+            let mut sums = of_halves[h];
+            let Lift { steps, raise } = lift.unwrap_or(Lift::NONE);
+            if steps == 2 {
+                sums = halves!(|q| _mm_add_epi32(sums[q], sums[q]));
+            }
+            if raise != 0 {
+                // SAFETY: the sums are the 16 bytes read.
+                let raises = unsafe { _mm_loadu_si128(raises[h].as_ptr().cast()) };
+                let raises = [raises, _mm_unpackhi_epi64(raises, raises)];
+                sums = halves!(|q| {
+                    let off = _mm_madd_epi16(
+                        _mm_cvtepi16_epi32(raises[q]),
+                        _mm_set1_epi32(i32::from(raise)),
+                    );
+                    _mm_add_epi32(sums[q], off)
+                });
+            }
+            let d = d[h].as_chunks::<4>().0;
+            halves!(|q| {
+                // SAFETY: the scales are the 16 bytes read.
+                _mm_mul_ps(_mm_cvtepi32_ps(sums[q]), unsafe {
+                    _mm_loadu_ps(d[q].as_ptr())
+                })
+            })
+        };
+        let mut all = scaled(0);
+        if H == 2 {
+            let lasts = scaled(1);
+            all = halves!(|q| _mm_add_ps(all[q], lasts[q]));
         }
-        sums
+        total(all)
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn scaled_sums(sums: &[i16; 8], d: &[f32; 8]) -> f32 {
+        // SAFETY: the sums are the 16 bytes read.
+        let sums = unsafe { _mm_loadu_si128(sums.as_ptr().cast()) };
+        let sums = [sums, _mm_unpackhi_epi64(sums, sums)];
+        let d = d.as_chunks::<4>().0;
+        total(halves!(|q| {
+            // SAFETY: the scales are the 16 bytes read.
+            let d = unsafe { _mm_loadu_ps(d[q].as_ptr()) };
+            _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(sums[q])), d)
+        }))
     }
 
     #[inline]
@@ -592,4 +644,13 @@ products_in!(
 #[target_feature(enable = "sse4.1")]
 pub(super) fn quantize(x: &[f32], minimums: Minimums) -> Q8Token {
     quantized(x, minimums)
+}
+
+/// The sum of eight `scaled` sums, in the order of [`scaled_total`](super::scaled_total).
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn total([first, last]: [__m128; 2]) -> f32 {
+    let pairs = _mm_add_ps(first, last);
+    let two = _mm_add_ps(pairs, _mm_movehl_ps(pairs, pairs));
+    _mm_cvtss_f32(_mm_add_ss(two, _mm_shuffle_ps::<0b01>(two, two)))
 }

@@ -1,24 +1,26 @@
 //! The operations of the integer products in AVX2 vectors, a sub-block's 32 values in one.
 
-use super::{Minimums, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
+use super::{Lift, Minimums, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
 use crate::quant::{WeightType, trellis};
 use std::arch::x86_64::{
-    __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_castpd_si128,
-    _mm_castps_si128, _mm_cvtepi8_epi16, _mm_cvtepu8_epi16, _mm_cvtph_ps, _mm_cvtsi32_si128,
-    _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_insert_ps, _mm_load_sd, _mm_load_ss,
-    _mm_loadh_pd, _mm_loadu_si128, _mm_madd_epi16, _mm_or_si128, _mm_set_epi32, _mm_set1_epi8,
-    _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi32,
-    _mm_slli_epi16, _mm_slli_epi32, _mm_slli_epi64, _mm_srai_epi16, _mm_srli_epi16, _mm_srlv_epi32,
-    _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
-    _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
-    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
-    _mm256_hadd_epi16, _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16,
-    _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_permute2x128_si256,
-    _mm256_sad_epu8, _mm256_set_epi64x, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16,
-    _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_shuffle_epi8,
-    _mm256_sign_epi8, _mm256_slli_epi16, _mm256_slli_epi64, _mm256_srai_epi16, _mm256_srl_epi16,
-    _mm256_srli_epi16, _mm256_sub_epi16, _mm256_sub_epi32, _mm256_xor_si256,
-    _mm256_zextsi128_si256,
+    __m128i, __m256, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_add_ps, _mm_add_ss, _mm_and_si128,
+    _mm_castpd_si128, _mm_castps_si128, _mm_cvtepi8_epi16, _mm_cvtepu8_epi16, _mm_cvtph_ps,
+    _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_insert_ps,
+    _mm_load_sd, _mm_load_ss, _mm_loadh_pd, _mm_loadu_si128, _mm_madd_epi16, _mm_movehdup_ps,
+    _mm_movehl_ps, _mm_or_si128, _mm_set_epi32, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32,
+    _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_epi16, _mm_slli_epi32,
+    _mm_slli_epi64, _mm_srai_epi16, _mm_srli_epi16, _mm_srlv_epi32, _mm_unpackhi_epi8,
+    _mm_unpacklo_epi8, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_abs_epi8,
+    _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256,
+    _mm256_castps256_ps128, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepi16_epi32,
+    _mm256_cvtepi32_ps, _mm256_cvtepu8_epi16, _mm256_extractf128_ps, _mm256_extracti128_si256,
+    _mm256_hadd_epi16, _mm256_hadd_epi32, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_madd_epi16,
+    _mm256_maddubs_epi16, _mm256_mul_ps, _mm256_mullo_epi16, _mm256_or_si256,
+    _mm256_permute2x128_si256, _mm256_sad_epu8, _mm256_set_epi64x, _mm256_set_m128i,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_slli_epi16,
+    _mm256_slli_epi64, _mm256_srai_epi16, _mm256_srl_epi16, _mm256_srli_epi16, _mm256_sub_epi16,
+    _mm256_sub_epi32, _mm256_xor_si256, _mm256_zextsi128_si256,
 };
 use std::ptr;
 
@@ -32,6 +34,55 @@ fn minimums(scales: __m256i, tops: __m256i) -> __m256i {
         _mm256_add_epi16(scales, scales),
     );
     _mm256_add_epi16(sevens, twice)
+}
+
+/// [`Simd::scaled`] of `of_halves`, the sums of eight sub-blocks' levels.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn scaled_halves<const H: usize>(
+    of_halves: [__m256i; 2],
+    lift: Option<Lift>,
+    raises: &[[i16; 8]; H],
+    d: &[[f32; 8]; H],
+) -> f32 {
+    const { assert!(H == 1 || H == 2) }
+    let scaled = |h: usize| {
+        let mut sums = of_halves[h];
+        let Lift { steps, raise } = lift.unwrap_or(Lift::NONE);
+        if steps == 2 {
+            sums = _mm256_add_epi32(sums, sums);
+        }
+        if raise != 0 {
+            // SAFETY: the sums are the 16 bytes read.
+            let raises = unsafe { _mm_loadu_si128(raises[h].as_ptr().cast()) };
+            let off = _mm256_madd_epi16(
+                _mm256_cvtepi16_epi32(raises),
+                _mm256_set1_epi32(i32::from(raise)),
+            );
+            sums = _mm256_add_epi32(sums, off);
+        }
+        // SAFETY: the scales are the 32 bytes read.
+        let d = unsafe { _mm256_loadu_ps(d[h].as_ptr()) };
+        _mm256_mul_ps(_mm256_cvtepi32_ps(sums), d)
+    };
+    let all = if H == 1 {
+        scaled(0)
+    } else {
+        _mm256_add_ps(scaled(0), scaled(1))
+    };
+    total(all)
+}
+
+/// The sum of eight `scaled` sums, in the order of [`scaled_total`](super::scaled_total).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn total(scaled: __m256) -> f32 {
+    let pairs = _mm_add_ps(
+        _mm256_castps256_ps128(scaled),
+        _mm256_extractf128_ps::<1>(scaled),
+    );
+    let two = _mm_add_ps(pairs, _mm_movehl_ps(pairs, pairs));
+    _mm_cvtss_f32(_mm_add_ss(two, _mm_movehdup_ps(two)))
 }
 
 /// The bytes of four halves of words in memory, each read straight into its place.
@@ -336,18 +387,20 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
+    unsafe fn split(codes: &[u8; 16]) -> __m256i {
+        // SAFETY: `codes` holds the 16 bytes read.
+        let codes = unsafe { _mm_loadu_si128(codes.as_ptr().cast()) };
+        let nibbles = _mm256_set_m128i(_mm_srli_epi16::<4>(codes), codes);
+        _mm256_and_si256(nibbles, _mm256_set1_epi8(0x0F))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
     unsafe fn nibble_levels(codes: &[u8; 16], table: &[i8; 16]) -> __m256i {
-        // SAFETY: `codes` and `table` hold the 16 bytes read.
-        let (codes, table) = unsafe {
-            (
-                _mm_loadu_si128(codes.as_ptr().cast()),
-                _mm_loadu_si128(table.as_ptr().cast()),
-            )
-        };
-        let fifteens = _mm_set1_epi8(0x0F);
-        let low = _mm_and_si128(codes, fifteens);
-        let high = _mm_and_si128(_mm_srli_epi16::<4>(codes), fifteens);
-        _mm256_shuffle_epi8(_mm256_set_m128i(table, table), _mm256_set_m128i(high, low))
+        // SAFETY: the CPU has AVX2, and `table` holds the 16 bytes read.
+        let (nibbles, table) =
+            unsafe { (Self::split(codes), _mm_loadu_si128(table.as_ptr().cast())) };
+        _mm256_shuffle_epi8(_mm256_set_m128i(table, table), nibbles)
     }
 
     #[inline]
@@ -382,8 +435,12 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn joined<const H: usize>([first, last]: [__m256i; 2]) -> [[i32; 8]; H] {
-        const { assert!(H == 1 || H == 2) }
+    unsafe fn scaled<const H: usize>(
+        [first, last]: [__m256i; 2],
+        lift: Option<Lift>,
+        raises: &[[i16; 8]; H],
+        d: &[[f32; 8]; H],
+    ) -> f32 {
         let firsts = _mm256_permute2x128_si256::<0x20>(first, last);
         let lasts = _mm256_permute2x128_si256::<0x31>(first, last);
         let of_halves = if H == 1 {
@@ -391,12 +448,23 @@ impl Simd for Avx2 {
         } else {
             [firsts, lasts]
         };
-        let mut sums = [[0; 8]; H];
-        for (sums, of_half) in sums.iter_mut().zip(of_halves) {
-            // SAFETY: an array of integers of the same size holds any bits.
-            *sums = unsafe { std::mem::transmute::<__m256i, [i32; 8]>(of_half) };
-        }
-        sums
+        scaled_halves(of_halves, lift, raises, d)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn scaled_sums(sums: &[i16; 8], d: &[f32; 8]) -> f32 {
+        // SAFETY: the sums are the 16 bytes read and the scales the 32.
+        let (sums, d) = unsafe {
+            (
+                _mm_loadu_si128(sums.as_ptr().cast()),
+                _mm256_loadu_ps(d.as_ptr()),
+            )
+        };
+        total(_mm256_mul_ps(
+            _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(sums)),
+            d,
+        ))
     }
 
     #[inline]

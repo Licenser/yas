@@ -27,7 +27,7 @@ fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
 /// Whether rows of `kind` have minimums in a unit of their own beside the scale.
 fn has_unit(kind: WeightType) -> bool {
     match kind.minimums() {
-        Minimums::None | Minimums::Of8 | Minimums::RaisedHalves => false,
+        Minimums::None | Minimums::Of8 | Minimums::Raised | Minimums::RaisedHalves => false,
         Minimums::Of16 | Minimums::Of32 => kind != WeightType::IQ1_S,
     }
 }
@@ -326,6 +326,7 @@ proptest! {
             Minimums::None,
             Minimums::Of16,
             Minimums::Of32,
+            Minimums::Raised,
             Minimums::RaisedHalves,
         ];
         for minimums in all {

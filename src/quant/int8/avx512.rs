@@ -3,22 +3,21 @@
 mod decoded;
 
 use super::as_avx2::{as_avx2, decoding_as_avx2};
-use super::avx2::Avx2;
+use super::avx2::{Avx2, scaled_halves};
 use super::{
-    BLOCK, Minimums, Product, Q8Token, SUB, Signs, Simd, Weights, add_block, each, integers,
-    quantized, scaled_total,
+    BLOCK, Lift, Minimums, Product, Q8Token, SUB, Signs, Simd, Weights, add_block, each, integers,
+    quantized, raised_by, raises,
 };
 use crate::quant::WeightType;
 use std::arch::x86_64::{
     __m256i, __m512i, __mmask64, _mm_add_epi32, _mm_storeu_si128, _mm256_add_epi32,
     _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_permute2x128_si256,
-    _mm256_permutevar8x32_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_storeu_si256,
-    _mm512_abs_epi8, _mm512_add_epi32, _mm512_castsi256_si512, _mm512_castsi512_si256,
-    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
-    _mm512_loadu_si512, _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_mask_sub_epi8,
-    _mm512_movepi8_mask, _mm512_reduce_add_epi32, _mm512_set1_epi16, _mm512_setzero_si512,
-    _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
-    _mm512_zextsi256_si512,
+    _mm256_permutevar8x32_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm512_abs_epi8,
+    _mm512_add_epi32, _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_dpbusd_epi32,
+    _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_loadu_si512,
+    _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_mask_sub_epi8, _mm512_movepi8_mask,
+    _mm512_reduce_add_epi32, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_unpackhi_epi32,
+    _mm512_unpackhi_epi64, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64, _mm512_zextsi256_si512,
 };
 
 /// AVX-512 with its instructions for bytes and words, and `VNNI` ones where that is set. `GROUP` tokens at most
@@ -70,13 +69,13 @@ impl Levels {
         }
     }
 
-    /// `values`, negated where the level is negative. `SIGNED` tells whether any may be.
+    /// `values`, negated where the level is negative. `signed` tells whether any may be.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw")]
-    fn signed<const SIGNED: bool>(self, values: &[i8; TWO]) -> __m512i {
+    fn signed(self, values: &[i8; TWO], signed: bool) -> __m512i {
         // SAFETY: `values` holds the 64 bytes read.
         let values = unsafe { _mm512_loadu_si512(values.as_ptr().cast()) };
-        if SIGNED {
+        if signed {
             _mm512_mask_sub_epi8(values, self.negative, _mm512_setzero_si512(), values)
         } else {
             values
@@ -123,14 +122,22 @@ fn two_by_two<const VNNI: bool, const GROUP: usize, const B: usize, U>(
     }
 }
 
-/// [`two_by_two`] of the levels of a span's sub-blocks.
+/// [`two_by_two`] of the levels of a span's sub-blocks. `signed` tells whether any may be negative.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,f16c,fma")]
 fn levels_two_by_two<const B: usize, const N: usize>(
+    signed: bool,
     levels: impl Fn(&[[u8; B]; N], usize) -> __m256i + Copy,
 ) -> impl Fn(&[[u8; B]; N]) -> [Levels; 4] + Copy {
     move |blocks| {
-        each_two(|at| Levels::of(both(levels(blocks, 2 * at), levels(blocks, 2 * at + 1))))
+        each_two(|at| {
+            let levels = both(levels(blocks, 2 * at), levels(blocks, 2 * at + 1));
+            if signed {
+                Levels::of(levels)
+            } else {
+                Levels::unsigned(levels)
+            }
+        })
     }
 }
 
@@ -160,6 +167,8 @@ fn quads(magnitudes: __m512i, values: __m512i) -> __m512i {
     _mm512_madd_epi16(pairs, _mm512_set1_epi16(1))
 }
 
+// TODO: no sum saturates here, so `Q8_0`, `Q8_F32` and `S8_K` raised by 128 and `IQ4_NL` by 127 would fit, without
+// magnitudes and signs; time it on a CPU with VNNI.
 /// [`quads`] in one instruction.
 #[inline]
 #[target_feature(enable = "avx512f,avx512vnni")]
@@ -205,12 +214,15 @@ fn sums<const N: usize>(totals: [__m512i; N]) -> [i32; N] {
     sums
 }
 
-/// The sums of eight sub-blocks as [`Simd::joined`] gives them, whose products are summed in part in `quads`, two
-/// sub-blocks' in each.
+/// [`Simd::scaled`] of eight sub-blocks, whose products are summed in part in `quads`, two sub-blocks' in each.
 #[inline]
 #[target_feature(enable = "avx512f")]
-fn block_sums<const H: usize>(quads: [__m512i; 4]) -> [[i32; 8]; H] {
-    const { assert!(H == 1 || H == 2) }
+fn scaled_quads<const H: usize>(
+    quads: [__m512i; 4],
+    lift: Option<Lift>,
+    raises: &[[i16; 8]; H],
+    d: &[[f32; 8]; H],
+) -> f32 {
     let lanes = four_sums(quads);
     let (firsts, seconds) = (
         _mm512_castsi512_si256(lanes),
@@ -227,17 +239,12 @@ fn block_sums<const H: usize>(quads: [__m512i; 4]) -> [[i32; 8]; H] {
         halves
     };
     let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    let mut sums = [[0; 8]; H];
-    for (sums, of_half) in sums.iter_mut().zip(of_halves) {
-        // SAFETY: the sums are as many as the vector holds.
-        unsafe {
-            _mm256_storeu_si256(
-                sums.as_mut_ptr().cast(),
-                _mm256_permutevar8x32_epi32(of_half, order),
-            );
-        }
-    }
-    sums
+    let [first, last] = of_halves;
+    let in_order = [
+        _mm256_permutevar8x32_epi32(first, order),
+        _mm256_permutevar8x32_epi32(last, order),
+    ];
+    scaled_halves(in_order, lift, raises, d)
 }
 
 impl<const VNNI: bool, const GROUP: usize> Simd for Avx512<VNNI, GROUP> {
@@ -257,9 +264,14 @@ impl<const VNNI: bool, const GROUP: usize> Simd for Avx512<VNNI, GROUP> {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn joined<const H: usize>(fours: [__m256i; 2]) -> [[i32; 8]; H] {
+    unsafe fn scaled<const H: usize>(
+        fours: [__m256i; 2],
+        lift: Option<Lift>,
+        raises: &[[i16; 8]; H],
+        d: &[[f32; 8]; H],
+    ) -> f32 {
         // SAFETY: the CPU has AVX2.
-        unsafe { Avx2::joined(fours) }
+        unsafe { Avx2::scaled(fours, lift, raises, d) }
     }
 
     #[inline]
@@ -301,13 +313,14 @@ impl<const VNNI: bool, const GROUP: usize> Simd for Avx512<VNNI, GROUP> {
         row: &[u8],
         tokens: &[Q8Token],
         out: &mut [f32],
+        lift: Option<Lift>,
         scales: impl Fn(&[[u8; B]; N]) -> [[f32; 8]; H] + Copy,
         levels: impl Fn(&[[u8; B]; N], usize) -> __m256i + Copy,
     ) {
         // SAFETY: the CPU has AVX-512, with VNNI where that is set.
         unsafe {
-            let levels = levels_two_by_two(levels);
-            blocks_of_halves::<VNNI, GROUP, true, B, N, H>(row, tokens, out, scales, levels);
+            let levels = levels_two_by_two(lift.is_none(), levels);
+            blocks_of_halves::<VNNI, GROUP, B, N, H>(row, tokens, out, lift, scales, levels);
         }
     }
 }
@@ -432,7 +445,7 @@ unsafe fn products_of<const VNNI: bool, const SIGNED: bool, const B: usize, U, c
                 let Two { levels, scales } = decode(block, &unpacked, $at);
                 for (total, values) in totals.iter_mut().zip(values) {
                     *total = unsafe {
-                        let signed = levels.signed::<SIGNED>(&values[$at]);
+                        let signed = levels.signed(&values[$at], SIGNED);
                         if VNNI {
                             add_vnni(*total, levels.magnitudes, signed, scales)
                         } else {
@@ -462,8 +475,7 @@ fn each_two(of: impl Fn(usize) -> Levels) -> [Levels; 4] {
     [of(0), of(1), of(2), of(3)]
 }
 
-/// [`super::scaled_blocks`] by levels that `levels` gives for each two of a span's sub-blocks. `SIGNED` tells whether any may
-/// be negative.
+/// [`super::scaled_blocks`] by levels that `levels` gives for each two of a span's sub-blocks.
 ///
 /// # Safety
 ///
@@ -473,23 +485,18 @@ fn each_two(of: impl Fn(usize) -> Levels) -> [Levels; 4] {
     reason = "takes on the vector units of its caller"
 )]
 #[inline(always)]
-unsafe fn scaled_blocks<
-    const VNNI: bool,
-    const GROUP: usize,
-    const SIGNED: bool,
-    const B: usize,
-    const N: usize,
->(
+unsafe fn scaled_blocks<const VNNI: bool, const GROUP: usize, const B: usize, const N: usize>(
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
+    lift: Option<Lift>,
     scales: impl Fn(&[[u8; B]; N]) -> [f32; 8] + Copy,
     levels: impl Fn(&[[u8; B]; N]) -> [Levels; 4] + Copy,
 ) {
     let scales = move |blocks: &[[u8; B]; N]| [scales(blocks)];
     // SAFETY: the CPU has the instruction sets.
     unsafe {
-        blocks_of_halves::<VNNI, GROUP, SIGNED, B, N, 1>(row, tokens, out, scales, levels);
+        blocks_of_halves::<VNNI, GROUP, B, N, 1>(row, tokens, out, lift, scales, levels);
     }
 }
 
@@ -506,7 +513,6 @@ unsafe fn scaled_blocks<
 unsafe fn blocks_of_halves<
     const VNNI: bool,
     const GROUP: usize,
-    const SIGNED: bool,
     const B: usize,
     const N: usize,
     const H: usize,
@@ -514,6 +520,7 @@ unsafe fn blocks_of_halves<
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
+    lift: Option<Lift>,
     scales: impl Fn(&[[u8; B]; N]) -> [[f32; 8]; H] + Copy,
     levels: impl Fn(&[[u8; B]; N]) -> [Levels; 4] + Copy,
 ) {
@@ -528,7 +535,7 @@ unsafe fn blocks_of_halves<
                 let quads = |at: usize| {
                     // SAFETY: the CPU has the instruction sets.
                     unsafe {
-                        let signed = levels[at].signed::<SIGNED>(&values[at]);
+                        let signed = levels[at].signed(&values[at], lift.is_none());
                         if VNNI {
                             quads_vnni(levels[at].magnitudes, signed)
                         } else {
@@ -536,9 +543,13 @@ unsafe fn blocks_of_halves<
                         }
                     }
                 };
+                let raises = match raised_by(lift) {
+                    0 => &[[0; 8]; H],
+                    _ => &raises(lift, token, spans.len())[b],
+                };
+                let quads = [quads(0), quads(1), quads(2), quads(3)];
                 // SAFETY: the CPU has AVX-512.
-                let totals = unsafe { block_sums([quads(0), quads(1), quads(2), quads(3)]) };
-                *sum += token.scales[b] * scaled_total(&totals, &d);
+                *sum += token.scales[b] * unsafe { scaled_quads(quads, lift, raises, &d) };
             }
         }
     }

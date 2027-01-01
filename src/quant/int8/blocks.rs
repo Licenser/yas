@@ -120,6 +120,6 @@ fn block_sums(kind: WeightType) -> usize {
         Minimums::None => 0,
         Minimums::Of8 => BLOCK / 8,
         Minimums::Of16 | Minimums::RaisedHalves => BLOCK / 16,
-        Minimums::Of32 => BLOCK / 32,
+        Minimums::Of32 | Minimums::Raised => BLOCK / 32,
     }
 }

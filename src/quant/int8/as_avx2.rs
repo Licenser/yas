@@ -38,6 +38,7 @@ macro_rules! decoding_as_avx2 {
             raised_scales(words: [u8; 8], high: &[u8; 16]) -> (__m256i, [i16; 32]);
             half(bits: u16) -> f32;
             first_half(bytes: [u8; 4]) -> f32;
+            split(codes: &[u8; 16]) -> __m256i;
             nibble_levels(codes: &[u8; 16], table: &[i8; 16]) -> __m256i;
             word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u32; 16];
             raised_word_scales(words: &[u8; 16]) -> (__m256i, [i16; 8]);
@@ -65,6 +66,13 @@ macro_rules! decoding_as_avx2 {
         unsafe fn less<const N: usize>(minimums: &[i16; N], sums: &[i16; N]) -> __m256i {
             // SAFETY: the CPU has AVX2.
             unsafe { Avx2::less(minimums, sums) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn scaled_sums(sums: &[i16; 8], d: &[f32; 8]) -> f32 {
+            // SAFETY: the CPU has AVX2.
+            unsafe { Avx2::scaled_sums(sums, d) }
         }
 
         #[inline]

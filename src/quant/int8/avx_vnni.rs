@@ -2,7 +2,7 @@
 
 use super::as_avx2::{as_avx2, decoding_as_avx2};
 use super::avx2::Avx2;
-use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in};
+use super::{Lift, Product, Q8Token, SUB, Signs, Simd, integers, products_in};
 use crate::quant::WeightType;
 use std::arch::x86_64::{
     __m256i, _mm256_dpbusd_avx_epi32, _mm256_dpwssd_avx_epi32, _mm256_hadd_epi32,
@@ -26,6 +26,7 @@ impl Simd for AvxVnni {
         no_fours() -> __m256i;
     }
 
+    // TODO: levels raised as those of `avx512::add_vnni` and `avx512::quads_vnni` could be.
     #[inline]
     #[target_feature(enable = "avx2,avxvnni")]
     unsafe fn add(
@@ -45,9 +46,14 @@ impl Simd for AvxVnni {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn joined<const H: usize>(fours: [__m256i; 2]) -> [[i32; 8]; H] {
+    unsafe fn scaled<const H: usize>(
+        fours: [__m256i; 2],
+        lift: Option<Lift>,
+        raises: &[[i16; 8]; H],
+        d: &[[f32; 8]; H],
+    ) -> f32 {
         // SAFETY: the CPU has AVX2.
-        unsafe { Avx2::joined(fours) }
+        unsafe { Avx2::scaled(fours, lift, raises, d) }
     }
 
     #[inline]

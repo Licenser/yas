@@ -1,6 +1,6 @@
 //! The operations of the integer products in scalar arithmetic, for any CPU.
 
-use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in};
+use super::{Lift, Product, Q8Token, SUB, Signs, Simd, each, integers, products_in, scaled_total};
 use crate::quant::{WeightType, trellis};
 use half::f16;
 
@@ -141,6 +141,10 @@ impl Simd for Native {
         f16::from_le_bytes([low, high]).to_f32()
     }
 
+    unsafe fn split(codes: &[u8; 16]) -> [i8; SUB] {
+        std::array::from_fn(|i| (codes[i % 16] >> (4 * (i / 16)) & 0xF).cast_signed())
+    }
+
     unsafe fn nibble_levels(codes: &[u8; 16], table: &[i8; 16]) -> [i8; SUB] {
         std::array::from_fn(|i| {
             let code = codes[i % 16] >> (4 * (i / 16));
@@ -168,9 +172,23 @@ impl Simd for Native {
         [[0; 2]; 4]
     }
 
-    unsafe fn joined<const H: usize>(fours: [[[i32; 2]; 4]; 2]) -> [[i32; 8]; H] {
+    unsafe fn scaled_sums(sums: &[i16; 8], d: &[f32; 8]) -> f32 {
+        scaled_total(&[each(*sums, i32::from)], std::array::from_ref(d))
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "keeps the sums of a loop's tokens on vectors"
+    )]
+    #[inline(always)]
+    unsafe fn scaled<const H: usize>(
+        fours: [[[i32; 2]; 4]; 2],
+        _: Option<Lift>,
+        _: &[[i16; 8]; H],
+        d: &[[f32; 8]; H],
+    ) -> f32 {
         const { assert!(H == 1 || H == 2) }
-        std::array::from_fn(|half| {
+        let totals = std::array::from_fn(|half| {
             std::array::from_fn(|ib| {
                 let sums = fours[ib / 4][ib % 4];
                 if H == 1 {
@@ -179,7 +197,8 @@ impl Simd for Native {
                     sums[half]
                 }
             })
-        })
+        });
+        scaled_total::<H>(&totals, d)
     }
 
     unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u32; 16] {

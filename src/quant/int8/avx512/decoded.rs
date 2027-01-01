@@ -2,29 +2,29 @@
 
 use super::super::avx2::Avx2;
 use super::super::{
-    self as int8, E8M0_HALVES, FROM_0, FROM_LESS_8, FROM_LESS_16, Q8Token, SUB, Simd, alone, codes,
-    eight, iq4_xs_scales, less_minimums, less_trellis_minimums, nvfp4_scales, plus_minimums,
-    quarter_scales, scales_and_minimums, scales_less_32, u16_at,
+    self as int8, E8M0_HALVES, Lift, MXFP4_RAISE, MXFP4_RAISED, Q8Token, S3_K_LIFT, S6_K_LIFT, SUB,
+    Simd, alone, codes, eight, iq4_xs_scales, less_minimums, less_trellis_minimums, nvfp4_scales,
+    plus_minimums, quarter_scales, scales_and_minimums, scales_less_32, u16_at,
 };
 use super::{
     Avx512, Levels, TWO, Two, blocks_of_halves, both, each_two, products, products_above,
     scaled_blocks,
 };
 use crate::quant::grids::KVALUES_IQ4NL;
-use crate::quant::{MXFP4_LEVELS, trellis};
+use crate::quant::trellis;
 use std::arch::x86_64::{
     __m128i, __m256i, __m512i, __mmask8, __mmask64, _mm_cvtsi32_si128, _mm_loadu_si128,
     _mm_set1_epi16, _mm256_cvtph_ps, _mm256_loadu_si256, _mm256_maskz_permutexvar_epi32,
     _mm256_or_si256, _mm256_set_m128i, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi32,
     _mm256_setzero_si256, _mm256_sll_epi32, _mm256_srl_epi32, _mm256_storeu_ps, _mm256_xor_si256,
-    _mm512_add_epi8, _mm512_add_epi32, _mm512_and_si512, _mm512_broadcast_i32x4,
-    _mm512_broadcast_i64x4, _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepu8_epi16,
-    _mm512_cvtepu8_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_mask_add_epi8,
-    _mm512_mask_blend_epi8, _mm512_mask_shuffle_epi8, _mm512_mullo_epi16, _mm512_or_si512,
-    _mm512_permutex2var_epi32, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16, _mm512_set1_epi8,
-    _mm512_set1_epi32, _mm512_setr_epi32, _mm512_setr_epi64, _mm512_shuffle_epi8,
-    _mm512_shuffle_i64x2, _mm512_slli_epi16, _mm512_slli_epi32, _mm512_srli_epi16,
-    _mm512_srlv_epi16, _mm512_srlv_epi32, _mm512_srlv_epi64, _mm512_test_epi8_mask,
+    _mm512_add_epi32, _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_broadcast_i64x4,
+    _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepu8_epi16, _mm512_cvtepu8_epi32,
+    _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_mask_add_epi8, _mm512_mask_blend_epi8,
+    _mm512_mask_shuffle_epi8, _mm512_mullo_epi16, _mm512_or_si512, _mm512_permutex2var_epi32,
+    _mm512_permutexvar_epi8, _mm512_permutexvar_epi16, _mm512_set1_epi8, _mm512_set1_epi32,
+    _mm512_setr_epi32, _mm512_setr_epi64, _mm512_shuffle_epi8, _mm512_shuffle_i64x2,
+    _mm512_slli_epi16, _mm512_slli_epi32, _mm512_srli_epi16, _mm512_srlv_epi16, _mm512_srlv_epi32,
+    _mm512_srlv_epi64, _mm512_test_epi8_mask,
 };
 
 /// The `N` bytes of `block` from `at` on.
@@ -90,27 +90,45 @@ fn scales_at(block: __m256i, at: usize) -> __m512i {
     _mm512_permutexvar_epi16(places, _mm512_castsi256_si512(block))
 }
 
-/// `table`'s entries for the low nibbles of the first 16 of `codes`, for their high nibbles, and so for the last 16.
+/// The low nibbles of the first 16 of `codes`, a byte each, their high nibbles, and so those of the last 16.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-fn nibble_levels(codes: __m256i, table: &[i8; 16]) -> __m512i {
+fn split(codes: __m256i) -> __m512i {
     let codes = _mm512_castsi256_si512(codes);
     let twice = _mm512_shuffle_i64x2::<0b01_01_00_00>(codes, codes);
     let nibbles = _mm512_srlv_epi64(twice, _mm512_setr_epi64(0, 0, 4, 4, 0, 0, 4, 4));
-    // SAFETY: `table` holds the 16 bytes read.
-    let table = unsafe { _mm_loadu_si128(table.as_ptr().cast()) };
-    _mm512_shuffle_epi8(
-        _mm512_broadcast_i32x4(table),
-        _mm512_and_si512(nibbles, _mm512_set1_epi8(0x0F)),
-    )
+    _mm512_and_si512(nibbles, _mm512_set1_epi8(0x0F))
 }
 
-/// [`nibble_levels`] of the 16 bytes of codes that end each of the two blocks from `2 at` on.
+/// `table`'s entries for each of the nibbles that [`split`] gives of `codes`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+fn nibble_levels(codes: __m256i, table: &[i8; 16]) -> __m512i {
+    // SAFETY: `table` holds the 16 bytes read.
+    let table = unsafe { _mm_loadu_si128(table.as_ptr().cast()) };
+    _mm512_shuffle_epi8(_mm512_broadcast_i32x4(table), split(codes))
+}
+
+/// The 16 bytes of codes that end each of the two blocks from `2 at` on.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+fn block_codes<const B: usize>(blocks: &[[u8; B]; 8], at: usize) -> __m256i {
+    let [first, second] = [2 * at, 2 * at + 1].map(|ib| load_quarter(codes(&blocks[ib])));
+    _mm256_set_m128i(second, first)
+}
+
+/// [`split`] of [`block_codes`].
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+fn block_nibbles<const B: usize>(blocks: &[[u8; B]; 8], at: usize) -> __m512i {
+    split(block_codes(blocks, at))
+}
+
+/// [`nibble_levels`] of [`block_codes`].
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
 fn block_levels<const B: usize>(blocks: &[[u8; B]; 8], at: usize, table: &[i8; 16]) -> __m512i {
-    let [first, second] = [2 * at, 2 * at + 1].map(|ib| load_quarter(codes(&blocks[ib])));
-    nibble_levels(_mm256_set_m128i(second, first), table)
+    nibble_levels(block_codes(blocks, at), table)
 }
 
 /// `levels`, `by` more where a value's bit of `bits` is set.
@@ -335,7 +353,7 @@ products_of_types! {
                 Levels::of(both(first, second))
             })
         };
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, None, scales, levels);
     }
 
     /// [`int8::mxfp4`].
@@ -344,8 +362,8 @@ products_of_types! {
             blocks.each_ref().map(|block| E8M0_HALVES[usize::from(block[0])])
         };
         let levels =
-            |blocks: &[[u8; 17]; 8]| each_two(|at| Levels::of(block_levels(blocks, at, &MXFP4_LEVELS)));
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+            |blocks: &[[u8; 17]; 8]| each_two(|at| Levels::unsigned(block_levels(blocks, at, &MXFP4_RAISED)));
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, Some(Lift::by(MXFP4_RAISE)), scales, levels);
     }
 
     /// [`int8::nvfp4`].
@@ -353,10 +371,10 @@ products_of_types! {
         let levels = |blocks: &[[u8; 76]; 2]| {
             each_two(|at| {
                 let codes = load_half(part(&blocks[at / 2], 12 + SUB * (at % 2)));
-                Levels::of(nibble_levels(codes, &MXFP4_LEVELS))
+                Levels::unsigned(nibble_levels(codes, &MXFP4_RAISED))
             })
         };
-        blocks_of_halves::<VNNI, GROUP, true, _, _, _>(row, tokens, out, nvfp4_scales, levels);
+        blocks_of_halves::<VNNI, GROUP, _, _, _>(row, tokens, out, Some(Lift::by(MXFP4_RAISE)), nvfp4_scales, levels);
     }
 
     /// [`int8::iq4_nl`].
@@ -364,24 +382,24 @@ products_of_types! {
         let scales = |blocks: &[[u8; 18]; 8]| half_scales(blocks, 0);
         let levels =
             |blocks: &[[u8; 18]; 8]| each_two(|at| Levels::of(block_levels(blocks, at, &KVALUES_IQ4NL)));
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, None, scales, levels);
     }
 
     /// [`int8::q4_0`].
     q4_0(row, tokens, out) {
         let scales = |blocks: &[[u8; 18]; 8]| half_scales(blocks, 0);
         let levels =
-            |blocks: &[[u8; 18]; 8]| each_two(|at| Levels::of(block_levels(blocks, at, &FROM_LESS_8)));
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+            |blocks: &[[u8; 18]; 8]| each_two(|at| Levels::unsigned(block_nibbles(blocks, at)));
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, Some(Lift::by(8)), scales, levels);
     }
 
     /// [`int8::q4_1`].
     q4_1(row, tokens, out) {
         let scales = |blocks: &[[u8; 20]; 8]| half_scales(blocks, 0);
         let levels =
-            |blocks: &[[u8; 20]; 8]| each_two(|at| Levels::unsigned(block_levels(blocks, at, &FROM_0)));
-        scaled_blocks::<VNNI, GROUP, false, _, _>(row, tokens, out, scales, levels);
-        plus_minimums(row, tokens, out, |block: &[u8; 20]| Avx2::first_half(alone(block, 2)));
+            |blocks: &[[u8; 20]; 8]| each_two(|at| Levels::unsigned(block_nibbles(blocks, at)));
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, Some(Lift::NONE), scales, levels);
+        plus_minimums::<Avx2, _>(row, tokens, out, |block: &[u8; 20]| Avx2::first_half(alone(block, 2)));
     }
 
     /// [`int8::q5_0`].
@@ -389,11 +407,11 @@ products_of_types! {
         let scales = |blocks: &[[u8; 22]; 8]| half_scales(blocks, 0);
         let levels = |blocks: &[[u8; 22]; 8]| {
             each_two(|at| {
-                let low = block_levels(blocks, at, &FROM_LESS_16);
-                Levels::of(raised(low, fifth_bits(blocks, at, 2), 16))
+                let low = block_nibbles(blocks, at);
+                Levels::unsigned(raised(low, fifth_bits(blocks, at, 2), 16))
             })
         };
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, Some(Lift::by(16)), scales, levels);
     }
 
     /// [`int8::q5_1`].
@@ -401,12 +419,12 @@ products_of_types! {
         let scales = |blocks: &[[u8; 24]; 8]| half_scales(blocks, 0);
         let levels = |blocks: &[[u8; 24]; 8]| {
             each_two(|at| {
-                let low = block_levels(blocks, at, &FROM_0);
+                let low = block_nibbles(blocks, at);
                 Levels::unsigned(raised(low, fifth_bits(blocks, at, 4), 16))
             })
         };
-        scaled_blocks::<VNNI, GROUP, false, _, _>(row, tokens, out, scales, levels);
-        plus_minimums(row, tokens, out, |block: &[u8; 24]| Avx2::first_half(alone(block, 2)));
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, Some(Lift::NONE), scales, levels);
+        plus_minimums::<Avx2, _>(row, tokens, out, |block: &[u8; 24]| Avx2::first_half(alone(block, 2)));
     }
 
     /// [`int8::q2_0`]: a block of 64 values is two sub-blocks.
@@ -416,12 +434,9 @@ products_of_types! {
             int8::twice_each(scales)
         };
         let levels = |blocks: &[[u8; 18]; 4]| {
-            each_two(|at| {
-                let codes = bit_pairs(part(&blocks[at], 2));
-                Levels::of(_mm512_add_epi8(codes, _mm512_set1_epi8(-1)))
-            })
+            each_two(|at| Levels::unsigned(bit_pairs(part(&blocks[at], 2))))
         };
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, Some(Lift::by(1)), scales, levels);
     }
 
     /// [`int8::s8_k`].
@@ -429,7 +444,7 @@ products_of_types! {
         let scales = |[block]: &[[u8; 262]; 1]| quarter_scales::<Avx2>(block, 1.0 / 255.0);
         let levels =
             |[block]: &[[u8; 262]; 1]| each_two(|at| Levels::of(load(part(block, 6 + TWO * at))));
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, None, scales, levels);
     }
 
     /// [`int8::s6_k`].
@@ -441,12 +456,10 @@ products_of_types! {
                 let both = _mm512_or_si512(words, _mm512_slli_epi16::<4>(words));
                 let low = _mm512_and_si512(both, _mm512_set1_epi8(0x0F));
                 let high = _mm512_slli_epi16::<4>(bit_pairs(part(block, 134 + 16 * at)));
-                let levels = _mm512_or_si512(low, high);
-                let twice = _mm512_add_epi8(levels, levels);
-                Levels::of(_mm512_add_epi8(twice, _mm512_set1_epi8(-63)))
+                Levels::unsigned(_mm512_or_si512(low, high))
             })
         };
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, Some(S6_K_LIFT), scales, levels);
     }
 
     /// [`int8::s3_k`].
@@ -455,12 +468,10 @@ products_of_types! {
         let levels = |[block]: &[[u8; 102]; 1]| {
             each_two(|at| {
                 let tops = u64::from_le_bytes(eight(block, 70 + 8 * at));
-                let levels = raised(bit_pairs(part(block, 6 + 16 * at)), tops, 4);
-                let twice = _mm512_add_epi8(levels, levels);
-                Levels::of(_mm512_add_epi8(twice, _mm512_set1_epi8(-7)))
+                Levels::unsigned(raised(bit_pairs(part(block, 6 + 16 * at)), tops, 4))
             })
         };
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, Some(S3_K_LIFT), scales, levels);
     }
 
     /// [`int8::q8_f32`].
@@ -468,7 +479,7 @@ products_of_types! {
         let scales = |[block]: &[[u8; 260]; 1]| [f32::from_le_bytes(*part(block, 0)); 8];
         let levels =
             |[block]: &[[u8; 260]; 1]| each_two(|at| Levels::of(load(part(block, 4 + TWO * at))));
-        scaled_blocks::<VNNI, GROUP, true, _, _>(row, tokens, out, scales, levels);
+        scaled_blocks::<VNNI, GROUP, _, _>(row, tokens, out, None, scales, levels);
     }
 }
 
@@ -532,8 +543,10 @@ unsafe fn trellis_coded<
         }
     };
     // SAFETY: the CPU has the instruction sets.
-    unsafe { scaled_blocks::<VNNI, GROUP, false, B, 1>(row, tokens, out, scales, levels) };
-    less_trellis_minimums::<B, LEVELS>(row, tokens, out);
+    unsafe {
+        scaled_blocks::<VNNI, GROUP, B, 1>(row, tokens, out, Some(Lift::NONE), scales, levels);
+        less_trellis_minimums::<Avx2, B, LEVELS>(row, tokens, out);
+    }
 }
 
 /// The byte of `table`, `LEVELS` long, that each of `numbers` names.

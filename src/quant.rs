@@ -120,7 +120,14 @@ impl WeightType {
         match self {
             Self::IQ1_M => Minimums::Of8,
             Self::Q2_K => Minimums::Of16,
-            Self::Q3_K | Self::Q6_K => Minimums::RaisedHalves,
+            Self::Q3_K | Self::Q6_K | Self::NVFP4 => Minimums::RaisedHalves,
+            Self::MXFP4
+            | Self::Q4_0
+            | Self::Q5_0
+            | Self::Q2_0
+            | Self::S6_K
+            | Self::S3_K
+            | Self::S2_E8P => Minimums::Raised,
             Self::IQ1_S
             | Self::Q4_K
             | Self::Q5_K
@@ -134,22 +141,14 @@ impl WeightType {
             | Self::IQ2_XXS
             | Self::IQ2_XS
             | Self::Q8_0
-            | Self::MXFP4
             | Self::IQ3_XXS
             | Self::IQ3_S
             | Self::IQ2_S
             | Self::IQ4_NL
             | Self::IQ4_XS
-            | Self::Q4_0
-            | Self::Q5_0
-            | Self::Q2_0
             | Self::S8_K
-            | Self::S6_K
-            | Self::S3_K
-            | Self::S2_E8P
             | Self::Q8_F32
             | Self::MXFP8
-            | Self::NVFP4
             | Self::HC8 => Minimums::None,
         }
     }
@@ -163,8 +162,9 @@ enum Minimums {
     Of8,
     Of16,
     Of32,
-    /// None, but products raise the levels: what that adds by 1, to take off, for each 16 in the order of
-    /// [`int8::halves_off`].
+    /// None, but products raise the levels: what that adds by 1, to take off, for each 32.
+    Raised,
+    /// As [`Self::Raised`] for each 16, in the order of [`int8::halves_off`].
     RaisedHalves,
 }
 
