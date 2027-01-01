@@ -38,7 +38,7 @@ pub enum ThoroughError {
     #[error("the folder is of another version of yas, whose settings this one does not have: {0}")]
     Setting(#[from] HeldError),
     #[error(
-        "a thorough profile is of an NVIDIA card, and yas has kernels for none of this machine"
+        "a thorough profile is of an NVIDIA or AMD card, and yas has kernels for none of this machine"
     )]
     NoCard,
     #[error("the card cannot be asked: {0}")]
@@ -230,7 +230,7 @@ fn told_left(each: Duration, runs: usize) -> String {
     }
 }
 
-/// The card to measure: the one `asked` for, or else the roomiest of NVIDIA's.
+/// The card to measure: the one `asked` for, or else the roomiest of NVIDIA's and AMD's.
 // TODO: measure Intel's cards too, once the basic speeds have kernels in OpenCL and there is a card to test them on.
 fn measured_card(asked: Option<Ordinal>) -> Result<Ordinal, ThoroughError> {
     if let Some(ordinal) = asked {

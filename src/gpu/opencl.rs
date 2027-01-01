@@ -337,6 +337,12 @@ impl Device {
         self.platform_vendor.contains("NVIDIA")
     }
 
+    /// Whether AMD's platform lists it, as HIP runs the same GPU.
+    #[must_use]
+    pub fn is_amd(&self) -> bool {
+        self.platform_vendor.contains("Advanced Micro Devices")
+    }
+
     /// Whether its compiler takes OpenCL C 2.0 or later.
     #[must_use]
     pub fn takes_opencl_c_2(&self) -> bool {

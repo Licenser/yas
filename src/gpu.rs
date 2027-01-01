@@ -626,7 +626,7 @@ struct Finder {
     listed: fn() -> Result<Vec<Described>, GpuError>,
     open: fn(usize) -> Result<Opened, GpuError>,
     /// Whether the GPU is a card that the tests run with an architecture yas runs it with nowhere
-    /// else: NVIDIA's through OpenCL or as Blackwell, Intel's of Xe2 with the portable kernels.
+    /// else: NVIDIA's through OpenCL, as Blackwell or as AMD's, Intel's of Xe2 with the portable kernels.
     #[cfg(test)]
     stands_in: fn(usize) -> Result<bool, GpuError>,
 }
@@ -637,6 +637,8 @@ const FINDERS: &[Finder] = &[
     cuda::FINDER,
     #[cfg(any(all(test, feature = "cuda"), feature = "resized-kernels"))]
     cuda::BLACKWELL_STAND_INS,
+    #[cfg(feature = "amd")]
+    hip::FINDER,
     #[cfg(feature = "arc")]
     cards::FINDER,
 ];
@@ -2097,9 +2099,13 @@ impl Gpu {
     #[must_use]
     pub fn using_all_but(mut self, unused: Bytes) -> Self {
         if self.own().is_none() {
+            let silent = on_api!(Api = &self.api =>
+                Cuda(_) { "NVIDIA's management library does not tell what CUDA" }
+                Hip(_) { "Linux does not tell what HIP" }
+                OpenCl(_) { "nothing tells what OpenCL" }
+            );
             tracing::warn!(
-                "--free-vram counts yas's buffers alone on GPU {}: NVIDIA's management library does not tell what CUDA \
-                 takes for yas beside them",
+                "--free-vram counts yas's buffers alone on GPU {}: {silent} takes for yas beside them",
                 self.ordinal
             );
         }
@@ -4329,6 +4335,7 @@ impl Gpu {
     fn teller(&self) -> Option<clocks::Teller> {
         on_api!(Api = &self.api =>
             Cuda(device) { device.managed().map(clocks::Teller::Nvml) }
+            Hip(device) { device.managed().map(clocks::Teller::Sysfs) }
             // TODO: ask Intel's GPUs through Level Zero's Sysman, once there is a card to test it on.
             OpenCl(_card) { None }
         )

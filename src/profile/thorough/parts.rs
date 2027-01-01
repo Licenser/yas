@@ -178,10 +178,12 @@ pub fn left_out(parts: &[Part], card: &Card) -> Option<LeftOut> {
     if what.is_empty() {
         return None;
     }
-    let features = if has_sizes {
-        " --features resized-kernels"
-    } else {
-        ""
+    let features = match (has_sizes, cfg!(feature = "cuda"), cfg!(feature = "amd")) {
+        (true, _, false) => " --features resized-kernels",
+        (true, _, true) => " --features resized-kernels,amd",
+        (false, true, false) => "",
+        (false, true, true) => " --features amd",
+        (false, false, _) => " --no-default-features --features amd",
     };
     let version = env!("CARGO_PKG_VERSION");
     let tests = format!("cargo test --release --locked --lib --no-run{features}");
@@ -214,6 +216,10 @@ fn profiles(card: &Card) -> Vec<(&'static str, With)> {
         "Blackwell" => {
             shared.blackwell = false;
             "no-blackwell"
+        }
+        "Rdna4" => {
+            shared.rdna4 = false;
+            "no-rdna4"
         }
         _ => return vec![("own", With::Own), ("own-again", With::Own)],
     };

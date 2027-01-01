@@ -50,6 +50,14 @@ fn each_card_is_profiled_with_the_kernels_it_has() {
                 ..yas
             }),
         ),
+        ("Rdna3", None),
+        (
+            "Rdna4",
+            Some(OwnKernels {
+                rdna4: false,
+                ..yas
+            }),
+        ),
     ] {
         let profiles = profiles(&card(architecture));
         let found = profiles.iter().find_map(|(_, with)| match with {

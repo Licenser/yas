@@ -73,7 +73,7 @@ impl Architecture {
 }
 
 /// The devices yas runs through OpenCL, each with the architecture of its kernels where it has
-/// one: those CUDA does not run. In tests a device of Xe2 counts once for each OpenCL architecture,
+/// one: those that neither CUDA nor HIP runs. In tests a device of Xe2 counts once for each OpenCL architecture,
 /// so both kernel variants are tested; so does NVIDIA's with [`OPENCL_ON_NVIDIA`] set, Xe2's matrix
 /// engine on half warps, as its driver crashes in one of about twelve runs of all the tests.
 fn listed() -> Result<Vec<(Device, Option<Architecture>)>, GpuError> {
@@ -93,6 +93,7 @@ fn listed() -> Result<Vec<(Device, Option<Architecture>)>, GpuError> {
                 // Its memory is the host's, where the CPU runs what lies there itself.
                 _ if device.integrated => Vec::new(),
                 (true, _) => Vec::new(),
+                _ if cfg!(feature = "amd") && device.is_amd() => Vec::new(),
                 (false, Ok(Architecture::Xe2)) if cfg!(test) => both.to_vec(),
                 (false, architecture) => vec![architecture.ok()],
             };
@@ -109,12 +110,17 @@ fn numbered(at: usize) -> Result<(Device, Option<Architecture>), GpuError> {
 /// The variable that has the tests run NVIDIA's cards through OpenCL too.
 const OPENCL_ON_NVIDIA: &str = "YAS_TEST_OPENCL_ON_NVIDIA";
 
-/// Whether the machine has a graphics card of another maker than NVIDIA, whose cards CUDA runs:
+/// Whether the machine has a graphics card of another maker than NVIDIA, or AMD where the build has HIP:
 /// starting OpenCL takes NVIDIA's driver about a fifth of a second.
 fn has_other_cards() -> bool {
     static OTHER: OnceLock<bool> = OnceLock::new();
     *OTHER.get_or_init(|| {
-        pci::cards().is_none_or(|cards| cards.iter().any(|card| card.vendor != pci::NVIDIA))
+        pci::cards().is_none_or(|cards| {
+            let elsewhere = |card: &pci::Card| {
+                card.vendor == pci::NVIDIA || (cfg!(feature = "amd") && card.vendor == pci::AMD)
+            };
+            !cards.iter().all(elsewhere)
+        })
     })
 }
 

@@ -10,6 +10,9 @@ use std::fs;
 /// The vendor of NVIDIA's cards.
 pub(super) const NVIDIA: &str = "0x10de";
 
+/// The vendor of AMD's cards.
+pub(super) const AMD: &str = "0x1002";
+
 /// The vendor of Intel's cards.
 const INTEL: &str = "0x8086";
 
@@ -45,12 +48,19 @@ struct Maker {
     built: bool,
 }
 
-const MAKERS: [Maker; 2] = [
+const MAKERS: [Maker; 3] = [
     Maker {
         vendor: NVIDIA,
         name: "NVIDIA",
         feature: "cuda",
         built: cfg!(feature = "cuda"),
+    },
+    // TODO: tell AMD's graphics in processors from its cards, which alone have a bridge of their own before them.
+    Maker {
+        vendor: AMD,
+        name: "AMD",
+        feature: "amd",
+        built: cfg!(feature = "amd"),
     },
     Maker {
         vendor: INTEL,
