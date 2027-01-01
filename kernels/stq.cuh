@@ -362,8 +362,7 @@ struct StqTiles {
                                                     int stride, int lane) {
         stq_prefetch<Arch>(tiles, quads, static_cast<size_t>(parts) * quads, cols, stride, lane);
     }
-    // Gives `put` the four windows that a lane finds `at` in `tile`: columns 2 t of row g and of row g + 8, then
-    // columns 2 t + 8 of both.
+    // Gives `put` the four windows a lane finds `at` in `tile`: columns 2 t and 2 t + 8 of row g, then of row g + 8.
     template <typename Put>
     __device__ __forceinline__ static void windows(const uint32_t* tile, const Lane& at, const Put& put) {
 #pragma unroll
