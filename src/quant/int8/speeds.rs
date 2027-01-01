@@ -45,6 +45,9 @@ const TOKENS: [usize; 5] = [1, 2, 4, 8, 16];
 const COLS: usize = 16 * BLOCK;
 const ROWS: usize = 32;
 
+/// Bytes of the rows that stand for weights in RAM.
+const LARGE: usize = 256 << 20;
+
 /// Rows of a type, as many times [`ROWS`] as there are tasks for the threads.
 struct Weights {
     row_bytes: usize,
@@ -90,7 +93,8 @@ impl Weights {
     fn speeds(&self, forms: &[Form], tokens: &[Q8Token]) -> Vec<f64> {
         const LEAST: Duration = Duration::from_millis(5);
         let mut passes = 1;
-        while self.multiply(forms[0].grouped, tokens, passes) < LEAST {
+        // Rows in RAM are read once, as a second pass would find them in a cache.
+        while self.bytes.len() < LARGE && self.multiply(forms[0].grouped, tokens, passes) < LEAST {
             passes *= 2;
         }
         let mut best = vec![Duration::MAX; forms.len()];
@@ -116,7 +120,6 @@ fn all_forms(kind: WeightType, count: usize) -> Vec<Form> {
 #[test]
 #[ignore = "prints speeds, which count only on a machine that does nothing else"]
 fn speeds() {
-    const LARGE: usize = 256 << 20;
     let mut columns: Vec<String> = Vec::new();
     let most = TOKENS[TOKENS.len() - 1];
     for form in KINDS.into_iter().flat_map(|kind| all_forms(kind, most)) {
