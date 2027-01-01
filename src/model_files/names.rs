@@ -2,13 +2,14 @@
 
 mod aether;
 mod deepseek;
+mod dfly;
 mod hy;
 mod mistral;
 pub(super) mod pictures;
 mod strata;
 pub(super) mod tekken;
 
-use super::{Listing, MakeError, Metadata};
+use super::{Listing, MakeError, Metadata, MetadataError};
 
 /// The settings and tensors of a model.
 type Named = (Metadata, Listing);
@@ -23,7 +24,7 @@ struct Scheme {
 
 /// The schemes besides yas's own names, which are those of llama.cpp.
 /// The first that fits is taken, so one that adds to another's names goes before it.
-const SCHEMES: [Scheme; 6] = [
+const SCHEMES: [Scheme; 7] = [
     Scheme {
         names: deepseek::names,
         translate: deepseek::translate,
@@ -31,6 +32,10 @@ const SCHEMES: [Scheme; 6] = [
     Scheme {
         names: hy::names,
         translate: hy::translate,
+    },
+    Scheme {
+        names: dfly::names,
+        translate: dfly::translate,
     },
     Scheme {
         names: pictures::names,
@@ -63,6 +68,8 @@ pub enum NamesError {
     },
     #[error("the pattern of layers holds `{0}`, which yas does not know there")]
     Pattern(char),
+    #[error(transparent)]
+    Setting(#[from] MetadataError),
     #[error(transparent)]
     Make(#[from] MakeError),
 }

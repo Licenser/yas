@@ -388,6 +388,12 @@ impl Listing {
         usize::try_from(rows).unwrap_or(usize::MAX)
     }
 
+    /// How many values a row of tensor `name` has, 0 where there is none.
+    pub(super) fn width(&self, name: &str) -> usize {
+        let dims = self.0.get(name).map(|placed| placed.shape.dims());
+        usize::try_from(dims.map_or(0, |dims| dims[0])).unwrap_or(usize::MAX)
+    }
+
     /// Every tensor's name, in no particular order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
