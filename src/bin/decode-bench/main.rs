@@ -175,7 +175,7 @@ fn bench(cli: &Cli, ready: Ready, prompt: &Prompt) -> Result<(), BenchError> {
         repeats: cli.repeat,
     };
     if cli.ab {
-        return bench.compare();
+        return bench.compare(drafting);
     }
     if cli.record {
         let form = prompter.form();
@@ -286,9 +286,9 @@ impl Bench<'_, '_, '_> {
         Ok(())
     }
 
-    /// Times versions A and B of the code on the same answer, a pair of replays a repeat, after
-    /// replays of A, B and A again that compare their logits after the prompt and after every step.
-    fn compare(&self) -> Result<(), BenchError> {
+    /// Times versions A and B of the code on the same answer, a pair of replays a repeat, with the drafts of `drafting` too
+    /// where given, after replays of A, B and A again that compare their logits after the prompt and after every step.
+    fn compare(&self, drafting: Option<&Drafting>) -> Result<(), BenchError> {
         let mut hashes = Vec::new();
         for variant in [Variant::A, Variant::B, Variant::A] {
             variant::set(variant);
@@ -304,30 +304,41 @@ impl Bench<'_, '_, '_> {
             differ(&hashes[0], &hashes[1]),
             differ(&hashes[0], &hashes[2]),
         );
+        self.compare_speeds("", None)?;
+        if drafting.is_some() {
+            // The first drafted replay of a load is slower than those after it.
+            self.replay(drafting, Logits::Read(self.needs))?;
+            self.compare_speeds(" with drafts", drafting)?;
+        }
+        variant::set(Variant::A);
+        Ok(())
+    }
+
+    /// Times both versions in turn with the drafts of `drafting`, if any, which `with` names.
+    fn compare_speeds(&self, with: &str, drafting: Option<&Drafting>) -> Result<(), BenchError> {
         let mut timed = Vec::new();
         for (repeat, variant) in variant::alternating(self.repeats).enumerate() {
             variant::set(variant);
-            let replayed = self.replay(None, Logits::Read(self.needs))?;
+            let replayed = self.replay(drafting, Logits::Read(self.needs))?;
             let read = speed(self.prompt.tokens.len(), replayed.prompt);
             let ms = per_token(&replayed.steps);
             let agreed = replayed.agreed.0;
             println!(
-                "repeat {} {variant:?}: prompt at {read:.1} tok/s, decode at {ms:.2} ms a token, {agreed} picks agreeing",
+                "repeat {} {variant:?}{with}: prompt at {read:.1} tok/s, decode at {ms:.2} ms a token, {agreed} picks agreeing",
                 repeat + 1
             );
             timed.push((variant, read, ms));
         }
-        variant::set(Variant::A);
         let prompts: Vec<_> = timed
             .iter()
             .map(|&(variant, read, _)| (variant, read))
             .collect();
-        summary("prompt", "tok/s", &prompts);
+        summary(&format!("prompt{with}"), "tok/s", &prompts);
         let decodes: Vec<_> = timed
             .iter()
             .map(|&(variant, _, ms)| (variant, ms))
             .collect();
-        summary("decode", "ms a token", &decodes);
+        summary(&format!("decode{with}"), "ms a token", &decodes);
         Ok(())
     }
 }
