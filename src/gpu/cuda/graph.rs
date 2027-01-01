@@ -85,6 +85,12 @@ impl Queue {
         Ok((value, captured))
     }
 
+    /// Sends the GPU what an update of `exec` changed, which its next launch would send otherwise.
+    pub(crate) fn send_changes(&self, exec: &Exec) -> Result<(), DriverError> {
+        // SAFETY: the graph and the stream are live.
+        unsafe { sys::cuGraphUpload(exec.0, self.0.cu_stream()) }.result()
+    }
+
     /// Queues the work of `exec`.
     ///
     /// # Safety

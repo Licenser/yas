@@ -167,6 +167,14 @@ impl Queue {
         )
     }
 
+    /// Sends the GPU what an update of `exec` changed, which its next launch would send otherwise.
+    pub(super) fn send_changes(&self, exec: &Exec) -> Result<(), GpuError> {
+        on_api!(QueueOf = &self.0, ExecOf = &exec.0 =>
+            Cuda(queue, exec) { Ok(queue.send_changes(exec)?) }
+            OpenCl(_, exec) { match *exec {} }
+        )
+    }
+
     /// Queues the work of `exec`.
     ///
     /// # Safety

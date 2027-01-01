@@ -339,6 +339,10 @@ impl Gpu {
         graph.held = self.capturing().take().expect("held while capturing");
         let (value, captured) = captured?;
         graph.take(&captured, self.backend().updates_graphs())?;
+        // Sent here, while the host waits for the GPU anyway, the changes do not hold up the launch.
+        if let Some((_, exec)) = graph.execs.last() {
+            self.stream.send_changes(exec)?;
+        }
         Ok(value)
     }
 
