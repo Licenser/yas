@@ -22,7 +22,7 @@ fn asked(args: &[&str], path: Option<&Path>) -> Result<String, ConfigError> {
 }
 
 /// An option of each command that takes settings, with a value as in the settings and as on the command line.
-const OPTIONS: [(&str, &str, &str, &str); 32] = [
+const OPTIONS: [(&str, &str, &str, &str); 33] = [
     ("run", "host", "\"0.0.0.0\"", "0.0.0.0"),
     ("run", "port", "8083", "8083"),
     ("run", "api-key", "\"secret\"", "secret"),
@@ -41,6 +41,7 @@ const OPTIONS: [(&str, &str, &str, &str); 32] = [
     ("run", "f16-products", "true", "true"),
     ("run", "no-ada", "true", "true"),
     ("run", "no-blackwell", "true", "true"),
+    ("run", "no-rdna4", "true", "true"),
     ("run", "fp8-products", "true", "true"),
     (
         "run",
