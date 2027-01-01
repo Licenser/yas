@@ -403,6 +403,13 @@ impl<'g> Passes<'g> {
             self.text.insert(0, start);
         }
         let came = (model.places()).unnoticed(|| self.pass(model, &mut trial));
+        let came = match came {
+            Err(err) if err.is_full() => {
+                tracing::debug!("{err}: no room to time passes of {} tokens", trial.tokens);
+                model.places().make_way().map(|_| Came::NoRoom)
+            }
+            came => came,
+        };
         if self.follow(trial, &came) {
             // The driver keeps the memory of dropped graphs for new ones alone, which the next count's then take.
             model.drop_captures();

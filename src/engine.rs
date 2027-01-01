@@ -1109,6 +1109,25 @@ impl<'d, 'a> Idle<'d, 'a> {
         self.leave_for(lacking, model);
     }
 
+    /// Frees some memory where a GPU was full: a part of what the experts of `model` were lent, or else the image
+    /// encoder or the least recently used conversation leaves; gives whether any was freed.
+    fn make_way(&mut self, model: &Model) -> bool {
+        match model.places().make_way() {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!("cannot take back the memory that experts were lent: {err}");
+                return false;
+            }
+        }
+        if self.encoding.as_mut().is_some_and(Encoding::leave) {
+            return true;
+        }
+        let count = self.gpu.len().min(1);
+        self.leave(model, count);
+        count > 0
+    }
+
     /// Lets as many of the least recently used conversations leave the GPU, saved to host memory, as hold the
     /// memory that it `lacks`.
     fn leave_for(&mut self, lacks: Bytes, model: &Model) {
@@ -1322,6 +1341,15 @@ pub fn serve<'a>(
     drop((queue, log));
 }
 
+/// Whether a step that failed with `err` is taken again: once where a read `gave_up` waiting, and on a full GPU as
+/// long as `make_way` frees memory.
+fn goes_again(err: &GpuError, gave_up: &mut bool, make_way: impl FnOnce() -> bool) -> bool {
+    match err {
+        GpuError::GaveUp => !mem::replace(gave_up, true),
+        err => err.is_full() && make_way(),
+    }
+}
+
 /// Answers `job` after what `conversation` holds of its prompt, in `model`, and gives what
 /// the answer came to; the `idle` conversations leave the GPU as the answer needs its memory, and `teller` tells a
 /// board that somebody looks at of its picks.
@@ -1346,19 +1374,24 @@ fn answer<'d, 'a>(
         context,
         |tokens, phase, needs, mut grammar| {
             model.places().logits_given(gave);
-            let mut feed = |conversation: &mut Conversation<'d, 'a>, tokens: &[TokenId]| {
+            let mut feed = |idle: &mut Idle<'d, 'a>,
+                            conversation: &mut Conversation<'d, 'a>,
+                            tokens: &[TokenId]| {
                 let held = conversation.read.len();
                 let reads = Position::after(held)..Position::after(held + tokens.len());
                 idle.fit(model, &mut conversation.sequence, &reads);
                 let grammar = grammar.as_deref_mut();
                 conversation.feed_within(tokens, phase, needs, model, &marks, grammar)
             };
-            let mut logits = feed(conversation, tokens);
-            if let Err(err @ GpuError::GaveUp) = &logits {
+            let mut logits = feed(idle, conversation, tokens);
+            let mut gave_up = false;
+            while let Err(err) = &logits
+                && goes_again(err, &mut gave_up, || idle.make_way(model))
+            {
                 tracing::warn!("{err}; the conversation is read again from its last mark");
                 let again = conversation.undo(model);
                 before = conversation.counts();
-                logits = feed(conversation, &again);
+                logits = feed(idle, conversation, &again);
             }
             let logits = match logits {
                 Ok(logits) => logits,

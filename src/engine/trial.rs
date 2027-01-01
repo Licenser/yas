@@ -80,7 +80,11 @@ pub fn after_load(model: &Model, drafts: bool, first: TokenId, progress: &LoadPr
     }
     progress.enter(Phase::Timing);
     // After the fill, as a card may run experts from lent memory alone.
-    if let Err(err) = run(model, first) {
-        tracing::warn!("cannot time the model before its first answer: {err}");
+    while let Err(err) = run(model, first) {
+        if !(err.is_full() && model.places().make_way().unwrap_or(false)) {
+            tracing::warn!("cannot time the model before its first answer: {err}");
+            break;
+        }
+        tracing::debug!("{err}: the steps are timed again beside fewer experts");
     }
 }

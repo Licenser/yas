@@ -6,8 +6,8 @@ use super::teller::STANDS;
 use super::unused::Unused;
 use super::{
     Conversation, Counted, Desk, ENDS, Encoding, Event, Holding, Idle, Job, Learned, Offer, Queue,
-    Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, saved_room, serve,
-    trial,
+    Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, goes_again, leaving,
+    saved_room, serve, trial,
 };
 use crate::calls::CallLog;
 use crate::chat::ChatTemplate;
@@ -15,7 +15,7 @@ use crate::drafting::DraftCounts;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Picks};
 use crate::generate::Answered;
-use crate::gpu::{Bytes, GpuError, full_after, own_of_each_architecture};
+use crate::gpu::{Bytes, GpuError, full, full_after, own_of_each_architecture};
 use crate::grammar::answer::demanded;
 use crate::logits::{Logits, Needs};
 use crate::lookup::given::Given;
@@ -2414,8 +2414,32 @@ fn give_up(model: &mut Model) {
     }
 }
 
-/// Wherever in a turn the GPUs are full, the turn ends as too long, or at its length once its answer began, and the
-/// conversation then reads the prompt as a new one does: with drafts and without.
+/// A step that found a GPU full is taken again for as long as memory is freed for it, and one whose read gave up
+/// waiting once; one that failed for another reason is not, and has no memory freed.
+#[test]
+fn a_step_goes_again_while_memory_is_freed_for_it() {
+    for freed in 0..4 {
+        let (mut left, mut gave_up, mut taken) = (freed, false, 0);
+        let mut make_way = || {
+            let some = left > 0;
+            left -= usize::from(some);
+            some
+        };
+        while goes_again(&full(), &mut gave_up, &mut make_way) {
+            taken += 1;
+            assert_eq!(
+                goes_again(&GpuError::GaveUp, &mut gave_up, || unreachable!()),
+                taken == 1
+            );
+        }
+        assert_eq!(taken, freed);
+    }
+    let other = GpuError::Shape(String::new());
+    assert!(!goes_again(&other, &mut false, || unreachable!()));
+}
+
+/// Wherever in a turn the GPUs are full and stay so, the turn ends as too long, or at its length once its answer
+/// began, and the conversation then reads the prompt as a new one does: with drafts and without.
 #[test]
 fn full_gpus_end_a_turn_and_no_more() {
     let prompt = ids(&[0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3]);

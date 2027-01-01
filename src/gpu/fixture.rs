@@ -40,7 +40,7 @@ pub(crate) fn full_after<T>(allocations: usize, run: impl FnOnce() -> T) -> (T, 
 }
 
 /// That a GPU has no memory left.
-fn full() -> GpuError {
+pub(crate) fn full() -> GpuError {
     #[cfg(feature = "cuda")]
     let error = super::cuda::full();
     #[cfg(all(feature = "amd", not(feature = "cuda")))]

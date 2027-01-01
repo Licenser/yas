@@ -75,9 +75,9 @@ pub use worked::{Streams, Worked};
 
 #[cfg(test)]
 pub(crate) use fixture::{
-    Each, Own, architecture, capturing_in_turn, each_architecture, full_after, gpu_of, in_turn,
-    opened, opened_for_models, own_ada, own_blackwell, own_of_each_architecture, own_that_capture,
-    own_with_stand_ins, several_of_each_architecture, spreading, spreads_all,
+    Each, Own, architecture, capturing_in_turn, each_architecture, full, full_after, gpu_of,
+    in_turn, opened, opened_for_models, own_ada, own_blackwell, own_of_each_architecture,
+    own_that_capture, own_with_stand_ins, several_of_each_architecture, spreading, spreads_all,
 };
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use fixture::{cuda_in_turn, own_of_each_cuda_architecture};

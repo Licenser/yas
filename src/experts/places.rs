@@ -29,7 +29,9 @@ use crate::experts::costs::{
 };
 use crate::experts::guessed::{Foreseen, Guess, Guessed, Guessing};
 use crate::experts::heat::{self, Heat, Heats, ReadHeats, Steps, Weight};
-use crate::experts::limits::{AT_ONCE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS};
+use crate::experts::limits::{
+    AT_ONCE, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
+};
 use crate::experts::matrices::Matrices;
 use crate::experts::pictured::Pictured;
 use crate::experts::placement::{
@@ -1188,6 +1190,16 @@ impl<'a> Places<'a> {
         self.state().give_back(bytes)
     }
 
+    /// Has the experts of each card give back a piece of the memory lent to them, the coldest first, where a card was
+    /// full; gives whether anything was lent.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot take it back.
+    pub fn make_way(&self) -> Result<bool, GpuError> {
+        self.state().make_way()
+    }
+
     /// Lends the experts what `lending` leaves unused beside a step, and fills that and the memory of long passes
     /// with copies of the hottest that no card holds, all there once it returns; gives how many lie there.
     ///
@@ -1709,6 +1721,15 @@ impl<'a> State<'a> {
     /// [`State::give_back_of`] does.
     fn give_back(&mut self, bytes: Bytes) -> Result<bool, GpuError> {
         (self.loan_beside_layers()).map_or(Ok(false), |at| self.give_back_of(at, bytes))
+    }
+
+    /// [`Places::make_way`].
+    fn make_way(&mut self) -> Result<bool, GpuError> {
+        let mut gave = false;
+        for at in 0..self.loans.len() {
+            gave |= self.give_back_of(at, LENT_PIECE)?;
+        }
+        Ok(gave)
     }
 
     /// The loan of the card that runs the layers.
