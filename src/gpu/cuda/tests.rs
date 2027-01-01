@@ -259,7 +259,11 @@ fn values_uploaded_ahead_pass_the_work_before() {
 
 /// What only CUDA has of `gpu`, one that CUDA runs.
 fn device(gpu: &Gpu) -> &Device {
-    on_api!(Api = &gpu.api => Cuda(device) { device } OpenCl(_) { unreachable!("a CUDA GPU") })
+    on_api!(Api = &gpu.api =>
+        Cuda(device) { device }
+        Hip(_) { unreachable!("a CUDA GPU") }
+        OpenCl(_) { unreachable!("a CUDA GPU") }
+    )
 }
 
 /// Copies are lent the memory a pass left, and the next pass takes it once the matrices copied into

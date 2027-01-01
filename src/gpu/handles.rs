@@ -2,19 +2,21 @@
 //! runs the GPU, each a variant for that API.
 
 #![cfg_attr(
-    not(feature = "cuda"),
+    not(feature = "warps"),
     expect(
         clippy::unnecessary_wraps,
-        reason = "what always works on OpenCL may fail on CUDA"
+        reason = "what always works on OpenCL may fail on CUDA and HIP"
     )
 )]
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 pub(super) mod aside;
 
 #[cfg(feature = "cuda")]
 use super::cuda;
 use super::graph::{After, Node};
+#[cfg(feature = "amd")]
+use super::hip;
 #[cfg(feature = "arc")]
 use super::opencl::handles as opencl;
 use super::{DeviceRepr, GpuError, ValidAsZeroBits};
@@ -29,6 +31,8 @@ macro_rules! held {
         enum $of $(<$($of_what),+>)? {
             #[cfg(feature = "cuda")]
             Cuda(cuda::$name $(<$($of_what),+>)?),
+            #[cfg(feature = "amd")]
+            Hip(hip::$name $(<$($of_what),+>)?),
             #[cfg(feature = "arc")]
             OpenCl(opencl::$name $(<$($of_what),+>)?),
         }
@@ -39,6 +43,15 @@ macro_rules! held {
         {
             fn from(held: cuda::$name $(<$($of_what),+>)?) -> Self {
                 Self($of::Cuda(held))
+            }
+        }
+
+        #[cfg(feature = "amd")]
+        impl $(<$($of_what),+>)? From<hip::$name $(<$($of_what),+>)?>
+            for $name $(<$($of_what),+>)?
+        {
+            fn from(held: hip::$name $(<$($of_what),+>)?) -> Self {
+                Self($of::Hip(held))
             }
         }
 
@@ -54,12 +67,14 @@ macro_rules! held {
 }
 
 /// Runs what the API of the handles does: the same expression for each API, with what it holds of
-/// each handle, or a block for each.
+/// each handle, or a block for each, where HIP does as CUDA unless it has a block of its own.
 macro_rules! on_api {
     ($of:ident($held:ident) = $handle:expr => $does:expr) => {
         match $handle {
             #[cfg(feature = "cuda")]
             $of::Cuda($held) => $does,
+            #[cfg(feature = "amd")]
+            $of::Hip($held) => $does,
             #[cfg(feature = "arc")]
             $of::OpenCl($held) => $does,
         }
@@ -68,33 +83,57 @@ macro_rules! on_api {
         match ($($handle),+) {
             #[cfg(feature = "cuda")]
             ($($of::Cuda($held)),+) => $does,
+            #[cfg(feature = "amd")]
+            ($($of::Hip($held)),+) => $does,
             #[cfg(feature = "arc")]
             ($($of::OpenCl($held)),+) => $does,
-            #[cfg(all(feature = "cuda", feature = "arc"))]
+            #[cfg(any(
+                all(feature = "cuda", feature = "amd"),
+                all(feature = "warps", feature = "arc")
+            ))]
             _ => unreachable!("the handles of one GPU are of one API"),
-        }
-    };
-    ($of:ident = $handle:expr =>
-        Cuda($cuda:pat) $on_cuda:block
-        OpenCl($opencl:pat) $on_opencl:block
-    ) => {
-        match $handle {
-            #[cfg(feature = "cuda")]
-            $of::Cuda($cuda) => $on_cuda,
-            #[cfg(feature = "arc")]
-            $of::OpenCl($opencl) => $on_opencl,
         }
     };
     ($($of:ident = $handle:expr),+ =>
         Cuda($($cuda:pat),+) $on_cuda:block
         OpenCl($($opencl:pat),+) $on_opencl:block
     ) => {
+        on_api!($($of = $handle),+ =>
+            Cuda($($cuda),+) $on_cuda
+            Hip($($cuda),+) $on_cuda
+            OpenCl($($opencl),+) $on_opencl
+        )
+    };
+    ($of:ident = $handle:expr =>
+        Cuda($cuda:pat) $on_cuda:block
+        Hip($hip:pat) $on_hip:block
+        OpenCl($opencl:pat) $on_opencl:block
+    ) => {
+        match $handle {
+            #[cfg(feature = "cuda")]
+            $of::Cuda($cuda) => $on_cuda,
+            #[cfg(feature = "amd")]
+            $of::Hip($hip) => $on_hip,
+            #[cfg(feature = "arc")]
+            $of::OpenCl($opencl) => $on_opencl,
+        }
+    };
+    ($($of:ident = $handle:expr),+ =>
+        Cuda($($cuda:pat),+) $on_cuda:block
+        Hip($($hip:pat),+) $on_hip:block
+        OpenCl($($opencl:pat),+) $on_opencl:block
+    ) => {
         match ($($handle),+) {
             #[cfg(feature = "cuda")]
             ($($of::Cuda($cuda)),+) => $on_cuda,
+            #[cfg(feature = "amd")]
+            ($($of::Hip($hip)),+) => $on_hip,
             #[cfg(feature = "arc")]
             ($($of::OpenCl($opencl)),+) => $on_opencl,
-            #[cfg(all(feature = "cuda", feature = "arc"))]
+            #[cfg(any(
+                all(feature = "cuda", feature = "amd"),
+                all(feature = "warps", feature = "arc")
+            ))]
             _ => unreachable!("the handles of one GPU are of one API"),
         }
     };
@@ -137,8 +176,18 @@ impl Queue {
     pub(crate) fn cuda(&self) -> &cuda::Queue {
         match &self.0 {
             QueueOf::Cuda(queue) => queue,
-            #[cfg(feature = "arc")]
-            QueueOf::OpenCl(_) => unreachable!("a queue of a CUDA GPU"),
+            #[cfg(any(feature = "amd", feature = "arc"))]
+            _ => unreachable!("a queue of a CUDA GPU"),
+        }
+    }
+
+    /// The HIP queue, of a queue of a GPU that HIP runs.
+    #[cfg(feature = "amd")]
+    pub(crate) fn hip(&self) -> &hip::Queue {
+        match &self.0 {
+            QueueOf::Hip(queue) => queue,
+            #[cfg(any(feature = "cuda", feature = "arc"))]
+            _ => unreachable!("a queue of a GPU that HIP runs"),
         }
     }
 
@@ -168,9 +217,18 @@ impl Queue {
     }
 
     /// Sends the GPU what an update of `exec` changed, which its next launch would send otherwise.
+    #[cfg_attr(
+        all(feature = "amd", not(feature = "cuda")),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "what always works on HIP may fail on CUDA"
+        )
+    )]
     pub(super) fn send_changes(&self, exec: &Exec) -> Result<(), GpuError> {
         on_api!(QueueOf = &self.0, ExecOf = &exec.0 =>
             Cuda(queue, exec) { Ok(queue.send_changes(exec)?) }
+            // HIP writes each change where the GPU reads it, as it is made.
+            Hip(_, _) { Ok(()) }
             OpenCl(_, exec) { match *exec {} }
         )
     }
@@ -276,6 +334,7 @@ impl Queue {
     pub(super) fn resident_groups(&self, function: &Function, threads: u32) -> Option<u32> {
         on_api!(QueueOf = &self.0, FunctionOf = &function.0 =>
             Cuda(_, function) { cuda::Queue::resident_groups(function, threads) }
+            Hip(_, _) { let _ = threads; None }
             OpenCl(queue, function) { queue.resident_groups(function, threads) }
         )
     }
@@ -284,6 +343,7 @@ impl Queue {
     pub(super) fn is(&self, other: &Self) -> bool {
         on_api!(QueueOf = &self.0 =>
             Cuda(queue) { matches!(&other.0, QueueOf::Cuda(other) if queue.is(other)) }
+            Hip(queue) { matches!(&other.0, QueueOf::Hip(other) if queue.is(other)) }
             OpenCl(queue) { matches!(&other.0, QueueOf::OpenCl(other) if queue.is(other)) }
         )
     }
@@ -471,6 +531,7 @@ impl Exec {
     pub(super) fn of(captured: &Captured) -> Result<Self, GpuError> {
         on_api!(CapturedOf = &captured.0 =>
             Cuda(captured) { Ok(cuda::Exec::of(captured)?.into()) }
+            Hip(captured) { Ok(hip::Exec::of(captured)?.into()) }
             OpenCl(captured) { match *captured {} }
         )
     }
@@ -480,6 +541,36 @@ impl Exec {
         on_api!(ExecOf = &self.0, CapturedOf = &captured.0 =>
             Cuda(exec, captured) { Ok(exec.update(captured)?) }
             OpenCl(exec, _) { match *exec {} }
+        )
+    }
+}
+
+/// GPU memory at addresses set aside for all it may hold, whose pages come from the start on as it grows.
+pub(super) struct Pages(PagesOf);
+
+held!(PagesOf: Pages);
+
+impl Pages {
+    /// The address of its first byte.
+    pub(super) fn at(&self) -> u64 {
+        on_api!(PagesOf = &self.0 => Cuda(pages) { pages.at() } OpenCl(pages) { match *pages {} })
+    }
+
+    /// The bytes it may hold.
+    pub(super) fn aside(&self) -> usize {
+        on_api!(PagesOf = &self.0 => Cuda(pages) { pages.aside() } OpenCl(pages) { match *pages {} })
+    }
+
+    /// The bytes it holds of the GPU's memory.
+    pub(super) fn held(&self) -> usize {
+        on_api!(PagesOf = &self.0 => Cuda(pages) { pages.held() } OpenCl(pages) { match *pages {} })
+    }
+
+    /// Has its first `bytes` lie in pages; those it has stay, with what they hold.
+    pub(super) fn grow(&mut self, bytes: usize) -> Result<(), GpuError> {
+        on_api!(PagesOf = &mut self.0 =>
+            Cuda(pages) { Ok(pages.grow(bytes)?) }
+            OpenCl(pages) { let _ = bytes; match *pages {} }
         )
     }
 }
@@ -786,6 +877,7 @@ impl<'a> Launch<'a> {
     pub(super) fn on(queue: &'a Queue, function: &'a Function) -> Self {
         on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
             Cuda(queue, function) { cuda::Launch::on(queue, function).into() }
+            Hip(queue, function) { hip::Launch::on(queue, function).into() }
             OpenCl(queue, function) { opencl::Launch::on(queue, function).into() }
         )
     }
@@ -794,6 +886,7 @@ impl<'a> Launch<'a> {
     pub(super) fn clustered_on(queue: &'a Queue, function: &'a Function, blocks: u32) -> Self {
         on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
             Cuda(queue, function) { cuda::Launch::clustered_on(queue, function, blocks).into() }
+            Hip(_queue, _function) { unreachable!("a cluster of {blocks} blocks on an AMD GPU") }
             OpenCl(_queue, _function) { unreachable!("a cluster of {blocks} blocks on OpenCL") }
         )
     }
@@ -803,6 +896,7 @@ impl<'a> Launch<'a> {
     pub(super) fn clustered_beside(queue: &'a Queue, function: &'a Function, blocks: u32) -> Self {
         on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
             Cuda(queue, function) { cuda::Launch::clustered_beside(queue, function, blocks).into() }
+            Hip(_queue, _function) { unreachable!("a cluster of {blocks} blocks on an AMD GPU") }
             OpenCl(_queue, _function) { unreachable!("a cluster of {blocks} blocks on OpenCL") }
         )
     }
@@ -857,6 +951,7 @@ impl<'a> Dependent<'a> {
     pub(super) fn on(queue: &'a Queue, function: &'a Function) -> Self {
         Self(on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
             Cuda(queue, function) { cuda::Launch::dependent_on(queue, function).into() }
+            Hip(queue, function) { hip::Launch::on(queue, function).into() }
             OpenCl(queue, function) { opencl::Launch::on(queue, function).into() }
         ))
     }

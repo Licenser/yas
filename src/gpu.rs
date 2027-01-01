@@ -6,7 +6,7 @@ pub(crate) mod fixture;
 mod tests;
 
 mod allowance;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 pub(crate) mod basics;
 mod bulk;
 mod choices;
@@ -18,6 +18,8 @@ mod formed;
 mod fp8;
 mod graph;
 mod handles;
+#[cfg(feature = "amd")]
+pub(crate) mod hip;
 mod launches;
 pub(crate) mod links;
 #[cfg(feature = "arc")]
@@ -33,6 +35,8 @@ mod spare;
 mod spread;
 mod stacked;
 mod stq;
+#[cfg(feature = "warps")]
+mod tables;
 mod tiles;
 mod values;
 mod worked;
@@ -51,7 +55,7 @@ pub use graph::Graph;
 pub(crate) use graph::{Beside, ForkPoint, Running};
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
-use handles::{Dependent, Host, Waits};
+use handles::{Dependent, Host, Pages, Waits};
 pub use launches::Launched;
 use picked::{Packing, Picked, PickedBy, PickedReads};
 use reads::Reads;
@@ -95,7 +99,7 @@ use crate::quant::stq::Code;
 use crate::quant::{Rounding, TURNED, WeightType};
 use crate::threads::crew;
 use crate::tokens::TokenCount;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "warps")]
 pub use clocks::Connected;
 use half::f16;
 #[cfg(feature = "arc")]
@@ -151,7 +155,7 @@ pub(crate) enum Architecture {
 impl Architecture {
     /// What its GPUs run for every operation, with the kernels written for them alone where `own` leaves these on.
     fn backend(self, own: OwnKernels) -> &'static dyn Backend {
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(feature = "warps"))]
         let _ = own;
         match self {
             #[cfg(feature = "cuda")]
@@ -419,6 +423,9 @@ pub enum GpuError {
     #[cfg(feature = "cuda")]
     #[error("CUDA failed: {0}")]
     Driver(#[from] cuda::DriverError),
+    #[cfg(feature = "amd")]
+    #[error("HIP failed: {0}")]
+    Hip(#[from] hip::HipError),
     #[error("there is no GPU")]
     NoDevice,
     #[error(
@@ -433,6 +440,12 @@ pub enum GpuError {
         "yas has no kernels for a GPU of compute capability {0}: it runs on 7.5, 8.6 to 8.9, and 9.0 on"
     )]
     Capability(Capability),
+    #[cfg(feature = "amd")]
+    #[error(
+        "this yas has no kernels for an AMD GPU of target {0}: it runs on RDNA 3 (gfx1100 to gfx1102) and RDNA 4 \
+         (gfx1200 and gfx1201), as far as it was built for them"
+    )]
+    Target(String),
     #[error("a matrix of {rows} × {cols} is too large for the GPU's kernels")]
     TooLarge { rows: usize, cols: usize },
     #[error("host memory the GPU copies into is not page-locked for it")]
@@ -461,6 +474,8 @@ impl GpuError {
         match self {
             #[cfg(feature = "cuda")]
             Self::Driver(error) => cuda::is_full(*error),
+            #[cfg(feature = "amd")]
+            Self::Hip(error) => hip::is_full(*error),
             #[cfg(feature = "arc")]
             Self::OpenCl(error) => error.is_full(),
             _ => false,
@@ -580,6 +595,8 @@ pub struct Identity {
 enum Api {
     #[cfg(feature = "cuda")]
     Cuda(cuda::Device),
+    #[cfg(feature = "amd")]
+    Hip(hip::Device),
     #[cfg(feature = "arc")]
     OpenCl(Card),
 }
@@ -775,8 +792,7 @@ pub struct Buffer<T> {
     slice: ManuallyDrop<Slice<T>>,
     spare: Arc<Mutex<Spare>>,
     /// The memory it lies in, where that grows in place.
-    #[cfg(feature = "cuda")]
-    pages: Option<Box<cuda::Pages>>,
+    pages: Option<Box<Pages>>,
 }
 
 impl<T> Deref for Buffer<T> {
@@ -803,7 +819,6 @@ impl<T> Buffer<T> {
     /// The memory it takes.
     #[must_use]
     pub fn takes(&self) -> Bytes {
-        #[cfg(feature = "cuda")]
         if let Some(pages) = &self.pages {
             return Bytes(pages.held());
         }
@@ -817,7 +832,6 @@ impl<T> Buffer<T> {
         Self {
             slice: ManuallyDrop::new(slice),
             spare: Arc::clone(spare),
-            #[cfg(feature = "cuda")]
             pages: None,
         }
     }
@@ -847,7 +861,6 @@ impl<T> Drop for Buffer<T> {
         let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(test)]
         spare.tally.take(slice.num_bytes());
-        #[cfg(feature = "cuda")]
         if self.pages.is_some() {
             slice.leak();
             return;
@@ -2037,7 +2050,7 @@ impl Gpu {
         let experts_few = ExpertsFewKernels::load(backend, &kernels, shared)?;
         let common = (backend.common()).load(|entry| kernels.function(entry))?;
         // The modules loaded so far are those of the matrix kernels, which read the grids.
-        #[cfg(feature = "cuda")]
+        #[cfg(feature = "warps")]
         kernels.upload_grids(&stream)?;
         stream.fork_all(backend.forks_all_aside());
         Ok(Self {
@@ -2080,7 +2093,7 @@ impl Gpu {
     }
 
     /// The GPU, of whose memory yas uses all but `unused`, whatever other programs use.
-    // TODO: measure what CUDA takes for yas beside its buffers where NVIDIA's management library does not tell.
+    // TODO: measure what CUDA or HIP takes for yas beside its buffers where nothing tells.
     #[must_use]
     pub fn using_all_but(mut self, unused: Bytes) -> Self {
         if self.own().is_none() {
@@ -2306,7 +2319,7 @@ impl Gpu {
     }
 
     /// Blocks of `threads` threads of `function` the GPU runs at once, at most one a
-    /// multiprocessor: on CUDA one each, as a cooperative launch checks; on Intel's OpenCL as many
+    /// multiprocessor: on CUDA and HIP one each, as a cooperative launch checks; on Intel's OpenCL as many
     /// as it counts for the kernel's registers and local memory.
     pub(crate) fn blocks_at_once(&self, function: &Function, threads: u32) -> u32 {
         (self.stream.resident_groups(function, threads)).map_or(self.multiprocessors, |groups| {
@@ -2315,17 +2328,14 @@ impl Gpu {
     }
 
     /// Whether the GPU may hold back blocks of a cooperative launch until others end: OpenCL counts
-    /// what runs at once and promises nothing, where CUDA refuses a launch it cannot run at once.
+    /// what runs at once and promises nothing, and HIP does on cards without queues for such launches, where CUDA
+    /// refuses a launch it cannot run at once.
     pub(crate) fn holds_back_blocks(&self) -> bool {
-        match self.architecture {
-            #[cfg(feature = "cuda")]
-            Architecture::Turing
-            | Architecture::Ampere
-            | Architecture::Ada
-            | Architecture::Blackwell => false,
-            #[cfg(feature = "arc")]
-            Architecture::OpenCl | Architecture::Xe2 => true,
-        }
+        on_api!(Api = &self.api =>
+            Cuda(_) { false }
+            Hip(device) { !device.cooperates() }
+            OpenCl(_) { true }
+        )
     }
 
     /// Whether [`Gpu::grouped_products`] takes `matrix`.
@@ -4305,6 +4315,7 @@ impl Gpu {
     pub fn identity(&self) -> Result<Identity, GpuError> {
         let driver = on_api!(Api = &self.api =>
             Cuda(_) { cuda::driver()? }
+            Hip(_) { hip::driver()? }
             OpenCl(card) { card.driver() }
         );
         Ok(Identity {
@@ -4324,7 +4335,7 @@ impl Gpu {
     }
 
     /// How the GPU is connected, and what else runs on it.
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "warps")]
     #[must_use]
     pub fn connected(&self) -> Connected {
         self.teller().map_or_default(|teller| teller.connected())
@@ -4493,7 +4504,11 @@ impl Gpu {
 
     /// Whether work waits for the copies it reads by itself, which it would otherwise outrun.
     fn synced(&self) -> bool {
-        on_api!(Api = &self.api => Cuda(device) { device.syncs() } OpenCl(card) { card.tracks() })
+        on_api!(Api = &self.api =>
+            Cuda(device) { device.syncs() }
+            Hip(device) { device.tracks() }
+            OpenCl(card) { card.tracks() }
+        )
     }
 
     /// `copy` for the work queued next, which waits for it where it is among the copies.
@@ -4733,22 +4748,26 @@ impl Gpu {
         len: usize,
         most: usize,
     ) -> Result<Buffer<T>, GpuError> {
-        on_api!(Api = &self.api =>
-            Cuda(device) {
-                let pages = device.pages(most.max(len) * size_of::<T>())?;
-                // SAFETY: no values lie at the address, which stays set aside for the buffer.
-                let slice = unsafe { self.stream.upgrade::<T>(pages.at(), 0) };
-                let mut buffer = self.buffer(slice);
-                buffer.pages = Some(Box::new(pages));
-                self.grow(&mut buffer, len)?;
-                Ok(buffer)
-            }
-            OpenCl(_) { let _ = most; self.lasting_zeros(len) }
-        )
+        let aside = most.max(len) * size_of::<T>();
+        let pages = on_api!(Api = &self.api =>
+            Cuda(device) { Some(device.pages(aside)?.into()) }
+            Hip(device) { device.pages(aside)?.map(Pages::from) }
+            OpenCl(_) { let _ = aside; None }
+        );
+        let Some(pages): Option<Pages> = pages else {
+            return self.lasting_zeros(len);
+        };
+        // SAFETY: no values lie at the address, which stays set aside for the buffer.
+        let slice = unsafe { self.stream.upgrade::<T>(pages.at(), 0) };
+        let mut buffer = self.buffer(slice);
+        buffer.pages = Some(Box::new(pages));
+        self.grow(&mut buffer, len)?;
+        Ok(buffer)
     }
 
     /// Has `buffer`, made by [`Gpu::growing_zeros`], hold `len` values, those beyond what it holds zeros: where it
-    /// lies on a GPU that CUDA runs, else in other memory beside it. A full GPU waits as in [`Gpu::lasting_zeros`].
+    /// lies on a GPU whose driver has such memory, else in other memory beside it. A full GPU waits as in
+    /// [`Gpu::lasting_zeros`].
     ///
     /// # Errors
     ///
@@ -4762,7 +4781,6 @@ impl Gpu {
         if len <= held {
             return Ok(());
         }
-        #[cfg(feature = "cuda")]
         if let Some(pages) = &mut buffer.pages
             && len * size_of::<T>() <= pages.aside()
         {
@@ -4771,7 +4789,7 @@ impl Gpu {
                 self.stay_within(Bytes(more))?;
             }
             retrying(
-                || Ok(pages.grow(len * size_of::<T>())?),
+                || pages.grow(len * size_of::<T>()),
                 || self.stream.synchronize(),
                 || self.hand_back(),
             )?;
@@ -4798,7 +4816,11 @@ impl Gpu {
     /// The bytes that memory which grows in place comes in, on a GPU that has such.
     #[must_use]
     pub fn page(&self) -> Option<Bytes> {
-        on_api!(Api = &self.api => Cuda(device) { Some(device.page()) } OpenCl(_) { None })
+        on_api!(Api = &self.api =>
+            Cuda(device) { Some(device.page()) }
+            Hip(device) { device.page() }
+            OpenCl(_) { None }
+        )
     }
 
     /// `bytes` of GPU memory from the pool of buffers that outlast passes.
@@ -4811,6 +4833,7 @@ impl Gpu {
         };
         let at = on_api!(Api = &self.api =>
             Cuda(device) { device.lasting_memory(stream.cuda(), bytes)? }
+            Hip(device) { device.lasting_memory(stream.hip(), bytes)? }
             OpenCl(card) { card.alloc(bytes)? }
         );
         if apart {
@@ -5456,6 +5479,7 @@ impl Gpu {
     pub fn is_locked(&self, bytes: &[u8]) -> bool {
         on_api!(Api = &self.api =>
             Cuda(device) { device.is_locked(bytes) }
+            Hip(_) { hip::Device::is_locked(bytes) }
             OpenCl(_) { Card::is_locked(bytes) }
         )
     }

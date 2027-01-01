@@ -51,6 +51,7 @@ gpu::graph::tests::work_aside_gives_the_bytes_of_work_in_turn
 gpu::graph::tests::work_aside_hands_memory_back_on_a_full_gpu
 gpu::graph::tests::work_aside_is_not_captured
 gpu::graph::tests::work_forked_from_a_point_starts_there
+gpu::hip::tests::queues_wait_for_each_others_memory
 gpu::spread::tests::rows_by_8_bytes_give_the_products_of_those_by_words
 gpu::stq::tests::gathered_runs_give_the_products_of_their_rows
 gpu::stq::tests::matrices_decoded_first_keep_to_their_tokens

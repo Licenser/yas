@@ -1,18 +1,24 @@
 //! The kernels in each architecture's compiled modules, as the build script finds them there.
 
+#[cfg(feature = "warps")]
+use crate::gpu::Queue;
+#[cfg(feature = "cuda")]
+use crate::gpu::cuda;
+#[cfg(feature = "amd")]
+use crate::gpu::hip;
 #[cfg(feature = "arc")]
 use crate::gpu::opencl as cl;
 use crate::gpu::{Function, GpuError, on_api};
-#[cfg(feature = "cuda")]
-use crate::gpu::{Queue, cuda};
 use std::ffi::CStr;
 use std::fmt;
 
-/// A kernel source made for an architecture: a fat binary of its CUDA targets, or OpenCL C that
-/// the device builds.
+/// A kernel source made for an architecture: a fat binary of its CUDA targets, a code object for each
+/// of AMD's targets with some of its kernels, or OpenCL C that the device builds.
 pub enum Module {
     #[cfg(feature = "cuda")]
     Cuda(Made<[u8]>),
+    #[cfg(feature = "amd")]
+    Hip(Made<[(&'static str, &'static [u8])]>),
     #[cfg(feature = "arc")]
     OpenCl(Made<str>),
 }
@@ -67,6 +73,8 @@ include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 pub(crate) enum Loader {
     #[cfg(feature = "cuda")]
     Cuda(cuda::Loader),
+    #[cfg(feature = "amd")]
+    Hip(hip::Loader),
     #[cfg(feature = "arc")]
     OpenCl(cl::Loader),
 }
@@ -77,6 +85,8 @@ impl Loader {
     pub(crate) fn with_sizes(self, sizes: crate::backend::Sizes) -> Self {
         match self {
             Self::Cuda(loader) => Self::Cuda(loader.with_sizes(sizes)),
+            #[cfg(feature = "amd")]
+            Self::Hip(loader) => Self::Hip(loader),
             #[cfg(feature = "arc")]
             Self::OpenCl(loader) => Self::OpenCl(loader),
         }
@@ -104,10 +114,13 @@ impl Loader {
 
     /// Copies the tables the IQ kernels decode with into the modules loaded so far, on `queue`;
     /// OpenCL's sources hold them.
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "warps")]
     pub(crate) fn upload_grids(&self, queue: &Queue) -> Result<(), GpuError> {
         match self {
+            #[cfg(feature = "cuda")]
             Self::Cuda(loader) => Ok(loader.upload_grids(queue.cuda())?),
+            #[cfg(feature = "amd")]
+            Self::Hip(loader) => Ok(loader.upload_grids(queue.hip())?),
             #[cfg(feature = "arc")]
             Self::OpenCl(_) => Ok(()),
         }

@@ -377,8 +377,8 @@ struct Chunks {
 }
 
 impl Chunks {
-    /// Those of `form` on `gpu` for a net of `sizes`, the value heads split where the GPU runs all the
-    /// blocks of that at once.
+    /// Those of `form` on `gpu` for a net of `sizes`, the value heads split where the GPU is sure to run all
+    /// the blocks of that at once.
     ///
     /// # Errors
     ///
@@ -386,7 +386,8 @@ impl Chunks {
     fn new(gpu: &Gpu, sizes: DeltaSizes, form: &DeltaChunks) -> Result<Self, GpuError> {
         let split = &form.split;
         let function = gpu.function_sharing(split.kernel, split.shared)?;
-        let at_once = split.blocks(sizes) <= gpu.blocks_at_once(&function, split.threads);
+        let at_once = !gpu.holds_back_blocks()
+            && split.blocks(sizes) <= gpu.blocks_at_once(&function, split.threads);
         Self::by(gpu, sizes, form, at_once)
     }
 
