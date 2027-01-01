@@ -16,11 +16,9 @@ use crate::gpu::{
 use crate::program;
 use crate::rows::{Activated, RowKernels};
 use crate::tokens::TokenCount;
-use std::sync::Arc;
 use std::time::Duration;
 
-/// The matrices of a layer's experts on a card, by the experts' ids; zeros stand for those of an
-/// expert elsewhere, so that its outputs are zeros.
+/// The matrices of a layer's experts on a card, by the experts' ids, with gaps for those of experts elsewhere.
 #[derive(Debug)]
 pub(super) struct Table {
     /// The gates, where there are some, then the ups, for one launch to multiply the picks with both.
@@ -31,17 +29,12 @@ pub(super) struct Table {
 
 impl Table {
     /// The table of `copies` on `gpu`, when there are some and the GPU multiplies a single token with
-    /// them in int8, whatever their types, or in STQ or EXL3 at any rates, all of one shape; `gap` holds the zeros of
-    /// every table, grown where short.
+    /// them in int8, whatever their types, or in STQ or EXL3 at any rates, all of one shape.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold the table.
-    pub(super) fn of(
-        gpu: &Gpu,
-        copies: &Copies,
-        gap: &mut Option<Arc<Buffer<u8>>>,
-    ) -> Result<Option<Self>, GpuError> {
+    pub(super) fn of(gpu: &Gpu, copies: &Copies) -> Result<Option<Self>, GpuError> {
         let there = || copies.experts.iter().flatten();
         let Some(activation) = there().next().map(|expert| expert.activation) else {
             return Ok(None);
@@ -66,15 +59,9 @@ impl Table {
         if !(one && together(&inner) && together(&downs)) {
             return Ok(None);
         }
-        if copies.count() < copies.experts.len() {
-            let matrices = inner.iter().chain(&downs).flatten();
-            let by_zeros = matrices.filter(|matrix| !matrix.is_in_stq());
-            let most = by_zeros.map(|m| m.bytes().len()).max().unwrap_or(0);
-            grow(gap, gpu, most)?;
-        }
         Ok(Some(Self {
-            inner: gpu.matrix_table(&inner, gap.as_ref())?,
-            downs: gpu.matrix_table(&downs, gap.as_ref())?,
+            inner: gpu.matrix_table(&inner)?,
+            downs: gpu.matrix_table(&downs)?,
             activation,
         }))
     }
@@ -87,8 +74,8 @@ impl Table {
         self.downs.let_go(id.0);
     }
 
-    /// The bytes the GPU goes over for `used` picks of each of `tokens` tokens, each of an expert of mean
-    /// size.
+    /// The bytes the GPU goes over for `used` picks of each of `tokens` tokens, each as likely of any expert, of
+    /// those elsewhere none.
     pub(super) fn over(&self, tokens: usize, used: usize) -> Bytes {
         let all = self.inner.all_bytes() + self.downs.all_bytes();
         Bytes(tokens * used * all / self.downs.len())
@@ -100,17 +87,12 @@ impl Table {
     }
 
     /// Puts the copies that `copies` has by now on `gpu` in the places let go of, where they are of the
-    /// others' shape, types and activation, with `gap` as in [`Table::of`]; gives whether they are.
+    /// others' shape, types and activation; gives whether they are.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot take them.
-    pub(super) fn mend(
-        &mut self,
-        gpu: &Gpu,
-        copies: &Copies,
-        gap: &mut Option<Arc<Buffer<u8>>>,
-    ) -> Result<bool, GpuError> {
+    pub(super) fn mend(&mut self, gpu: &Gpu, copies: &Copies) -> Result<bool, GpuError> {
         if self.is_whole() {
             return Ok(true);
         }
@@ -127,14 +109,10 @@ impl Table {
         if copies.count() == 0 || !self.downs.open().all(fits) {
             return Ok(false);
         }
-        if copies.count() < copies.experts.len() {
-            let most = self.inner.gap_bytes().max(self.downs.gap_bytes());
-            grow(gap, gpu, most)?;
-        }
         let count = copies.experts.len();
         let inner = |place: usize| Some(of(place % count)?.inner()[place / count]);
-        gpu.mend_table(&mut self.inner, inner, gap.as_ref())?;
-        gpu.mend_table(&mut self.downs, |id| Some(of(id)?.down), gap.as_ref())?;
+        gpu.mend_table(&mut self.inner, inner)?;
+        gpu.mend_table(&mut self.downs, |id| Some(of(id)?.down))?;
         Ok(true)
     }
 
@@ -149,19 +127,26 @@ impl Table {
     }
 
     /// The outputs of the experts that `picks` name, each times its one of `weights`: the picks read
-    /// the tokens' `rows`.
+    /// the tokens' `rows`. Where the table has `gaps`, those of a pick that names one are zeros.
     fn products(
         &self,
         kernels: &RowKernels,
         rows: &Rows,
         picks: TokenPicks,
         weights: &Slice<f32>,
+        gaps: bool,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let (count, hidden) = (picks.ids.len(), self.inner.rows());
         let steps = self.activation.inner();
-        // SAFETY: the products write every float before the activation reads it.
-        let mut hiddens = unsafe { gpu.unwritten::<f32>(steps * count * hidden) }?;
+        let room = |floats| {
+            if gaps {
+                return gpu.zeros(floats);
+            }
+            // SAFETY: the products of picks that each name a matrix write every float before any work reads it.
+            unsafe { gpu.unwritten(floats) }
+        };
+        let mut hiddens = room(steps * count * hidden)?;
         rows.picked(gpu, &self.inner, picks, steps, &mut hiddens)?;
         let (weights, by) = (weights.slice(..), self.activation);
         let activated = if self.downs.is_in_stq() {
@@ -181,8 +166,7 @@ impl Table {
                 count,
             )?)
         };
-        // SAFETY: the products write every float before the sum reads it.
-        let mut products = unsafe { gpu.unwritten::<f32>(count * self.downs.rows()) }?;
+        let mut products = room(count * self.downs.rows())?;
         let picks = TokenPicks {
             per_row: 1,
             awaited: false,
@@ -219,14 +203,6 @@ impl Rows<'_> {
             Self::Floats(x) => gpu.picked_stq_products(table, picks, x, runs, out),
         }
     }
-}
-
-/// Has `gap` hold at least `bytes` zeros on `gpu`.
-fn grow(gap: &mut Option<Arc<Buffer<u8>>>, gpu: &Gpu, bytes: usize) -> Result<(), GpuError> {
-    if gap.as_ref().map_or(0, |gap| gap.len()) < bytes {
-        *gap = Some(Arc::new(gpu.lasting_zeros(bytes)?));
-    }
-    Ok(())
 }
 
 /// A few tokens' picks that a card runs by its own routes.
@@ -301,7 +277,7 @@ impl<'a> Moe<'a> {
             awaited: true,
         };
         let bytes = table.over(tokens, used);
-        let products = || table.products(&card.kernels, &rows, picks, weights);
+        let products = || table.products(&card.kernels, &rows, picks, weights, !whole);
         Ok(Picking {
             products: (card.timings(tokens)).time(gpu, Lane::Work, bytes, products)?,
             tokens,

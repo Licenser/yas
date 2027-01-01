@@ -237,7 +237,7 @@ proptest! {
             };
             let matrices: Vec<Option<GpuMatrix>> = drawn.iter().map(|drawn| drawn.as_ref().map(matrix)).collect();
             let matrices: Vec<Option<&GpuMatrix>> = matrices.iter().map(Option::as_ref).collect();
-            let table = gpu.matrix_table(&matrices, None).unwrap();
+            let table = gpu.matrix_table(&matrices).unwrap();
             let kernels = gpu.stq_launches(None).unwrap();
             let (ids, x) = (&gpu.upload(&ids).unwrap(), &gpu.upload(&x).unwrap());
             let named = TokenPicks { ids, tokens, per_row, awaited: false };
@@ -657,7 +657,7 @@ mod dependents {
                     .collect();
                 let matrices: Vec<Option<&GpuMatrix>> =
                     matrices.iter().map(Option::as_ref).collect();
-                let table = gpu.matrix_table(&matrices, None).unwrap();
+                let table = gpu.matrix_table(&matrices).unwrap();
                 let picks: Vec<usize> = (0..count).map(|at| (at / span + at) % span).collect();
                 let ids: Vec<u32> = (picks.iter())
                     .map(|&pick| u32::try_from(pick).unwrap())

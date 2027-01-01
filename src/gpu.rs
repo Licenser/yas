@@ -1341,7 +1341,6 @@ pub(crate) struct MatrixTable {
     cols: i32,
     /// The memory each place points into, held as long as its matrix is in the table; none for a gap.
     held: Vec<Option<Arc<Slice<u8>>>>,
-    gap: Option<Arc<Buffer<u8>>>,
     /// The places whose matrices were let go of, with no other there yet.
     open: BTreeSet<usize>,
 }
@@ -1351,19 +1350,19 @@ struct OfKind {
     kind: WeightType,
     /// Bytes of each matrix.
     bytes: usize,
-    /// The address of each place's matrix, 0 where it is of another type, and the same where the kernel
-    /// reads them.
+    /// The address of each place's matrix, 0 where it is of another type or none, and the same where the
+    /// kernel reads them.
     addresses: Vec<u64>,
     on_gpu: Buffer<u64>,
 }
 
 impl OfKind {
-    /// Bytes of all its matrices, a gap counted as one.
+    /// Bytes of all its matrices.
     fn all_bytes(&self) -> usize {
         self.at_places().sum()
     }
 
-    /// The bytes of its matrix at each place, 0 where that is of another type.
+    /// The bytes of its matrix at each place, 0 where that is of another type or none.
     fn at_places(&self) -> impl Iterator<Item = usize> {
         (self.addresses.iter()).map(|&at| if at == 0 { 0 } else { self.bytes })
     }
@@ -1389,7 +1388,7 @@ impl MixedTable {
         self.types().any(|(of, _)| of == kind)
     }
 
-    /// The bytes of its matrix at each place, 0 where that is of another type and a gap counted as one.
+    /// The bytes of its matrix at each place, 0 where that is of another type or none.
     fn at_places(&self) -> impl Iterator<Item = usize> {
         (self.matrices.iter())
             .map(|matrix| matrix.place().and_then(|at| self.bytes[at]).unwrap_or(0))
@@ -1397,7 +1396,7 @@ impl MixedTable {
 }
 
 /// The matrix of a place as the kernels of the [`MIXED`] types read it: its address with its type's place among those
-/// in the low two bits, or 0 where it is of another type.
+/// in the low two bits, or 0 where it is of another type or none.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct MixedMatrix(u64);
@@ -1450,12 +1449,7 @@ impl MatrixTable {
         self.stq.is_some()
     }
 
-    /// The zeros that stand for a matrix that is none: as many as one of the smallest type has bytes.
-    pub(crate) fn gap_bytes(&self) -> usize {
-        self.types().map(|(_, bytes)| bytes).min().unwrap_or(0)
-    }
-
-    /// The bytes of the matrices of all places, a gap's zeros included.
+    /// The bytes of the matrices of all places.
     pub(crate) fn all_bytes(&self) -> usize {
         let in_stq = (self.stq.as_ref()).map_or(0, |stq| stq.all_bytes(self.rows(), self.cols()));
         let own = self.kinds.iter().map(OfKind::all_bytes);
@@ -1511,7 +1505,7 @@ impl MatrixTable {
         self.open.iter().copied()
     }
 
-    /// Whether every place has its matrix, or the gap's zeros.
+    /// Whether every place has its matrix, or is known to have none.
     pub(crate) fn is_whole(&self) -> bool {
         self.open.is_empty()
     }
@@ -3071,9 +3065,7 @@ impl Gpu {
     }
 
     /// The table of `matrices`, of one shape that the GPU multiplies a single token with in int8, for
-    /// [`Gpu::picked_int8_products`] to pick among on the GPU, or in STQ or EXL3, for [`Gpu::picked_stq_products`]. The
-    /// products of each that is none are zeros: multiplied in int8, `gap` stands for it, zeros at least as many
-    /// as a matrix of the smallest type has bytes.
+    /// [`Gpu::picked_int8_products`] to pick among on the GPU, or in STQ or EXL3, for [`Gpu::picked_stq_products`].
     ///
     /// # Errors
     ///
@@ -3081,12 +3073,10 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When every one of `matrices` is none, they are not of such types and one shape, or `gap` is
-    /// missing or short where one is none.
+    /// When every one of `matrices` is none, or they are not of such types and one shape.
     pub(crate) fn matrix_table(
         &self,
         matrices: &[Option<&GpuMatrix>],
-        gap: Option<&Arc<Buffer<u8>>>,
     ) -> Result<MatrixTable, GpuError> {
         let there: Vec<&GpuMatrix> = matrices.iter().copied().flatten().collect();
         let first = *there.first().expect("a matrix for the table");
@@ -3128,15 +3118,14 @@ impl Gpu {
             rows: first.rows,
             cols: first.cols,
             held: vec![None; matrices.len()],
-            gap: None,
             open: (0..matrices.len()).collect(),
         };
-        self.mend_table(&mut table, |place| matrices[place], gap)?;
+        self.mend_table(&mut table, |place| matrices[place])?;
         Ok(table)
     }
 
     /// Puts the matrix that `matrix` gives for a place of `table` there, for each place whose own was
-    /// let go of; `gap` stands for none as in [`Gpu::matrix_table`].
+    /// let go of.
     ///
     /// # Errors
     ///
@@ -3144,15 +3133,13 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When a matrix is not one that `table` takes, or `gap` is missing or short where one is none.
+    /// When a matrix is not one that `table` takes.
     pub(crate) fn mend_table<'m>(
         &self,
         table: &mut MatrixTable,
         matrix: impl Fn(usize) -> Option<&'m GpuMatrix>,
-        gap: Option<&Arc<Buffer<u8>>>,
     ) -> Result<(), GpuError> {
         let mut read = Reads::new(&self.stream);
-        let smallest = table.types().min_by_key(|&(_, bytes)| bytes);
         for &place in &table.open {
             let matrix = matrix(place);
             table.held[place] = matrix.map(|matrix| Arc::clone(&matrix.memory));
@@ -3164,20 +3151,15 @@ impl Gpu {
                 stq.put(self, place, matrix);
                 continue;
             }
-            let (kind, address) = if let Some(matrix) = matrix {
-                (matrix.row_type(), read.address(matrix))
-            } else {
-                let (kind, bytes) = smallest.expect("a type of the table");
-                let gap =
-                    (table.gap).get_or_insert_with(|| Arc::clone(gap.expect("zeros for the gaps")));
-                assert!(gap.len() >= bytes, "zeros for a whole matrix");
-                (kind, gap.device_ptr(&self.stream).0)
-            };
+            let at = matrix.map(|matrix| (matrix.row_type(), read.address(matrix)));
             for of in &mut table.kinds {
-                of.addresses[place] = if of.kind == kind { address } else { 0 };
+                let own = at.filter(|&(kind, _)| kind == of.kind);
+                of.addresses[place] = own.map_or(0, |(_, address)| address);
             }
             if let Some(mixed) = &mut table.mixed {
-                mixed.matrices[place] = MixedMatrix::new(kind, address);
+                mixed.matrices[place] = at.map_or_else(MixedMatrix::default, |(kind, address)| {
+                    MixedMatrix::new(kind, address)
+                });
             }
         }
         drop(read);
@@ -3197,8 +3179,9 @@ impl Gpu {
 
     /// Multiplies the matrix of `table` that each of `picks` names with the pick's int8 row of
     /// `rounded`, `stride` bytes after the row before, into its rows of `out`, a pick's after
-    /// another's: one launch for the [`MIXED`] types, one for each other type. The picks name matrices in each of `runs` equal runs of `table` in
-    /// turn, a run's products after the run's before.
+    /// another's: one launch for the [`MIXED`] types, one for each other type. The picks name matrices in each of `runs`
+    /// equal runs of `table` in turn, a run's products after the run's before; the rows of a pick that names none stay
+    /// as they are.
     ///
     /// # Errors
     ///

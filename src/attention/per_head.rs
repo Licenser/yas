@@ -108,7 +108,7 @@ impl<'a> HeadMatrices<'a> {
         });
         let matrices: Vec<Option<&GpuMatrix>> = matrices.into_iter().map(Some).collect();
         self.table = Some(HeadTable {
-            matrices: gpu.matrix_table(&matrices, None)?,
+            matrices: gpu.matrix_table(&matrices)?,
             own: own.collect::<Result<_, _>>()?,
         });
         Ok(())

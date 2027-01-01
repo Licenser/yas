@@ -165,11 +165,9 @@ impl Listed {
         })
     }
 
-    /// The bytes of its matrices of `rows` rows of `cols` columns, a gap counted as one of mean size.
+    /// The bytes of its matrices of `rows` rows of `cols` columns.
     pub(super) fn all_bytes(&self, rows: usize, cols: usize) -> usize {
-        let there = self.pieces.iter().filter(|piece| piece.count > 0);
-        let bytes: usize = there.clone().map(|piece| piece.bytes([rows, cols])).sum();
-        bytes * self.pieces.len() / there.count().max(1)
+        self.at_places(rows, cols).sum()
     }
 }
 

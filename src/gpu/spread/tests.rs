@@ -420,7 +420,7 @@ proptest! {
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
         let on = matrices(gpu, &kinds[..runs * matrices_of_run], (rows, cols), &mut rng);
-        let table = gpu.matrix_table(&on.iter().map(Some).collect::<Vec<_>>(), None).unwrap();
+        let table = gpu.matrix_table(&on.iter().map(Some).collect::<Vec<_>>()).unwrap();
         // A token picks no matrix twice.
         let picks: Vec<usize> = (0..tokens)
             .flat_map(|_| sample(&mut rng, matrices_of_run, used).into_vec())
@@ -468,7 +468,7 @@ proptest! {
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
         let on = matrices(gpu, &vec![kind; count], (rows, cols), &mut rng);
-        let table = gpu.matrix_table(&on.iter().map(Some).collect::<Vec<_>>(), None).unwrap();
+        let table = gpu.matrix_table(&on.iter().map(Some).collect::<Vec<_>>()).unwrap();
         let picks = sample(&mut rng, count, used).into_vec();
         let per_row = if one_row { used } else { 1 };
         let x = tokens(used / per_row, cols, &mut rng);

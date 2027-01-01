@@ -559,7 +559,7 @@ pub(super) fn assert_picked_as_alone(gpu: &Gpu, kinds: &[NumberFormat], picked: 
         .collect();
     let at = |place: usize| &on[place % on.len()];
     let there: Vec<_> = (0..runs * PLACES).map(|place| Some(at(place))).collect();
-    let table = gpu.matrix_table(&there, None).unwrap();
+    let table = gpu.matrix_table(&there).unwrap();
     // A token picks no matrix twice.
     let picks: Vec<usize> = (0..tokens)
         .flat_map(|_| sample(&mut rng, PLACES, count / tokens).into_vec())
@@ -989,7 +989,7 @@ proptest! {
             (0..n).flat_map(|pick| &x[pick / per_row * cols..][..cols]).copied().collect();
         let [rounded, each] =
             [x, each].map(|x| rows_for(gpu, &on, &gpu.upload(&x).unwrap(), cols));
-        let table = gpu.matrix_table(&on.iter().copied().map(Some).collect::<Vec<_>>(), None).unwrap();
+        let table = gpu.matrix_table(&on.iter().copied().map(Some).collect::<Vec<_>>()).unwrap();
         let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
         let mut got = gpu.zeros(runs * n * rows).unwrap();
         let stride = int8_row_bytes(cols);
@@ -1030,14 +1030,13 @@ proptest! {
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let bytes = kinds.map(|kind| drawn(kind, rows, cols, &mut rng));
         let matrix = |of: usize| gpu.matrix(&Matrix::new(kinds[of], &dims, &bytes[of]).unwrap()).unwrap();
-        let gap = Arc::new(gpu.lasting_zeros(bytes[0].len()).unwrap());
         let maybe = |rng: &mut StdRng| rng.random_bool(0.5).then(|| matrix(rng.random_range(0..3)));
         let mut there: Vec<Option<GpuMatrix>> = (0..places).map(|_| maybe(&mut rng)).collect();
         // One of each type stays, so that a table made anew has the same types.
         there.extend((0..3).map(|of| Some(matrix(of))));
         let table = |there: &[Option<GpuMatrix>]| {
             let there: Vec<Option<&GpuMatrix>> = there.iter().map(Option::as_ref).collect();
-            gpu.matrix_table(&there, Some(&gap)).unwrap()
+            gpu.matrix_table(&there).unwrap()
         };
         let mut mended = table(&there);
         for _ in 0..rounds {
@@ -1048,7 +1047,7 @@ proptest! {
                 prop_assert!(left.is_none_or(|left| Arc::strong_count(&left.memory) == 1));
                 there[place] = maybe(&mut rng);
             }
-            gpu.mend_table(&mut mended, |place| there[place].as_ref(), Some(&gap)).unwrap();
+            gpu.mend_table(&mut mended, |place| there[place].as_ref()).unwrap();
             prop_assert!(mended.is_whole());
             let [got, want] = [&mended, &table(&there)].map(|table| {
                 let on_gpu = |of: &OfKind| (of.kind, gpu.download(&of.on_gpu).unwrap());

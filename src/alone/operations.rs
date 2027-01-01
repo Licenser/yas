@@ -848,7 +848,7 @@ impl Drawn {
             let kind = matrices[0].format();
             return Err(GpuError::Shape(format!("picks among matrices of {kind}")));
         }
-        let table = gpu.matrix_table(&on.iter().copied().map(Some).collect::<Vec<_>>(), None)?;
+        let table = gpu.matrix_table(&on.iter().copied().map(Some).collect::<Vec<_>>())?;
         let count = tokens * picks;
         let ids = (0..count).map(|pick| small((pick / picks * 3 + pick % picks) % AMONG));
         let ids = gpu.upload(&ids.collect::<Vec<_>>())?;

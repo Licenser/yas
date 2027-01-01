@@ -5,13 +5,12 @@ use crate::experts::heat::Heat;
 use crate::experts::places::contents::{Lying, Slots};
 use crate::experts::table::Table;
 use crate::experts::{Copies, Expert, ExpertId, Owner};
-use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, Marker, Slot};
+use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Marker, Slot};
 use crate::rows::RowKernels;
 use crate::stats::Took;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::ops::RangeBounds;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use yas_plan::units::StepTokens;
 use yas_plan::{live, machine};
@@ -175,9 +174,8 @@ pub(crate) struct Card<'a> {
     steps: Runs,
     /// The most tokens of a pass that is a step.
     most_step: StepTokens,
-    /// Each layer's table, by its row, and the zeros that stand in them for experts elsewhere.
+    /// Each layer's table, by its row.
     tables: Vec<Tabled>,
-    gap: Option<Arc<Buffer<u8>>>,
     /// The times that bringing a table up to date took the host, in seconds.
     updates: Rate,
     trips: Trips,
@@ -204,7 +202,6 @@ impl<'a> Card<'a> {
             steps: Runs::of(gpu.ordinal()),
             most_step: StepTokens::ONE,
             tables: Vec::new(),
-            gap: None,
             updates: Rate::default(),
             trips: Trips::default(),
         })
@@ -318,12 +315,12 @@ impl<'a> Card<'a> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold it.
     pub(super) fn ready(&mut self, row: usize) -> Result<(), GpuError> {
-        let (copies, gap) = (&self.layers[row], &mut self.gap);
+        let copies = &self.layers[row];
         let ready = match &mut self.tables[row] {
             Tabled::With(table) if table.is_whole() => true,
             Tabled::With(table) => {
                 let began = Instant::now();
-                let mended = table.mend(self.gpu, copies, gap)?;
+                let mended = table.mend(self.gpu, copies)?;
                 if mended {
                     self.updates.push(began.elapsed().as_secs_f64());
                 }
@@ -333,7 +330,7 @@ impl<'a> Card<'a> {
             Tabled::Changed => false,
         };
         if !ready {
-            let table = Table::of(self.gpu, copies, gap)?;
+            let table = Table::of(self.gpu, copies)?;
             self.tables[row] = table.map_or(Tabled::Without, |table| Tabled::With(Box::new(table)));
         }
         Ok(())

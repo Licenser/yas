@@ -136,7 +136,7 @@ fn picks_copied_in_bulk_multiply_as_where_they_lie() {
         .collect();
     let on: Vec<&GpuMatrix> = on.iter().collect();
     let there: Vec<_> = on.iter().copied().map(Some).collect();
-    let table = gpu.matrix_table(&there, None).unwrap();
+    let table = gpu.matrix_table(&there).unwrap();
     for (ids, tokens, per_row) in [
         (&[2, 0][..], 1, 2),
         (&[2, 0, 0, 3, 1, 0], 3, 2),

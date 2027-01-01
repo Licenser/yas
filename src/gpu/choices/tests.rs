@@ -628,7 +628,7 @@ proptest! {
                     gpu.grouped_products(&all, &spans, &rows_for(gpu, &all, &x, cols), None, &mut out).unwrap();
                 }
                 Products::Picked { one_row, awaited, .. } => {
-                    let table = gpu.matrix_table(&all.iter().copied().map(Some).collect::<Vec<_>>(), None).unwrap();
+                    let table = gpu.matrix_table(&all.iter().copied().map(Some).collect::<Vec<_>>()).unwrap();
                     let per_token = picks.len() / tokens;
                     let (of, per_row) = if one_row { (gpu.rows_of(&x, cols, 1), per_token) } else { (gpu.rows_of(&x, cols, per_token), 1) };
                     let ids = gpu.upload(&picks).unwrap();
@@ -697,7 +697,7 @@ proptest! {
             }
             let wide: Vec<f32> = x.chunks_exact(cols).flat_map(|x| [x, &vec![0.0; more]].concat()).collect();
             let rounded = rows_for(gpu, &all, &gpu.upload(&wide).unwrap(), cols + more);
-            Some((gpu.matrix_table(&all.into_iter().map(Some).collect::<Vec<_>>(), None).unwrap(), rounded))
+            Some((gpu.matrix_table(&all.into_iter().map(Some).collect::<Vec<_>>()).unwrap(), rounded))
         };
         let Some(odd) = table(0) else { return Ok(()) };
         let products = |(table, rounded): &(_, _), cols: usize| -> Vec<u32> {
