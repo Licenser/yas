@@ -217,7 +217,7 @@ using TokenRows = uint8_t[PERSIST_TOKENS][int8_row_bytes(COLS)];
 
 // Adds to `sums`, as add_dots does, the products of pair `p` of 32 columns of rows g and g + 8 with tokens 2t and
 // 2t + 1 of `x`, for g = lane / 4 and t = lane % 4.
-template <typename Arch, int COLS, typename Row>
+template <ByFragments Arch, int COLS, typename Row>
 __device__ __forceinline__ void add_pair(const Row (&rows)[2], int p, const TokenRows<COLS>& x, float (&sums)[2][2]) {
     const int g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
     uint32_t q[2][2][2];

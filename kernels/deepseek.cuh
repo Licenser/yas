@@ -929,6 +929,8 @@ struct TileSums {
             }
         }
     }
+    // Brings the sums, once all are added, to a warp's fragments: the layout they are added in here.
+    __device__ __forceinline__ void as_warp(float (&)[4][4]) const {}
 };
 
 // Block (token's 16 heads, SUM_DIMS dims): those dims of attend_tiles_block's outputs, bit for bit, from the `scores`
@@ -1016,6 +1018,7 @@ __device__ __forceinline__ void attend_sums_block(const HeadGroups& out, uint8_t
             }
         }
     }
+    a.as_warp(acc);
     __syncthreads();
     if (a.tq == 0) {
         a.red[16 * a.warp + a.g] = sum[0];

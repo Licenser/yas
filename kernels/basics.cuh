@@ -25,11 +25,21 @@ __device__ __forceinline__ void holds(long long clocks) {
 template <bool PAST_L1>
 __device__ __forceinline__ uint4 loaded(const uint4* at) {
     uint4 v;
+#ifdef __HIP__
+    // A volatile load passes the L0 and the L1; after a plain one the compiler takes the memory for changed.
+    if constexpr (PAST_L1) {
+        v = __builtin_bit_cast(uint4, load<volatile Words4>(at));
+    } else {
+        v = __builtin_bit_cast(uint4, load<Words4>(at));
+        asm volatile("" ::: "memory");
+    }
+#else
     if constexpr (PAST_L1) {
         asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(at));
     } else {
         asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(at));
     }
+#endif
     return v;
 }
 
@@ -84,38 +94,69 @@ struct Add {
     __device__ __forceinline__ void begin(int chain) { v = last = threadIdx.x + chain; }
     __device__ __forceinline__ void once(uint32_t, uint32_t) {
         uint32_t sum;
+#ifdef __HIP__
+        sum = v + last;
+        hip_hold(sum);
+#else
         asm volatile("add.u32 %0, %1, %2;" : "=r"(sum) : "r"(v), "r"(last));
+#endif
         last = v, v = sum;
     }
     __device__ __forceinline__ uint32_t end() const { return v; }
 };
 struct MultiplyAdd : Chained {
     __device__ __forceinline__ void once(uint32_t a, uint32_t b) {
+#ifdef __HIP__
+        v = v * a + b;
+        hip_hold(v);
+#else
         asm volatile("mad.lo.u32 %0, %0, %1, %2;" : "+r"(v) : "r"(a), "r"(b));
+#endif
     }
 };
 struct Logic : Chained {
     // (v & a) ^ b
     __device__ __forceinline__ void once(uint32_t a, uint32_t b) {
+#ifdef __HIP__
+        // RDNA has the three-input form with an or in the place of the exclusive one.
+        v = (v & a) | b;
+        hip_hold(v);
+#else
         asm volatile("lop3.b32 %0, %0, %1, %2, 0x6a;" : "+r"(v) : "r"(a), "r"(b));
+#endif
     }
 };
 struct Dot : Chained {
     __device__ __forceinline__ void once(uint32_t a, uint32_t b) {
+#ifdef __HIP__
+        v = __dp4a(static_cast<int>(a), static_cast<int>(b), static_cast<int>(v));
+        hip_hold(v);
+#else
         asm volatile("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(v) : "r"(a), "r"(b));
+#endif
     }
 };
 struct FloatMultiplyAdd {
     float v;
     __device__ __forceinline__ void begin(int chain) { v = threadIdx.x + chain; }
     __device__ __forceinline__ void once(uint32_t a, uint32_t b) {
+#ifdef __HIP__
+        v = fmaf(v, __uint_as_float(a), __uint_as_float(b));
+        hip_hold(v);
+#else
         asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(v) : "f"(__uint_as_float(a)), "f"(__uint_as_float(b)));
+#endif
     }
     __device__ __forceinline__ uint32_t end() const { return __float_as_uint(v); }
 };
 struct Shuffle : Chained {
     __device__ __forceinline__ void once(uint32_t a, uint32_t) {
+#ifdef __HIP__
+        v = word_of(v, a);
+        hip_hold(v);
+#else
         asm volatile("shfl.sync.idx.b32 %0, %0, %1, 31, 0xffffffff;" : "+r"(v) : "r"(a));
+#endif
     }
 };
 
@@ -126,15 +167,24 @@ struct SharedLoad : Chained {
     }
     __device__ __forceinline__ void once(uint32_t, uint32_t) {
         uint4 x;
+#ifdef __HIP__
+        x = __builtin_bit_cast(uint4, hip_shared_at<volatile Words4>(v));
+#else
         asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w) : "r"(v));
+#endif
         v += x.x;
     }
 };
 struct Fragments : SharedLoad {
     __device__ __forceinline__ void once(uint32_t, uint32_t) {
         uint32_t x[4];
+#ifdef __HIP__
+        // The 16 bytes of an operand's row, as WMMA takes them.
+        x[0] = hip_shared_at<volatile Words4>(v)[0];
+#else
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                      : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "r"(v));
+#endif
         v += x[0];
     }
 };

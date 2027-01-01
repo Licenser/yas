@@ -45,3 +45,7 @@ concept Architecture = requires(void* to, const void* from, int bytes, uint32_t 
     // The conversions of 8-bit floats.
     requires E4m3Conversions<typename Arch::E4m3>;
 };
+
+// An architecture whose warps hold the products' operands and sums as fragments; another has engines of its own for some.
+template <typename Arch>
+concept ByFragments = Architecture<Arch> && !requires { requires Arch::WHOLE_ROWS; };

@@ -163,9 +163,13 @@ concept DotsByWord = requires { &Levels::word_dots; };
 // 16 read-only bytes, the L2 fetching the whole 128-byte line they lie in.
 __device__ __forceinline__ uint4 load_line(const uint8_t* at) {
     uint4 v;
+#ifdef __HIP__
+    v = *reinterpret_cast<const uint4*>(at);
+#else
     asm volatile("ld.global.nc.L2::128B.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(at));
+#endif
     return v;
 }
 
@@ -567,7 +571,11 @@ struct Q8F32Levels {
 // `__byte_perm` without its mask, an instruction less: a nibble of `selectors` past 7 gives a byte's sign in all bits.
 __device__ __forceinline__ uint32_t pick_bytes(uint32_t low, uint32_t high, uint32_t selectors) {
     uint32_t picked;
+#ifdef __HIP__
+    picked = hip_pick_bytes(low, high, selectors);
+#else
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(picked) : "r"(low), "r"(high), "r"(selectors));
+#endif
     return picked;
 }
 

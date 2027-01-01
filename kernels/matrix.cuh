@@ -2701,7 +2701,7 @@ constexpr int INT8_TILE_BYTES = (TOKENS + 128) * 144 + TOKENS * 16 * (1 + SUMMED
 // warps then multiply the levels on the tensor cores, a scale's worth at a time, and add each product times its
 // scales. With `summed` parts in `out`, 0 or more, the block adds its sums to theirs as `sum_parts` does. `sums` says
 // what becomes of a block's sums, `out` where they are floats.
-template <Architecture Arch, typename Levels, int TOKENS, bool BY_LDMATRIX = false, typename Sums = FloatSums>
+template <ByFragments Arch, typename Levels, int TOKENS, bool BY_LDMATRIX = false, typename Sums = FloatSums>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
                                               int first_row, int first_token, int count, int first_step,
@@ -3629,7 +3629,7 @@ __device__ __forceinline__ int swizzled(int r, int c) {
 
 // Block (`Arch::ROWS` rows, `TOKENS` tokens) of 8 warps: products of the rows with the tokens' f16 rows in `x`,
 // rows `x_rows` names when given, 64 columns a step, decoded to f16 in shared memory and multiplied in f32.
-template <Architecture Arch, typename Levels, int TOKENS>
+template <ByFragments Arch, typename Levels, int TOKENS>
 __device__ __forceinline__ void half_products(const typename Levels::Block* w, const __half* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
                                               int first_token, int count) {
@@ -4220,7 +4220,11 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
                     s_low[j][r] = s_l[j];
                     s_high[j][r] = s_h[j];
                     // Held in registers: recomputing them for each tile of tokens costs more than they take.
+#ifdef __HIP__
+                    hip_hold(s_low[j][r]), hip_hold(s_high[j][r]);
+#else
                     asm("" : "+r"(s_low[j][r]), "+r"(s_high[j][r]));
+#endif
                 }
             }
         }

@@ -1954,7 +1954,7 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
 // HYPER_READ_PERSISTENT of a token through `down`, which holds the injections too, and `up`, both of type `name` in
 // `Rows`.
 #define HYPER_READ_FLOATS(Arch, name, Rows, copies, dim, rank)                                                         \
-    extern "C" __global__ void __launch_bounds__(FloatRead<Arch, Rows, copies, dim, rank>::THREADS + 32, 1)            \
+    extern "C" __global__ void __launch_bounds__((FloatRead<Arch, Rows, copies, dim, rank>::THREADS + 32), 1)          \
         hyper_read_persistent_##name##_##name##_##copies##_##dim##_##rank(                                             \
             const float* __restrict__ streams, const float* __restrict__ weight, const Rows::Value* __restrict__ down, \
             const Rows::Value* __restrict__ up, const uint16_t*, float* projected, float* __restrict__ mixed,          \
@@ -1966,7 +1966,7 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
 
 // HYPER_READ_FLOATS of up to PERSIST_TOKENS tokens.
 #define HYPER_READ_FLOATS_FEW(Arch, name, Rows, copies, dim, rank)                                                     \
-    extern "C" __global__ void __launch_bounds__(FloatRead<Arch, Rows, copies, dim, rank>::THREADS + 32, 1)            \
+    extern "C" __global__ void __launch_bounds__((FloatRead<Arch, Rows, copies, dim, rank>::THREADS + 32), 1)          \
         hyper_read_persistent_##name##_##name##_##copies##_##dim##_##rank##_few(                                       \
             const float* __restrict__ streams, const float* __restrict__ weight, const Rows::Value* __restrict__ down, \
             const Rows::Value* __restrict__ up, const uint16_t*, float* projected, float* __restrict__ mixed,          \
@@ -1980,8 +1980,14 @@ __device__ __forceinline__ void hyper_read_floats_few(const float* __restrict__ 
 // Rows of the router a block of the routed read multiplies, a warp a row, and the threads of the block that routes.
 constexpr int ROUTE_ROWS = 4, ROUTE_THREADS = 256;
 
-// The barrier of the routing block's first ROUTE_THREADS threads.
+// The barrier of the routing block's first ROUTE_THREADS threads, and what a block does before it first waits there.
+#ifdef __HIP__
+__device__ __forceinline__ void start_route_sync() { start_wave_barriers(); }
+__device__ __forceinline__ void route_sync() { waves_sync(0, ROUTE_THREADS / 32); }
+#else
+__device__ __forceinline__ void start_route_sync() {}
 __device__ __forceinline__ void route_sync() { asm volatile("bar.sync 1, %0;" ::"n"(ROUTE_THREADS) : "memory"); }
+#endif
 
 // A router's value as a float, from an f32 or a bf16 one.
 __device__ __forceinline__ float router_value(float value) { return value; }
@@ -2060,13 +2066,18 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
     __syncthreads();
     if (threadIdx.x == WAITER) {
         unsigned before;
+#ifdef __HIP__
+        before = hip_add_acquire_release(arrived + 2, 1);
+#else
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(before) : "l"(arrived + 2) : "memory");
+#endif
         last = before == ROUTERS - 1;
         if (last) {
             arrived[2] = 0;
         }
     }
     __syncthreads();
+    start_route_sync();
     if (last && threadIdx.x < ROUTE_THREADS) {
         route_token([=](int e) { return __ldcg(logits + e); }, bias, ids, weights, EXPERTS, USED, 1, 1.0f,
                     SCORE_SOFTMAX,                    ROUTE_THREADS, route_sync);

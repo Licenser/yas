@@ -46,7 +46,11 @@ struct Divisor {
     float by, inverse;
     __device__ __forceinline__ explicit Divisor(float by) : by(by) {
         float near;
+#ifdef __HIP__
+        near = hip_reciprocal(by);
+#else
         asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(near) : "f"(by));
+#endif
         inverse = __fmaf_rn(near, __fmaf_rn(near, -by, 1.0f), near);
     }
     __device__ __forceinline__ float divide(float value) const {

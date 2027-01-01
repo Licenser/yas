@@ -21,8 +21,14 @@ __device__ __forceinline__ void swap_halves(float (&v)[32], int lane) {
     const bool upper = (lane & HALF) != 0;
 #pragma unroll
     for (int k = 0; k < HALF; ++k) {
+#ifdef __HIP__
+        // Both are read before the choice, so that `v` stays in registers.
+        const float low = v[k], high = v[k + HALF];
+        const float send = upper ? low : high, keep = upper ? high : low;
+#else
         const float send = upper ? v[k] : v[k + HALF];
         const float keep = upper ? v[k + HALF] : v[k];
+#endif
         v[k] = keep + __shfl_xor_sync(0xffffffffu, send, HALF);
     }
 }

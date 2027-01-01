@@ -1449,10 +1449,17 @@ template <Architecture Arch, int D, int U, int COLUMNS>
 constexpr int HELPED_BYTES = CHUNK_STAGES<Arch> * STAGE_BYTES<D, U> + COLUMNS * STEPS<U> * 4 +
                              2 * COLUMNS * CHUNK<U> * 4 + COLUMNS / 8 * 16;
 
-// Waits for the 64 threads of the block's two warps that wait at its barrier `number`, from 1 on.
+// Waits for the 64 threads of the block's two warps that wait at its barrier `number`, from 1 on, and what a block
+// does before its first.
+#ifdef __HIP__
+__device__ __forceinline__ void start_pair_barriers() { start_wave_barriers(); }
+__device__ __forceinline__ void two_warps_sync(int number) { waves_sync(number, 2); }
+#else
+__device__ __forceinline__ void start_pair_barriers() {}
 __device__ __forceinline__ void two_warps_sync(int number) {
     asm volatile("barrier.sync.aligned %0, 64;" ::"r"(number) : "memory");
 }
+#endif
 
 // `h`, a lane's two columns of two rows of a product's 16 x 8 result in f16, as the B fragment of a next product.
 __device__ __forceinline__ void as_right(const uint32_t (&h)[2], uint32_t (&b)[2]) {
@@ -1713,7 +1720,11 @@ struct Posted {
 // Posts `value`, seen by all blocks as a whole.
 __device__ __forceinline__ void post(Posted* at, Posted value) {
     const uint64_t bits = static_cast<uint64_t>(value.chunk) << 32 | __float_as_uint(value.sum);
+#ifdef __HIP__
+    hip_store_relaxed(reinterpret_cast<uint64_t*>(at), bits);
+#else
     asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" ::"l"(at), "l"(bits) : "memory");
+#endif
 }
 
 // The sum over a head's V columns of the V / 16 sums from `at` on, once all are of chunk `chunk`, in each lane of a
@@ -1723,7 +1734,12 @@ __device__ __forceinline__ float posted(const Posted* at, uint32_t chunk) {
     at += threadIdx.x % (V / 32) * 2;
     uint64_t a, b;
     do {
+#ifdef __HIP__
+        a = hip_load_relaxed(reinterpret_cast<const uint64_t*>(at));
+        b = hip_load_relaxed(reinterpret_cast<const uint64_t*>(at + 1));
+#else
         asm volatile("ld.relaxed.gpu.global.v2.u64 {%0, %1}, [%2];" : "=l"(a), "=l"(b) : "l"(at) : "memory");
+#endif
     } while (static_cast<uint32_t>(a >> 32) != chunk || static_cast<uint32_t>(b >> 32) != chunk);
     float sum = __uint_as_float(static_cast<uint32_t>(a)) + __uint_as_float(static_cast<uint32_t>(b));
 #pragma unroll
@@ -1791,6 +1807,7 @@ __device__ __forceinline__ void delta_walk(const float* __restrict__ queries, co
         return larger(kind, most);
     };
 
+    start_pair_barriers();
     float m[D / 16][4];
     float* const matrix = state + static_cast<size_t>(head) * D * V;
     move_tiles<D, V, U>(m, matrix, two, false);
@@ -1997,6 +2014,7 @@ __device__ __forceinline__ void delta_helped(
     // Waits for the warp that takes this one's values or gives it them.
     const auto hand_sync = [&] { two_warps_sync(1 + WARPS / 2 + warp); };
 
+    start_pair_barriers();
     if (threadIdx.x / 32 >= WARPS) {
         const int helper = threadIdx.x - THREADS;
         // Where there is one stage, a chunk's inputs wait in registers for it.
