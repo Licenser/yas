@@ -27,6 +27,11 @@ impl Simd for Native {
         bytes
     }
 
+    unsafe fn words_at(words: [&u64; 4]) -> [i8; SUB] {
+        // SAFETY: any CPU has these operations.
+        unsafe { Self::words(words.map(|word| *word)) }
+    }
+
     unsafe fn load(values: &[i8; SUB]) -> [i8; SUB] {
         *values
     }
@@ -77,33 +82,38 @@ impl Simd for Native {
         std::array::from_fn(|i| four.to_le_bytes()[i / 8].cast_signed())
     }
 
-    unsafe fn indices(low: &[u8; 32], high: &[u8; 16]) -> [u16; 32] {
-        std::array::from_fn(|k| {
-            u16::from(low[k]) | u16::from((high[k / 2] >> (4 * (k % 2))) & 7) << 8
-        })
+    unsafe fn indices(low: &[u8; 32], high: &[u8; 16]) -> [u32; 16] {
+        let index =
+            |k: usize| u32::from(low[k]) | u32::from((high[k / 2] >> (4 * (k % 2))) & 7) << 8;
+        std::array::from_fn(|two| index(2 * two) | index(2 * two + 1) << 16)
     }
 
-    unsafe fn deltas(high: &[u8; 16]) -> [u32; 8] {
-        let delta = |k: usize| {
-            if (high[k / 2] >> (4 * (k % 2) + 3)) & 1 == 0 {
-                1_u8
-            } else {
-                0xFF
-            }
-        };
-        std::array::from_fn(|ib| u32::from_le_bytes(std::array::from_fn(|l| delta(4 * ib + l))))
-    }
-
-    unsafe fn odd_scales(words: [u8; 8]) -> [[i32; 2]; 8] {
+    unsafe fn raised_scales(words: [u8; 8], high: &[u8; 16]) -> ([[i32; 2]; 8], [i16; 32]) {
         let odd = |j: usize| {
             let word = u16::from_le_bytes([words[2 * (j / 4)], words[2 * (j / 4) + 1]]);
-            2 * i32::from((word >> (3 * (j % 4))) & 7) + 1
+            2 * ((word >> (3 * (j % 4))) & 7).cast_signed() + 1
         };
-        std::array::from_fn(|ib| [odd(2 * ib), odd(2 * ib + 1)])
+        let minimum = |i: usize| {
+            let half = i % 8 * 2 + i / 8 % 2;
+            let nibble = high[half] >> (4 * (i / 16));
+            odd(half) * if nibble & 8 == 0 { 7 } else { 9 }
+        };
+        let eights = |j| 8 * i32::from(odd(j));
+        (
+            std::array::from_fn(|ib| [eights(2 * ib), eights(2 * ib + 1)]),
+            std::array::from_fn(minimum),
+        )
     }
 
     unsafe fn zero() -> i32 {
         0
+    }
+
+    // TODO: from four tokens on `IQ1_M` and `IQ1_S` lose 15 to 37% here to signed levels, at one and two they gain 13 to 69%.
+    unsafe fn less<const N: usize>(minimums: &[i16; N], sums: &[i16; N]) -> i32 {
+        -(minimums.iter().zip(sums))
+            .map(|(&minimum, &sum)| i32::from(minimum) * i32::from(sum))
+            .sum::<i32>()
     }
 
     unsafe fn add(total: i32, magnitudes: [i8; SUB], values: [i8; SUB], scales: [i32; 2]) -> i32 {
@@ -169,25 +179,22 @@ impl Simd for Native {
         })
     }
 
-    unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u16; 32] {
-        std::array::from_fn(|k| {
+    unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u32; 16] {
+        let index = |k: usize| {
             let word = u16::from_le_bytes([words[2 * (k / 4)], words[2 * (k / 4) + 1]]);
-            u16::from(low[k]) | ((word >> (3 * (k % 4))) & 7) << 8
-        })
+            u32::from(low[k]) | u32::from((word >> (3 * (k % 4))) & 7) << 8
+        };
+        std::array::from_fn(|two| index(2 * two) | index(2 * two + 1) << 16)
     }
 
-    unsafe fn word_deltas(words: &[u8; 16]) -> [u32; 8] {
-        std::array::from_fn(|ib| {
-            if words[2 * ib + 1] & 0x80 == 0 {
-                0x0101_0101
-            } else {
-                u32::MAX
-            }
-        })
-    }
-
-    unsafe fn word_scales(words: &[u8; 16]) -> [[i32; 2]; 8] {
-        std::array::from_fn(|ib| [2 * i32::from((words[2 * ib + 1] >> 4) & 7) + 1; 2])
+    unsafe fn raised_word_scales(words: &[u8; 16]) -> ([[i32; 2]; 8], [i16; 8]) {
+        let top = |ib: usize| words[2 * ib + 1];
+        let odd = |ib| 2 * i16::from((top(ib) >> 4) & 7) + 1;
+        let minimum = |ib| odd(ib) * if top(ib) & 0x80 == 0 { 7 } else { 9 };
+        (
+            std::array::from_fn(|ib| [8 * i32::from(odd(ib)); 2]),
+            std::array::from_fn(minimum),
+        )
     }
 
     unsafe fn bit_signs(bits: [u8; 4]) -> [i8; SUB] {

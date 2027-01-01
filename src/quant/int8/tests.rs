@@ -24,6 +24,12 @@ fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
     vec(value, blocks * BLOCK)
 }
 
+/// Whether rows of `kind` have minimums in a unit of their own beside the scale.
+fn has_unit(kind: WeightType) -> bool {
+    let eighths = [WeightType::IQ1_M, WeightType::IQ1_S].contains(&kind);
+    kind.minimums() != Minimums::None && !eighths
+}
+
 /// `bytes`, blocks of `kind`, with each super-block scale set to `scale`; `MXFP4` blocks keep
 /// exponents of their own, of scales from 2^-8 to 2^7.
 fn scaled(kind: WeightType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
@@ -58,7 +64,7 @@ fn scaled(kind: WeightType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
             block[208..].copy_from_slice(&scale.to_le_bytes());
         } else {
             block[..2].copy_from_slice(&scale.to_le_bytes());
-            if kind.minimums() != Minimums::None {
+            if has_unit(kind) {
                 block[2..4].copy_from_slice(&scale.to_le_bytes());
             }
         }
@@ -179,7 +185,7 @@ proptest! {
             let terms = weights.iter().zip(decoded(token)).map(|(w, x)| f64::from(*w) * f64::from(x));
             let exact: f64 = terms.clone().sum();
             let mut magnitude: f64 = terms.map(f64::abs).sum();
-            if kind.minimums() != Minimums::None {
+            if has_unit(kind) {
                 // A level and its minimum round apart: up to 31 steps of scale and one of minimum, or a trellis's
                 // levels up to 127 and their middle.
                 let half = |at: usize| f16::from_le_bytes([row[at], row[at + 1]]).to_f32();

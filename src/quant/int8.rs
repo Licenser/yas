@@ -123,6 +123,17 @@ fn sums<const N: usize>(values: &[i8]) -> Vec<i16> {
     values.as_chunks::<N>().0.iter().map(sum).collect()
 }
 
+/// The sums of each 8 of a block's values, in `sums` one after another, in the order [`Simd::raised_scales`] gives minimums:
+/// of the first 8 values of each sub-block's first half, then of its second half, then of the last 8 alike.
+fn eights(sums: &[i16]) -> Vec<i16> {
+    let mut ordered = vec![0; sums.len()];
+    let blocks = sums.as_chunks::<{ BLOCK / 8 }>().0.iter();
+    for (sums, ordered) in blocks.zip(ordered.as_chunks_mut::<{ BLOCK / 8 }>().0) {
+        *ordered = std::array::from_fn(|i| sums[i % 8 * 4 + i / 8 % 2 * 2 + i / 16]);
+    }
+    ordered
+}
+
 /// [`Quantize`] in portable code, inlined where it is compiled for the CPU's vector units.
 #[expect(
     clippy::inline_always,
@@ -160,6 +171,7 @@ fn quantized(x: &[f32], minimums: Minimums) -> Q8Token {
     }
     let sums = match minimums {
         Minimums::None => Vec::new(),
+        Minimums::Of8 => eights(&sums::<8>(&values)),
         Minimums::Of16 => sums::<16>(&values),
         Minimums::Of32 => sums::<32>(&values),
     };
@@ -223,6 +235,8 @@ trait Simd: Sized {
 
     /// The bytes of four words, the first word's first.
     unsafe fn words(words: [u64; 4]) -> Self::Bytes;
+    /// [`Simd::words`] of four words in memory, each read straight into its place.
+    unsafe fn words_at(words: [&u64; 4]) -> Self::Bytes;
     /// A token's 32 values.
     unsafe fn load(values: &[i8; SUB]) -> Self::Bytes;
     /// `values`, negated where `signs` is negative and zero where it is.
@@ -245,16 +259,16 @@ trait Simd: Sized {
     /// Each byte of `four`, for 8 values.
     unsafe fn spread(four: u32) -> Self::Bytes;
     /// Per 8 values of a block, the grid index: its byte of `low`, topped by the low 3 bits of its
-    /// nibble of `high`.
-    unsafe fn indices(low: &[u8; 32], high: &[u8; 16]) -> [u16; 32];
-    /// Per 8 values of a block, a byte 1 where bit 3 of its nibble of `high` is clear and -1
-    /// where it is set; a sub-block's four in a word.
-    unsafe fn deltas(high: &[u8; 16]) -> [u32; 8];
-    /// Per sub-block, the odd scales `2 s + 1` of its halves: from four 3-bit scales `s` to each
-    /// 16-bit word of `words`, two per sub-block in order.
-    unsafe fn odd_scales(words: [u8; 8]) -> Self::BlockScales;
+    /// nibble of `high`; two to a word, the first in its low half.
+    unsafe fn indices(low: &[u8; 32], high: &[u8; 16]) -> [u32; 16];
+    /// Per sub-block, the odd scales `2 s + 1` of its halves times 8, from four 3-bit scales `s` to each 16-bit word of
+    /// `words`, two per sub-block in order; and per 8 values, in the order of [`eights`], their odd scale times 7, or
+    /// times 9 where bit 3 of their nibble of `high` is set.
+    unsafe fn raised_scales(words: [u8; 8], high: &[u8; 16]) -> (Self::BlockScales, [i16; 32]);
     /// Sums of nothing.
     unsafe fn zero() -> Self::Total;
+    /// Nothing less the products of `minimums` with `sums`.
+    unsafe fn less<const N: usize>(minimums: &[i16; N], sums: &[i16; N]) -> Self::Total;
     /// `total` plus the products of unsigned `magnitudes` with `values`, each half times its scale.
     unsafe fn add(
         total: Self::Total,
@@ -281,14 +295,12 @@ trait Simd: Sized {
     /// first 16 values, then those of its last.
     unsafe fn joined<const H: usize>(fours: [Self::Fours; 2]) -> [[i32; 8]; H];
     /// Per 8 values of a block, the grid index: its byte of `low`, topped by 3 bits of its
-    /// sub-block's 16-bit word of `words`, the sub-block's first 8 values taking bits 0 to 2.
-    unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u16; 32];
-    /// Per sub-block, four bytes 1 where bit 15 of its 16-bit word of `words` is clear and -1
-    /// where it is set.
-    unsafe fn word_deltas(words: &[u8; 16]) -> [u32; 8];
-    /// Per sub-block, the odd scale `2 s + 1` of both halves, from bits 12 to 14 of its 16-bit
-    /// word of `words`.
-    unsafe fn word_scales(words: &[u8; 16]) -> Self::BlockScales;
+    /// sub-block's 16-bit word of `words`, the sub-block's first 8 values taking bits 0 to 2; two
+    /// to a word as [`Simd::indices`] gives them.
+    unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u32; 16];
+    /// Per sub-block, the odd scale `2 s + 1` of both halves times 8, from bits 12 to 14 of its 16-bit word of `words`;
+    /// and that scale times 7, or times 9 where bit 15 is set.
+    unsafe fn raised_word_scales(words: &[u8; 16]) -> (Self::BlockScales, [i16; 8]);
     /// A sub-block's signs from a bit each, the first byte's lowest first: a byte -1 for each set
     /// bit and 1 for each clear one.
     unsafe fn bit_signs(bits: [u8; 4]) -> Self::Bytes;
@@ -327,14 +339,15 @@ trait Simd: Sized {
         scale: impl Fn(&[u8; B]) -> u16 + Copy,
         unpack: impl Fn(&[u8; B]) -> U + Copy,
         decode: impl Fn(&[u8; B], &U, usize) -> Weights<Self> + Copy,
+        start: impl Fn(&U, &Q8Token, usize) -> Self::Total + Copy,
     ) {
         // The closures are moved in, so each inlines into the instruction set's wrapper.
         by_count!(
             Self,
             // SAFETY: the CPU has the instruction set.
-            |tokens, out| unsafe { products_of(row, tokens, scale, unpack, decode) },
+            |tokens, out| unsafe { products_of(row, tokens, scale, unpack, decode, start) },
             // SAFETY: the CPU has the instruction set.
-            unsafe { products_of_any(row, tokens, out, scale, unpack, decode) }
+            unsafe { products_of_any(row, tokens, out, scale, unpack, decode, start) }
         );
     }
     /// [`scaled_blocks`] with `H` scales for each sub-block, four sub-blocks at a time unless the set sums them
@@ -365,27 +378,26 @@ trait Simd: Sized {
     }
 }
 
-/// A sub-block's weights, as magnitudes and bytes whose signs are the weights', and the scales of
-/// its two halves, in eighths.
+/// A sub-block's weights, as magnitudes and bytes whose signs are the weights', if any may be negative, and the scales
+/// of its two halves, in eighths.
 struct Weights<S: Simd> {
     magnitudes: S::Bytes,
-    signs: S::Bytes,
+    signs: Option<S::Bytes>,
     scales: S::Scales,
 }
 
-/// [`IQ1S_GRID`] in eighths: each level times 8.
-static IQ1S_EIGHTHS: [u64; 2048] = {
+/// [`IQ1S_GRID`], each level raised by 1 to 0, 1 or 2.
+static IQ1S_RAISED: [u64; 2048] = {
     let mut grid = [0; 2048];
     let mut i = 0;
     while i < 2048 {
-        let bytes = IQ1S_GRID[i].to_le_bytes();
-        let mut eight = [0_u8; 8];
+        let mut bytes = IQ1S_GRID[i].to_le_bytes();
         let mut j = 0;
         while j < 8 {
-            eight[j] = bytes[j].wrapping_mul(8);
+            bytes[j] = bytes[j].wrapping_add(1);
             j += 1;
         }
-        grid[i] = u64::from_le_bytes(eight);
+        grid[i] = u64::from_le_bytes(bytes);
         i += 1;
     }
     grid
@@ -444,7 +456,7 @@ unsafe fn products<S: Simd, const B: usize, U>(
     decode: impl Fn(&[u8; B], &U, usize) -> Weights<S> + Copy,
 ) {
     // SAFETY: the CPU has `S`'s instruction set.
-    unsafe { S::products(row, tokens, out, scale, unpack, decode) }
+    unsafe { S::products(row, tokens, out, scale, unpack, decode, |_, _, _| S::zero()) }
 }
 
 /// The [`products`] of `row` with a group of any count of tokens.
@@ -464,19 +476,24 @@ unsafe fn products_of_any<S: Simd, const B: usize, U>(
     scale: impl Fn(&[u8; B]) -> u16,
     unpack: impl Fn(&[u8; B]) -> U,
     decode: impl Fn(&[u8; B], &U, usize) -> Weights<S>,
+    start: impl Fn(&U, &Q8Token, usize) -> S::Total,
 ) {
     let (blocks, _) = row.as_chunks::<B>();
     let mut sums = [0.0_f32; GROUP];
     for (b, block) in blocks.iter().enumerate() {
+        let unpacked = unpack(block);
         // SAFETY: the CPU has `S`'s instruction set, as for each call below.
         let mut totals = [unsafe { S::zero() }; GROUP];
-        let unpacked = unpack(block);
+        for (total, token) in totals.iter_mut().zip(tokens) {
+            *total = start(&unpacked, token, b);
+        }
         for ib in 0..BLOCK / SUB {
             let weights = decode(block, &unpacked, ib);
             for (total, token) in totals.iter_mut().zip(tokens) {
                 let values = &token.values.as_chunks::<SUB>().0[b * BLOCK / SUB + ib];
                 *total = unsafe {
-                    let signed = S::sign(S::load(values), weights.signs);
+                    let values = S::load(values);
+                    let signed = weights.signs.map_or(values, |signs| S::sign(values, signs));
                     S::add(*total, weights.magnitudes, signed, weights.scales)
                 };
             }
@@ -508,6 +525,7 @@ unsafe fn products_of<S: Simd, const B: usize, U, const N: usize>(
     scale: impl Fn(&[u8; B]) -> u16,
     unpack: impl Fn(&[u8; B]) -> U,
     decode: impl Fn(&[u8; B], &U, usize) -> Weights<S>,
+    start: impl Fn(&U, &Q8Token, usize) -> S::Total,
 ) -> [f32; N] {
     let (blocks, _) = row.as_chunks::<B>();
     // Cut to the row's blocks, so a block's index has one bound for all tokens.
@@ -521,23 +539,31 @@ unsafe fn products_of<S: Simd, const B: usize, U, const N: usize>(
         let values = values.map(|values| values[b].as_chunks::<SUB>().0);
         let scales = scales.map(|scales| &scales[b]);
         let unpacked = unpack(block);
-        // SAFETY: the CPU has `S`'s instruction set, as for each call below.
+        // SAFETY: the CPU has `S`'s instruction set.
         let mut totals = [unsafe { S::zero() }; N];
+        // A loop is inlined, which an array's `map` may not be.
+        for (total, token) in totals.iter_mut().zip(tokens) {
+            *total = start(&unpacked, token, b);
+        }
         // The sub-blocks written out, so each one's offsets are constants.
         macro_rules! sub_blocks {
             ($($ib:literal)*) => {$(
                 let weights = decode(block, &unpacked, $ib);
                 for (total, values) in totals.iter_mut().zip(values) {
+                    // SAFETY: the CPU has `S`'s instruction set.
                     *total = unsafe {
-                        let signed = S::sign(S::load(&values[$ib]), weights.signs);
+                        let values = S::load(&values[$ib]);
+                        let signed = weights.signs.map_or(values, |signs| S::sign(values, signs));
                         S::add(*total, weights.magnitudes, signed, weights.scales)
                     };
                 }
             )*};
         }
         sub_blocks!(0 1 2 3 4 5 6 7);
+        // SAFETY: the CPU has `S`'s instruction set.
         let d = unsafe { S::half(scale(block)) };
         for ((sum, total), scale) in sums.iter_mut().zip(totals).zip(scales) {
+            // SAFETY: the CPU has `S`'s instruction set.
             add_block(sum, d, *scale, unsafe { S::sum(total) });
         }
     }
@@ -610,8 +636,8 @@ unsafe fn iq2_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             Weights::<S> {
-                magnitudes: S::words(std::array::from_fn(|l| IQ2XXS_GRID[index(l)])),
-                signs: S::signs(*record, &IQ2_XXS_SIGNS),
+                magnitudes: S::words_at(std::array::from_fn(|l| &IQ2XXS_GRID[index(l)])),
+                signs: Some(S::signs(*record, &IQ2_XXS_SIGNS)),
                 scales: S::record_scale(*record),
             }
         }
@@ -645,8 +671,10 @@ unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             Weights::<S> {
-                magnitudes: S::words(std::array::from_fn(|l| IQ2XS_GRID[usize::from(q(l) & 511)])),
-                signs: S::signs(*record, &IQ2_XS_SIGNS),
+                magnitudes: S::words_at(std::array::from_fn(|l| {
+                    &IQ2XS_GRID[usize::from(q(l) & 511)]
+                })),
+                signs: Some(S::signs(*record, &IQ2_XS_SIGNS)),
                 scales: S::scales_of(*scales, ib),
             }
         }
@@ -655,16 +683,56 @@ unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
-/// An `IQ1_M` block's parts per [`Simd::indices`], [`Simd::deltas`] and [`Simd::odd_scales`], the
-/// indices and deltas read [`apart`] by its sub-blocks; an `IQ1_S` block's per the `word_` ones.
-struct Iq1m<S: Simd> {
-    indices: [u16; 32],
-    deltas: [u32; 8],
+/// A block's parts where its levels are raised by 1: the grid indices, read [`apart`] by its sub-blocks, the scales times
+/// 8, and what each of `N` minimums takes off, a level's raise less or plus an eighth.
+struct Raised<S: Simd, const N: usize> {
+    indices: [u32; 16],
     scales: S::BlockScales,
+    minimums: [i16; N],
+}
+
+/// [`products`] of blocks with grid indices of 11 bits for levels in {-1, 0, 1}, shifted by an eighth, as `unpack` gives
+/// them raised.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn raised<S: Simd, const B: usize, const N: usize>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+    scale: impl Fn(&[u8; B]) -> u16 + Copy,
+    unpack: impl Fn(&[u8; B]) -> Raised<S, N> + Copy,
+) {
+    let decode = |_: &[u8; B], unpacked: &Raised<S, N>, ib: usize| {
+        // SAFETY: each index is 11 bits, within the grid.
+        let eight = |index: u32| unsafe { IQ1S_RAISED.get_unchecked(index as usize) };
+        let [first, last] = [0, 1].map(|half| apart(&unpacked.indices[2 * ib + half]));
+        let words = [first & 0xFFFF, first >> 16, last & 0xFFFF, last >> 16].map(eight);
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            Weights::<S> {
+                magnitudes: S::words_at(words),
+                signs: None,
+                scales: S::scales_of(unpacked.scales, ib),
+            }
+        }
+    };
+    let start = |unpacked: &Raised<S, N>, token: &Q8Token, b: usize| {
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { S::less(&unpacked.minimums, &token.sums.as_chunks::<N>().0[b]) }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { S::products(row, tokens, out, scale, unpack, decode, start) }
 }
 
 /// Products of `IQ1_M` rows: per 8 values, an 11-bit index of levels in {-1, 0, 1} and the sign of
-/// an eighth added to them; per 16, a 3-bit scale. Weights count eighths, so the shift is ±1.
+/// an eighth added to them; per 16, a 3-bit scale.
 ///
 /// # Safety
 ///
@@ -688,30 +756,16 @@ unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         let words = words.first_chunk::<8>().expect("8 bytes of scales");
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
-            Iq1m::<S> {
+            let (scales, minimums) = S::raised_scales(*words, high);
+            Raised::<S, 32> {
                 indices: S::indices(low, high),
-                deltas: S::deltas(high),
-                scales: S::odd_scales(*words),
-            }
-        }
-    };
-    let decode = |_: &[u8; 56], unpacked: &Iq1m<S>, ib: usize| {
-        let index = |l: usize| usize::from(apart(&unpacked.indices[4 * ib + l]));
-        // SAFETY: the CPU has `S`'s instruction set; each index is 11 bits, within the grid.
-        unsafe {
-            let levels = S::words(std::array::from_fn(|l| {
-                *IQ1S_EIGHTHS.get_unchecked(index(l))
-            }));
-            let weights = S::plus(levels, S::spread(apart(&unpacked.deltas[ib])));
-            Weights::<S> {
-                magnitudes: S::abs(weights),
-                signs: weights,
-                scales: S::scales_of(unpacked.scales, ib),
+                scales,
+                minimums,
             }
         }
     };
     // SAFETY: the CPU has `S`'s instruction set.
-    unsafe { products(row, tokens, out, scale, unpack, decode) }
+    unsafe { raised(row, tokens, out, scale, unpack) }
 }
 
 /// A token block's part of a row of blocks of 32 values: its 8 blocks' integer totals `totals`, or `H` totals of each,
@@ -1130,7 +1184,7 @@ unsafe fn iq4_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             let levels = S::nibble_levels(codes, &KVALUES_IQ4NL);
             Weights::<S> {
                 magnitudes: S::abs(levels),
-                signs: levels,
+                signs: Some(levels),
                 scales: S::scales_of(*scales, ib),
             }
         }
@@ -1457,7 +1511,7 @@ unsafe fn s2_e8p<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         let index = |w: usize| usize::from(apart(&block[6 + 8 * ib + 2 * w]));
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
-            let magnitudes = S::words(std::array::from_fn(|w| E8P_GRID[index(w)]));
+            let magnitudes = S::words_at(std::array::from_fn(|w| &E8P_GRID[index(w)]));
             S::sign(magnitudes, S::odd_bit_signs(record))
         }
     };
@@ -1500,8 +1554,9 @@ unsafe fn iq3_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             Weights::<S> {
+                // TODO: read the levels straight into their places, as `Simd::words_at` does those of 8 bytes.
                 magnitudes: S::words(std::array::from_fn(|l| four(2 * l) | four(2 * l + 1) << 32)),
-                signs: S::signs(*record, &IQ2_XXS_SIGNS),
+                signs: Some(S::signs(*record, &IQ2_XXS_SIGNS)),
                 scales: S::record_scale(*record),
             }
         }
@@ -1511,7 +1566,7 @@ unsafe fn iq3_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
 }
 
 /// Products of `IQ1_S` rows: per 8 values, an 11-bit index of levels in {-1, 0, 1}; per 32, a 3-bit
-/// scale and the sign of an eighth added to them. Weights count eighths, so the shift is ±1.
+/// scale and the sign of an eighth added to them.
 ///
 /// # Safety
 ///
@@ -1530,30 +1585,16 @@ unsafe fn iq1_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         let words = words.first_chunk::<16>().expect("16 bytes of words");
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
-            Iq1m::<S> {
+            let (scales, minimums) = S::raised_word_scales(words);
+            Raised::<S, 8> {
                 indices: S::word_indices(low, words),
-                deltas: S::word_deltas(words),
-                scales: S::word_scales(words),
-            }
-        }
-    };
-    let decode = |_: &[u8; 50], unpacked: &Iq1m<S>, ib: usize| {
-        let index = |l: usize| usize::from(apart(&unpacked.indices[4 * ib + l]));
-        // SAFETY: the CPU has `S`'s instruction set; each index is 11 bits, within the grid.
-        unsafe {
-            let levels = S::words(std::array::from_fn(|l| {
-                *IQ1S_EIGHTHS.get_unchecked(index(l))
-            }));
-            let weights = S::plus(levels, S::spread(apart(&unpacked.deltas[ib])));
-            Weights::<S> {
-                magnitudes: S::abs(weights),
-                signs: weights,
-                scales: S::scales_of(unpacked.scales, ib),
+                scales,
+                minimums,
             }
         }
     };
     // SAFETY: the CPU has `S`'s instruction set.
-    unsafe { products(row, tokens, out, scale, unpack, decode) }
+    unsafe { raised(row, tokens, out, scale, unpack) }
 }
 
 /// [`grids::IQ3S_GRID`](super::grids::IQ3S_GRID) in eighths: each magnitude times 8, at most 120.
@@ -1627,10 +1668,11 @@ unsafe fn iq3_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             Weights::<S> {
+                // TODO: read the levels straight into their places, as `Simd::words_at` does those of 8 bytes.
                 magnitudes: S::words(std::array::from_fn(|l| {
                     level(2 * l) | level(2 * l + 1) << 32
                 })),
-                signs: S::bit_signs(*signs),
+                signs: Some(S::bit_signs(*signs)),
                 scales: S::scales_of(unpacked.scales, ib),
             }
         }
@@ -1666,8 +1708,10 @@ unsafe fn iq2_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             Weights::<S> {
-                magnitudes: S::words(std::array::from_fn(|l| super::grids::IQ2S_GRID[index(l)])),
-                signs: S::bit_signs(signs),
+                magnitudes: S::words_at(std::array::from_fn(|l| {
+                    &super::grids::IQ2S_GRID[index(l)]
+                })),
+                signs: Some(S::bit_signs(signs)),
                 scales: S::scales_of(*scales, ib),
             }
         }
@@ -1717,7 +1761,7 @@ unsafe fn q6_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             );
             Weights::<S> {
                 magnitudes: S::abs(levels),
-                signs: levels,
+                signs: Some(levels),
                 scales: S::scales_of(*scales, ib),
             }
         }
@@ -1796,7 +1840,7 @@ unsafe fn q2_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             let levels = S::bits(four, 2 * (ib % 4), 3);
             Weights::<S> {
                 magnitudes: levels,
-                signs: levels,
+                signs: None,
                 scales: S::scales_of(*scales, ib),
             }
         }
@@ -1856,7 +1900,7 @@ unsafe fn q3_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             let levels = S::plus(low, twice(twice(S::bits(tops, ib, 1))));
             Weights::<S> {
                 magnitudes: S::abs(levels),
-                signs: levels,
+                signs: Some(levels),
                 scales: S::scales_of(*scales, ib),
             }
         }
@@ -1896,7 +1940,7 @@ unsafe fn q4_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             let levels = S::bits(low, 4 * (ib % 2), 0xF);
             Weights::<S> {
                 magnitudes: levels,
-                signs: levels,
+                signs: None,
                 scales: S::scales_of(*scales, ib),
             }
         }
@@ -1942,7 +1986,7 @@ unsafe fn q5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             let levels = S::topped(S::bits(low, 4 * (ib % 2), 0xF), S::bits(high, ib, 1));
             Weights::<S> {
                 magnitudes: levels,
-                signs: levels,
+                signs: None,
                 scales: S::scales_of(*scales, ib),
             }
         }

@@ -8,15 +8,17 @@ use crate::quant::{WeightType, trellis};
 use half::f16;
 use std::arch::x86_64::{
     __m128i, _mm_abs_epi8, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_and_si128,
-    _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cvtepi8_epi16, _mm_cvtepu8_epi16, _mm_cvtsi64_si128,
-    _mm_cvtsi128_si32, _mm_hadd_epi16, _mm_hadd_epi32, _mm_loadl_epi64, _mm_loadu_si128,
-    _mm_madd_epi16, _mm_maddubs_epi16, _mm_mullo_epi16, _mm_mullo_epi32, _mm_or_si128,
-    _mm_sad_epu8, _mm_set_epi16, _mm_set_epi32, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi16,
-    _mm_set1_epi32, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32,
-    _mm_sign_epi8, _mm_slli_epi16, _mm_slli_epi32, _mm_slli_epi64, _mm_srai_epi16, _mm_srl_epi16,
-    _mm_srli_epi16, _mm_srli_epi32, _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpacklo_epi8,
-    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
+    _mm_castpd_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cvtepi8_epi16, _mm_cvtepu8_epi16,
+    _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_hadd_epi16, _mm_hadd_epi32, _mm_load_sd,
+    _mm_loadh_pd, _mm_loadl_epi64, _mm_loadu_si128, _mm_madd_epi16, _mm_maddubs_epi16,
+    _mm_mullo_epi16, _mm_mullo_epi32, _mm_or_si128, _mm_sad_epu8, _mm_set_epi16, _mm_set_epi32,
+    _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi64x,
+    _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi8, _mm_slli_epi16,
+    _mm_slli_epi32, _mm_slli_epi64, _mm_srai_epi16, _mm_srl_epi16, _mm_srli_epi16, _mm_srli_epi32,
+    _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm_unpacklo_epi32,
+    _mm_unpacklo_epi64, _mm_xor_si128,
 };
+use std::ptr;
 
 /// SSE4.1, the bytes of a sub-block's first 16 values in one vector and of its last in another.
 pub(super) struct Sse41;
@@ -54,6 +56,17 @@ impl Simd for Sse41 {
     unsafe fn words(words: [u64; 4]) -> [__m128i; 2] {
         let [a, b, c, d] = words.map(u64::cast_signed);
         [_mm_set_epi64x(b, a), _mm_set_epi64x(d, c)]
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn words_at([a, b, c, d]: [&u64; 4]) -> [__m128i; 2] {
+        let two = |low: &u64, high: &u64| {
+            // SAFETY: each pointer is of 8 bytes that may be read.
+            let low = unsafe { _mm_load_sd(ptr::from_ref(low).cast()) };
+            _mm_castpd_si128(unsafe { _mm_loadh_pd(low, ptr::from_ref(high).cast()) })
+        };
+        [two(a, b), two(c, d)]
     }
 
     #[inline]
@@ -135,7 +148,7 @@ impl Simd for Sse41 {
 
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    unsafe fn indices(low: &[u8; 32], high: &[u8; 16]) -> [u16; 32] {
+    unsafe fn indices(low: &[u8; 32], high: &[u8; 16]) -> [u32; 16] {
         let low = loaded(low);
         let [even, odd] = nibbles_of(sixteen(high));
         let sevens = _mm_set1_epi8(7);
@@ -146,26 +159,12 @@ impl Simd for Sse41 {
             _mm_unpackhi_epi8(low[h], tops[h]),
         ]);
         // SAFETY: an array of integers of the same size holds any bits.
-        unsafe { std::mem::transmute::<[[__m128i; 2]; 2], [u16; 32]>(quarters) }
+        unsafe { std::mem::transmute::<[[__m128i; 2]; 2], [u32; 16]>(quarters) }
     }
 
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    unsafe fn deltas(high: &[u8; 16]) -> [u32; 8] {
-        let eights = _mm_set1_epi8(8);
-        let [even, odd] = nibbles_of(sixteen(high));
-        let bits = [_mm_unpacklo_epi8(even, odd), _mm_unpackhi_epi8(even, odd)];
-        let deltas = halves!(|h| {
-            let set = _mm_cmpeq_epi8(_mm_and_si128(bits[h], eights), eights);
-            _mm_or_si128(set, _mm_set1_epi8(1))
-        });
-        // SAFETY: an array of integers of the same size holds any bits.
-        unsafe { std::mem::transmute::<[__m128i; 2], [u32; 8]>(deltas) }
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn odd_scales(words: [u8; 8]) -> [__m128i; 2] {
+    unsafe fn raised_scales(words: [u8; 8], high: &[u8; 16]) -> ([__m128i; 2], [i16; 32]) {
         // Lane `p` of the first halves takes scale `2 p` and of the second scale `2 p + 1`: the
         // word holding it, then the scale moved to bits 9 to 11.
         let words = _mm_shuffle_epi8(
@@ -173,19 +172,50 @@ impl Simd for Sse41 {
             _mm_set_epi64x(0x0706_0706_0504_0504, 0x0302_0302_0100_0100),
         );
         let shifts = [0x0008_0200_0008_0200, 0x0001_0040_0001_0040];
-        halves!(|h| {
+        let odd = halves!(|h| {
             let lifted = _mm_mullo_epi16(words, _mm_set1_epi64x(shifts[h]));
             odd(_mm_and_si128(
                 _mm_srli_epi16::<9>(lifted),
                 _mm_set1_epi16(7),
             ))
-        })
+        });
+        // The byte of each half's two nibbles, twice in the lane of its scale.
+        let places = [
+            _mm_set_epi64x(0x0E0E_0C0C_0A0A_0808, 0x0606_0404_0202_0000),
+            _mm_set_epi64x(0x0F0F_0D0D_0B0B_0909, 0x0707_0505_0303_0101),
+        ];
+        let nibbles = halves!(|h| _mm_shuffle_epi8(sixteen(high), places[h]));
+        let minimums = [
+            halves!(|h| minimums(odd[h], _mm_slli_epi16::<4>(nibbles[h]))),
+            halves!(|h| minimums(odd[h], nibbles[h])),
+        ];
+        // SAFETY: an array of integers of the same size holds any bits.
+        let minimums = unsafe { std::mem::transmute::<[[__m128i; 2]; 2], [i16; 32]>(minimums) };
+        (halves!(|h| _mm_slli_epi16::<3>(odd[h])), minimums)
     }
 
     #[inline]
     #[target_feature(enable = "sse4.1")]
     unsafe fn zero() -> __m128i {
         _mm_setzero_si128()
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn less<const N: usize>(minimums: &[i16; N], sums: &[i16; N]) -> __m128i {
+        let mut total = _mm_setzero_si128();
+        let (minimums, sums) = (minimums.as_chunks::<8>().0, sums.as_chunks::<8>().0);
+        for (minimums, sums) in minimums.iter().zip(sums) {
+            // SAFETY: both hold the 16 bytes read.
+            let products = unsafe {
+                _mm_madd_epi16(
+                    _mm_loadu_si128(minimums.as_ptr().cast()),
+                    _mm_loadu_si128(sums.as_ptr().cast()),
+                )
+            };
+            total = _mm_sub_epi32(total, products);
+        }
+        total
     }
 
     #[inline]
@@ -271,7 +301,7 @@ impl Simd for Sse41 {
 
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u16; 32] {
+    unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u32; 16] {
         let (low, words) = (loaded(low), sixteen(words));
         // The bytes of word `w`, for each of four 16-bit lanes.
         let word = |w: i64| (w << 9 | 1 << 8 | w << 1) * 0x0001_0001_0001_0001;
@@ -290,27 +320,20 @@ impl Simd for Sse41 {
             _mm_or_si128(_mm_unpackhi_epi8(low[1], zero), tops(6)),
         ];
         // SAFETY: an array of integers of the same size holds any bits.
-        unsafe { std::mem::transmute::<[__m128i; 4], [u16; 32]>(quarters) }
+        unsafe { std::mem::transmute::<[__m128i; 4], [u32; 16]>(quarters) }
     }
 
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    unsafe fn word_deltas(words: &[u8; 16]) -> [u32; 8] {
-        let set = _mm_srai_epi16::<15>(sixteen(words));
-        let ones = _mm_set1_epi8(1);
-        let deltas = [
-            _mm_or_si128(_mm_unpacklo_epi16(set, set), ones),
-            _mm_or_si128(_mm_unpackhi_epi16(set, set), ones),
-        ];
+    unsafe fn raised_word_scales(words: &[u8; 16]) -> ([__m128i; 2], [i16; 8]) {
+        let words = sixteen(words);
+        let odd = odd(_mm_and_si128(
+            _mm_srli_epi16::<12>(words),
+            _mm_set1_epi16(7),
+        ));
         // SAFETY: an array of integers of the same size holds any bits.
-        unsafe { std::mem::transmute::<[__m128i; 2], [u32; 8]>(deltas) }
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn word_scales(words: &[u8; 16]) -> [__m128i; 2] {
-        let scales = _mm_srli_epi16::<12>(sixteen(words));
-        [odd(_mm_and_si128(scales, _mm_set1_epi16(7))); 2]
+        let minimums = unsafe { std::mem::transmute::<__m128i, [i16; 8]>(minimums(odd, words)) };
+        ([_mm_slli_epi16::<3>(odd); 2], minimums)
     }
 
     #[inline]
@@ -493,6 +516,15 @@ fn nibbles_of(bytes: __m128i) -> [__m128i; 2] {
 #[target_feature(enable = "sse4.1")]
 fn odd(scales: __m128i) -> __m128i {
     _mm_add_epi16(_mm_add_epi16(scales, scales), _mm_set1_epi16(1))
+}
+
+/// Each of `scales` times 7, or times 9 where the top bit of its lane of `tops` is set.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn minimums(scales: __m128i, tops: __m128i) -> __m128i {
+    let sevens = _mm_sub_epi16(_mm_slli_epi16::<3>(scales), scales);
+    let twice = _mm_and_si128(_mm_srai_epi16::<15>(tops), _mm_add_epi16(scales, scales));
+    _mm_add_epi16(sevens, twice)
 }
 
 /// The sums of `a`, `b`, `c` and `d`, the pairs of 16 products of magnitudes of `LARGEST` at most each.

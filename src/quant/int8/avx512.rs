@@ -12,12 +12,13 @@ use crate::quant::WeightType;
 use std::arch::x86_64::{
     __m256i, __m512i, __mmask64, _mm_add_epi32, _mm_storeu_si128, _mm256_add_epi32,
     _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_permute2x128_si256,
-    _mm256_permutevar8x32_epi32, _mm256_setr_epi32, _mm256_storeu_si256, _mm512_abs_epi8,
-    _mm512_add_epi32, _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_dpbusd_epi32,
-    _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_loadu_si512,
-    _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_mask_sub_epi8, _mm512_movepi8_mask,
-    _mm512_reduce_add_epi32, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_unpackhi_epi32,
-    _mm512_unpackhi_epi64, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
+    _mm256_permutevar8x32_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_storeu_si256,
+    _mm512_abs_epi8, _mm512_add_epi32, _mm512_castsi256_si512, _mm512_castsi512_si256,
+    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
+    _mm512_loadu_si512, _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_mask_sub_epi8,
+    _mm512_movepi8_mask, _mm512_reduce_add_epi32, _mm512_set1_epi16, _mm512_setzero_si512,
+    _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
+    _mm512_zextsi256_si512,
 };
 
 /// AVX-512 with its instructions for bytes and words, and `VNNI` ones where that is set. `GROUP` tokens at most
@@ -100,7 +101,9 @@ fn joined<const VNNI: bool, const GROUP: usize>(
     Two {
         levels: Levels {
             magnitudes: both(first.magnitudes, second.magnitudes),
-            negative: _mm512_movepi8_mask(both(first.signs, second.signs)),
+            negative: (first.signs.zip(second.signs)).map_or(0, |(first, second)| {
+                _mm512_movepi8_mask(both(first, second))
+            }),
         },
         scales: both(first.scales, second.scales),
     }
@@ -278,11 +281,14 @@ impl<const VNNI: bool, const GROUP: usize> Simd for Avx512<VNNI, GROUP> {
         scale: impl Fn(&[u8; B]) -> u16 + Copy,
         unpack: impl Fn(&[u8; B]) -> U + Copy,
         decode: impl Fn(&[u8; B], &U, usize) -> Weights<Self> + Copy,
+        start: impl Fn(&U, &Q8Token, usize) -> __m256i + Copy,
     ) {
         // SAFETY: the CPU has AVX-512, with VNNI where that is set.
         unsafe {
             let decode = two_by_two(decode);
-            products::<VNNI, GROUP, true, B, U>(row, tokens, out, scale, unpack, decode);
+            products_above::<VNNI, GROUP, true, B, U>(
+                row, tokens, out, scale, unpack, decode, start,
+            );
         }
     }
 
@@ -325,6 +331,45 @@ unsafe fn products<const VNNI: bool, const GROUP: usize, const SIGNED: bool, con
     unpack: impl Fn(&[u8; B]) -> U + Copy,
     decode: impl Fn(&[u8; B], &U, usize) -> Two + Copy,
 ) {
+    // SAFETY: the CPU has the instruction sets.
+    unsafe {
+        products_above::<VNNI, GROUP, SIGNED, B, U>(
+            row,
+            tokens,
+            out,
+            scale,
+            unpack,
+            decode,
+            |_, _, _| _mm256_setzero_si256(),
+        );
+    }
+}
+
+/// [`products`] with each total of a token's block from what `start` gives on.
+///
+/// # Safety
+///
+/// The CPU has AVX-512, with VNNI where `VNNI` is set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn products_above<
+    const VNNI: bool,
+    const GROUP: usize,
+    const SIGNED: bool,
+    const B: usize,
+    U,
+>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+    scale: impl Fn(&[u8; B]) -> u16 + Copy,
+    unpack: impl Fn(&[u8; B]) -> U + Copy,
+    decode: impl Fn(&[u8; B], &U, usize) -> Two + Copy,
+    start: impl Fn(&U, &Q8Token, usize) -> __m256i + Copy,
+) {
     for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
         // A loop for each count, so that the sums stay in registers.
         macro_rules! of {
@@ -334,7 +379,7 @@ unsafe fn products<const VNNI: bool, const GROUP: usize, const SIGNED: bool, con
                         let tokens = tokens.first_chunk::<$n>().expect("a group's tokens");
                         // SAFETY: the CPU has the instruction sets.
                         let sums = unsafe {
-                            products_of::<VNNI, SIGNED, B, U, $n>(row, tokens, scale, unpack, decode)
+                            products_of::<VNNI, SIGNED, B, U, $n>(row, tokens, scale, unpack, decode, start)
                         };
                         out.copy_from_slice(&sums);
                     })*
@@ -362,6 +407,7 @@ unsafe fn products_of<const VNNI: bool, const SIGNED: bool, const B: usize, U, c
     scale: impl Fn(&[u8; B]) -> u16,
     unpack: impl Fn(&[u8; B]) -> U,
     decode: impl Fn(&[u8; B], &U, usize) -> Two,
+    start: impl Fn(&U, &Q8Token, usize) -> __m256i,
 ) -> [f32; N] {
     let (blocks, _) = row.as_chunks::<B>();
     // Cut to the row's blocks, so a block's index has one bound for all tokens.
@@ -376,6 +422,10 @@ unsafe fn products_of<const VNNI: bool, const SIGNED: bool, const B: usize, U, c
         let unpacked = unpack(block);
         // SAFETY: the CPU has the instruction sets, as for each call below.
         let mut totals = [unsafe { _mm512_setzero_si512() }; N];
+        // A loop is inlined, which an array's `map` may not be.
+        for (total, token) in totals.iter_mut().zip(tokens) {
+            *total = unsafe { _mm512_zextsi256_si512(start(&unpacked, token, b)) };
+        }
         // Written out, so that each two sub-blocks' offsets are constants.
         macro_rules! twos {
             ($($at:literal)*) => {$(

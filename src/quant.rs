@@ -118,22 +118,25 @@ impl WeightType {
     /// The minimums its weights are stored above.
     const fn minimums(self) -> Minimums {
         match self {
+            Self::IQ1_M => Minimums::Of8,
             Self::Q2_K => Minimums::Of16,
-            Self::Q4_K | Self::Q5_K | Self::Q4_1 | Self::Q5_1 | Self::T4_K | Self::T5_K => {
-                Minimums::Of32
-            }
+            Self::IQ1_S
+            | Self::Q4_K
+            | Self::Q5_K
+            | Self::Q4_1
+            | Self::Q5_1
+            | Self::T4_K
+            | Self::T5_K => Minimums::Of32,
             Self::F32
             | Self::F16
             | Self::BF16
             | Self::IQ2_XXS
             | Self::IQ2_XS
-            | Self::IQ1_M
             | Self::Q3_K
             | Self::Q6_K
             | Self::Q8_0
             | Self::MXFP4
             | Self::IQ3_XXS
-            | Self::IQ1_S
             | Self::IQ3_S
             | Self::IQ2_S
             | Self::IQ4_NL
@@ -157,6 +160,8 @@ impl WeightType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Minimums {
     None,
+    /// Their sums lie in the order of [`int8::eights`].
+    Of8,
     Of16,
     Of32,
 }
