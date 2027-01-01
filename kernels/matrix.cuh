@@ -2780,7 +2780,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     const typename Levels::Block* blocks =
         w + static_cast<size_t>(min(first_row + decoded_row, rows - 1)) * (cols / Levels::VALUES);
     float acc[M_TILES][N_TILES][4] = {};
-    // TODO: time a step loaded while the last multiplies: downs in Q5_K, IQ4_NL and Q2_0 12 to 17% less, in Q6_K 11% more (A40).
+    // TODO: have yas time a step loaded while the last multiplies: with up to 8 wide tiles 4% less, with more 14% more (A40).
     for (int step = first_step; step < last_step; ++step) {
         for (int i = threadIdx.x; i < TOKENS * 8; i += blockDim.x) {
             const int r = i / 8, chunk = i % 8;
