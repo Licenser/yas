@@ -134,6 +134,28 @@ proptest! {
         prop_assert!(tokens > 0 && lengths.needs(tokens, held + tokens).0 <= free);
     }
 
+    /// Beside memory that others took since the load a pass needs no more than what is free and what its sequence holds,
+    /// and where as much is free as the load left, passes are as long as by that.
+    #[test]
+    fn passes_fit_in_what_is_free_when_they_start(
+        costs in costs(),
+        most in 1_usize..20_000,
+        held in 0_usize..40_000,
+        left in 1_usize..100_000,
+        taken in any::<Index>(),
+    ) {
+        let room = lengths(most, costs).room().0;
+        let holds = Bytes(held * costs.1);
+        prop_assume!(holds.0 < room);
+        let free = room - holds.0;
+        let less = Bytes(free - taken.index(free));
+        let now = lengths(most, costs).beside(less, holds);
+        let tokens = now.even(held, left);
+        prop_assert!(tokens == 0 || lengths(most, costs).needs(tokens, held + tokens).0 <= less.0 + holds.0);
+        let whole = lengths(most, costs).beside(Bytes(free + taken.index(free)), holds);
+        prop_assert_eq!(whole.even(held, left), lengths(most, costs).even(held, left));
+    }
+
     /// Even passes cost no pass and leave no smaller rest: they read every token in as few passes
     /// as passes of all that fits, each fits beside what is kept, and the smallest is at least the
     /// smallest of those. Tokens that do not all fit start as such a pass does.

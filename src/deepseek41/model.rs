@@ -712,11 +712,12 @@ impl<'a> Model<'a> {
         Some(lengths(&self.config, self.pass).within(on_gpu.room))
     }
 
-    /// The tokens of a sequence's next pass, from position `next` with `left` to feed: on a GPU,
-    /// an even share among the fewest passes that fit beside the keys they leave.
-    fn next_pass(&self, next: Position, left: usize) -> usize {
-        let tokens = match self.lengths() {
-            Some(lengths) => lengths.even(next.0 as usize, left),
+    /// The tokens of the next pass of `sequence`, `left` to feed: on a GPU, an even share among the fewest passes that
+    /// fit beside the keys they leave.
+    fn next_pass(&self, sequence: &Sequence, left: usize) -> usize {
+        let tokens = match self.gpu().zip(self.lengths()) {
+            Some((gpu, lengths)) => (lengths.next_pass((gpu, &self.places), sequence, left))
+                .expect("the GPU tells its memory"),
             None => self.pass.min(left),
         };
         assert!(tokens > 0, "the sequence fits the model's context");
@@ -1018,7 +1019,7 @@ impl<'a> Model<'a> {
             let (mut read, mut picks) = (Read::default(), Vec::new());
             let mut rest = tokens;
             while !rest.is_empty() {
-                let (pass, after) = rest.split_at(self.next_pass(sequence.next(), rest.len()));
+                let (pass, after) = rest.split_at(self.next_pass(sequence, rest.len()));
                 let taken = taps.tokens.saturating_sub(after.len()).min(pass.len());
                 let mut tapping = Tapping::new(taps, taken, &mut *reader);
                 match rows {

@@ -154,8 +154,8 @@ impl<'a> Model<'a> {
         let mut logits = Vec::new();
         let mut rest = tokens;
         while !rest.is_empty() {
-            let held = sequence.next().0 as usize;
-            let next = self.lengths_on(on_gpu).even(held, rest.len());
+            let lengths = self.lengths_on(on_gpu);
+            let next = lengths.next_pass((on_gpu.gpu, &self.places), sequence, rest.len())?;
             assert!(next > 0, "the sequence fits the context");
             let (pass, after) = rest.split_at(next);
             logits.extend(self.pass(on_gpu, pass, sequence, rows, after.len(), needs)?);

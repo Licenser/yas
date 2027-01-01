@@ -453,7 +453,7 @@ impl<'a> Model<'a> {
         let mut logits = Vec::with_capacity(tokens.len());
         let mut rest = tokens;
         while !rest.is_empty() {
-            let (pass, after) = self.next_pass(rest, sequence);
+            let (pass, after) = self.next_pass(rest, sequence)?;
             logits.extend(self.forward_rows(pass, sequence, true, needs)?);
             rest = after;
         }
@@ -466,14 +466,14 @@ impl<'a> Model<'a> {
         &self,
         tokens: &'t [TokenId],
         sequence: &Sequence,
-    ) -> (&'t [TokenId], &'t [TokenId]) {
-        let held = sequence.next().0 as usize;
-        let next = self.lengths().even(held, tokens.len());
+    ) -> Result<(&'t [TokenId], &'t [TokenId]), GpuError> {
+        let lengths = self.lengths();
+        let next = lengths.next_pass((self.gpu, &self.places), sequence, tokens.len())?;
         assert!(
             next > 0 || tokens.is_empty(),
             "the sequence fits the context"
         );
-        tokens.split_at(next)
+        Ok(tokens.split_at(next))
     }
 
     /// Runs `tokens` in as few passes as fit; the logits after the last token, or after each token of
@@ -493,14 +493,14 @@ impl<'a> Model<'a> {
         if !few {
             self.gpu.free_spare();
         }
-        let (mut last, mut rest) = self.next_pass(tokens, sequence);
+        let (mut last, mut rest) = self.next_pass(tokens, sequence)?;
         while !rest.is_empty() {
             let mut held = self.hold(self.rows(), last.len(), sequence)?;
             let reaches = self.reaches(each, last.len(), rest.len());
             let streams = self.pass(last, sequence, &mut held, &reaches, false, false)?;
             self.keep_for_next(last, &streams, None, sequence, false)?;
             held.end()?;
-            (last, rest) = self.next_pass(rest, sequence);
+            (last, rest) = self.next_pass(rest, sequence)?;
         }
         let mut held = self.hold(self.rows(), last.len(), sequence)?;
         // SAFETY: a pass of a few tokens reads copies of experts once their markers are reached, and

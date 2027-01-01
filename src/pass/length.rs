@@ -7,7 +7,7 @@ mod tests;
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::experts::places::{Beside, Places};
 use crate::gpu::{Bytes, Gpu, GpuError};
-use crate::sequence::{Parts, Sequence};
+use crate::sequence::{Parts, STEP, Sequence};
 use crate::tokens::Position;
 use std::ops::{Range, RangeInclusive};
 
@@ -140,7 +140,37 @@ where
         }
     }
 
+    /// The lengths in no more than the `free` bytes that a GPU has now and those that a sequence `holds`.
+    fn beside(mut self, free: Bytes, holds: Bytes) -> Self {
+        self.room = self.room.min(Bytes(free.0 + holds.0));
+        self
+    }
+
+    /// The tokens of the next pass of `sequence` on `gpu`, `left` to feed: [`Lengths::even`] in the memory that is free
+    /// now, with what `places` lent, as the graphs of steps and others take memory after the load; at least a step's, which
+    /// runs in what the ones before it left.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot tell, or work queued on it before failed.
+    // TODO: count rows twice that grow by a copy, which lie beside those they grow from (OpenCL).
+    pub fn next_pass<S: Parts>(
+        self,
+        (gpu, places): (&Gpu, &Places),
+        sequence: &Sequence<S>,
+        left: usize,
+    ) -> Result<usize, GpuError> {
+        let held = sequence.next().0 as usize;
+        if left <= STEP {
+            return Ok(self.even(held, left));
+        }
+        let free = Bytes(gpu.available()?.0 + places.loan().0);
+        let next = self.beside(free, sequence.bytes()).even(held, left);
+        Ok(next.max(STEP))
+    }
+
     /// The most tokens a sequence holds, at most `most`.
+    // TODO: leave room for the graphs of steps, which are made after this is asked.
     pub fn context(&self, most: usize) -> usize {
         largest(most, |tokens| tokens == 0 || self.fits(tokens - 1, 1))
     }

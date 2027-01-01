@@ -1190,6 +1190,13 @@ impl<'a> Places<'a> {
         self.state().give_back(bytes)
     }
 
+    /// The memory of the card that runs the layers that is lent to experts, which [`Places::give_back`] takes back.
+    #[must_use]
+    pub fn loan(&self) -> Bytes {
+        let state = self.state();
+        (state.loan_beside_layers()).map_or(Bytes(0), |at| state.loans[at].lent.loan())
+    }
+
     /// Has the experts of each card give back a piece of the memory lent to them, the coldest first, where a card was
     /// full; gives whether anything was lent.
     ///
