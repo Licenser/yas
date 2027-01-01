@@ -140,20 +140,22 @@ impl Attention<'_> {
         rows: &mut LayerRows,
     ) -> Result<(Buffer<f32>, Option<Buffer<u32>>), GpuError> {
         let (s, gpu) = (self.sizes, kernels.rows.gpu);
-        let Begun {
-            queries: layer,
-            key,
-            own,
-            asked,
-        } = self.begin(kernels, constants, x, stands)?;
-        let (first, tokens) = (stands.start.0 as usize, layer.tokens);
+        let (first, tokens) = (stands.start.0 as usize, x.len() / self.weights.q_a.cols());
         let end = first + tokens;
+        let with = With {
+            kernels,
+            constants,
+            stands,
+        };
         match rows {
             LayerRows::Picked { keys: held, index } => {
-                let own = own.expect("an indexer where it picks");
-                let list = self.list(kernels, constants, own, asked, stands, index)?;
-                let all = 0..tokens;
-                self.put_keys(&layer, &key, all, held.on_gpu_mut(), first)?;
+                let keys = |key: &Slice<f32>| {
+                    self.put_keys(&with, key, 0..tokens, held.on_gpu_mut(), first)
+                };
+                let (begun, ()) = self.begin(with, x, keys)?;
+                let own = begun.own.expect("an indexer where it picks");
+                // TODO: make the groups' keys beside the queries too.
+                let list = self.list(kernels, constants, own, begun.asked, stands, index)?;
                 let picked = list.as_ref().map(|list| Picks::Blocks {
                     list: list.slice(..),
                     counts: None,
@@ -165,7 +167,7 @@ impl Attention<'_> {
                     own: None,
                     together: None,
                 };
-                let out = self.heads_on_gpu(layer, &keys)?;
+                let out = self.heads_on_gpu(begun.queries, &keys)?;
                 Ok((out, list))
             }
             LayerRows::Window(window) => {
@@ -183,25 +185,36 @@ impl Attention<'_> {
                     together: None,
                 };
                 if reach + tokens <= ring + 1 {
-                    // As many as lie one after another before the ring goes round.
-                    let mut at = 0;
-                    while at < tokens {
-                        let slot = (first + at) % ring;
-                        let run = at..tokens.min(at + ring - slot);
-                        at = run.end;
-                        self.put_keys(&layer, &key, run, window.on_gpu_mut(), slot)?;
-                    }
+                    let keys = |key: &Slice<f32>| {
+                        // As many as lie one after another before the ring goes round.
+                        let mut at = 0;
+                        while at < tokens {
+                            let slot = (first + at) % ring;
+                            let run = at..tokens.min(at + ring - slot);
+                            at = run.end;
+                            self.put_keys(&with, key, run, window.on_gpu_mut(), slot)?;
+                        }
+                        Ok(())
+                    };
+                    let (begun, ()) = self.begin(with, x, keys)?;
                     let rows = window.on_gpu().slice(..);
-                    let out = self.heads_on_gpu(layer, &over(own(&rows, false)))?;
+                    let out = self.heads_on_gpu(begun.queries, &over(own(&rows, false)))?;
                     return Ok((out, None));
                 }
-                // SAFETY: the copy writes the ring, and the pass its keys after it, before the attention reads them.
-                let mut keys = unsafe { gpu.unwritten::<f16>((ring + tokens) * s.key()) }?;
-                let mut to = keys.slice_mut(..ring * s.key());
-                gpu.copy_into(&window.on_gpu().slice(..), &mut to)?;
-                self.put_keys(&layer, &key, 0..tokens, &mut keys, ring)?;
-                let out = self.heads_on_gpu(layer, &over(own(&keys.slice(..), true)))?;
-                keep_latest(gpu, &keys, window.on_gpu_mut(), ring, first)?;
+                let behind_ring = |key: &Slice<f32>| {
+                    // SAFETY: the copy writes the ring, and the pass its keys after it, before the attention reads them.
+                    let mut keys = unsafe { gpu.unwritten::<f16>((ring + tokens) * s.key()) }?;
+                    let mut to = keys.slice_mut(..ring * s.key());
+                    gpu.copy_into(&window.on_gpu().slice(..), &mut to)?;
+                    self.put_keys(&with, key, 0..tokens, &mut keys, ring)?;
+                    Ok(keys)
+                };
+                let (begun, keys) = self.begin(with, x, behind_ring)?;
+                let kept =
+                    gpu.fork(|| keep_latest(gpu, &keys, window.on_gpu_mut(), ring, first))?;
+                let rows = keys.slice(..);
+                let out = self.heads_on_gpu(begun.queries, &over(own(&rows, true)))?;
+                kept.join()?;
                 Ok((out, None))
             }
         }
@@ -229,9 +242,16 @@ impl Attention<'_> {
         let LayerRows::Picked { keys: held, .. } = rows else {
             panic!("the rows of a layer that picks");
         };
-        let Begun { queries, key, .. } = self.begin(kernels, constants, x, stands)?;
-        let (first, tokens, ratio) = (stands.start.0 as usize, queries.tokens, self.indexer.ratio);
-        self.put_keys(&queries, &key, 0..tokens, held.on_gpu_mut(), first)?;
+        let (first, ratio) = (stands.start.0 as usize, self.indexer.ratio);
+        let tokens = x.len() / self.weights.q_a.cols();
+        let with = With {
+            kernels,
+            constants,
+            stands,
+        };
+        let (begun, ()) = self.begin(with, x, |key| {
+            self.put_keys(&with, key, 0..tokens, held.on_gpu_mut(), first)
+        })?;
         let together = (list.is_some()).then(|| Position::after((first - 1) / ratio * ratio));
         let picked = list.map(|list| Picks::Blocks {
             list,
@@ -244,23 +264,29 @@ impl Attention<'_> {
             own: None,
             together,
         };
-        self.heads_on_gpu(queries, &keys)
+        self.heads_on_gpu(begun.queries, &keys)
     }
 
-    /// What the tokens of `x`, which stand as `stands` says, attend with.
-    fn begin<'k>(
+    /// What the tokens of `x` attend with, and beside it what `keys` makes of their keys' products.
+    fn begin<'k, K>(
         &self,
-        kernels: &'k Kernels<'k>,
-        constants: &'k Constants,
+        with: With<'k>,
         x: Tokens,
-        stands: &'k Stands<Standing>,
-    ) -> Result<Begun<'k>, GpuError> {
+        keys: impl FnOnce(&Slice<f32>) -> Result<K, GpuError>,
+    ) -> Result<(Begun<'k>, K), GpuError> {
+        let With {
+            kernels,
+            constants,
+            stands,
+        } = with;
         let (w, gpu) = (&self.weights, kernels.rows.gpu);
         let tokens = x.len() / w.q_a.cols();
         let end = stands.start.0 as usize + tokens;
         let mut products = products::of_all(gpu, &self.reading(end), x)?.into_iter();
         let mut product = || products.next().expect("a product for each matrix");
         let (low_rank, key, gates) = (product(), product(), product());
+        // The keys wait for none of the queries, which take longer.
+        let keys = gpu.fork(|| keys(&key))?;
         let int8 = w.q_b.takes_int8(gpu, tokens);
         let norm = self.norm_by(&constants.low_rank);
         let low_rank = kernels.rows.normed_rows(&low_rank, &norm, int8)?;
@@ -270,22 +296,20 @@ impl Attention<'_> {
         let asked = asks.map(|_| heads.pop().expect("the indexer's heads"));
         let heads = heads.pop().expect("the queries");
         let own = w.indexer.as_ref().map(|_| product());
-        Ok(Begun {
+        let begun = Begun {
             queries: Queries {
-                kernels,
-                constants,
+                with,
                 heads,
                 gates,
-                stands,
                 tokens,
             },
-            key,
             own,
             asked: asked.map(|heads| Asked {
                 heads,
                 weights: product(),
             }),
-        })
+        };
+        Ok((begun, keys.join()?))
     }
 
     /// Heads turned by where their tokens stand, `at`.
@@ -313,13 +337,13 @@ impl Attention<'_> {
     /// Writes the keys of the pass's tokens `which`, made of their products `new`, into `to` from row `first` on.
     fn put_keys(
         &self,
-        pass: &Queries,
+        with: &With,
         new: &Slice<f32>,
         which: Range<usize>,
         to: &mut Slice<f16>,
         first: usize,
     ) -> Result<(), GpuError> {
-        let (s, k) = (self.sizes, &pass.kernels.attention);
+        let (s, k) = (self.sizes, &with.kernels.attention);
         let from = |offset| HeadsIn {
             stride: s.key(),
             offset: which.start * s.key() + offset,
@@ -331,14 +355,14 @@ impl Attention<'_> {
             offset,
         };
         let latent = Prepare {
-            norm: Some(&pass.constants.latent),
+            norm: Some(&with.constants.latent),
             eps: self.norm_eps,
             ..PLAIN
         };
         let count = which.len();
         // TODO: prepare both parts of a key in one launch.
         k.prepare_heads(new, from(0), latent, to, out(s.latent, 0), first, count)?;
-        let stand = pass.stands.tokens.past(k.gpu, which.start)?;
+        let stand = with.stands.tokens.past(k.gpu, which.start)?;
         let turned = self.turned(stand.at());
         let at = out(s.turned, s.latent);
         k.prepare_heads(new, from(s.latent), turned, to, at, first, count)
@@ -348,13 +372,16 @@ impl Attention<'_> {
     // TODO: share this and the keys with GLM-5.4's attention, which differs by the sinks and the gates.
     fn heads_on_gpu(&self, queries: Queries, keys: &LatentKeys) -> Result<Buffer<f32>, GpuError> {
         let Queries {
-            kernels,
-            constants,
+            with,
             heads,
             gates,
-            stands,
             tokens,
         } = queries;
+        let With {
+            kernels,
+            constants,
+            stands,
+        } = with;
         let (w, s, gpu) = (&self.weights, self.sizes, kernels.rows.gpu);
         let k = &kernels.attention;
         let from = |offset| HeadsIn {
@@ -504,22 +531,26 @@ impl Attention<'_> {
     }
 }
 
-/// What a pass's tokens attend with, before what they attend over is known: their queries, the products that their keys are
-/// made of, and those of their index keys with what they ask the indexer with.
+/// What a pass's tokens attend with, before what they attend over is known: their queries, and the products of their index
+/// keys with what they ask the indexer with.
 struct Begun<'k> {
     queries: Queries<'k>,
-    key: Buffer<f32>,
     own: Option<Buffer<f32>>,
     asked: Option<Asked>,
 }
 
-/// The queries of a pass's `tokens` tokens, which stand as `stands` says, before they are turned, and the gates of what
-/// their heads give.
-struct Queries<'k> {
+/// What a pass runs on, and where its tokens stand.
+#[derive(Clone, Copy)]
+struct With<'k> {
     kernels: &'k Kernels<'k>,
     constants: &'k Constants,
+    stands: &'k Stands<Standing>,
+}
+
+/// The queries of a pass's `tokens` tokens before they are turned, and the gates of what their heads give.
+struct Queries<'k> {
+    with: With<'k>,
     heads: Buffer<f32>,
     gates: Buffer<f32>,
-    stands: &'k Stands<Standing>,
     tokens: usize,
 }

@@ -6,7 +6,7 @@ use crate::attention::latent::{LATENT, LatentKernels, LatentKeys, LatentQueries,
 use crate::attention::per_head::{HeadOrder, HeadProducts};
 use crate::attention::{AttentionKernels, HeadsIn, HeadsOut, Pairs, Picks, Prepare};
 use crate::glm::memory::LayerRows;
-use crate::gpu::{Buffer, Forms, Gpu, GpuError, Slice, Tokens};
+use crate::gpu::{Beside, Buffer, Forms, Gpu, GpuError, Slice, Tokens};
 use crate::index::{Best, Exact, IndexHeads, IndexKernels, Seen};
 use crate::products;
 use crate::rows::{LayerNorm, Norm, RowKernels, Squares};
@@ -159,6 +159,21 @@ impl Attention<'_> {
         let mut products = products::of_all(gpu, &self.reading(again, seen), x)?.into_iter();
         let mut product = || products.next().expect("a product for each matrix");
         let (low_rank, key) = (product(), product());
+        let index_key = picking.map(|_| product());
+        let (index, slots) = (rows.index.as_mut(), rows.keys.on_gpu_mut());
+        let window = rows.again.as_ref().filter(|_| again);
+        // The keys wait for none of the queries, which take longer.
+        let keys = gpu.fork(|| {
+            if let Some((key, index)) = index_key.zip(index) {
+                self.put_index(kernels, norms, &key, start, index)?;
+            }
+            if again {
+                let window = window.expect("a layer that runs again");
+                return (self.after_ring(kernels, norms, &key, start, window)).map(Some);
+            }
+            self.put_keys(kernels, norms, &key, start, slots, first)?;
+            Ok(None)
+        })?;
         let norm = Norm {
             weight: &norms.low_rank,
             width: s.rank,
@@ -174,23 +189,14 @@ impl Attention<'_> {
         let mut heads = products::of_all(gpu, &from_low_rank, low_rank.tokens())?;
         let asking = asks.map(|_| heads.pop().expect("the indexer's heads"));
         let heads = heads.pop().expect("the queries");
+        let own = keys.join()?;
         if let (Some(_), Some(index)) = (picking, &mut rows.index) {
-            let key = product();
             let asking = asking.map(|heads| Asking {
                 heads,
                 weights: product(),
             });
-            self.put_index(kernels, norms, &key, start, index)?;
             let asking = asking.map(|asking| self.list(kernels, asking, start, tokens, index));
             picks.0[picked_by] = asking.transpose()?;
-        }
-        // The keys are queued beside the queries, which take longer.
-        let mut own = None;
-        if again {
-            let window = rows.again.as_ref().expect("a layer that runs again");
-            own = Some(self.after_ring(kernels, norms, &key, start, window)?);
-        } else {
-            self.put_keys(kernels, norms, &key, start, rows.keys.on_gpu_mut(), first)?;
         }
         let list = picks.0[picked_by].as_ref();
         let picked = list.map(|list| Picks::Blocks {
@@ -212,10 +218,14 @@ impl Attention<'_> {
             together: None,
             own: own_keys,
         };
+        let stored = (own.as_ref())
+            .zip(rows.again.as_mut())
+            .map(|((keys, ring), window)| {
+                gpu.fork(|| store(gpu, keys, *ring, window, first, tokens))
+            });
+        let stored = stored.transpose()?;
         let out = self.heads_on_gpu(kernels, heads, &keys, start, tokens)?;
-        if let (Some((keys, ring)), Some(window)) = (&own, &mut rows.again) {
-            store(gpu, keys, *ring, window, first, tokens)?;
-        }
+        stored.map(Beside::join).transpose()?;
         Ok(out)
     }
 
