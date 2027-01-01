@@ -23,6 +23,7 @@ macro_rules! decoding_as_avx2 {
         as_avx2! {
             words(words: [u64; 4]) -> __m256i;
             words_at(words: [&u64; 4]) -> __m256i;
+            half_words_at(halves: [&u32; 8]) -> __m256i;
             load(values: &[i8; SUB]) -> __m256i;
             sign(values: __m256i, signs: __m256i) -> __m256i;
             signs(record: [u8; 8], signs: &Signs) -> __m256i;

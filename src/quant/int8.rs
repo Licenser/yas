@@ -237,6 +237,8 @@ trait Simd: Sized {
     unsafe fn words(words: [u64; 4]) -> Self::Bytes;
     /// [`Simd::words`] of four words in memory, each read straight into its place.
     unsafe fn words_at(words: [&u64; 4]) -> Self::Bytes;
+    /// The bytes of eight halves of words in memory, the first's first, each read straight into its place.
+    unsafe fn half_words_at(halves: [&u32; 8]) -> Self::Bytes;
     /// A token's 32 values.
     unsafe fn load(values: &[i8; SUB]) -> Self::Bytes;
     /// `values`, negated where `signs` is negative and zero where it is.
@@ -1550,12 +1552,11 @@ unsafe fn iq3_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             .first_chunk::<8>()
             .expect("8 bytes");
         let indices = &block[2 + 8 * ib..10 + 8 * ib];
-        let four = |k: usize| u64::from(IQ3XXS_DOUBLED[usize::from(apart(&indices[k]))]);
+        let four = |k: usize| &IQ3XXS_DOUBLED[usize::from(apart(&indices[k]))];
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             Weights::<S> {
-                // TODO: read the levels straight into their places, as `Simd::words_at` does those of 8 bytes.
-                magnitudes: S::words(std::array::from_fn(|l| four(2 * l) | four(2 * l + 1) << 32)),
+                magnitudes: S::half_words_at(std::array::from_fn(four)),
                 signs: Some(S::signs(*record, &IQ2_XXS_SIGNS)),
                 scales: S::record_scale(*record),
             }
@@ -1657,10 +1658,8 @@ unsafe fn iq3_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     };
     let decode = |block: &[u8; 110], unpacked: &Iq3s<S>, ib: usize| {
         // SAFETY: each index is 9 bits, within the grid.
-        let level = |k: usize| unsafe {
-            u64::from(
-                *IQ3S_EIGHTHS.get_unchecked(usize::from(apart(&unpacked.indices[8 * ib + k]))),
-            )
+        let four = |k: usize| unsafe {
+            IQ3S_EIGHTHS.get_unchecked(usize::from(apart(&unpacked.indices[8 * ib + k])))
         };
         let signs = block[74 + 4 * ib..78 + 4 * ib]
             .first_chunk::<4>()
@@ -1668,10 +1667,7 @@ unsafe fn iq3_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             Weights::<S> {
-                // TODO: read the levels straight into their places, as `Simd::words_at` does those of 8 bytes.
-                magnitudes: S::words(std::array::from_fn(|l| {
-                    level(2 * l) | level(2 * l + 1) << 32
-                })),
+                magnitudes: S::half_words_at(std::array::from_fn(four)),
                 signs: Some(S::bit_signs(*signs)),
                 scales: S::scales_of(unpacked.scales, ib),
             }

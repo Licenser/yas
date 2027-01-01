@@ -10,12 +10,14 @@ use rand::{RngExt, SeedableRng};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-const KINDS: [WeightType; 15] = [
+const KINDS: [WeightType; 17] = [
     WeightType::IQ1_S,
     WeightType::IQ1_M,
     WeightType::IQ2_XXS,
     WeightType::IQ2_XS,
     WeightType::IQ2_S,
+    WeightType::IQ3_XXS,
+    WeightType::IQ3_S,
     WeightType::Q2_K,
     WeightType::Q3_K,
     WeightType::Q4_K,

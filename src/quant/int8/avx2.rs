@@ -6,20 +6,21 @@ use super::{
 use crate::quant::{WeightType, trellis};
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_castpd_si128,
-    _mm_cvtepi8_epi16, _mm_cvtepu8_epi16, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
-    _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_load_sd, _mm_loadh_pd, _mm_loadu_si128, _mm_madd_epi16,
-    _mm_or_si128, _mm_set_epi32, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi64x,
-    _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_epi16, _mm_slli_epi32, _mm_slli_epi64,
-    _mm_srai_epi16, _mm_srli_epi16, _mm_srlv_epi32, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
-    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_abs_epi8, _mm256_add_epi8,
-    _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128,
-    _mm256_cmpeq_epi8, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_hadd_epi16,
-    _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
-    _mm256_mullo_epi16, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_sad_epu8,
-    _mm256_set_epi64x, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8,
-    _mm256_slli_epi16, _mm256_slli_epi64, _mm256_srai_epi16, _mm256_srl_epi16, _mm256_srli_epi16,
-    _mm256_sub_epi16, _mm256_sub_epi32, _mm256_xor_si256, _mm256_zextsi128_si256,
+    _mm_castps_si128, _mm_cvtepi8_epi16, _mm_cvtepu8_epi16, _mm_cvtph_ps, _mm_cvtsi32_si128,
+    _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_insert_ps, _mm_load_sd, _mm_load_ss,
+    _mm_loadh_pd, _mm_loadu_si128, _mm_madd_epi16, _mm_or_si128, _mm_set_epi32, _mm_set1_epi8,
+    _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi32,
+    _mm_slli_epi16, _mm_slli_epi32, _mm_slli_epi64, _mm_srai_epi16, _mm_srli_epi16, _mm_srlv_epi32,
+    _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
+    _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
+    _mm256_hadd_epi16, _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16,
+    _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_permute2x128_si256,
+    _mm256_sad_epu8, _mm256_set_epi64x, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16,
+    _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_sign_epi8, _mm256_slli_epi16, _mm256_slli_epi64, _mm256_srai_epi16, _mm256_srl_epi16,
+    _mm256_srli_epi16, _mm256_sub_epi16, _mm256_sub_epi32, _mm256_xor_si256,
+    _mm256_zextsi128_si256,
 };
 use std::ptr;
 
@@ -34,6 +35,28 @@ fn minimums(scales: __m256i, tops: __m256i) -> __m256i {
     );
     _mm256_add_epi16(sevens, twice)
 }
+
+/// The bytes of four halves of words in memory, each read straight into its place.
+macro_rules! four_at_in {
+    (#[$features:meta]) => {
+        #[inline]
+        #[$features]
+        fn four_at([a, b, c, d]: [&u32; 4]) -> __m128i {
+            // SAFETY: the pointer is of 4 bytes that may be read.
+            let at = |half: &u32| unsafe { _mm_load_ss(ptr::from_ref(half).cast()) };
+            let two = _mm_insert_ps::<0x10>(at(a), at(b));
+            _mm_castps_si128(_mm_insert_ps::<0x30>(
+                _mm_insert_ps::<0x20>(two, at(c)),
+                at(d),
+            ))
+        }
+    };
+}
+pub(super) use four_at_in;
+
+four_at_in!(
+    #[target_feature(enable = "avx2")]
+);
 
 /// AVX2, a sub-block's bytes in one vector.
 pub(super) struct Avx2;
@@ -67,6 +90,13 @@ impl Simd for Avx2 {
             _mm_castpd_si128(unsafe { _mm_loadh_pd(low, ptr::from_ref(high).cast()) })
         };
         _mm256_set_m128i(two(c, d), two(a, b))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn half_words_at(halves: [&u32; 8]) -> __m256i {
+        let (fours, _) = halves.as_chunks();
+        _mm256_set_m128i(four_at(fours[1]), four_at(fours[0]))
     }
 
     #[inline]

@@ -1,6 +1,6 @@
 //! The operations of the integer products in SSE4.1 vectors, a sub-block's 32 values in two.
 
-use super::avx2::numbers_in;
+use super::avx2::{four_at_in, numbers_in};
 use super::{
     GROUP, Minimums, Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized,
 };
@@ -8,17 +8,21 @@ use crate::quant::{WeightType, trellis};
 use half::f16;
 use std::arch::x86_64::{
     __m128i, _mm_abs_epi8, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_and_si128,
-    _mm_castpd_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cvtepi8_epi16, _mm_cvtepu8_epi16,
-    _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_hadd_epi16, _mm_hadd_epi32, _mm_load_sd,
-    _mm_loadh_pd, _mm_loadl_epi64, _mm_loadu_si128, _mm_madd_epi16, _mm_maddubs_epi16,
-    _mm_mullo_epi16, _mm_mullo_epi32, _mm_or_si128, _mm_sad_epu8, _mm_set_epi16, _mm_set_epi32,
-    _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi64x,
-    _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi8, _mm_slli_epi16,
-    _mm_slli_epi32, _mm_slli_epi64, _mm_srai_epi16, _mm_srl_epi16, _mm_srli_epi16, _mm_srli_epi32,
-    _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm_unpacklo_epi32,
-    _mm_unpacklo_epi64, _mm_xor_si128,
+    _mm_castpd_si128, _mm_castps_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cvtepi8_epi16,
+    _mm_cvtepu8_epi16, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_hadd_epi16, _mm_hadd_epi32,
+    _mm_insert_ps, _mm_load_sd, _mm_load_ss, _mm_loadh_pd, _mm_loadl_epi64, _mm_loadu_si128,
+    _mm_madd_epi16, _mm_maddubs_epi16, _mm_mullo_epi16, _mm_mullo_epi32, _mm_or_si128,
+    _mm_sad_epu8, _mm_set_epi16, _mm_set_epi32, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi16,
+    _mm_set1_epi32, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32,
+    _mm_sign_epi8, _mm_slli_epi16, _mm_slli_epi32, _mm_slli_epi64, _mm_srai_epi16, _mm_srl_epi16,
+    _mm_srli_epi16, _mm_srli_epi32, _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi8,
+    _mm_unpacklo_epi8, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
 };
 use std::ptr;
+
+four_at_in!(
+    #[target_feature(enable = "sse4.1")]
+);
 
 /// SSE4.1, the bytes of a sub-block's first 16 values in one vector and of its last in another.
 pub(super) struct Sse41;
@@ -67,6 +71,13 @@ impl Simd for Sse41 {
             _mm_castpd_si128(unsafe { _mm_loadh_pd(low, ptr::from_ref(high).cast()) })
         };
         [two(a, b), two(c, d)]
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn half_words_at(halves: [&u32; 8]) -> [__m128i; 2] {
+        let (fours, _) = halves.as_chunks();
+        [four_at(fours[0]), four_at(fours[1])]
     }
 
     #[inline]

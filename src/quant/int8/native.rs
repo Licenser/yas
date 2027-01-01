@@ -32,6 +32,10 @@ impl Simd for Native {
         unsafe { Self::words(words.map(|word| *word)) }
     }
 
+    unsafe fn half_words_at(halves: [&u32; 8]) -> [i8; SUB] {
+        std::array::from_fn(|i| halves[i / 4].to_le_bytes()[i % 4].cast_signed())
+    }
+
     unsafe fn load(values: &[i8; SUB]) -> [i8; SUB] {
         *values
     }
