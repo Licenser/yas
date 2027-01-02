@@ -34,7 +34,7 @@ initial placement.
 
 Usability is the second part, no manual tuning, no new weight format, no downloading
 the same weights for the n-th time. `yas` reads weights in most formats, `.strata`,
-`.aether`, good old `.gguf` and with `yas discover` it picks up what it can
+`.aether`, `.basalt`, good old `.gguf` and with `yas discover` it picks up what it can
 re-use instead of re-downloading.
 
 Do you want MTP/drafting? No need to choose, if you have a drafter in the weights
@@ -56,7 +56,8 @@ have and then you can start them by name.
 
 ### Pre Flight Check
 
-You need x86-64 Linux (Ubuntu 22.04, Debian 12 or newer) and an NVIDIA card (RTX 20 or newer).
+You need x86-64 Linux (Ubuntu 22.04, Debian 12 or newer) and an NVIDIA card (RTX 20 or newer). For AMD and Intel
+cards there is [a build to try](#amd-and-intel-cards).
 
 ```sh
 # check your card and its driver, should be 580 or higher
@@ -78,7 +79,7 @@ curl -fsSL https://raw.githubusercontent.com/Licenser/yas/main/install.sh | sh -
 
 If the folder is not in your `PATH`, the script adds it in your shell's profile (`~/.bashrc`, `~/.zshrc`, fish's
 `conf.d`, or `~/.profile`) and prints the line that adds it to the terminal you are in; new terminals have it already.
-`--no-modify-path` leaves the profile alone, `--version 0.3.8` pins a release, and `--help` lists the options. To
+`--no-modify-path` leaves the profile alone, `--version 0.3.9` pins a release, and `--help` lists the options. To
 install by hand instead, unpack the `.tar.gz` from the [latest release](https://github.com/Licenser/yas/releases/latest)
 and copy its `yas` into a folder in your `PATH`.
 
@@ -119,6 +120,20 @@ cargo install --locked --path . --bin yas # takes several minutes
 
 To update, run `git pull` in its folder and the `cargo install` line again.
 
+### AMD and Intel cards
+
+yas has kernels for both, but **no such card has run them yet**: I don't have one. If you do, please try it and
+[tell me how it went](https://github.com/Licenser/yas/issues). The download is for NVIDIA cards only, so you have to
+build yas yourself.
+
+- **AMD**, RX 7000 and RX 9000: [docs/amd.md](docs/amd.md) has what you need and how to test it.
+- **Intel**, through OpenCL: you need Intel's OpenCL driver, a C compiler and Rust, but not CUDA.
+
+```sh
+# for Intel, in yas's folder
+cargo install --locked --path . --bin yas --no-default-features --features arc
+```
+
 ### Let an agent do it
 
 Paste this into your coding agent (Claude Code, Codex, OpenCode, ...):
@@ -149,7 +164,7 @@ the error instead of working around it.
 
 ## Speeeed
 
-Currently supports Qwen4-35B, Mistral 5 Nano, Qwen3.8-Flash-Next and DS4.1-Flash and outperforms both
+Currently supports Qwen4-35B, Mistral 5 Nano, Qwen3.8-Flash-Next, DS4.1-Flash and Hy4.1-Flash and outperforms both
 Strata and Maya on my machine (obviously YMMV).
 
 | tok/s on an A40                                                                                                            | generate | read 4K | read 16K |
@@ -259,7 +274,7 @@ interrupted goes on where it stopped.
 ### Use your own files
 
 `yas discover` finds the models in a folder, each with the drafter and tables there that go with it. You can also name
-the files yourself, in the format of GGUF, Strata or Aether:
+the files yourself, in the format of GGUF, Strata, Aether or Basalt:
 
 ```sh
 yas add my-model --model my-model.gguf --drafter my-drafter.gguf
@@ -290,6 +305,14 @@ yas run qwen4-35b.ud-q4-k-xl --lora my-lora
 
 Every model in the catalog can be shown pictures. Attach them to a message in the browser, or send them to the API as
 `image_url` with a `data:` URL.
+
+### Structured replies
+
+Need JSON back? Send your schema as `response_format` and yas holds the answer to it, as long as it doesn't run into its
+token limit. Tools marked `strict` are held to their schema too, and `tool_choice` can demand a call.
+
+Say in your prompt what the fields mean. yas shows the schema to Mistral 5 and DeepSeek, but the other models have no
+place for it: they stick to the form and guess the rest.
 
 ### Settings
 
